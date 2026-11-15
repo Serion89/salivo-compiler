@@ -90,7 +90,11 @@ fn run_test(test_name: &str, source: &str, expected_stdout: &str, expected_exit_
     cmd.env("PATH", &llvm_path)
         .env(
             "SALIVO_COMPILER",
-            if STAGE3_GAPS.contains(&test_name) { "rust" } else { "stage3" },
+            if STAGE3_GAPS.contains(&test_name) {
+                "rust"
+            } else {
+                "stage3"
+            },
         )
         .arg("run")
         .arg(&test_file);

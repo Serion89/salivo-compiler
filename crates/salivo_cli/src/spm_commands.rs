@@ -3064,13 +3064,22 @@ fn layout_package_name(pkg: &Path) -> String {
     let text = fs::read_to_string(pkg.join("salivo.toml")).unwrap_or_default();
     text.lines()
         .map(str::trim)
-        .find_map(|l| l.strip_prefix("name").and_then(|r| r.trim_start().strip_prefix('=')))
+        .find_map(|l| {
+            l.strip_prefix("name")
+                .and_then(|r| r.trim_start().strip_prefix('='))
+        })
         .map(|v| v.trim().trim_matches('"').to_string())
-        .unwrap_or_else(|| pkg.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default())
+        .unwrap_or_else(|| {
+            pkg.file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default()
+        })
 }
 
 fn layout_sal_files(dir: &Path, out: &mut Vec<PathBuf>) {
-    let Ok(entries) = fs::read_dir(dir) else { return };
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
     for e in entries.flatten() {
         let p = e.path();
         let name = e.file_name().to_string_lossy().into_owned();
@@ -3092,33 +3101,63 @@ pub fn check_layout(path: &str) -> Result<(), CompilerError> {
     if root.join("salivo.toml").is_file() {
         pkgs.push(root.to_path_buf());
     }
-    for e in fs::read_dir(root).map_err(CompilerError::IoError)?.flatten() {
+    for e in fs::read_dir(root)
+        .map_err(CompilerError::IoError)?
+        .flatten()
+    {
         if e.path().is_dir() && e.path().join("salivo.toml").is_file() {
             pkgs.push(e.path());
         }
     }
     if pkgs.is_empty() {
-        return Err(CompilerError::SemanticError(vec![format!("{}: no salivo.toml (not a Salivo project)", root.display())]));
+        return Err(CompilerError::SemanticError(vec![format!(
+            "{}: no salivo.toml (not a Salivo project)",
+            root.display()
+        )]));
     }
     let mut issues = Vec::new();
-    let fullstack = root.join("backend").join("salivo.toml").is_file() && root.join("frontend").join("salivo.toml").is_file();
+    let fullstack = root.join("backend").join("salivo.toml").is_file()
+        && root.join("frontend").join("salivo.toml").is_file();
     if fullstack {
-        for e in fs::read_dir(root).map_err(CompilerError::IoError)?.flatten() {
+        for e in fs::read_dir(root)
+            .map_err(CompilerError::IoError)?
+            .flatten()
+        {
             let n = e.file_name().to_string_lossy().into_owned();
-            if !matches!(n.as_str(), "backend" | "frontend" | "AGENTS.md" | "CLAUDE.md" | "README.md" | ".gitignore" | ".git" | ".vscode") {
-                issues.push(format!("{}: not part of the fullstack layout (keep code in backend/ or frontend/)", n));
+            if !matches!(
+                n.as_str(),
+                "backend"
+                    | "frontend"
+                    | "AGENTS.md"
+                    | "CLAUDE.md"
+                    | "README.md"
+                    | ".gitignore"
+                    | ".git"
+                    | ".vscode"
+            ) {
+                issues.push(format!(
+                    "{}: not part of the fullstack layout (keep code in backend/ or frontend/)",
+                    n
+                ));
             }
         }
     }
     for pkg in &pkgs {
         let name = layout_package_name(pkg);
-        let side = pkg.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let side = pkg
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
         let mut files = Vec::new();
         layout_sal_files(pkg, &mut files);
         for f in files {
             let rel = f.strip_prefix(pkg).unwrap_or(&f);
             let shown = Path::new(&side).join(rel).display().to_string();
-            let mut parts: Vec<String> = rel.with_extension("").iter().map(|c| c.to_string_lossy().into_owned()).collect();
+            let mut parts: Vec<String> = rel
+                .with_extension("")
+                .iter()
+                .map(|c| c.to_string_lossy().into_owned())
+                .collect();
             if parts.first().map(String::as_str) != Some("src") {
                 issues.push(format!("{}: sources belong in {}/src/", shown, side));
                 continue;
@@ -3130,18 +3169,32 @@ pub fn check_layout(path: &str) -> Result<(), CompilerError> {
                 format!("{}.{}", name, parts.join("."))
             };
             let text = fs::read_to_string(&f).unwrap_or_default();
-            let first = text.lines().map(str::trim).find(|l| !l.is_empty() && !l.starts_with("//"));
+            let first = text
+                .lines()
+                .map(str::trim)
+                .find(|l| !l.is_empty() && !l.starts_with("//"));
             if first != Some(format!("module {};", expected).as_str()) {
-                issues.push(format!("{}: first line must be `module {};`", shown, expected));
+                issues.push(format!(
+                    "{}: first line must be `module {};`",
+                    shown, expected
+                ));
             }
             if fullstack {
                 let banned: &[&str] = match side.as_str() {
-                    "frontend" => &["salivo.std.web", "salivo.std.db", "salivo.std.fs", "salivo.std.io"],
+                    "frontend" => &[
+                        "salivo.std.web",
+                        "salivo.std.db",
+                        "salivo.std.fs",
+                        "salivo.std.io",
+                    ],
                     "backend" => &["salivo.std.browser", "salivo.std.ui"],
                     _ => &[],
                 };
                 for line in text.lines().map(str::trim).filter(|l| l.starts_with("><")) {
-                    if let Some(b) = banned.iter().find(|b| line[2..].starts_with(*b) && line[2 + b.len()..].starts_with(|c: char| c == ':' || c == ';')) {
+                    if let Some(b) = banned.iter().find(|b| {
+                        line[2..].starts_with(*b)
+                            && line[2 + b.len()..].starts_with(|c: char| c == ':' || c == ';')
+                    }) {
                         issues.push(format!("{}: the {} must not import {}", shown, side, b));
                     }
                 }
@@ -3149,7 +3202,11 @@ pub fn check_layout(path: &str) -> Result<(), CompilerError> {
         }
     }
     if issues.is_empty() {
-        println!("layout OK ({} package{})", pkgs.len(), if pkgs.len() == 1 { "" } else { "s" });
+        println!(
+            "layout OK ({} package{})",
+            pkgs.len(),
+            if pkgs.len() == 1 { "" } else { "s" }
+        );
         return Ok(());
     }
     Err(CompilerError::SemanticError(issues))

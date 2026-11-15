@@ -878,7 +878,10 @@ pub fn build(
                     }
                     fs::write(&joined, &src).map_err(CompilerError::IoError)?;
                     if !manifest.is_empty() && bins > 1 {
-                        std::env::set_var("SALIVO_CAP_MANIFEST", format!("{}.{}", manifest, pkg.name));
+                        std::env::set_var(
+                            "SALIVO_CAP_MANIFEST",
+                            format!("{}.{}", manifest, pkg.name),
+                        );
                     }
                     let outcome = crate::stage3_driver::compile(
                         tools,
@@ -1064,7 +1067,9 @@ pub fn run(
 
     // 1. Check Executable Cache
     let cache_key = crate::exec_cache::ExecCache::compute_cache_key(&cache_source, p, opt_level);
-    if let Some(cached_exe) = crate::exec_cache::ExecCache::cached_executable(&cache_key).filter(|_| use_cache) {
+    if let Some(cached_exe) =
+        crate::exec_cache::ExecCache::cached_executable(&cache_key).filter(|_| use_cache)
+    {
         if verbose {
             println!(
                 "Cache hit! Executing cached binary {}...",

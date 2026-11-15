@@ -641,7 +641,9 @@ impl<'a> Parser<'a> {
         while !self.check(TokenKind::RBrace) && !self.is_at_end() {
             // Both field forms: `int x;` and `x: int,`
             let name_first = self.check(TokenKind::Identifier)
-                && self.peek_next().map_or(false, |t| t.kind == TokenKind::Colon);
+                && self
+                    .peek_next()
+                    .map_or(false, |t| t.kind == TokenKind::Colon);
             let (ty, name, span) = if name_first {
                 let t = self.consume(TokenKind::Identifier, "Expected field name")?;
                 let (name, span) = (t.lexeme, t.span);
@@ -2422,7 +2424,10 @@ impl<'a> Parser<'a> {
             let expression = if is_block_arm {
                 self.advance(); // parse_block starts after the '{'
                 let block = self.parse_block()?;
-                Expression::Block(BlockExpression { span: block.span, block })
+                Expression::Block(BlockExpression {
+                    span: block.span,
+                    block,
+                })
             } else {
                 self.parse_expression()?
             };
@@ -3217,7 +3222,6 @@ fn parse_char_literal(lexeme: &str) -> char {
         inner.chars().next().unwrap_or(' ')
     }
 }
-
 
 /// Splits an interpolation hole into its expression and `:modifier` parts on single colons outside
 /// brackets, so `Color::Red` and `f(a, b)` stay whole

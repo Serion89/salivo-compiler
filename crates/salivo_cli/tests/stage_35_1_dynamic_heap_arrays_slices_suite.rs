@@ -110,13 +110,7 @@ fn run_sf_ir(test_name: &str, source: &str) -> std::process::Output {
 /// back to the Rust pipeline (D8.5), so these run on it explicitly until Stage 3 closes each gap;
 /// remove a name when its gap is closed.
 const STAGE3_GAPS: &[&str] = &[
-    "test_12",
-    "test_06",
-    "test_13",
-    "test_14",
-    "test_14b",
-    "test_15",
-    "test_10",
+    "test_12", "test_06", "test_13", "test_14", "test_14b", "test_15", "test_10",
 ];
 
 fn run_sf_run(test_name: &str, source: &str) -> std::process::Output {
@@ -150,7 +144,11 @@ fn run_sf_run(test_name: &str, source: &str) -> std::process::Output {
         .env("SALIVO_STD_PATH", &std_dir)
         .env(
             "SALIVO_COMPILER",
-            if STAGE3_GAPS.contains(&test_name) { "rust" } else { "stage3" },
+            if STAGE3_GAPS.contains(&test_name) {
+                "rust"
+            } else {
+                "stage3"
+            },
         )
         .arg("run")
         .arg(&test_file)

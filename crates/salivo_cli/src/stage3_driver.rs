@@ -162,9 +162,15 @@ impl Stage3Toolchain {
 /// True when a capability policy (SALIVO_DENY or SALIVO_CAP_MANIFEST, set by `--deny`/`--caps`) is
 /// in force. Only Kiln's linker enforces it, so such builds never fall back to the Rust pipeline.
 pub fn capability_policy() -> bool {
-    ["SALIVO_DENY", "SALIVO_CAP_MANIFEST", "SALIVO_BUDGET", "SALIVO_CERTIFY", "SALIVO_SLA_INSNS"]
-        .iter()
-        .any(|k| std::env::var(k).map(|v| !v.is_empty()).unwrap_or(false))
+    [
+        "SALIVO_DENY",
+        "SALIVO_CAP_MANIFEST",
+        "SALIVO_BUDGET",
+        "SALIVO_CERTIFY",
+        "SALIVO_SLA_INSNS",
+    ]
+    .iter()
+    .any(|k| std::env::var(k).map(|v| !v.is_empty()).unwrap_or(false))
 }
 
 pub enum Stage3Outcome {
@@ -269,7 +275,11 @@ pub fn compile(
         )
         .env(
             "SALIVO_CPU_AVX512",
-            if native_cpu && host_avx512() { "1" } else { "0" },
+            if native_cpu && host_avx512() {
+                "1"
+            } else {
+                "0"
+            },
         )
         .env(
             "SALIVO_CPU_BMI2",
@@ -305,7 +315,10 @@ pub fn compile(
     if output.status.success() && out_abs.is_file() {
         // SALIVO_KILN_REPORT=1: Kiln's per-loop report lines (folded loops) go to stderr
         if std::env::var("SALIVO_KILN_REPORT").as_deref() == Ok("1") {
-            for l in String::from_utf8_lossy(&output.stdout).lines().filter(|l| l.starts_with("kiln: ")) {
+            for l in String::from_utf8_lossy(&output.stdout)
+                .lines()
+                .filter(|l| l.starts_with("kiln: "))
+            {
                 eprintln!("{l}");
             }
         }
@@ -324,8 +337,14 @@ pub fn compile(
             .map(str::trim)
             .filter(|l| l.contains("BE0") || l.contains("denied capability") || l.contains("Kiln"))
             .collect();
-        let msg = if detail.is_empty() { text.trim().to_string() } else { detail.join("
-") };
+        let msg = if detail.is_empty() {
+            text.trim().to_string()
+        } else {
+            detail.join(
+                "
+",
+            )
+        };
         return Err(CompilerError::LinkerError(msg));
     }
     let lines = || text.lines().map(str::trim);

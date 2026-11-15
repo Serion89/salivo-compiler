@@ -44,7 +44,12 @@ fn resolve_seed(seed: Option<&str>) -> Option<PathBuf> {
         candidates.push(PathBuf::from(p));
     }
     if let Some(home) = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")) {
-        candidates.push(PathBuf::from(home).join(".salivo").join("bin").join(format!("salivoc{}", suffix)));
+        candidates.push(
+            PathBuf::from(home)
+                .join(".salivo")
+                .join("bin")
+                .join(format!("salivoc{}", suffix)),
+        );
     }
     candidates.into_iter().find(|p| p.is_file())
 }
@@ -681,7 +686,9 @@ pub fn run_bootstrap(options: BootstrapOptions) -> Result<(), CompilerError> {
     );
 
     // the seed is copied first: it may live in out_dir, which --clean removes
-    let seed_copy = repo_root.join("target").join(format!("bootstrap_seed{}", std::env::consts::EXE_SUFFIX));
+    let seed_copy = repo_root
+        .join("target")
+        .join(format!("bootstrap_seed{}", std::env::consts::EXE_SUFFIX));
     let seed = match resolve_seed(options.seed.as_deref()) {
         Some(p) if fs::copy(&p, &seed_copy).is_ok() => Some((p, seed_copy.clone())),
         _ => None,
@@ -756,17 +763,32 @@ pub fn run_bootstrap(options: BootstrapOptions) -> Result<(), CompilerError> {
     let mut c1_by = "the Rust pipeline".to_string();
     let mut seed_diag = String::new();
     if let Some((orig, copy)) = &seed {
-        match stage3_self_build(copy, &gen1_path, &repo_root, &stage3_src_dir, target_os, target_triple, true) {
-            Ok(out) if out.status.success() && gen1_path.exists() => c1_by = format!("seed {}", orig.display()),
+        match stage3_self_build(
+            copy,
+            &gen1_path,
+            &repo_root,
+            &stage3_src_dir,
+            target_os,
+            target_triple,
+            true,
+        ) {
+            Ok(out) if out.status.success() && gen1_path.exists() => {
+                c1_by = format!("seed {}", orig.display())
+            }
             Ok(out) => {
                 let _ = fs::remove_file(&gen1_path);
                 seed_diag = format!(
                     "; seed {} failed ({}), Rust pipeline used",
                     orig.display(),
-                    String::from_utf8_lossy(&out.stderr).lines().last().unwrap_or("")
+                    String::from_utf8_lossy(&out.stderr)
+                        .lines()
+                        .last()
+                        .unwrap_or("")
                 );
             }
-            Err(e) => seed_diag = format!("; seed {} failed ({e}), Rust pipeline used", orig.display()),
+            Err(e) => {
+                seed_diag = format!("; seed {} failed ({e}), Rust pipeline used", orig.display())
+            }
         }
     }
     let gen1_rust = !gen1_path.exists();
@@ -857,21 +879,39 @@ pub fn run_bootstrap(options: BootstrapOptions) -> Result<(), CompilerError> {
         let _ = fs::remove_file(&gen2_path);
     }
 
-
     // C1 -> C2. A Rust-built C1 (it frees almost nothing) compiling the tree with Kiln peaked at 8 GB:
     // under SALIVO_BACKEND=kiln it first rebuilds the tree through LLVM (C1b), and C1b does the Kiln build.
-    let kiln = std::env::var("SALIVO_BACKEND").map(|v| v == "kiln").unwrap_or(false);
-    let gen1b_path = out_dir.join(if cfg!(windows) { "salivoc_gen1b.exe" } else { "salivoc_gen1b" });
+    let kiln = std::env::var("SALIVO_BACKEND")
+        .map(|v| v == "kiln")
+        .unwrap_or(false);
+    let gen1b_path = out_dir.join(if cfg!(windows) {
+        "salivoc_gen1b.exe"
+    } else {
+        "salivoc_gen1b"
+    });
     let mut c1_compiler = gen1_path.clone();
     let mut c1b_diag = String::new();
     if kiln && gen1_rust {
         let _ = fs::remove_file(&gen1b_path);
-        match stage3_self_build(&gen1_path, &gen1b_path, &repo_root, &stage3_src_dir, target_os, target_triple, true) {
-            Ok(out) if out.status.success() && gen1b_path.exists() => c1_compiler = gen1b_path.clone(),
+        match stage3_self_build(
+            &gen1_path,
+            &gen1b_path,
+            &repo_root,
+            &stage3_src_dir,
+            target_os,
+            target_triple,
+            true,
+        ) {
+            Ok(out) if out.status.success() && gen1b_path.exists() => {
+                c1_compiler = gen1b_path.clone()
+            }
             Ok(out) => {
                 c1b_diag = format!(
                     "; C1b (C1 through LLVM) failed: {}",
-                    String::from_utf8_lossy(&out.stderr).lines().last().unwrap_or("")
+                    String::from_utf8_lossy(&out.stderr)
+                        .lines()
+                        .last()
+                        .unwrap_or("")
                 )
             }
             Err(e) => c1b_diag = format!("; C1b (C1 through LLVM) failed: {e}"),
@@ -947,7 +987,11 @@ pub fn run_bootstrap(options: BootstrapOptions) -> Result<(), CompilerError> {
         passed: g5_build_ok && gen2_size > 0,
         details: format!(
             "{} compiled Stage-3 sources to Generation 2 compiler C2: {} (SHA: {})\n[{}{}]",
-            if c1_compiler == gen1_path { "C1" } else { "C1b (C1 through LLVM)" },
+            if c1_compiler == gen1_path {
+                "C1"
+            } else {
+                "C1b (C1 through LLVM)"
+            },
             gen2_path.display(),
             gen2_sha,
             c1_diag,

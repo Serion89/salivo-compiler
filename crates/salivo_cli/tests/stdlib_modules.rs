@@ -19,7 +19,10 @@ fn run(file: &str, expect: &str) {
 /// Like run, and fails when Stage 3 could not compile the program (sf fell back to the Rust compiler)
 fn run_stage3(file: &str, expect: &str) {
     let stderr = run_out(file, &[], expect);
-    assert!(!stderr.contains("Stage 3 cannot compile"), "{file} fell back from Stage 3:\n{stderr}");
+    assert!(
+        !stderr.contains("Stage 3 cannot compile"),
+        "{file} fell back from Stage 3:\n{stderr}"
+    );
 }
 
 fn run_with(file: &str, args: &[&str], expect: &str) {

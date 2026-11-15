@@ -689,7 +689,14 @@ impl<'a> SemanticAnalyzer<'a> {
             Symbol::Function {
                 name: "rtdeflate".to_string(),
                 type_parameters: Vec::new(),
-                params: vec![SemanticType::Int, SemanticType::Int, SemanticType::Int, SemanticType::Int, SemanticType::Int, SemanticType::Int],
+                params: vec![
+                    SemanticType::Int,
+                    SemanticType::Int,
+                    SemanticType::Int,
+                    SemanticType::Int,
+                    SemanticType::Int,
+                    SemanticType::Int,
+                ],
                 return_type: SemanticType::Int,
                 is_pub: true,
             },
@@ -709,7 +716,13 @@ impl<'a> SemanticAnalyzer<'a> {
             Symbol::Function {
                 name: "rtinflate".to_string(),
                 type_parameters: Vec::new(),
-                params: vec![SemanticType::Int, SemanticType::Int, SemanticType::Int, SemanticType::Int, SemanticType::Int],
+                params: vec![
+                    SemanticType::Int,
+                    SemanticType::Int,
+                    SemanticType::Int,
+                    SemanticType::Int,
+                    SemanticType::Int,
+                ],
                 return_type: SemanticType::Int,
                 is_pub: true,
             },
@@ -1041,7 +1054,11 @@ impl<'a> SemanticAnalyzer<'a> {
             Symbol::Function {
                 name: "rtrs256verify".to_string(),
                 type_parameters: Vec::new(),
-                params: vec![SemanticType::String, SemanticType::String, SemanticType::String],
+                params: vec![
+                    SemanticType::String,
+                    SemanticType::String,
+                    SemanticType::String,
+                ],
                 return_type: SemanticType::Int,
                 is_pub: true,
             },
@@ -3447,7 +3464,14 @@ impl<'a> SemanticAnalyzer<'a> {
             Symbol::Function {
                 name: "rtdeflate".to_string(),
                 type_parameters: Vec::new(),
-                params: vec![SemanticType::Int, SemanticType::Int, SemanticType::Int, SemanticType::Int, SemanticType::Int, SemanticType::Int],
+                params: vec![
+                    SemanticType::Int,
+                    SemanticType::Int,
+                    SemanticType::Int,
+                    SemanticType::Int,
+                    SemanticType::Int,
+                    SemanticType::Int,
+                ],
                 return_type: SemanticType::Int,
                 is_pub: true,
             },
@@ -3467,7 +3491,13 @@ impl<'a> SemanticAnalyzer<'a> {
             Symbol::Function {
                 name: "rtinflate".to_string(),
                 type_parameters: Vec::new(),
-                params: vec![SemanticType::Int, SemanticType::Int, SemanticType::Int, SemanticType::Int, SemanticType::Int],
+                params: vec![
+                    SemanticType::Int,
+                    SemanticType::Int,
+                    SemanticType::Int,
+                    SemanticType::Int,
+                    SemanticType::Int,
+                ],
                 return_type: SemanticType::Int,
                 is_pub: true,
             },
@@ -3799,7 +3829,11 @@ impl<'a> SemanticAnalyzer<'a> {
             Symbol::Function {
                 name: "rtrs256verify".to_string(),
                 type_parameters: Vec::new(),
-                params: vec![SemanticType::String, SemanticType::String, SemanticType::String],
+                params: vec![
+                    SemanticType::String,
+                    SemanticType::String,
+                    SemanticType::String,
+                ],
                 return_type: SemanticType::Int,
                 is_pub: true,
             },
@@ -5796,7 +5830,9 @@ impl<'a> SemanticAnalyzer<'a> {
             let mut origin = self.determine_expression_origin(init);
             // An owned buffer (`let s = fromStr("x")`) is this frame's allocation whatever its
             // initializer's arguments were: a slice of it must not be returned
-            if Self::is_owned_buffer_type(&final_ty) && !matches!(origin, BorrowOrigin::Parameter(_)) {
+            if Self::is_owned_buffer_type(&final_ty)
+                && !matches!(origin, BorrowOrigin::Parameter(_))
+            {
                 origin = BorrowOrigin::Local(v.name.to_string());
             }
             self.borrow_origins.insert(v.name.to_string(), origin);
@@ -7751,7 +7787,9 @@ impl<'a> SemanticAnalyzer<'a> {
                     let errors_before = self.errors.len();
                     let arg_ty = self.visit_expression(&c.arguments[0]);
                     if arg_ty == SemanticType::Float {
-                        self.model.mangled_names.insert(c.span, "rtfloatstr".to_string());
+                        self.model
+                            .mangled_names
+                            .insert(c.span, "rtfloatstr".to_string());
                         return SemanticType::String;
                     }
                     // the ordinary call check below visits the argument again and reports its errors
@@ -10418,7 +10456,11 @@ impl<'a> SemanticAnalyzer<'a> {
                 salivo_frontend::ast::FormatSegment::Literal(_) => false,
             }),
             Expression::Try(t) => Self::expr_references_var(&t.expr, var),
-            Expression::Block(b) => b.block.statements.iter().any(|s| Self::stmt_references_var(s, var)),
+            Expression::Block(b) => b
+                .block
+                .statements
+                .iter()
+                .any(|s| Self::stmt_references_var(s, var)),
         }
     }
 
@@ -10487,12 +10529,21 @@ fn same_type_up_to_std_module(a: &SemanticType, b: &SemanticType) -> bool {
     }
     match (a, b) {
         (
-            SemanticType::GenericInstance { base_name: na, type_args: ta },
-            SemanticType::GenericInstance { base_name: nb, type_args: tb },
+            SemanticType::GenericInstance {
+                base_name: na,
+                type_args: ta,
+            },
+            SemanticType::GenericInstance {
+                base_name: nb,
+                type_args: tb,
+            },
         ) => {
             names_match(na, nb)
                 && ta.len() == tb.len()
-                && ta.iter().zip(tb).all(|(x, y)| same_type_up_to_std_module(x, y))
+                && ta
+                    .iter()
+                    .zip(tb)
+                    .all(|(x, y)| same_type_up_to_std_module(x, y))
         }
         (SemanticType::Struct(na), SemanticType::Struct(nb)) => names_match(na, nb),
         _ => a == b,

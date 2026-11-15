@@ -4962,21 +4962,29 @@ pub fn lower_call<'ctx>(
         for (i, arg) in args.iter().enumerate() {
             let mut v = *arg;
             if v.is_struct_value() {
-                v = codegen_ctx
-                    .builder
-                    .build_extract_value(v.into_struct_value(), 0, &format!("fnarg{}_f0", i))?;
+                v = codegen_ctx.builder.build_extract_value(
+                    v.into_struct_value(),
+                    0,
+                    &format!("fnarg{}_f0", i),
+                )?;
             }
             let as_int = if v.is_pointer_value() {
-                codegen_ctx
-                    .builder
-                    .build_ptr_to_int(v.into_pointer_value(), i64_type, &format!("fnarg{}", i))?
+                codegen_ctx.builder.build_ptr_to_int(
+                    v.into_pointer_value(),
+                    i64_type,
+                    &format!("fnarg{}", i),
+                )?
             } else if v.is_float_value() {
                 codegen_ctx
                     .builder
                     .build_bitcast(v, i64_type, &format!("fnarg{}", i))?
                     .into_int_value()
             } else {
-                codegen_ctx.builder.build_int_cast(v.into_int_value(), i64_type, &format!("fnarg{}", i))?
+                codegen_ctx.builder.build_int_cast(
+                    v.into_int_value(),
+                    i64_type,
+                    &format!("fnarg{}", i),
+                )?
             };
             vals.push(as_int.into());
         }

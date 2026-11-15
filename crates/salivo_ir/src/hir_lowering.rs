@@ -1016,7 +1016,8 @@ impl<'a> HirLowering<'a> {
                 match &*a.target {
                     ast::Expression::Identifier(id) => {
                         let name = id.name.to_string();
-                        if self.model.global_variables.contains_key(&name) && !self.is_local(&name) {
+                        if self.model.global_variables.contains_key(&name) && !self.is_local(&name)
+                        {
                             HirExpressionKind::StoreGlobal {
                                 name,
                                 value: Box::new(final_value),
@@ -1517,7 +1518,12 @@ impl<'a> HirLowering<'a> {
                 {
                     8
                 } else if is_shell_result_base(base_name) {
-                    type_args.iter().map(|t| self.compute_type_align(t)).max().unwrap_or(8).max(8)
+                    type_args
+                        .iter()
+                        .map(|t| self.compute_type_align(t))
+                        .max()
+                        .unwrap_or(8)
+                        .max(8)
                 } else {
                     let symbol_opt = self.model.types.get(base_name).or_else(|| {
                         self.model.types.iter().find_map(|(k, v)| {
@@ -1565,7 +1571,10 @@ impl<'a> HirLowering<'a> {
     /// Natural by-value size of Option<T> (`8 + stride(T)`) or Result<T, E> ({ T value; E error; bool is_ok })
     fn shell_result_natural_size(&self, base_name: &str, type_args: &[SemanticType]) -> usize {
         if base_name.ends_with("Option") {
-            return 8 + type_args.first().map(|t| self.compute_type_stride(t)).unwrap_or(8);
+            return 8 + type_args
+                .first()
+                .map(|t| self.compute_type_stride(t))
+                .unwrap_or(8);
         }
         let mut size = 0usize;
         let mut max_align = 1usize;
@@ -1957,6 +1966,11 @@ mod tests {
 fn is_shell_result_base(base_name: &str) -> bool {
     matches!(
         base_name,
-        "Option" | "std_core.Option" | "salivo.std.core.Option" | "Result" | "std_core.Result" | "salivo.std.core.Result"
+        "Option"
+            | "std_core.Option"
+            | "salivo.std.core.Option"
+            | "Result"
+            | "std_core.Result"
+            | "salivo.std.core.Result"
     )
 }

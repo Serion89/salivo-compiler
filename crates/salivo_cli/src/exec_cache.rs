@@ -43,7 +43,11 @@ impl ExecCache {
         }
 
         // 2b. Overflow checks change the generated code (the compiler choice is in the source key)
-        hasher.update(std::env::var("SALIVO_OVERFLOW_CHECKS").unwrap_or_default().as_bytes());
+        hasher.update(
+            std::env::var("SALIVO_OVERFLOW_CHECKS")
+                .unwrap_or_default()
+                .as_bytes(),
+        );
 
         // 3. Target triple
         let target_triple = format!("{}-{}", std::env::consts::ARCH, std::env::consts::OS);

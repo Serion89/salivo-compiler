@@ -215,8 +215,13 @@ fn link_llvm_static(bin: &str, target_os: &str) -> bool {
                 .map(|d| Path::new(d).join(format!("lib{}.a", lib)))
                 .find(|p| p.is_file());
             match archive {
-                Some(a) if target_os == "linux" && matches!(lib, "tinfo" | "z" | "zstd" | "ffi") => {
-                    println!("cargo:rustc-link-search=native={}", a.parent().unwrap().display());
+                Some(a)
+                    if target_os == "linux" && matches!(lib, "tinfo" | "z" | "zstd" | "ffi") =>
+                {
+                    println!(
+                        "cargo:rustc-link-search=native={}",
+                        a.parent().unwrap().display()
+                    );
                     println!("cargo:rustc-link-lib=static:-bundle={}", lib);
                 }
                 _ => println!("cargo:rustc-link-lib=dylib={}", lib),

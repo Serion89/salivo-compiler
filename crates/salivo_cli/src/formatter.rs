@@ -1182,7 +1182,12 @@ impl Formatter {
                 format!("{}?", inner)
             }
             Expression::Block(b) => {
-                let stmts: Vec<String> = b.block.statements.iter().map(|s| self.format_stmt_inline(s)).collect();
+                let stmts: Vec<String> = b
+                    .block
+                    .statements
+                    .iter()
+                    .map(|s| self.format_stmt_inline(s))
+                    .collect();
                 if stmts.is_empty() {
                     "{}".to_string()
                 } else {

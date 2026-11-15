@@ -10,32 +10,83 @@
 //! Drops run at the end of the declaring block and before a `return`, `break` or `continue` that
 //! leaves it; a returned expression is evaluated before them.
 
-use crate::hir::{HirBlock, HirExpression, HirExpressionKind, HirFunction, HirStatement, HirVariable};
+use crate::hir::{
+    HirBlock, HirExpression, HirExpressionKind, HirFunction, HirStatement, HirVariable,
+};
 use salivo_semantic::types::SemanticType;
 use std::collections::{HashMap, HashSet};
 
 /// Builtins whose first argument is only read or updated in place
 const READS: &[&str] = &[
-    "veclen", "len", "get", "capacity", "isEmpty", "empty", "maplen", "lookup", "lookupOr", "has",
-    "containsKey", "mapGet", "deqlen", "deqget", "setlen", "member", "contains", "set", "pop", "take",
-    "popFront", "popBack", "popfront", "front", "back",
+    "veclen",
+    "len",
+    "get",
+    "capacity",
+    "isEmpty",
+    "empty",
+    "maplen",
+    "lookup",
+    "lookupOr",
+    "has",
+    "containsKey",
+    "mapGet",
+    "deqlen",
+    "deqget",
+    "setlen",
+    "member",
+    "contains",
+    "set",
+    "pop",
+    "take",
+    "popFront",
+    "popBack",
+    "popfront",
+    "front",
+    "back",
 ];
 /// Builtins that hand their first argument (the collection) back
 const UPDATES: &[&str] = &[
-    "push", "insert", "remove", "swapRemove", "swap_remove", "truncate", "clear", "resize", "put",
-    "mapPut", "delete", "pushBack", "pushFront", "pushback", "push_back", "push_front", "add",
+    "push",
+    "insert",
+    "remove",
+    "swapRemove",
+    "swap_remove",
+    "truncate",
+    "clear",
+    "resize",
+    "put",
+    "mapPut",
+    "delete",
+    "pushBack",
+    "pushFront",
+    "pushback",
+    "push_back",
+    "push_front",
+    "add",
 ];
 /// Constructors returning a new collection
 const FRESH: &[&str] = &[
-    "vecNew", "vecnew", "vecCap", "veccap", "vecWithCapacity", "mapNew", "mapnew", "mapWithCapacity",
-    "setNew", "dequeNew", "deqNew", "deqnew", "dequeWithCapacity",
+    "vecNew",
+    "vecnew",
+    "vecCap",
+    "veccap",
+    "vecWithCapacity",
+    "mapNew",
+    "mapnew",
+    "mapWithCapacity",
+    "setNew",
+    "dequeNew",
+    "deqNew",
+    "deqnew",
+    "dequeWithCapacity",
 ];
 
 fn base_matches(callee: &str, names: &[&str]) -> bool {
     let base = callee.rsplit('.').next().unwrap_or(callee);
-    names
-        .iter()
-        .any(|n| base == *n || (base.len() > n.len() && base.starts_with(n) && base.as_bytes()[n.len()] == b'_'))
+    names.iter().any(|n| {
+        base == *n
+            || (base.len() > n.len() && base.starts_with(n) && base.as_bytes()[n.len()] == b'_')
+    })
 }
 
 fn is_scalar(t: &SemanticType) -> bool {
@@ -54,9 +105,15 @@ fn is_scalar(t: &SemanticType) -> bool {
 
 /// A collection of scalars: dropping it frees only its own storage
 fn is_scalar_collection(t: &SemanticType) -> bool {
-    if let SemanticType::GenericInstance { base_name, type_args } = t {
+    if let SemanticType::GenericInstance {
+        base_name,
+        type_args,
+    } = t
+    {
         let base = base_name.rsplit('.').next().unwrap_or(base_name);
-        matches!(base, "Vec" | "HashMap" | "HashSet" | "Deque") && !type_args.is_empty() && type_args.iter().all(is_scalar)
+        matches!(base, "Vec" | "HashMap" | "HashSet" | "Deque")
+            && !type_args.is_empty()
+            && type_args.iter().all(is_scalar)
     } else {
         false
     }
@@ -101,14 +158,24 @@ impl<'a> UseScan<'a> {
                     self.expr(e);
                 }
             }
-            HirStatement::If { condition, then_branch, else_branch, .. } => {
+            HirStatement::If {
+                condition,
+                then_branch,
+                else_branch,
+                ..
+            } => {
                 self.expr(condition);
                 self.block(then_branch);
                 if let Some(b) = else_branch {
                     self.block(b);
                 }
             }
-            HirStatement::While { condition, body, step, .. } => {
+            HirStatement::While {
+                condition,
+                body,
+                step,
+                ..
+            } => {
                 self.expr(condition);
                 self.block(body);
                 if let Some(e) = step {
@@ -123,7 +190,8 @@ impl<'a> UseScan<'a> {
     /// Visits the arguments of a call, letting the first one be a candidate when allowed
     fn call_args(&mut self, args: &[HirExpression], first_ok: bool) {
         for (i, a) in args.iter().enumerate() {
-            if i == 0 && first_ok && var_ref_name(a).map_or(false, |n| self.candidates.contains(n)) {
+            if i == 0 && first_ok && var_ref_name(a).map_or(false, |n| self.candidates.contains(n))
+            {
                 continue;
             }
             self.expr(a);
@@ -213,12 +281,26 @@ impl<'a> UseScan<'a> {
 fn collect_decls(b: &HirBlock, decls: &mut HashMap<String, (SemanticType, usize)>) {
     for s in &b.statements {
         match s {
-            HirStatement::VariableDeclaration { variable, initializer, .. } => {
+            HirStatement::VariableDeclaration {
+                variable,
+                initializer,
+                ..
+            } => {
                 let fresh = matches!(initializer.as_ref().map(|e| &e.kind), Some(HirExpressionKind::Call { callee, .. }) if base_matches(callee, FRESH));
-                let entry = decls.entry(variable.name.clone()).or_insert((variable.ty.clone(), 0));
-                entry.1 += if fresh && is_scalar_collection(&variable.ty) { 1 } else { 100 };
+                let entry = decls
+                    .entry(variable.name.clone())
+                    .or_insert((variable.ty.clone(), 0));
+                entry.1 += if fresh && is_scalar_collection(&variable.ty) {
+                    1
+                } else {
+                    100
+                };
             }
-            HirStatement::If { then_branch, else_branch, .. } => {
+            HirStatement::If {
+                then_branch,
+                else_branch,
+                ..
+            } => {
                 collect_decls(then_branch, decls);
                 if let Some(e) = else_branch {
                     collect_decls(e, decls);
@@ -282,11 +364,19 @@ impl<'a> Inserter<'a> {
             match &mut s {
                 HirStatement::VariableDeclaration { variable, .. } => {
                     if self.owned.contains_key(&variable.name) {
-                        self.scopes.last_mut().unwrap().0.push(variable.name.clone());
+                        self.scopes
+                            .last_mut()
+                            .unwrap()
+                            .0
+                            .push(variable.name.clone());
                     }
                     out.push(s);
                 }
-                HirStatement::If { then_branch, else_branch, .. } => {
+                HirStatement::If {
+                    then_branch,
+                    else_branch,
+                    ..
+                } => {
                     self.block(then_branch, false);
                     if let Some(e) = else_branch {
                         self.block(e, false);
@@ -311,7 +401,11 @@ impl<'a> Inserter<'a> {
                         self.counter += 1;
                         let tmp = format!("__salivo_ret_{}", self.counter);
                         out.push(HirStatement::VariableDeclaration {
-                            variable: HirVariable { name: tmp.clone(), ty: self.return_type.clone(), is_const: true },
+                            variable: HirVariable {
+                                name: tmp.clone(),
+                                ty: self.return_type.clone(),
+                                is_const: true,
+                            },
                             initializer: Some(v),
                             span,
                         });
@@ -362,7 +456,10 @@ pub fn insert_scope_drops(f: &mut HirFunction) {
     if candidates.is_empty() {
         return;
     }
-    let mut scan = UseScan { candidates: &candidates, bad: HashSet::new() };
+    let mut scan = UseScan {
+        candidates: &candidates,
+        bad: HashSet::new(),
+    };
     scan.block(&f.body);
     let owned: HashMap<String, SemanticType> = candidates
         .iter()
@@ -372,6 +469,11 @@ pub fn insert_scope_drops(f: &mut HirFunction) {
     if owned.is_empty() {
         return;
     }
-    let mut ins = Inserter { owned: &owned, scopes: Vec::new(), return_type: f.return_type.clone(), counter: 0 };
+    let mut ins = Inserter {
+        owned: &owned,
+        scopes: Vec::new(),
+        return_type: f.return_type.clone(),
+        counter: 0,
+    };
     ins.block(&mut f.body, false);
 }

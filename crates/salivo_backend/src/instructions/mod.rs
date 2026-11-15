@@ -3353,8 +3353,11 @@ fn c_abi_thunk<'ctx>(
         return Ok(t);
     }
     let n = fty.count_param_types() as usize;
-    let thunk_params: Vec<inkwell::types::BasicMetadataTypeEnum<'ctx>> = (0..n).map(|_| i64_type.into()).collect();
-    let thunk = ctx.module.add_function(&thunk_name, i64_type.fn_type(&thunk_params, false), None);
+    let thunk_params: Vec<inkwell::types::BasicMetadataTypeEnum<'ctx>> =
+        (0..n).map(|_| i64_type.into()).collect();
+    let thunk = ctx
+        .module
+        .add_function(&thunk_name, i64_type.fn_type(&thunk_params, false), None);
     let saved = ctx.builder.get_insert_block();
     let entry = ctx.context.append_basic_block(thunk, "entry");
     ctx.builder.position_at_end(entry);
@@ -3362,14 +3365,26 @@ fn c_abi_thunk<'ctx>(
     for (i, pt) in fty.get_param_types().iter().enumerate() {
         let raw = thunk.get_nth_param(i as u32).unwrap().into_int_value();
         let v: BasicValueEnum<'ctx> = if pt.is_int_type() {
-            ctx.builder.build_int_cast(raw, pt.into_int_type(), "a")?.into()
+            ctx.builder
+                .build_int_cast(raw, pt.into_int_type(), "a")?
+                .into()
         } else if pt.is_float_type() {
             ctx.builder.build_bitcast(raw, pt.into_float_type(), "a")?
         } else {
-            let as_ptr = ctx
-                .builder
-                .build_int_to_ptr(raw, ctx.context.i8_type().ptr_type(inkwell::AddressSpace::default()), "a")?;
-            crate::values::coerce_abi_value(&ctx.builder, Some(&ctx.module), as_ptr.into(), *pt, "function value argument")?
+            let as_ptr = ctx.builder.build_int_to_ptr(
+                raw,
+                ctx.context
+                    .i8_type()
+                    .ptr_type(inkwell::AddressSpace::default()),
+                "a",
+            )?;
+            crate::values::coerce_abi_value(
+                &ctx.builder,
+                Some(&ctx.module),
+                as_ptr.into(),
+                *pt,
+                "function value argument",
+            )?
         };
         args.push(v.into());
     }
@@ -3379,14 +3394,20 @@ fn c_abi_thunk<'ctx>(
         None => i64_type.const_zero(),
         Some(mut rv) => {
             if rv.is_struct_value() {
-                rv = ctx.builder.build_extract_value(rv.into_struct_value(), 0, "r0")?;
+                rv = ctx
+                    .builder
+                    .build_extract_value(rv.into_struct_value(), 0, "r0")?;
             }
             if rv.is_pointer_value() {
-                ctx.builder.build_ptr_to_int(rv.into_pointer_value(), i64_type, "r")?
+                ctx.builder
+                    .build_ptr_to_int(rv.into_pointer_value(), i64_type, "r")?
             } else if rv.is_float_value() {
-                ctx.builder.build_bitcast(rv, i64_type, "r")?.into_int_value()
+                ctx.builder
+                    .build_bitcast(rv, i64_type, "r")?
+                    .into_int_value()
             } else {
-                ctx.builder.build_int_cast(rv.into_int_value(), i64_type, "r")?
+                ctx.builder
+                    .build_int_cast(rv.into_int_value(), i64_type, "r")?
             }
         }
     };

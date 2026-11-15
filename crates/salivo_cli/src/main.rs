@@ -379,11 +379,15 @@ fn apply_backend_flags(
         std::env::set_var("SALIVO_DENY", d);
     }
     if let Some(c) = caps {
-        let abs = std::env::current_dir().map(|d| d.join(&c)).unwrap_or_else(|_| std::path::PathBuf::from(&c));
+        let abs = std::env::current_dir()
+            .map(|d| d.join(&c))
+            .unwrap_or_else(|_| std::path::PathBuf::from(&c));
         std::env::set_var("SALIVO_CAP_MANIFEST", abs);
     }
     if let Some(b) = budget {
-        let abs = std::env::current_dir().map(|d| d.join(&b)).unwrap_or_else(|_| std::path::PathBuf::from(&b));
+        let abs = std::env::current_dir()
+            .map(|d| d.join(&b))
+            .unwrap_or_else(|_| std::path::PathBuf::from(&b));
         std::env::set_var("SALIVO_BUDGET", abs);
     }
     if certify || sla.is_some() {
@@ -469,23 +473,23 @@ fn main() {
             .and_then(|_| apply_optimize(optimize))
             .and_then(|_| stage3_driver::CompilerChoice::resolve(compiler.as_deref()))
             .and_then(|choice| {
-            commands::build(
-                &file,
-                keep_temp,
-                verbose,
-                parse_opt_level(&opt_level),
-                native,
-                choice,
-            )
-            .map(|_| {
-                // print the certificate the build wrote
-                if let Ok(path) = std::env::var("SALIVO_BUDGET") {
-                    if let Ok(text) = std::fs::read_to_string(&path) {
-                        println!("{}", text);
+                commands::build(
+                    &file,
+                    keep_temp,
+                    verbose,
+                    parse_opt_level(&opt_level),
+                    native,
+                    choice,
+                )
+                .map(|_| {
+                    // print the certificate the build wrote
+                    if let Ok(path) = std::env::var("SALIVO_BUDGET") {
+                        if let Ok(text) = std::fs::read_to_string(&path) {
+                            println!("{}", text);
+                        }
                     }
-                }
-            })
-        }),
+                })
+            }),
         Commands::Run {
             file,
             verbose,
@@ -507,15 +511,15 @@ fn main() {
             .and_then(|_| apply_optimize(optimize))
             .and_then(|_| stage3_driver::CompilerChoice::resolve(compiler.as_deref()))
             .and_then(|choice| {
-            commands::run(
-                &file,
-                verbose,
-                parse_opt_level(&opt_level),
-                native,
-                choice,
-                &args,
-            )
-        }),
+                commands::run(
+                    &file,
+                    verbose,
+                    parse_opt_level(&opt_level),
+                    native,
+                    choice,
+                    &args,
+                )
+            }),
         Commands::Check { file, verbose } => commands::check(&file, verbose),
         Commands::Tokens { file, verbose } => commands::tokens(&file, verbose),
         Commands::Ast { file, verbose } => commands::ast(&file, verbose),

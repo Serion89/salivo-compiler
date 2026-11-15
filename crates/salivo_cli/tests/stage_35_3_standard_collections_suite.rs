@@ -73,8 +73,7 @@ fn run_sf_check(test_name: &str, source: &str) -> std::process::Output {
 /// Programs that use a language feature the Stage 3 compiler does not support yet. sf no longer falls
 /// back to the Rust pipeline (D8.5), so these run on it explicitly until Stage 3 closes each gap;
 /// remove a name when its gap is closed.
-const STAGE3_GAPS: &[&str] = &[
-];
+const STAGE3_GAPS: &[&str] = &[];
 
 fn run_sf_run(test_name: &str, source: &str) -> std::process::Output {
     let test_dir = create_temp_test_dir(&format!("{}_run", test_name));
@@ -107,7 +106,11 @@ fn run_sf_run(test_name: &str, source: &str) -> std::process::Output {
         .env("SALIVO_STD_PATH", &std_dir)
         .env(
             "SALIVO_COMPILER",
-            if STAGE3_GAPS.contains(&test_name) { "rust" } else { "stage3" },
+            if STAGE3_GAPS.contains(&test_name) {
+                "rust"
+            } else {
+                "stage3"
+            },
         )
         .arg("run")
         .arg(&test_file)

@@ -954,7 +954,11 @@ fn test_16_python_bootstrap_script_verification() {
     let py_script = repo_root().join("scripts").join("bootstrap.py");
     assert!(py_script.exists(), "scripts/bootstrap.py must exist");
 
-    let python_cmd = if Command::new("python3").arg("--version").output().map_or(false, |o| o.status.success()) {
+    let python_cmd = if Command::new("python3")
+        .arg("--version")
+        .output()
+        .map_or(false, |o| o.status.success())
+    {
         "python3"
     } else {
         "python"

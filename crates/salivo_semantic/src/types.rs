@@ -79,7 +79,11 @@ impl SemanticType {
     /// How many type constructors wrap one another (`int` is 0, `Vec<Vec<int>>` is 2).
     pub fn nesting_depth(&self) -> usize {
         fn deepest(types: &[SemanticType]) -> usize {
-            types.iter().map(SemanticType::nesting_depth).max().unwrap_or(0)
+            types
+                .iter()
+                .map(SemanticType::nesting_depth)
+                .max()
+                .unwrap_or(0)
         }
         match self {
             SemanticType::GenericInstance { type_args, .. } => 1 + deepest(type_args),
@@ -92,7 +96,11 @@ impl SemanticType {
             SemanticType::AssociatedType { base_type, .. } => 1 + base_type.nesting_depth(),
             SemanticType::Tuple(items) => 1 + deepest(items),
             SemanticType::AnonymousStruct(fields) => {
-                1 + fields.iter().map(|(_, t)| t.nesting_depth()).max().unwrap_or(0)
+                1 + fields
+                    .iter()
+                    .map(|(_, t)| t.nesting_depth())
+                    .max()
+                    .unwrap_or(0)
             }
             SemanticType::Future(inner) => 1 + inner.nesting_depth(),
             _ => 0,

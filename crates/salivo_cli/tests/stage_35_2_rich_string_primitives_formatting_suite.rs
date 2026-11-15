@@ -112,7 +112,11 @@ fn run_sf_run(test_name: &str, source: &str) -> std::process::Output {
         .env("SALIVO_STD_PATH", &std_dir)
         .env(
             "SALIVO_COMPILER",
-            if STAGE3_GAPS.contains(&test_name) { "rust" } else { "stage3" },
+            if STAGE3_GAPS.contains(&test_name) {
+                "rust"
+            } else {
+                "stage3"
+            },
         )
         .arg("run")
         .arg(&test_file)
