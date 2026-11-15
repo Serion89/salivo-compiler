@@ -1,0 +1,3101 @@
+module compiler.stage3.native.isel_x64;
+// SPDX-License-Identifier: FSL-1.1-Apache-2.0
+
+// LIR -> x86-64 machine code, Win64 ABI or (xiModule's sysv) the System V ABI of Linux.
+// Every vreg lives in a register chosen by lir_ra.sal or in an 8-byte stack slot, always in
+// canonical form (integers sign-extended to 64 bits, i1 0/1, f32 bits in the low 32 bits with the
+// rest zero). GPRs: callee-saved Win64 rbx rsi rdi r12-r15 / SysV rbx r12-r15, and for intervals
+// without calls Win64 r8-r11 / SysV rsi rdi r8-r11. Floats: Win64 callee-saved xmm6-15 and xmm2-5,
+// SysV xmm2-15. Constants are rematerialized at each use. Scratch: rax rcx rdx (r8-r11 at calls),
+// xmm0-1. Integer ALU ops, compares, loads, stores, address arithmetic and float arithmetic work
+// on the allocated registers directly, with constants as immediates (PLAN 6.3); a compare used only
+// by the branch right after it becomes cmp/ucomi+jcc, a gep used only by the next load or store
+// becomes its address mode, division by a constant uses shifts or a magic multiply, and a jump to
+// the next laid-out block is dropped. Frame from rbp down: the pushed callee-saved GPRs, the vreg
+// slots, the allocas, the saved xmm6-15 (Win64), the outgoing argument area at rsp.
+// Output: code bytes, REL32/SECREL (SysV: REL32/TPOFF32) relocations against LIR symbols, and
+// per-function offsets, for coff_writer.sal or elf_writer.sal.
+// Per function, XI_FUNW records the prologue offsets coff_writer.sal turns into unwind info.
+// SALIVO_KILN_RA=0 puts every vreg in a slot.
+
+><salivo.std.collections::{Vec, vecNew, push, get, veclen};
+><compiler.stage3.native.rawvec::{rvNew, rvLen, rvGet, rvSet, rvPush, rvTruncate, rvFree, rvFilled};
+><compiler.stage3.native.lir_ra::{raAlloc};
+><compiler.stage3.native.lir_opt::{loVregPos, loMagic};
+><compiler.stage3.native.lir::{LirModule, LirFunc, lirSym, lirNumFuncs, lirFunc, lirFuncName, lirNumParams, lirParamTy, lirNumBlocks, lirNumSlots, lirNumLaid, lirLaid, lirEntry, lirFirst, lirLast, lirNext, lirOp, lirTy, lirDst, lirNArgs, lirImm, lirImm2, lirSymOf, lirArg, lirVregType, lirNumVregs, lirBlockParam, lirBlockParamCount, lirBits, lirBytes, lirIsFloat, lirIsVec, OP_VSPLAT, OP_VOP, OP_VCVT, OP_VLOAD, OP_VSTORE, OP_VZU, T_V256, T_V512, LV_MULHU, LV_UMIN, LV_USUBS, LV_SAD, VC_ZEXTLO, fget, F_SSIZE, F_SALIGN, F_POOL, F_IA, T_I1, T_I8, T_I16, T_I32, T_I64, T_F32, T_F64, T_PTR, OP_ICONST, OP_FCONST, OP_ADD, OP_SUB, OP_MUL, OP_SDIV, OP_UDIV, OP_SREM, OP_UREM, OP_AND, OP_OR, OP_XOR, OP_SHL, OP_LSHR, OP_ASHR, OP_NEG, OP_NOT, OP_CLZ, OP_BSWAP, OP_FADD, OP_FSUB, OP_FMUL, OP_FDIV, OP_FNEG, OP_FSQRT, OP_ICMP, OP_FCMP, OP_SELECT, OP_CHK, OP_SEXT, OP_ZEXT, OP_TRUNC, OP_SITOFP, OP_UITOFP, OP_FPTOSI, OP_FPTOUI, OP_FPEXT, OP_FPTRUNC, OP_BITCAST, OP_LOAD, OP_STORE, OP_ADDRSLOT, OP_ADDRSYM, OP_GEP, OP_MEMCPY, OP_MEMSET, OP_MEMMOVE, OP_ATOMIC, OP_FENCE, OP_TLSADDR, OP_CALL, OP_CALLIND, OP_BR, OP_CBR, OP_SWITCH, OP_RET, OP_UNREACHABLE, OP_TRAP, P_EQ, P_NE, P_SLT, P_SLE, P_SGT, P_SGE, P_ULT, P_ULE, P_UGT, P_UGE, F_OEQ, F_ONE, F_OLT, F_OLE, F_OGT, F_OGE, F_UNO, F_UNE, A_LOAD, A_STORE, A_ADD, A_XCHG, A_AND, A_OR, A_CAS, lirLine, lirDeclLine, lirFindFuncSym, lirFindExtern, mget, M_EVAR};
+><compiler.stage3.native.enc_x64::{X64Mem, x64VexRR, x64VexRM, x64EvexRR, x64EvexRM, x64EvexRMk, x64Vzeroupper, x64Mulx, x64POp, x64VLoad, x64VStore, x64PShiftI, x64Pshuf, x64MovdToX, x64Mem, x64Fits32, x64AluRR, x64AluRM, x64AluRI, x64MovRR, x64MovRI, x64Load, x64Store, x64StoreI, x64Extend, x64ExtendM, x64Lea, x64ImulRR, x64ImulRM, x64ImulRRI, x64AluMI, x64AluMR, x64FArithM, x64VFArith, x64VFArithM, x64CvtIntToFM, x64Unary, x64Bswap, x64Cqo, x64ShiftRCl, x64ShiftRI, x64Ucomi, x64TestRR, x64TestRI, x64Setcc, x64Cmov, x64Jcc32, x64Jmp32, x64Call32, x64CallR, x64Push, x64Pop, x64Ret, x64Ud2, x64Mfence, x64XchgMR, x64LockCmpxchg, x64LockXadd, x64OpRR, x64FArith, x64FMovRR, x64Movaps, x64Xorps, x64FLoad, x64FStore, x64CvtIntToF, x64CvtFToInt, x64CvtF, x64MovqToX, x64MovqFromX, X64_NONE, X64_RIP, X64_ADD, X64_OR, X64_AND, X64_SUB, X64_XOR, X64_CMP, X64_NOT, X64_NEG, X64_DIV, X64_IDIV, X64_IMUL, X64_SHL, X64_SHR, X64_SAR, X64_CC_O, X64_CC_B, X64_CC_AE, X64_CC_E, X64_CC_NE, X64_CC_BE, X64_CC_A, X64_CC_S, X64_CC_P, X64_CC_NP, X64_CC_L, X64_CC_GE, X64_CC_LE, X64_CC_G, X64_SD, X64_SS, X64_FADD, X64_FMUL, X64_FSUB, X64_FDIV, X64_FSQRT};
+
+// state columns (s is a rawvec of column handles)
+pub const XI_CODE: int = 0;    // code bytes
+pub const XI_RPOS: int = 1;    // relocations: position, LIR symbol, COFF type
+pub const XI_RSYM: int = 2;
+pub const XI_RTYPE: int = 3;
+pub const XI_FOFF: int = 4;    // function index -> code offset
+const XI_FIXP: int = 5;        // per function: jump displacement positions and their target blocks
+const XI_FIXB: int = 6;
+const XI_BOFF: int = 7;        // per function: block -> code offset
+const XI_SOFF: int = 8;        // per function: slot -> rbp offset
+const XI_META: int = 9;        // [unused, memcpy, memset, memmove, __chkstk, _tls_index, sysv,
+                               //  bytes of pushed callee-saved registers, register allocation on,
+                               //  fused compare vreg + 1 (0 none), its condition, next laid-out block,
+                               //  gep folded into the next load/store (-1 none), frame size, xmm save
+                               //  base (from rsp), xmm save mask, srem by 2^k folded into the next
+                               //  compare (instruction + 1, 0 none), add folded into the lea of the
+                               //  mul before it (instruction + 1, 0 none), code offset + 1 of the
+                               //  compare the next jcc fuses with (0 none), block being emitted
+                               //  (-1 none: prologue), vreg + 1 a load left zero-extended for
+                               //  its one use, a zext (0 none), 256-bit values: VEX (1), vector
+                               //  load vreg + 1 folded into the next instruction (0 none) and its
+                               //  base, index, scale, displacement]
+pub const XI_FUNW: int = 10;   // per function: offsets after push rbp, mov rbp rsp, the frame
+                               // allocation (prologue end), then the frame size below the pushed registers
+pub const XI_LPOS: int = 11;   // line rows (debug info): code offset where a source line starts, the
+pub const XI_LLINE: int = 12;  // line (lir.sal encoding); XI_LFUN: each function's first row
+pub const XI_LFUN: int = 13;
+pub const XI_EPI: int = 14;    // epilogues: code offset after the frame is popped (unwind info)
+pub const XI_SAVE: int = 15;   // per function: mask (bit r) of the callee-saved registers pushed right
+                               // after mov rbp, rsp, in increasing register order
+const XI_LOC: int = 16;        // per function: vreg -> GPR (0-15), 16 + xmm number, or -1 - its slot
+const XI_KDEF: int = 17;       // per function: vreg -> type of its iconst/fconst (rematerialized at
+const XI_KVAL: int = 18;       // each use, value in XI_KVAL) or -1
+const XI_UCNT: int = 19;       // per function: vreg -> number of uses
+pub const XI_XSV: int = 20;    // per function: [mask (bit r) of the saved xmm6-15, code offset after
+                               // the saves (prologue end), their base offset from rsp]
+const XI_PADB: int = 21;     // per block: the loop head a backward jump of the block targets (xiPadLoop)
+const XI_FALL: int = 22;     // per function: block -> 1 when the block laid before it falls through into it (no jump emitted)
+const XI_NCOLS: int = 23;
+
+pub const XI_REL32: int = 4;   // IMAGE_REL_AMD64_REL32
+pub const XI_SECREL: int = 11; // IMAGE_REL_AMD64_SECREL
+pub const XI_TPOFF: int = 23;  // SysV only: R_X86_64_TPOFF32 (local-exec TLS offset)
+
+const XI_RAX: int = 0;
+const XI_RCX: int = 1;
+const XI_RDX: int = 2;
+const XI_RSP: int = 4;
+const XI_RBP: int = 5;
+const XI_R8: int = 8;
+const XI_R10: int = 10;
+
+pub struct XiOut { s: int, err: string }
+
+func xiC(s: int, c: int) -> int { return rvGet(s, c); }
+
+func xiLen(s: int) -> int { return rvLen(rvGet(s, XI_CODE)); }
+
+/// Appends encoded bytes.
+func xe(s: int, b: Vec<int>) {
+    let code = rvGet(s, XI_CODE);
+    let n = veclen<int>(b);
+    for (let mut i = 0; i < n; i = i + 1) { rvPush(code, get<int>(b, i)); }
+}
+
+func xiNew() -> Vec<int> { return vecNew<int>(); }
+
+func xiPut32(s: int, pos: int, v: int) {
+    let code = rvGet(s, XI_CODE);
+    let mut x = v;
+    for (let mut k = 0; k < 4; k = k + 1) {
+        let lo = ((x % 256) + 256) % 256;
+        rvSet(code, pos + k, lo);
+        x = (x - lo) / 256;
+    }
+}
+
+/// Relocation of type ty at the last 4 code bytes against LIR symbol sym (field zeroed).
+func xiRelocLast(s: int, sym: int, ty: int) {
+    let pos = xiLen(s) - 4;
+    xiPut32(s, pos, 0);
+    rvPush(xiC(s, XI_RPOS), pos);
+    rvPush(xiC(s, XI_RSYM), sym);
+    rvPush(xiC(s, XI_RTYPE), ty);
+}
+
+func xiMeta(s: int, k: int) -> int { return rvGet(xiC(s, XI_META), k); }
+
+func xiLoc(s: int, v: int) -> int { return rvGet(xiC(s, XI_LOC), v); }
+
+/// Slot of vreg v (below the pushed registers).
+func xiV(s: int, v: int) -> X64Mem { return xiFm(s, 8 * xiLoc(s, v) - xiMeta(s, 7)); }
+
+/// The frame location [fb + d], fb being where rbp points in a frame-pointer frame (System V). Win64
+/// frames have no frame pointer: fb is rsp + frame + pushed - 8 (frame includes the 8 bytes a saved
+/// rbp would take, so the layout is the same), and rbp is an allocatable register.
+func xiFm(s: int, d: int) -> X64Mem {
+    if (xiSysv(s)) { return x64Mem(XI_RBP, X64_NONE, 1, d); }
+    return x64Mem(XI_RSP, X64_NONE, 1, d + xiMeta(s, 13) + xiMeta(s, 7) - 8);
+}
+
+func xiLd(s: int, r: int, v: int) {
+    let k = rvGet(xiC(s, XI_KDEF), v);
+    if (k >= 0) {
+        xiImm(s, r, rvGet(xiC(s, XI_KVAL), v));
+        xiCanon(s, r, k);
+        return;
+    }
+    let l = xiLoc(s, v);
+    if (l >= 16) {
+        xe(s, x64MovqFromX(xiNew(), r, l - 16));
+    } else if (l < 0) { xe(s, x64Load(xiNew(), 8, r, xiV(s, v))); } else if (l != r) { xe(s, x64MovRR(xiNew(), 8, r, l)); }
+}
+
+/// xiLd without touching the flags: constants are loaded already canonical (xiCanon's and would
+/// clobber them).
+func xiLdKeepFlags(s: int, r: int, v: int) {
+    let k = rvGet(xiC(s, XI_KDEF), v);
+    if (k < 0 || lirIsFloat(k)) {
+        xiLd(s, r, v);
+        return;
+    }
+    let mut c = rvGet(xiC(s, XI_KVAL), v);
+    if (k == T_I1) { c = c & 1; }
+    if (k == T_I8) { c = ((c & 255) ^ 128) - 128; }
+    if (k == T_I16) { c = ((c & 65535) ^ 32768) - 32768; }
+    if (k == T_I32) { c = ((c & 4294967295) ^ 2147483648) - 2147483648; }
+    xiImm(s, r, c);
+}
+
+func xiSt(s: int, v: int, r: int) {
+    let l = xiLoc(s, v);
+    if (l >= 16) {
+        xe(s, x64MovqToX(xiNew(), l - 16, r));
+    } else if (l < 0) { xe(s, x64Store(xiNew(), 8, xiV(s, v), r)); } else if (l != r) { xe(s, x64MovRR(xiNew(), 8, l, r)); }
+}
+
+/// Where vreg v lives, as one number: its slot (v) or its register (negative).
+func xiKey(s: int, v: int) -> int {
+    let l = xiLoc(s, v);
+    if (l >= 0) { return -1 - l; }
+    return v;
+}
+
+func xiMask(s: int) -> int {
+    let sv = xiC(s, XI_SAVE);
+    return rvGet(sv, rvLen(sv) - 1);
+}
+
+func xiSaved(mask: int, r: int) -> bool { return (mask / (1 << r)) % 2 == 1; }
+
+/// Register holding vreg v, or -1 (a slot or a constant).
+func xiReg(s: int, v: int) -> int {
+    if (rvGet(xiC(s, XI_KDEF), v) >= 0) { return -1; }
+    let l = xiLoc(s, v);
+    if (l >= 0 && l < 16) { return l; }
+    return -1;
+}
+
+/// Whether v is a rematerialized constant whose canonical value fits a sign-extended imm32.
+func xiKonst(s: int, v: int) -> bool {
+    let ty = rvGet(xiC(s, XI_KDEF), v);
+    if (ty < 0 || lirIsFloat(ty)) { return false; }
+    let k = rvGet(xiC(s, XI_KVAL), v);
+    if (ty == T_I1) { return k == 0 || k == 1; }
+    if (ty == T_I8) { return k >= -128 && k < 128; }
+    if (ty == T_I16) { return k >= -32768 && k < 32768; }
+    return x64Fits32(k);
+}
+
+func xiKv(s: int, v: int) -> int { return rvGet(xiC(s, XI_KVAL), v); }
+
+/// The register v is in, else v loaded into scratch register r.
+/// Whether vreg v lives in its stack slot (so an instruction can read it as a memory operand).
+func xiSpilled(s: int, v: int) -> bool {
+    return rvGet(xiC(s, XI_KDEF), v) < 0 && xiLoc(s, v) < 0 && xiLoc(s, v) > -1000000000;
+}
+
+func xiIn(s: int, v: int, r: int) -> int {
+    let x = xiReg(s, v);
+    if (x >= 0) { return x; }
+    xiLd(s, r, v);
+    return r;
+}
+
+/// The register a result for vreg d is computed in: its own, else rax.
+func xiOut(s: int, d: int) -> int {
+    let l = xiReg(s, d);
+    if (l >= 0) { return l; }
+    return XI_RAX;
+}
+
+/// vreg d = vreg v.
+func xiMove(s: int, d: int, v: int) {
+    if (xiLoc(s, d) >= 16) {
+        xiLdX(s, xiLoc(s, d) - 16, v);
+        return;
+    }
+    let l = xiReg(s, d);
+    if (l >= 0) {
+        xiLd(s, l, v);
+        return;
+    }
+    xiSt(s, d, xiIn(s, v, XI_RAX));
+}
+
+func xiNegCC(cc: int) -> int {
+    if (cc % 2 == 0) { return cc + 1; }
+    return cc - 1;
+}
+
+/// jmp to block b, dropped when b is laid out next (only valid as a block's last jump).
+func xiJEnd(s: int, b: int) {
+    if (b != xiMeta(s, 11)) { xiJBlock(s, -1, b); } else { rvSet(xiC(s, XI_FALL), b, 1); }
+}
+
+/// log2 of v when v is a power of two of at least 2, else -1.
+func xiLog2(v: int) -> int {
+    if (v < 2) { return -1; }
+    let mut k = 0;
+    let mut x = v;
+    while (x % 2 == 0) {
+        x = x / 2;
+        k = k + 1;
+    }
+    if (x != 1) { return -1; }
+    return k;
+}
+
+/// Smallest l with 2^l >= a.
+func xiCeilLog2(a: int) -> int {
+    let mut l = 0;
+    let mut p = 1;
+    while (p < a) {
+        p = p * 2;
+        l = l + 1;
+    }
+    return l;
+}
+
+/// The xmm register v is in, or -1.
+func xiXmm(s: int, v: int) -> int {
+    if (rvGet(xiC(s, XI_KDEF), v) >= 0) { return -1; }
+    let l = xiLoc(s, v);
+    if (l >= 16) { return l - 16; }
+    return -1;
+}
+
+/// The instruction after i that emits code: rematerialized constants emit nothing.
+func xiNextCode(f: LirFunc, s: int, i: int) -> int {
+    let mut nx = lirNext(f, i);
+    while (nx >= 0 && (lirOp(f, nx) == OP_ICONST || lirOp(f, nx) == OP_FCONST) && rvGet(xiC(s, XI_KDEF), lirDst(f, nx)) >= 0) { nx = lirNext(f, nx); }
+    return nx;
+}
+
+/// Whether gep g folds into the load or store right after it: its only use is that instruction's
+/// address, the scale is 1/2/4/8 and the displacement fits.
+func xiFoldGep(f: LirFunc, s: int, g: int) -> bool {
+    let sc = lirImm2(f, g);
+    if (sc != 1 && sc != 2 && sc != 4 && sc != 8) { return false; }
+    let d = lirDst(f, g);
+    // rematerialized constants in between emit nothing (a store's value is often one)
+    let nx = xiNextCode(f, s, g);
+    if (nx < 0 || rvGet(xiC(s, XI_UCNT), d) != 1) { return false; }
+    let ld = (lirOp(f, nx) == OP_LOAD || lirOp(f, nx) == OP_VLOAD) && lirArg(f, nx, 0) == d;
+    let st = (lirOp(f, nx) == OP_STORE || lirOp(f, nx) == OP_VSTORE) && lirArg(f, nx, 1) == d && lirArg(f, nx, 0) != d;
+    if (!ld && !st) { return false; }
+    let mut disp = lirImm(f, g);
+    if (!x64Fits32(disp) || !x64Fits32(lirImm(f, nx))) { return false; }
+    disp = disp + lirImm(f, nx);
+    let x = lirArg(f, g, 1);
+    if (xiKonst(s, x)) { disp = disp + xiKv(s, x) * sc; }
+    return x64Fits32(disp);
+}
+
+/// The one instruction after i in its block that uses d, when d has exactly one use there; else -1.
+func xiUser(f: LirFunc, s: int, i: int, d: int) -> int {
+    if (d < 0 || rvGet(xiC(s, XI_UCNT), d) != 1) { return -1; }
+    let mut j = lirNext(f, i);
+    while (j >= 0) {
+        if (lirOp(f, j) >= OP_BR) { return -1; }
+        for (let mut k = 0; k < lirNArgs(f, j); k = k + 1) {
+            if (lirArg(f, j, k) == d) { return j; }
+        }
+        j = lirNext(f, j);
+    }
+    return -1;
+}
+
+/// Whether the address of g (OP_ADDRSYM, or OP_TLSADDR on Win64) is the memory operand of the plain load or the
+/// store of a register right after it (its only use, offset 0, SALIVO_KILN_ADRF): `mov r, [rip + g]` instead of
+/// a lea and a move. Not a load folded into its user or a store of an immediate (the relocated displacement would
+/// not end the instruction).
+func xiAdrFold(f: LirFunc, s: int, g: int) -> bool {
+    let d = lirDst(f, g);
+    if (xiMeta(s, 47) != 1 || d < 0 || rvGet(xiC(s, XI_UCNT), d) != 1) { return false; }
+    if (lirOp(f, g) == OP_TLSADDR && xiSysv(s)) { return false; }
+    let nx = xiNextCode(f, s, g);
+    if (nx < 0 || lirImm(f, nx) != 0) { return false; }
+    if (lirOp(f, nx) == OP_LOAD) { return lirArg(f, nx, 0) == d && !xiLoadFold(f, s, nx, xiNextCode(f, s, nx)); }
+    if (lirOp(f, nx) == OP_STORE) {
+        let v = lirArg(f, nx, 0);
+        return lirArg(f, nx, 1) == d && v != d && (lirIsFloat(lirTy(f, nx)) || !xiKonst(s, v));
+    }
+    return false;
+}
+
+/// Applies the relocation of a folded address to the access just emitted (its last four bytes).
+func xiPend(s: int) {
+    let k = xiMeta(s, 50) - 1;
+    if (k >= 0) {
+        xiRelocLast(s, k, xiMeta(s, 51));
+        rvSet(xiC(s, XI_META), 50, 0);
+    }
+}
+
+/// Memory operand of load/store i, whose address is operand k plus its offset (or a folded gep).
+func xiAddr(f: LirFunc, s: int, i: int, k: int) -> X64Mem {
+    let a = lirArg(f, i, k);
+    let ag = xiMeta(s, 49) - 1;
+    if (ag >= 0 && lirDst(f, ag) == a) {
+        // a folded global or TLS address: the access applies the relocation (xiPend) right after it
+        rvSet(xiC(s, XI_META), 49, 0);
+        rvSet(xiC(s, XI_META), 50, lirSymOf(f, ag) + 1);
+        if (lirOp(f, ag) == OP_ADDRSYM) {
+            rvSet(xiC(s, XI_META), 51, XI_REL32);
+            return x64Mem(X64_RIP, X64_NONE, 1, 0);
+        }
+        // the TLS block's base is in a's register; 65536 only forces a 32-bit displacement (the relocation sets it)
+        rvSet(xiC(s, XI_META), 51, XI_SECREL);
+        return x64Mem(xiIn(s, a, XI_RCX), X64_NONE, 1, 65536);
+    }
+    let g = xiMeta(s, 12);
+    if (g >= 0 && lirDst(f, g) == a) {
+        rvSet(xiC(s, XI_META), 12, -1);
+        let sc = lirImm2(f, g);
+        let x = lirArg(f, g, 1);
+        let rb = xiIn(s, lirArg(f, g, 0), XI_RCX);
+        if (xiKonst(s, x)) { return x64Mem(rb, X64_NONE, 1, lirImm(f, g) + lirImm(f, i) + xiKv(s, x) * sc); }
+        return x64Mem(rb, xiIn(s, x, XI_RDX), sc, lirImm(f, g) + lirImm(f, i));
+    }
+    return x64Mem(xiIn(s, a, XI_RCX), X64_NONE, 1, lirImm(f, i));
+}
+
+/// Physical register of allocation index k: callee-saved Win64 rbx rsi rdi r12-r15 (k < 7) or
+/// SysV rbx r12-r15 (k < 5), then caller-saved Win64 r8-r11 or SysV rsi rdi r8-r11.
+func xiRaReg(s: int, k: int) -> int {
+    if (k == 0) { return 3; }
+    if (xiSysv(s)) {
+        if (k < 5) { return 11 + k; }
+        return k + 1;
+    }
+    // Win64: rbx rbp rsi rdi r12-r15 callee-saved, then r8-r11
+    if (k < 4) { return 4 + k; }
+    if (k < 8) { return 8 + k; }
+    return k;
+}
+
+/// Brings register r to canonical form for type ty.
+func xiCanon(s: int, r: int, ty: int) {
+    if (ty == T_I1) { xe(s, x64AluRI(xiNew(), X64_AND, 4, r, 1)); }
+    if (ty == T_I8) { xe(s, x64Extend(xiNew(), true, 8, r, 1, r)); }
+    if (ty == T_I16) { xe(s, x64Extend(xiNew(), true, 8, r, 2, r)); }
+    if (ty == T_I32) { xe(s, x64Extend(xiNew(), true, 8, r, 4, r)); }
+    if (ty == T_F32) { xe(s, x64MovRR(xiNew(), 4, r, r)); }
+}
+
+/// Zero-extends the low bits of type ty in register r to 64 bits.
+func xiZext(s: int, r: int, ty: int) {
+    if (ty == T_I8) { xe(s, x64Extend(xiNew(), false, 4, r, 1, r)); }
+    if (ty == T_I16) { xe(s, x64Extend(xiNew(), false, 4, r, 2, r)); }
+    if (ty == T_I32 || ty == T_F32) { xe(s, x64MovRR(xiNew(), 4, r, r)); }
+}
+
+/// Loads a value of type ty from memory into r, in canonical form.
+func xiLoadTy(s: int, r: int, mem: X64Mem, ty: int) {
+    if (ty == T_I1) { xe(s, x64ExtendM(xiNew(), false, 4, r, 1, mem)); return; }
+    if (ty == T_I8) { xe(s, x64ExtendM(xiNew(), true, 8, r, 1, mem)); return; }
+    if (ty == T_I16) { xe(s, x64ExtendM(xiNew(), true, 8, r, 2, mem)); return; }
+    if (ty == T_I32) { xe(s, x64ExtendM(xiNew(), true, 8, r, 4, mem)); return; }
+    if (ty == T_F32) { xe(s, x64Load(xiNew(), 4, r, mem)); return; }
+    xe(s, x64Load(xiNew(), 8, r, mem));
+}
+
+func xiPrec(ty: int) -> int {
+    if (ty == T_F32) { return X64_SS; }
+    return X64_SD;
+}
+
+/// xmm r = float vreg v (8 bytes; f32 uses the low 4).
+func xiLdX(s: int, r: int, v: int) {
+    let l = xiLoc(s, v);
+    if (rvGet(xiC(s, XI_KDEF), v) >= 0) {
+        xiLd(s, XI_RAX, v);
+        xe(s, x64MovqToX(xiNew(), r, XI_RAX));
+    } else if (l >= 16) {
+        if (l - 16 != r) { xe(s, x64Movaps(xiNew(), r, l - 16)); }
+    } else if (l < 0) { xe(s, x64FLoad(xiNew(), X64_SD, r, xiV(s, v))); } else { xe(s, x64MovqToX(xiNew(), r, l)); }
+}
+
+/// vreg d = xmm0 as a float of type ty.
+func xiStX(s: int, d: int, ty: int) {
+    let l = xiLoc(s, d);
+    // An f32 in an xmm register keeps whatever is in its upper bits (an f32 argument arrives that way
+    // by the ABI): every consumer reads the low 32 bits, and a bitcast to i32 sign-extends them. Going
+    // through rax to zero the upper half cost three instructions per fptrunc, in the dependency chain.
+    if (l >= 16) {
+        if (l != 16) { xe(s, x64Movaps(xiNew(), l - 16, 0)); }
+        return;
+    }
+    xe(s, x64MovqFromX(xiNew(), XI_RAX, 0));
+    xiCanon(s, XI_RAX, ty);
+    xiSt(s, d, XI_RAX);
+}
+
+/// jcc32 (cc >= 0) or jmp32 (cc < 0) with a zero displacement; returns the displacement position.
+func xiJ(s: int, cc: int) -> int {
+    if (cc >= 0) { xiPadHeadBranch(s); }
+    if (cc >= 0 && env("SALIVO_KILN_PADX", "0") == "1") { xiPadTailBranch(s, 64); }
+    rvSet(xiC(s, XI_META), 18, 0);
+    if (cc < 0) { xe(s, x64Jmp32(xiNew(), 0)); } else { xe(s, x64Jcc32(xiNew(), cc, 0)); }
+    return xiLen(s) - 4;
+}
+
+/// Intel's JCC erratum: a macro-fused compare and jcc that crosses or ends on a 32-byte boundary
+/// cannot run from the decoded uop cache (fib's loop header ran 1.55x at one 32-byte phase and
+/// 1.36x at the other). When the compare the coming jcc fuses with starts the current block, NOPs
+/// in front of it move the pair into the next 32-byte window, and jumps to the block land after
+/// them, so they run only when the block is entered by falling in. Mid-block pairs stay as they
+/// are: padding there runs every time (padding all branches cost about 0.03 of geomean).
+func xiPadHeadBranch(s: int) {
+    let st = xiMeta(s, 18) - 1;
+    let b = xiMeta(s, 19);
+    if (st < 0 || b < 0 || rvGet(xiC(s, XI_BOFF), b) != st) { return; }
+    let cur = xiLen(s);
+    let total = cur - st + 6;
+    let off = st % 32;
+    if (total >= 32 || off + total < 32) { return; }
+    // nothing may have recorded a position inside the bytes that move
+    let r = xiC(s, XI_RPOS);
+    let j = xiC(s, XI_FIXP);
+    if ((rvLen(r) > 0 && rvGet(r, rvLen(r) - 1) >= st) || (rvLen(j) > 0 && rvGet(j, rvLen(j) - 1) >= st)) { return; }
+    let pad = 32 - off;
+    let code = rvGet(s, XI_CODE);
+    for (let mut k = 0; k < pad; k = k + 1) { rvPush(code, 0); }
+    for (let mut k = cur - 1; k >= st; k = k - 1) { rvSet(code, k + pad, rvGet(code, k)); }
+    let mut at = st;
+    let mut left = pad;
+    while (left > 0) {
+        let mut n = left;
+        if (n > 9) { n = 9; }
+        xiNop(code, at, n);
+        at = at + n;
+        left = left - n;
+    }
+    let lp = xiC(s, XI_LPOS);
+    let mut k = rvLen(lp) - 1;
+    while (k >= 0 && rvGet(lp, k) >= st) {
+        rvSet(lp, k, rvGet(lp, k) + pad);
+        k = k - 1;
+    }
+    rvSet(xiC(s, XI_BOFF), b, st + pad);
+}
+
+/// A loop whose back edge (the jump to block b, laid earlier, that ends the block just emitted) fits
+/// in a 64-byte line but would cross one gets NOPs in front of b, so the whole loop is fetched from one line
+/// (b14 json's scan loop: 0.45 ms across two lines, 0.33 ms in one). Jumps to b land after the NOPs,
+/// so they run once per entry, when b is entered by falling in. Every position recorded in the moved
+/// bytes (relocations, jump displacements, block offsets, line rows, epilogues) moves with them.
+/// Functions start 64-aligned.
+func xiPadLoop(s: int, b: int) {
+    let st = rvGet(xiC(s, XI_BOFF), b);
+    let cur = xiLen(s);
+    let total = cur - st;
+    let off = st % 64;
+    if (st < 0 || total > 64 || off + total <= 64) { return; }
+    let pad = 64 - off;
+    if (env("SALIVO_KILN_PADL", "1") != "0") {
+        // a block with a second way in (a jump from before it into the loop) is a join block, not a loop head
+        if (xiLoopMidEntry(s, st, cur)) { return; }
+        // the NOPs run every time the head is entered by falling in (ack: 54 bytes per call; a jump over them or
+        // 16-byte alignment measured no better): at most 15 bytes of them
+        if (pad > 15 && rvGet(xiC(s, XI_FALL), b) == 1) { return; }
+    }
+    let code = rvGet(s, XI_CODE);
+    for (let mut k = 0; k < pad; k = k + 1) { rvPush(code, 0); }
+    for (let mut k = cur - 1; k >= st; k = k - 1) { rvSet(code, k + pad, rvGet(code, k)); }
+    let mut at = st;
+    let mut left = pad;
+    while (left > 0) {
+        let mut n = left;
+        if (n > 9) { n = 9; }
+        xiNop(code, at, n);
+        at = at + n;
+        left = left - n;
+    }
+    xiShiftFrom(xiC(s, XI_RPOS), st, pad);
+    xiShiftFrom(xiC(s, XI_FIXP), st, pad);
+    xiShiftFrom(xiC(s, XI_BOFF), st, pad);
+    xiShiftFrom(xiC(s, XI_LPOS), st, pad);
+    xiShiftFrom(xiC(s, XI_EPI), st, pad);
+    if (xiMeta(s, 18) > st) { rvSet(xiC(s, XI_META), 18, xiMeta(s, 18) + pad); }
+}
+
+/// Whether a jump from before code offset st lands on a block that starts inside (st, cur): the bytes
+/// from st are not a loop entered only at their first block.
+func xiLoopMidEntry(s: int, st: int, cur: int) -> bool {
+    let fp = xiC(s, XI_FIXP);
+    let fb = xiC(s, XI_FIXB);
+    let boff = xiC(s, XI_BOFF);
+    for (let mut k = 0; k < rvLen(fp); k = k + 1) {
+        let at = rvGet(boff, rvGet(fb, k));
+        if (rvGet(fp, k) < st && at > st && at < cur) { return true; }
+    }
+    return false;
+}
+
+/// Adds pad to every entry of rvec v at or after code offset st.
+func xiShiftFrom(v: int, st: int, pad: int) {
+    for (let mut k = 0; k < rvLen(v); k = k + 1) {
+        if (rvGet(v, k) >= st) { rvSet(v, k, rvGet(v, k) + pad); }
+    }
+}
+
+/// A fused compare + jcc in the middle of its block (a rotated loop's back edge) that would cross a
+/// w-byte line gets NOPs in front of the compare. Off unless SALIVO_KILN_PADX=1: the NOPs execute,
+/// and on Zen 4 they cost more than the split pair (b14 matmul 0.85x without, 1.22x with; json
+/// 0.86x and 1.14x; bench_gate geomean equal, D7.15).
+func xiPadTailBranch(s: int, w: int) {
+    let st = xiMeta(s, 18) - 1;
+    if (st < 0 || w <= 0) { return; }
+    let cur = xiLen(s);
+    let total = cur - st + 6;
+    let off = st % w;
+    if (total >= w || off + total <= w) { return; }
+    let r = xiC(s, XI_RPOS);
+    let j = xiC(s, XI_FIXP);
+    if ((rvLen(r) > 0 && rvGet(r, rvLen(r) - 1) >= st) || (rvLen(j) > 0 && rvGet(j, rvLen(j) - 1) >= st)) { return; }
+    let pad = w - off;
+    if (pad > 15) { return; }
+    let code = rvGet(s, XI_CODE);
+    for (let mut k = 0; k < pad; k = k + 1) { rvPush(code, 0); }
+    for (let mut k = cur - 1; k >= st; k = k - 1) { rvSet(code, k + pad, rvGet(code, k)); }
+    let mut at = st;
+    let mut left = pad;
+    while (left > 0) {
+        let mut n = left;
+        if (n > 9) { n = 9; }
+        xiNop(code, at, n);
+        at = at + n;
+        left = left - n;
+    }
+    let lp = xiC(s, XI_LPOS);
+    let mut k = rvLen(lp) - 1;
+    while (k >= 0 && rvGet(lp, k) >= st) {
+        rvSet(lp, k, rvGet(lp, k) + pad);
+        k = k - 1;
+    }
+}
+
+/// Writes the recommended n-byte NOP (1 to 9) at code[at..at+n).
+func xiNop(code: int, at: int, n: int) {
+    let mut k = at;
+    if (n == 2 || n == 6 || n == 9) {
+        rvSet(code, k, 102);
+        k = k + 1;
+    }
+    if (n == 1 || n == 2) {
+        rvSet(code, k, 144);
+        return;
+    }
+    rvSet(code, k, 15);
+    rvSet(code, k + 1, 31);
+    k = k + 2;
+    // modrm, then sib and displacement bytes (all zero)
+    let mut modrm = 0;
+    let mut rest = 0;
+    if (n == 4) {
+        modrm = 64;
+        rest = 1;
+    }
+    if (n == 5 || n == 6) {
+        modrm = 68;
+        rest = 2;
+    }
+    if (n == 7) {
+        modrm = 128;
+        rest = 4;
+    }
+    if (n == 8 || n == 9) {
+        modrm = 132;
+        rest = 5;
+    }
+    rvSet(code, k, modrm);
+    for (let mut q = 1; q <= rest; q = q + 1) { rvSet(code, k + q, 0); }
+}
+
+/// Points the jump whose displacement is at pos to the current position.
+func xiHere(s: int, pos: int) { xiPut32(s, pos, xiLen(s) - (pos + 4)); }
+
+func xiJBlock(s: int, cc: int, b: int) {
+    // a backward jump: padded once the block is done (callers hold jump positions until then)
+    if (rvGet(xiC(s, XI_BOFF), b) >= 0) { rvPush(xiC(s, XI_PADB), b); }
+    let p = xiJ(s, cc);
+    rvPush(xiC(s, XI_FIXP), p);
+    rvPush(xiC(s, XI_FIXB), b);
+}
+
+func xiSetcc(s: int, cc: int) {
+    xe(s, x64Setcc(xiNew(), cc, XI_RAX));
+    xe(s, x64Extend(xiNew(), false, 4, XI_RAX, 1, XI_RAX));
+}
+
+func xiSysv(s: int) -> bool { return xiMeta(s, 6) != 0; }
+
+/// Integer argument register k: Win64 rcx rdx r8 r9, SysV rdi rsi rdx rcx r8 r9.
+func xiArgReg(s: int, k: int) -> int {
+    if (xiSysv(s)) {
+        if (k == 0) { return 7; }
+        if (k == 1) { return 6; }
+        if (k == 2) { return XI_RDX; }
+        if (k == 3) { return XI_RCX; }
+        if (k == 4) { return XI_R8; }
+        return 9;
+    }
+    if (k == 0) { return XI_RCX; }
+    if (k == 1) { return XI_RDX; }
+    if (k == 2) { return XI_R8; }
+    return 9;
+}
+
+func xiAlign(v: int, a: int) -> int { return ((v + a - 1) / a) * a; }
+
+/// Whether load i (its result d has one use) folds into instruction u, the next one that emits code, as a
+/// memory operand: `add r, [m]` and the like (either operand of a commutative one), `cmp r, [m]`,
+/// `cmp [m], r/imm`, `addsd x, [m]`, `cvtsi2sd x, [m]`. Producer (OP_LOAD) and consumers share this test: a
+/// folded load that the consumer did not take would never be emitted.
+func xiLoadFold(f: LirFunc, s: int, i: int, u: int) -> bool {
+    let d = lirDst(f, i);
+    let ty = lirTy(f, i);
+    if (xiMeta(s, 36) != 1 || d < 0 || u < 0 || rvGet(xiC(s, XI_UCNT), d) != 1 || !x64Fits32(lirImm(f, i))) { return false; }
+    let uo = lirOp(f, u);
+    let ut = lirTy(f, u);
+    if (lirIsFloat(ty)) {
+        if (uo == OP_FADD || uo == OP_FSUB || uo == OP_FMUL || uo == OP_FDIV) {
+            if (ut != ty || xiXmm(s, lirDst(f, u)) < 0) { return false; }
+            let a = lirArg(f, u, 0);
+            let b = lirArg(f, u, 1);
+            if (b == d && a != d) { return true; }
+            return a == d && b != d && (uo == OP_FADD || uo == OP_FMUL);
+        }
+        return false;
+    }
+    if (ty != T_I64 && ty != T_PTR) { return false; }
+    if (uo == OP_SITOFP) { return lirArg(f, u, 0) == d && (ut == T_F64 || ut == T_F32); }
+    if (uo == OP_ICMP) {
+        if (lirVregType(f, lirArg(f, u, 0)) != T_I64 && lirVregType(f, lirArg(f, u, 0)) != T_PTR) { return false; }
+        let a = lirArg(f, u, 0);
+        let b = lirArg(f, u, 1);
+        if (b == d && a != d) { return true; }
+        // cmp [m], imm or register
+        return a == d && b != d && ((xiKonst(s, b) && x64Fits32(xiKv(s, b))) || (!xiKonst(s, b) && xiReg(s, b) >= 0));
+    }
+    if (ut == T_I64 && (uo == OP_ADD || uo == OP_SUB || uo == OP_OR || uo == OP_XOR || uo == OP_MUL)) {
+        let a = lirArg(f, u, 0);
+        let b = lirArg(f, u, 1);
+        if (uo == OP_MUL && (xiKonst(s, a) || xiKonst(s, b))) { return false; }
+        if (b == d && a != d) { return true; }
+        return a == d && b != d && uo != OP_SUB && !xiKonst(s, b);
+    }
+    return false;
+}
+
+/// Address key of a memory access for gap E4 (read-modify-write folding): base vreg, index vreg or X64_NONE,
+/// scale, displacement. g is the gep that defines the address operand a (folded into the access), or -1 when a
+/// itself is the base; off is the access's own offset. The caller has checked that the offsets fit 32 bits.
+func xiRmwKey(f: LirFunc, s: int, g: int, a: int, off: int) -> X64Mem {
+    if (g < 0) { return x64Mem(a, X64_NONE, 1, off); }
+    let x = lirArg(f, g, 1);
+    let sc = lirImm2(f, g);
+    if (xiKonst(s, x)) { return x64Mem(lirArg(f, g, 0), X64_NONE, 1, lirImm(f, g) + off + xiKv(s, x) * sc); }
+    return x64Mem(lirArg(f, g, 0), x, sc, lirImm(f, g) + off);
+}
+
+/// Gap E4 (D8.12, SALIVO_KILN_RMW): `x = load [A]; y = x op z; store y, [A]` as one `op [A], z` (memory
+/// destination, imm32 or register z). Taken at the load when
+/// - the load is i8, i32 or i64 and x has exactly one use, the op (add, sub, and, or, xor of the same type, x the
+///   first operand of a sub) directly after it (rematerialized constants emit nothing and are skipped);
+/// - y has exactly one use, a store of the same type directly after the op (or after one gep, folded into that
+///   store, between them), so nothing reads or writes memory between the load and the store;
+/// - both accesses have the same address: the same base and index vregs (SSA: equal values), scale and
+///   displacement, the base and index in registers (no scratch loads), or the store's address is the gep the load
+///   used (a gep with more than one use) with the same offset;
+/// - z is a constant fitting imm32 (imm8 for bytes) or any integer vreg.
+/// The op and the store are then skipped (meta 42). A checked add keeps its chk (another use of x), so it is not
+/// folded. Returns true when the whole sequence was emitted.
+func xiRmw(f: LirFunc, s: int, i: int) -> bool {
+    if (xiMeta(s, 41) != 1) { return false; }
+    let ty = lirTy(f, i);
+    let x = lirDst(f, i);
+    if (x < 0 || (ty != T_I8 && ty != T_I32 && ty != T_I64) || rvGet(xiC(s, XI_UCNT), x) != 1 || !x64Fits32(lirImm(f, i))) { return false; }
+    let n1 = xiNextCode(f, s, i);
+    if (n1 < 0 || lirTy(f, n1) != ty) { return false; }
+    let op = lirOp(f, n1);
+    if (op != OP_ADD && op != OP_SUB && op != OP_AND && op != OP_OR && op != OP_XOR) { return false; }
+    let a0 = lirArg(f, n1, 0);
+    let a1 = lirArg(f, n1, 1);
+    let mut z = a1;
+    if (a0 == x) {
+        if (a1 == x) { return false; }
+    } else if (a1 == x && op != OP_SUB) {
+        z = a0;
+    } else {
+        return false;
+    }
+    let y = lirDst(f, n1);
+    if (y < 0 || rvGet(xiC(s, XI_UCNT), y) != 1) { return false; }
+    let mut nx = xiNextCode(f, s, n1);
+    if (nx < 0) { return false; }
+    let mut g2 = -1;
+    if (lirOp(f, nx) == OP_GEP) {
+        if (!xiFoldGep(f, s, nx)) { return false; }
+        g2 = nx;
+        nx = xiNextCode(f, s, g2);
+        if (nx < 0) { return false; }
+    }
+    if (lirOp(f, nx) != OP_STORE || lirTy(f, nx) != ty || lirArg(f, nx, 0) != y || !x64Fits32(lirImm(f, nx))) { return false; }
+    // the addresses
+    let a = lirArg(f, i, 0);
+    let mut g1 = -1;
+    if (xiMeta(s, 12) >= 0 && lirDst(f, xiMeta(s, 12)) == a) { g1 = xiMeta(s, 12); }
+    if (g1 >= 0 && (!x64Fits32(lirImm(f, g1)) || !x64Fits32(lirImm(f, g1) + lirImm(f, i)))) { return false; }
+    let kl = xiRmwKey(f, s, g1, a, lirImm(f, i));
+    let sa = lirArg(f, nx, 1);
+    let mut ks = x64Mem(sa, X64_NONE, 1, lirImm(f, nx));
+    if (g2 >= 0) {
+        if (sa != lirDst(f, g2) || !x64Fits32(lirImm(f, g2)) || !x64Fits32(lirImm(f, g2) + lirImm(f, nx))) { return false; }
+        ks = xiRmwKey(f, s, g2, sa, lirImm(f, nx));
+    } else if (g1 >= 0 && sa == a) {
+        if (lirImm(f, nx) != lirImm(f, i)) { return false; }
+        ks = kl;
+    }
+    if (kl.base != ks.base || kl.index != ks.index || kl.scale != ks.scale || kl.disp != ks.disp) { return false; }
+    if (xiReg(s, kl.base) < 0 || (kl.index != X64_NONE && xiReg(s, kl.index) < 0)) { return false; }
+    let zk = xiKonst(s, z);
+    if (!zk && lirIsFloat(lirVregType(f, z))) { return false; }
+    // commit
+    let m = xiAddr(f, s, i, 0);
+    let mut alu = X64_ADD;
+    if (op == OP_SUB) { alu = X64_SUB; }
+    if (op == OP_AND) { alu = X64_AND; }
+    if (op == OP_OR) { alu = X64_OR; }
+    if (op == OP_XOR) { alu = X64_XOR; }
+    if (zk) {
+        xe(s, x64AluMI(xiNew(), alu, lirBytes(ty), m, xiKv(s, z)));
+    } else {
+        xe(s, x64AluMR(xiNew(), alu, lirBytes(ty), m, xiIn(s, z, XI_RAX)));
+    }
+    rvSet(xiC(s, XI_META), 42, nx + 1);
+    return true;
+}
+
+/// The memory operand of the load folded into the current instruction (meta 32-35); consumes it.
+func xiFoldedScalar(s: int) -> X64Mem {
+    rvSet(xiC(s, XI_META), 31, 0);
+    return x64Mem(xiMeta(s, 32), xiMeta(s, 33), xiMeta(s, 34), xiMeta(s, 35));
+}
+
+/// Successor blocks of block b into out.
+func xiSuccs(f: LirFunc, b: int, out: int) {
+    rvTruncate(out, 0);
+    let t = lirLast(f, b);
+    if (t < 0) { return; }
+    let op = lirOp(f, t);
+    if (op == OP_BR) { rvPush(out, lirArg(f, t, 0)); }
+    if (op == OP_CBR) {
+        rvPush(out, lirArg(f, t, 1));
+        rvPush(out, lirArg(f, t, 3 + lirArg(f, t, 2)));
+    }
+    if (op == OP_SWITCH) {
+        rvPush(out, lirArg(f, t, 1));
+        for (let mut k = 0; k < lirArg(f, t, 2); k = k + 1) { rvPush(out, lirArg(f, t, 4 + 2 * k)); }
+    }
+}
+
+/// Whether bit v of block b's row in bit matrix m (w 32-bit words a row) is set.
+func xiBit(m: int, w: int, b: int, v: int) -> bool {
+    return ((rvGet(m, b * w + v / 32) >> (v % 32)) & 1) == 1;
+}
+
+func xiSetBit(m: int, w: int, b: int, v: int) {
+    let at = b * w + v / 32;
+    rvSet(m, at, rvGet(m, at) | (1 << (v % 32)));
+}
+
+/// Whether a vreg that is live on entry to block fb sits where one of the keys dk points (the vreg's
+/// register, or itself when it has none). Live-in by the usual backward dataflow over all blocks
+/// (use before def, block parameters defined at entry, branch arguments used by the terminator),
+/// computed once per function (meta 37); too large a function answers true.
+func xiLiveAt(f: LirFunc, s: int, fb: int, dk: int) -> bool {
+    let nb = lirNumBlocks(f);
+    let nv = lirNumVregs(f);
+    let w = (nv + 31) / 32;
+    if (nb * w > 4000000) { return true; }
+    if (xiMeta(s, 37) == 0) { rvSet(xiC(s, XI_META), 37, xiLiveIn(f, nb, nv, w) + 1); }
+    let live = xiMeta(s, 37) - 1;
+    let mut hit = false;
+    for (let mut v = 0; v < nv && !hit; v = v + 1) {
+        if (xiBit(live, w, fb, v)) {
+            let key = xiKey(s, v);
+            for (let mut q = 0; q < rvLen(dk); q = q + 1) {
+                if (rvGet(dk, q) == key) { hit = true; }
+            }
+        }
+    }
+    return hit;
+}
+
+/// Live-in bit matrix of f (nb rows of w 32-bit words), for xiLiveAt.
+func xiLiveIn(f: LirFunc, nb: int, nv: int, w: int) -> int {
+    let use = rvFilled(nb * w, 0);
+    let def = rvFilled(nb * w, 0);
+    let live = rvFilled(nb * w, 0);
+    let ops = rvNew();
+    let sc = rvNew();
+    for (let mut k = 0; k < lirNumLaid(f); k = k + 1) {
+        let b = lirLaid(f, k);
+        for (let mut q = 0; q < lirBlockParamCount(f, b); q = q + 1) { xiSetBit(def, w, b, lirBlockParam(f, b, q)); }
+        let mut j = lirFirst(f, b);
+        while (j >= 0) {
+            loVregPos(f, j, ops);
+            for (let mut q = 0; q < rvLen(ops); q = q + 1) {
+                let v = fget(f, F_POOL, rvGet(ops, q));
+                if (v >= 0 && v < nv && !xiBit(def, w, b, v)) { xiSetBit(use, w, b, v); }
+            }
+            if (lirDst(f, j) >= 0) { xiSetBit(def, w, b, lirDst(f, j)); }
+            j = lirNext(f, j);
+        }
+    }
+    let mut changed = true;
+    while (changed) {
+        changed = false;
+        for (let mut k = lirNumLaid(f) - 1; k >= 0; k = k - 1) {
+            let b = lirLaid(f, k);
+            xiSuccs(f, b, sc);
+            for (let mut x = 0; x < w; x = x + 1) {
+                let mut out = 0;
+                for (let mut q = 0; q < rvLen(sc); q = q + 1) { out = out | rvGet(live, rvGet(sc, q) * w + x); }
+                // out & ~def: the bits of def are cleared by xor of the common bits
+                let d = rvGet(def, b * w + x);
+                let nw = rvGet(use, b * w + x) | (out ^ (out & d));
+                if (nw != rvGet(live, b * w + x)) {
+                    rvSet(live, b * w + x, nw);
+                    changed = true;
+                }
+            }
+        }
+    }
+    rvFree(use);
+    rvFree(def);
+    rvFree(ops);
+    rvFree(sc);
+    return live;
+}
+
+/// Frees xiLiveAt's per-function matrix.
+func xiLiveFree(s: int) {
+    if (xiMeta(s, 37) > 0) {
+        rvFree(xiMeta(s, 37) - 1);
+        rvSet(xiC(s, XI_META), 37, 0);
+    }
+}
+
+/// Compare i feeds the cbr nx, whose true edge needs copies and whose false edge needs none. When no
+/// copy destination is read by the compare, read on the false path (a live value or an argument of that
+/// edge) or clobbered by it, the copies go before the compare: `mov; cmp; jcc t` instead of
+/// `cmp; jncc skip; mov; jmp t`. A mov leaves the flags alone and the compare keeps its place next
+/// to the jcc (macro-fusion). Sets meta 30 for the cbr.
+func xiCopiesFirst(f: LirFunc, s: int, i: int, nx: int) {
+    let off = fget(f, F_IA, nx);
+    let t = lirArg(f, nx, 1);
+    let nt = lirArg(f, nx, 2);
+    let fo = 3 + nt;
+    let fb = lirArg(f, nx, fo);
+    let nf = lirArg(f, nx, fo + 1);
+    if (t == fb || nt == 0 || xiNoCopies(f, s, t, off + 3, nt) || !xiNoCopies(f, s, fb, off + fo + 2, nf)) { return; }
+    let dk = rvNew();
+    let mut ok = true;
+    for (let mut k = 0; k < nt; k = k + 1) {
+        let a = lirArg(f, nx, 3 + k);
+        let p = lirBlockParam(f, t, k);
+        if (xiKey(s, a) != xiKey(s, p)) {
+            let kk = rvGet(xiC(s, XI_KDEF), a);
+            // a constant source is loaded canonical-masked unless 64 bits wide (the mask would set flags)
+            if (lirIsVec(lirVregType(f, p)) || (kk >= 0 && kk != T_I64 && kk != T_PTR)) { ok = false; }
+            rvPush(dk, xiKey(s, p));
+        }
+    }
+    for (let mut q = 0; q < rvLen(dk) && ok; q = q + 1) {
+        if (xiKey(s, lirArg(f, i, 0)) == rvGet(dk, q) || xiKey(s, lirArg(f, i, 1)) == rvGet(dk, q)) { ok = false; }
+        for (let mut k = 0; k < nf; k = k + 1) {
+            if (xiKey(s, lirArg(f, nx, fo + 2 + k)) == rvGet(dk, q) || xiKey(s, lirBlockParam(f, fb, k)) == rvGet(dk, q)) { ok = false; }
+        }
+    }
+    if (ok && xiLiveAt(f, s, fb, dk)) { ok = false; }
+    rvFree(dk);
+    if (ok) {
+        xiCopies(f, s, t, off + 3, nt);
+        rvSet(xiC(s, XI_META), 30, nx + 1);
+    }
+}
+
+/// Copies branch arguments (pool[off..off+n)) into block b's parameters as a parallel copy: a copy
+/// goes once no other pending copy still reads its destination; when only cycles are left, one
+/// destination's old value moves to rcx and its readers read rcx instead (xiMove only uses rax).
+/// Whether the edge copies into b (args pool[off..off+n)) move nothing: each argument already sits
+/// where its parameter lives.
+func xiNoCopies(f: LirFunc, s: int, b: int, off: int, n: int) -> bool {
+    for (let mut k = 0; k < n; k = k + 1) {
+        if (xiKey(s, fget(f, F_POOL, off + k)) != xiKey(s, lirBlockParam(f, b, k))) { return false; }
+    }
+    return true;
+}
+
+func xiCopies(f: LirFunc, s: int, b: int, off: int, n: int) {
+    let src = rvNew();
+    let dst = rvNew();
+    for (let mut k = 0; k < n; k = k + 1) {
+        let a = fget(f, F_POOL, off + k);
+        let p = lirBlockParam(f, b, k);
+        if (xiKey(s, a) != xiKey(s, p)) {
+            rvPush(src, a);
+            rvPush(dst, p);
+        }
+    }
+    let m = rvLen(dst);
+    let done = rvFilled(m, 0);
+    for (let mut left = m; left > 0; left = left - 1) {
+        let mut pick = -1;
+        for (let mut k = 0; k < m && pick < 0; k = k + 1) {
+            if (rvGet(done, k) == 0) {
+                let mut blocked = false;
+                for (let mut j = 0; j < m; j = j + 1) {
+                    if (j != k && rvGet(done, j) == 0 && xiSrcKey(s, rvGet(src, j)) == xiKey(s, rvGet(dst, k))) { blocked = true; }
+                }
+                if (!blocked) { pick = k; }
+            }
+        }
+        if (pick < 0) {
+            for (let mut k = 0; k < m && pick < 0; k = k + 1) {
+                if (rvGet(done, k) == 0) { pick = k; }
+            }
+            let key = xiKey(s, rvGet(dst, pick));
+            xiLd(s, XI_RCX, rvGet(dst, pick));
+            for (let mut j = 0; j < m; j = j + 1) {
+                if (rvGet(done, j) == 0 && xiSrcKey(s, rvGet(src, j)) == key) { rvSet(src, j, -1); }
+            }
+        }
+        if (lirIsVec(lirVregType(f, rvGet(dst, pick))) && rvGet(src, pick) >= 0) {
+            // a vector parameter (a reduction's accumulator in a vectorized loop) is never part of a cycle:
+            // its argument is a fresh vector
+            let dl = xiLoc(s, rvGet(dst, pick));
+            if (dl >= 16) {
+                xiLdV(f, s, dl - 16, rvGet(src, pick));
+            } else {
+                xiLdV(f, s, 0, rvGet(src, pick));
+                xiStV(f, s, rvGet(dst, pick), 0);
+            }
+        } else if (rvGet(src, pick) < 0) {
+            xiSt(s, rvGet(dst, pick), XI_RCX);
+        } else {
+            xiMove(s, rvGet(dst, pick), rvGet(src, pick));
+        }
+        rvSet(done, pick, 1);
+    }
+    rvFree(src);
+    rvFree(dst);
+    rvFree(done);
+}
+
+/// xiKey of a copy source, where -1 stands for rcx.
+func xiSrcKey(s: int, v: int) -> int {
+    if (v < 0) { return -1000000; }
+    return xiKey(s, v);
+}
+
+/// `d = x +- c` (one lea, x in a register) whose only use is integer register argument k of the call
+/// that emits right after it is computed straight into that argument register: fib's `n - 1` is
+/// `lea rcx, [rbx - 1]` instead of `lea r10, ...; mov rcx, r10`. Safe because the call loads its
+/// arguments with plain moves into each register, none of which writes another argument
+/// register, and lir_ra never gives an argument register to a value live across a call.
+func xiArgDirect(f: LirFunc, s: int, i: int) {
+    let d = lirDst(f, i);
+    let op = lirOp(f, i);
+    if (d < 0 || lirTy(f, i) != T_I64 || (op != OP_ADD && op != OP_SUB) || rvGet(xiC(s, XI_UCNT), d) != 1) { return; }
+    let x = lirArg(f, i, 0);
+    let y = lirArg(f, i, 1);
+    let mut ok = xiKonst(s, y) && xiReg(s, x) >= 0;
+    if (op == OP_ADD && xiKonst(s, x) && xiReg(s, y) >= 0) { ok = true; }
+    let c = xiNextCode(f, s, i);
+    if (!ok || c < 0 || (lirOp(f, c) != OP_CALL && lirOp(f, c) != OP_CALLIND)) { return; }
+    let mut first = 0;
+    if (lirOp(f, c) == OP_CALLIND) { first = 1; }
+    // the register index the call gives each integer argument (System V counts floats apart)
+    let mut ni = 0;
+    for (let mut k = first; k < lirNArgs(f, c); k = k + 1) {
+        let a = lirArg(f, c, k);
+        let fl = lirIsFloat(lirVregType(f, a));
+        let mut slot = k - first;
+        if (xiSysv(s)) { slot = ni; }
+        if (a == d && !fl && ((xiSysv(s) && slot < 6) || (!xiSysv(s) && slot < 4))) {
+            rvSet(xiC(s, XI_LOC), d, xiArgReg(s, slot));
+            return;
+        }
+        if (!fl) { ni = ni + 1; }
+    }
+}
+
+/// Whether a Win64 call also passes its float arguments in the GPRs: a variadic callee reads them there. A call
+/// through a pointer and a callee the module does not declare keep the twin; a function the module defines and an
+/// extern declared without `...` read their float arguments in xmm0-3 only (SALIVO_KILN_FTWIN=0: always).
+func xiNeedTwin(f: LirFunc, s: int, i: int, ind: bool) -> bool {
+    if (ind || xiMeta(s, 43) != 1) { return true; }
+    let m = LirModule { h: xiMeta(s, 48) };
+    let sym = lirSymOf(f, i);
+    if (lirFindFuncSym(m, sym) >= 0) { return false; }
+    let e = lirFindExtern(m, sym);
+    return e < 0 || mget(m, M_EVAR, e) != 0;
+}
+
+/// Win64 call: args 0-3 in rcx rdx r8 r9 (floats in xmm0-3 and, for varargs, the GPR too), the
+/// rest at [rsp + 8k] above the 32-byte shadow space.
+/// SysV call: integers in rdi rsi rdx rcx r8 r9 and floats in xmm0-7, counted separately; the rest
+/// at [rsp + 8j] in order; al holds the number of xmm arguments (read by variadic callees).
+/// An indirect call's target goes through r11, which no argument uses.
+func xiCall(f: LirFunc, s: int, i: int, ind: bool) {
+    let mut first = 0;
+    if (ind) { first = 1; }
+    let n = lirNArgs(f, i) - first;
+    if (xiSysv(s)) {
+        let mut ni = 0;
+        let mut nx = 0;
+        let mut ns = 0;
+        for (let mut k = 0; k < n; k = k + 1) {
+            let a = lirArg(f, i, first + k);
+            let fl = lirIsFloat(lirVregType(f, a));
+            if ((fl && nx >= 8) || (!fl && ni >= 6)) {
+                xiLd(s, XI_RAX, a);
+                xe(s, x64Store(xiNew(), 8, x64Mem(XI_RSP, X64_NONE, 1, 8 * ns), XI_RAX));
+                ns = ns + 1;
+            } else if (fl) {
+                nx = nx + 1;
+            } else {
+                ni = ni + 1;
+            }
+        }
+        ni = 0;
+        nx = 0;
+        for (let mut k = 0; k < n; k = k + 1) {
+            let a = lirArg(f, i, first + k);
+            if (lirIsFloat(lirVregType(f, a))) {
+                if (nx < 8) { xiLdX(s, nx, a); }
+                nx = nx + 1;
+            } else {
+                if (ni < 6) { xiLd(s, xiArgReg(s, ni), a); }
+                ni = ni + 1;
+            }
+        }
+        if (nx > 8) { nx = 8; }
+        if (ind) { xiLd(s, 11, lirArg(f, i, 0)); }
+        xe(s, x64MovRI(xiNew(), 4, XI_RAX, nx));
+    } else {
+        for (let mut k = 4; k < n; k = k + 1) {
+            xiLd(s, XI_RAX, lirArg(f, i, first + k));
+            xe(s, x64Store(xiNew(), 8, x64Mem(XI_RSP, X64_NONE, 1, 8 * k), XI_RAX));
+        }
+        let twin = xiNeedTwin(f, s, i, ind);
+        for (let mut k = 0; k < n && k < 4; k = k + 1) {
+            let a = lirArg(f, i, first + k);
+            let fl = lirIsFloat(lirVregType(f, a));
+            if (fl) { xiLdX(s, k, a); }
+            if (!fl || twin) { xiLd(s, xiArgReg(s, k), a); }
+        }
+        if (ind) { xiLd(s, 11, lirArg(f, i, 0)); }
+    }
+    if (ind) {
+        xe(s, x64CallR(xiNew(), 11));
+    } else {
+        xe(s, x64Call32(xiNew(), 0));
+        xiRelocLast(s, lirSymOf(f, i), XI_REL32);
+    }
+    let d = lirDst(f, i);
+    if (d >= 0) {
+        let ty = lirTy(f, i);
+        if (lirIsFloat(ty)) {
+            xiStX(s, d, ty);
+        } else {
+            xiCanon(s, XI_RAX, ty);
+            xiSt(s, d, XI_RAX);
+        }
+    }
+}
+
+func xiCallSym(s: int, sym: int) {
+    xe(s, x64Call32(xiNew(), 0));
+    xiRelocLast(s, sym, XI_REL32);
+}
+
+/// rax = rax op rcx for integer binary ops at type ty (result not yet canonical).
+func xiIntBin(s: int, op: int, ty: int, w32: bool) {
+    if (op == OP_ADD) { xe(s, x64AluRR(xiNew(), X64_ADD, 8, XI_RAX, XI_RCX)); }
+    if (op == OP_SUB) { xe(s, x64AluRR(xiNew(), X64_SUB, 8, XI_RAX, XI_RCX)); }
+    if (op == OP_AND) { xe(s, x64AluRR(xiNew(), X64_AND, 8, XI_RAX, XI_RCX)); }
+    if (op == OP_OR) { xe(s, x64AluRR(xiNew(), X64_OR, 8, XI_RAX, XI_RCX)); }
+    if (op == OP_XOR) { xe(s, x64AluRR(xiNew(), X64_XOR, 8, XI_RAX, XI_RCX)); }
+    if (op == OP_MUL) { xe(s, x64ImulRR(xiNew(), 8, XI_RAX, XI_RCX)); }
+    if (op == OP_SDIV || op == OP_SREM) {
+        xe(s, x64Cqo(xiNew(), 8));
+        xe(s, x64Unary(xiNew(), X64_IDIV, 8, XI_RCX));
+        if (op == OP_SREM) { xe(s, x64MovRR(xiNew(), 8, XI_RAX, XI_RDX)); }
+    }
+    if (op == OP_UDIV || op == OP_UREM) {
+        xiZext(s, XI_RAX, ty);
+        xiZext(s, XI_RCX, ty);
+        xe(s, x64AluRR(xiNew(), X64_XOR, 4, XI_RDX, XI_RDX));
+        // both operands below 2^32 (an i32, or an i64 lir_opt proved so: imm 3): div r32, the quotient and
+        // remainder zero-extend into rax and rdx
+        if (w32) { xe(s, x64Unary(xiNew(), X64_DIV, 4, XI_RCX)); } else { xe(s, x64Unary(xiNew(), X64_DIV, 8, XI_RCX)); }
+        if (op == OP_UREM) { xe(s, x64MovRR(xiNew(), 8, XI_RAX, XI_RDX)); }
+    }
+    if (op == OP_SHL || op == OP_LSHR || op == OP_ASHR) {
+        let bits = lirBits(ty);
+        if (bits < 64) { xe(s, x64AluRI(xiNew(), X64_AND, 4, XI_RCX, bits - 1)); }
+        let mut ext = X64_SHL;
+        if (op == OP_LSHR) {
+            ext = X64_SHR;
+            xiZext(s, XI_RAX, ty);
+        }
+        if (op == OP_ASHR) { ext = X64_SAR; }
+        xe(s, x64ShiftRCl(xiNew(), ext, 8, XI_RAX));
+    }
+}
+
+func xiIcmpCC(p: int) -> int {
+    if (p == P_EQ) { return X64_CC_E; }
+    if (p == P_NE) { return X64_CC_NE; }
+    if (p == P_SLT) { return X64_CC_L; }
+    if (p == P_SLE) { return X64_CC_LE; }
+    if (p == P_SGT) { return X64_CC_G; }
+    if (p == P_SGE) { return X64_CC_GE; }
+    if (p == P_ULT) { return X64_CC_B; }
+    if (p == P_ULE) { return X64_CC_BE; }
+    if (p == P_UGT) { return X64_CC_A; }
+    return X64_CC_AE;
+}
+
+/// al = fcmp p xmm0, xmm1 (0/1 in rax).
+func xiFcmp(s: int, p: int, prec: int) {
+    if (p == F_OLT || p == F_OLE) {
+        xe(s, x64Ucomi(xiNew(), prec, 1, 0));
+        if (p == F_OLT) { xiSetcc(s, X64_CC_A); } else { xiSetcc(s, X64_CC_AE); }
+        return;
+    }
+    xe(s, x64Ucomi(xiNew(), prec, 0, 1));
+    if (p == F_OGT) { xiSetcc(s, X64_CC_A); return; }
+    if (p == F_OGE) { xiSetcc(s, X64_CC_AE); return; }
+    if (p == F_UNO) { xiSetcc(s, X64_CC_P); return; }
+    if (p == F_UNE) {
+        xe(s, x64Setcc(xiNew(), X64_CC_NE, XI_RAX));
+        xe(s, x64Setcc(xiNew(), X64_CC_P, XI_RCX));
+        xe(s, x64AluRR(xiNew(), X64_OR, 1, XI_RAX, XI_RCX));
+    } else {
+        let mut cc = X64_CC_E;
+        if (p == F_ONE) { cc = X64_CC_NE; }
+        xe(s, x64Setcc(xiNew(), cc, XI_RAX));
+        xe(s, x64Setcc(xiNew(), X64_CC_NP, XI_RCX));
+        xe(s, x64AluRR(xiNew(), X64_AND, 1, XI_RAX, XI_RCX));
+    }
+    xe(s, x64Extend(xiNew(), false, 4, XI_RAX, 1, XI_RAX));
+}
+
+/// rax = 64-bit constant v (sign-extended imm32 when it fits).
+func xiImm(s: int, r: int, v: int) { xe(s, x64MovRI(xiNew(), 8, r, v)); }
+
+func xiAtomic(s: int, f: LirFunc, i: int) {
+    let kind = lirImm(f, i);
+    let ty = lirTy(f, i);
+    let size = lirBytes(ty);
+    let d = lirDst(f, i);
+    let at = x64Mem(XI_R8, X64_NONE, 1, 0);
+    if (kind == A_LOAD) {
+        xiLd(s, XI_R8, lirArg(f, i, 0));
+        xiLoadTy(s, XI_RAX, at, ty);
+        xiSt(s, d, XI_RAX);
+        return;
+    }
+    if (kind == A_STORE) {
+        xiLd(s, XI_RAX, lirArg(f, i, 0));
+        xiLd(s, XI_R8, lirArg(f, i, 1));
+        if (lirImm2(f, i) == 1 && xiMeta(s, 39) == 1) {
+            // monotonic / release: a plain store is atomic and ordered enough on x86-64
+            xe(s, x64Store(xiNew(), size, at, XI_RAX));
+        } else {
+            xe(s, x64XchgMR(xiNew(), size, at, XI_RAX));
+        }
+        return;
+    }
+    xiLd(s, XI_R8, lirArg(f, i, 0));
+    if (kind == A_ADD || kind == A_XCHG) {
+        xiLd(s, XI_RAX, lirArg(f, i, 1));
+        if (kind == A_ADD) { xe(s, x64LockXadd(xiNew(), size, at, XI_RAX)); } else { xe(s, x64XchgMR(xiNew(), size, at, XI_RAX)); }
+    }
+    if (kind == A_CAS) {
+        xiLd(s, XI_RAX, lirArg(f, i, 1));
+        xiLd(s, XI_RCX, lirArg(f, i, 2));
+        xe(s, x64LockCmpxchg(xiNew(), size, at, XI_RCX));
+    }
+    if (kind == A_AND || kind == A_OR) {
+        xiLd(s, XI_RCX, lirArg(f, i, 1));
+        xiLoadTy(s, XI_RAX, at, ty);
+        let top = xiLen(s);
+        xe(s, x64MovRR(xiNew(), 8, XI_RDX, XI_RAX));
+        let mut alu = X64_AND;
+        if (kind == A_OR) { alu = X64_OR; }
+        xe(s, x64AluRR(xiNew(), alu, 8, XI_RDX, XI_RCX));
+        xe(s, x64LockCmpxchg(xiNew(), size, at, XI_RDX));
+        xe(s, x64Jcc32(xiNew(), X64_CC_NE, top - (xiLen(s) + 6)));
+    }
+    xiCanon(s, XI_RAX, ty);
+    xiSt(s, d, XI_RAX);
+}
+
+/// Lowers instruction i; returns "" or an error.
+/// x * 2^k as a shift; x * 3, 5 or 9 as lea [x + x*(k-1)], taking in the constant of an add right
+/// after it that is its only use (that add is then skipped). Returns whether it emitted i.
+func xiMulLea(f: LirFunc, s: int, i: int) -> bool {
+    let d = lirDst(f, i);
+    let mut x = lirArg(f, i, 0);
+    let mut y = lirArg(f, i, 1);
+    if (xiKonst(s, x)) {
+        x = lirArg(f, i, 1);
+        y = lirArg(f, i, 0);
+    }
+    if (xiKonst(s, x) || !xiKonst(s, y)) { return false; }
+    let k = xiKv(s, y);
+    if (k != 3 && k != 5 && k != 9) {
+        if (xiLog2(k) > 0) {
+            let t = xiOut(s, d);
+            xiLd(s, t, x);
+            xe(s, x64ShiftRI(xiNew(), X64_SHL, 8, t, xiLog2(k)));
+            if (t == XI_RAX) { xiSt(s, d, XI_RAX); }
+            return true;
+        }
+        // x * (2^j + 1) and x * (2^j - 1): a shift and an add or sub, 2 cycles against imul's 3
+        let mut alu = -1;
+        let mut j = xiLog2(k - 1);
+        if (j >= 4) { alu = X64_ADD; } else {
+            j = xiLog2(k + 1);
+            if (j >= 2) { alu = X64_SUB; }
+        }
+        if (alu < 0) { return false; }
+        let t = xiOut(s, d);
+        let mut rx = xiIn(s, x, XI_RCX);
+        if (rx == t) {
+            // t already holds x: keep a copy for the add
+            xe(s, x64MovRR(xiNew(), 8, XI_RCX, rx));
+            rx = XI_RCX;
+        } else {
+            xe(s, x64MovRR(xiNew(), 8, t, rx));
+        }
+        xe(s, x64ShiftRI(xiNew(), X64_SHL, 8, t, j));
+        xe(s, x64AluRR(xiNew(), alu, 8, t, rx));
+        if (t == XI_RAX) { xiSt(s, d, XI_RAX); }
+        return true;
+    }
+    let mut dd = d;
+    let mut disp = 0;
+    let nx = lirNext(f, i);
+    if (nx >= 0 && lirOp(f, nx) == OP_ADD && lirTy(f, nx) == T_I64 && rvGet(xiC(s, XI_UCNT), d) == 1) {
+        let a0 = lirArg(f, nx, 0);
+        let a1 = lirArg(f, nx, 1);
+        if (a0 == d && a1 != d && xiKonst(s, a1)) {
+            dd = lirDst(f, nx);
+            disp = xiKv(s, a1);
+        } else if (a1 == d && a0 != d && xiKonst(s, a0)) {
+            dd = lirDst(f, nx);
+            disp = xiKv(s, a0);
+        }
+    }
+    let rx = xiIn(s, x, XI_RCX);
+    let t = xiOut(s, dd);
+    xe(s, x64Lea(xiNew(), 8, t, x64Mem(rx, rx, k - 1, disp)));
+    if (t == XI_RAX) { xiSt(s, dd, XI_RAX); }
+    if (dd != d) { rvSet(xiC(s, XI_META), 17, nx + 1); }
+    return true;
+}
+
+/// 1 when every CPU the program runs on has AVX, so scalar FP may be VEX-encoded (three operands, no copy
+/// before the operation): SALIVO_KILN_AVX2=1 or AVX512=1, or a native build for a CPU with either, or
+/// SALIVO_TUNE=force:2|3. Same decision as the vector widths (loVecAvail512); a portable build, and
+/// SALIVO_TUNE=off|force:1, stay SSE2. SALIVO_KILN_VEXS=0 turns it off.
+func xiVexScalar() -> int {
+    if (env("SALIVO_KILN_VEXS", "1") == "0") { return 0; }
+    let tn = env("SALIVO_TUNE", "");
+    let mut a5 = env("SALIVO_KILN_AVX512", "");
+    let mut a2 = env("SALIVO_KILN_AVX2", "");
+    let mut nat = env("SALIVO_NATIVE", "0") == "1";
+    if (tn == "off" || tn == "force:1") {
+        a5 = "0";
+        a2 = "0";
+    }
+    if (tn == "force:2") {
+        a5 = "0";
+        a2 = "1";
+    }
+    if (tn == "force:3") { a5 = "1"; }
+    if (tn != "") { nat = true; }
+    if (a5 == "1" || a2 == "1") { return 1; }
+    if (a5 == "" && nat && env("SALIVO_CPU_AVX512", "0") == "1") { return 1; }
+    if (a2 == "" && nat && env("SALIVO_CPU_AVX2", "0") == "1") { return 1; }
+    return 0;
+}
+
+/// Whether the function has 256- or 512-bit values: then every vector instruction is VEX-encoded
+/// (EVEX for 512-bit values).
+func xiAvx(s: int) -> bool { return xiMeta(s, 21) == 1; }
+
+/// 1 when block b holds a 256- or 512-bit value: its vector code is VEX/EVEX-encoded. Other blocks
+/// keep legacy SSE, so a portable loop's SSE2 variant (D7.23) runs on CPUs without AVX.
+func xiBlockAvx(f: LirFunc, b: int) -> int {
+    let mut i = lirFirst(f, b);
+    while (i >= 0) {
+        let op = lirOp(f, i);
+        if (lirDst(f, i) >= 0 && lirVregType(f, lirDst(f, i)) >= T_V256) { return 1; }
+        if (op == OP_VSTORE || op == OP_VCVT || op == OP_VOP) {
+            for (let mut q = 0; q < lirNArgs(f, i); q = q + 1) {
+                if (lirVregType(f, lirArg(f, i, q)) >= T_V256) { return 1; }
+            }
+        }
+        i = lirNext(f, i);
+    }
+    return 0;
+}
+
+/// VEX (v128, v256) or EVEX.512 (v512) op reg, vvvv, rm; w is EVEX.W (the VEX forms are W0 or WIG).
+func xiVxRR(ty: int, pp: int, map: int, w: bool, op: int, reg: int, vvvv: int, rm: int) -> Vec<int> {
+    if (ty == T_V512) { return x64EvexRR(xiNew(), pp, map, w, op, reg, vvvv, rm); }
+    return x64VexRR(xiNew(), ty == T_V256, pp, map, false, op, reg, vvvv, rm);
+}
+
+/// xiVxRR with a memory operand of n bytes (EVEX's disp8 unit).
+func xiVxRM(ty: int, pp: int, map: int, w: bool, op: int, reg: int, vvvv: int, m: X64Mem, n: int) -> Vec<int> {
+    if (ty == T_V512) { return x64EvexRM(xiNew(), pp, map, w, op, reg, vvvv, m, n); }
+    return x64VexRM(xiNew(), ty == T_V256, pp, map, false, op, reg, vvvv, m);
+}
+
+/// xmm/ymm/zmm r = vector v (its register, or its 16-, 32- or 64-byte slot).
+func xiLdV(f: LirFunc, s: int, r: int, v: int) {
+    let l = xiLoc(s, v);
+    let ty = lirVregType(f, v);
+    if (xiAvx(s)) {
+        if (l < 16) {
+            xe(s, xiVxRM(ty, 0, 1, false, 16, r, 0, xiV(s, v), lirBytes(ty)));
+        } else if (l - 16 != r) {
+            xe(s, xiVxRR(ty, 0, 1, false, 40, r, 0, l - 16));
+        }
+        return;
+    }
+    if (l >= 16) {
+        if (l - 16 != r) { xe(s, x64Movaps(xiNew(), r, l - 16)); }
+    } else {
+        xe(s, x64VLoad(xiNew(), 16, r, xiV(s, v)));
+    }
+}
+
+/// vector d = xmm/ymm/zmm r.
+func xiStV(f: LirFunc, s: int, d: int, r: int) {
+    let l = xiLoc(s, d);
+    let ty = lirVregType(f, d);
+    if (xiAvx(s)) {
+        if (l < 16) {
+            xe(s, xiVxRM(ty, 0, 1, false, 17, r, 0, xiV(s, d), lirBytes(ty)));
+        } else if (l - 16 != r) {
+            xe(s, xiVxRR(ty, 0, 1, false, 40, l - 16, 0, r));
+        }
+        return;
+    }
+    if (l >= 16) {
+        if (l - 16 != r) { xe(s, x64Movaps(xiNew(), l - 16, r)); }
+    } else {
+        xe(s, x64VStore(xiNew(), 16, xiV(s, d), r));
+    }
+}
+
+/// vpmovzx opcode offset from 0x30 by source lane type: bw 0, wd 3, dq 5.
+func xiZextStep(lane: int) -> int {
+    if (lane == T_I16) { return 3; }
+    if (lane == T_I32) { return 5; }
+    return 0;
+}
+
+/// Whether vector load d can be the memory operand of u (the next instruction emitting code, d's
+/// only use): a vop's second operand (either, when it commutes), or vpmovzx's source.
+func xiVecFoldable(f: LirFunc, u: int, d: int) -> bool {
+    let op = lirOp(f, u);
+    let a = lirArg(f, u, 0);
+    let b = lirArg(f, u, 1);
+    let k = lirImm2(f, u);
+    if (op == OP_VCVT) { return k == VC_ZEXTLO && a == d && b == d; }
+    if (op != OP_VOP || a == b || k == OP_LSHR || k == OP_SHL) { return false; }
+    let comm = k == OP_ADD || k == OP_MUL || k == OP_AND || k == OP_OR || k == OP_XOR || k == OP_FADD || k == OP_FMUL || k == LV_MULHU || k == LV_UMIN || k == LV_SAD;
+    return b == d || (a == d && comm);
+}
+
+/// The memory operand of the load folded into the current instruction (meta 23-26).
+func xiFoldedMem(s: int) -> X64Mem {
+    rvSet(xiC(s, XI_META), 22, 0);
+    return x64Mem(xiMeta(s, 23), xiMeta(s, 24), xiMeta(s, 25), xiMeta(s, 26));
+}
+
+/// xiVec with VEX encodings (AVX2): three operands, so d = a op b needs no copy; a operand
+/// without a register is loaded into xmm0 (or d's register), a second one into xmm1.
+func xiVecAvx(f: LirFunc, s: int, i: int) -> string {
+    let op = lirOp(f, i);
+    let d = lirDst(f, i);
+    let lane = lirImm(f, i);
+    let k = lirImm2(f, i);
+    if (op == OP_VZU) {
+        xe(s, x64Vzeroupper(xiNew()));
+        return "";
+    }
+    if (op == OP_VSTORE) {
+        let v = lirArg(f, i, 0);
+        if (!x64Fits32(lirImm(f, i))) { return "vector store form"; }
+        let mut rv = xiXmm(s, v);
+        if (rv < 0) {
+            xiLdV(f, s, 0, v);
+            rv = 0;
+        }
+        if (lirNArgs(f, i) == 3) {
+            // masked store (loYBuild's conditional stores): k1 = the sign bits of the mask's bytes
+            // (vpmovb2m k1, zmm: EVEX.512.F3.0F38.W0 29), then vmovdqu8 m512 {k1}, zmm (EVEX.512.F2.0F.W0 7F)
+            let mk = lirArg(f, i, 2);
+            let mut rm = xiXmm(s, mk);
+            if (rm < 0) {
+                xiLdV(f, s, 1, mk);
+                rm = 1;
+            }
+            if (lirVregType(f, v) != T_V512 || k != 64) { return "masked store width"; }
+            xe(s, x64EvexRR(xiNew(), 2, 2, false, 41, 1, 0, rm));
+            xe(s, x64EvexRMk(xiNew(), 3, 1, false, 127, rv, xiAddr(f, s, i, 1), 64, 1));
+            return "";
+        }
+        // 8 bytes: vmovq m64, xmm (VEX.128.66.0F D6)
+        if (k == 8) { xe(s, x64VexRM(xiNew(), false, 1, 1, false, 214, rv, 0, xiAddr(f, s, i, 1))); } else { xe(s, xiVxRM(lirVregType(f, v), 0, 1, false, 17, rv, 0, xiAddr(f, s, i, 1), k)); }
+        return "";
+    }
+    let ty = lirTy(f, i);
+    let y = ty == T_V256;
+    let mut r = xiXmm(s, d);
+    if (r < 0) { r = 0; }
+    if (op == OP_VLOAD) {
+        if (!x64Fits32(lirImm(f, i))) { return "vector load form"; }
+        let u = xiNextCode(f, s, i);
+        let uc = rvGet(xiC(s, XI_UCNT), d);
+        if (u >= 0 && (uc == 1 || (uc == 2 && lirOp(f, u) == OP_VCVT)) && xiVecFoldable(f, u, d)) {
+            // the next instruction reads it from memory (nothing runs in between)
+            let m = xiAddr(f, s, i, 0);
+            rvSet(xiC(s, XI_META), 22, d + 1);
+            rvSet(xiC(s, XI_META), 23, m.base);
+            rvSet(xiC(s, XI_META), 24, m.index);
+            rvSet(xiC(s, XI_META), 25, m.scale);
+            rvSet(xiC(s, XI_META), 26, m.disp);
+            return "";
+        }
+        // 8 bytes: vmovq xmm, m64 (VEX.128.F3.0F 7E)
+        if (k == 8) { xe(s, x64VexRM(xiNew(), false, 2, 1, false, 126, r, 0, xiAddr(f, s, i, 0))); } else { xe(s, xiVxRM(ty, 0, 1, false, 16, r, 0, xiAddr(f, s, i, 0), k)); }
+    } else if (op == OP_VSPLAT) {
+        let a = lirArg(f, i, 0);
+        if (lane == T_F64) {
+            xiLdX(s, r, a);
+            // vbroadcastsd ymm/zmm (66.0F38 19, EVEX.W1), or vunpcklpd for a v128
+            if (ty != T_V128) { xe(s, xiVxRR(ty, 1, 2, true, 25, r, 0, r)); } else { xe(s, x64VexRR(xiNew(), false, 1, 1, false, 20, r, r, r)); }
+        } else {
+            // vmovd / vmovq xmm, rax, then vpbroadcastb/w/d/q (VEX.66.0F38 78 79 58 59)
+            xiLd(s, XI_RAX, a);
+            xe(s, x64VexRR(xiNew(), false, 1, 1, lane == T_I64, 110, r, 0, XI_RAX));
+            let mut bop = 120;
+            if (lane == T_I16) { bop = 121; }
+            if (lane == T_I32) { bop = 88; }
+            if (lane == T_I64) { bop = 89; }
+            if (lane == T_F32) { return "f32 splat"; }
+            // (vpbroadcastb zmm is AVX-512BW, like vpbroadcastw)
+            if (ty == T_V512 && bop != 121 && bop != 89 && bop != 120) { return "vector splat form"; }
+            // vpbroadcastq zmm is EVEX.W1
+            xe(s, xiVxRR(ty, 1, 2, ty == T_V512 && bop == 89, bop, r, 0, r));
+        }
+    } else {
+        let mut a = lirArg(f, i, 0);
+        let mut b = lirArg(f, i, 1);
+        let fv = xiMeta(s, 22) - 1;
+        if (op == OP_VCVT && fv >= 0 && a == fv) {
+            xe(s, xiVxRM(ty, 1, 2, false, 48 + xiZextStep(lane), r, 0, xiFoldedMem(s), lirBytes(ty) / 2));
+            if (xiXmm(s, d) != r) { xiStV(f, s, d, r); }
+            return "";
+        }
+        if (fv >= 0 && a == fv) {
+            // a commutative op whose first operand is the folded load
+            a = b;
+            b = fv;
+        }
+        let mut ra = xiXmm(s, a);
+        if (ra < 0) {
+            // into d's register unless b is there
+            if (xiXmm(s, b) == r) { ra = 0; } else { ra = r; }
+            xiLdV(f, s, ra, a);
+        }
+        if (op == OP_VOP && (k == OP_LSHR || k == OP_SHL)) {
+            let w = lirBytes(lane);
+            if (!xiKonst(s, b) || w == 1 || (ty == T_V512 && w != 2)) { return "vector shift"; }
+            let mut sop = 113;
+            if (w == 4) { sop = 114; }
+            if (w == 8) { sop = 115; }
+            let mut ext = 2;
+            if (k == OP_SHL) { ext = 6; }
+            xe(s, push<int>(xiVxRR(ty, 1, 1, false, sop, ext, r, ra), xiKv(s, b)));
+        } else if (op == OP_VCVT && k == VC_ZEXTLO) {
+            // vpmovzxbw / wd / dq (VEX.66.0F38 30 33 35), the result's width
+            xe(s, xiVxRR(ty, 1, 2, false, 48 + xiZextStep(lane), r, 0, ra));
+        } else {
+            let mut rb = ra;
+            if (a != b && !(fv >= 0 && b == fv)) {
+                rb = xiXmm(s, b);
+                if (rb < 0) {
+                    xiLdV(f, s, 1, b);
+                    rb = 1;
+                }
+            }
+            if (op == OP_VCVT && lane == T_I16 && lirVregType(f, a) == T_V512) {
+                // vpmovuswb ymm r, zmm a (EVEX.512.F3.0F38.W0 10, ModRM.reg the source): unsigned
+                // saturation, which equals packus's signed one here: loVec packs lanes in [0, 255]
+                xe(s, x64EvexRR(xiNew(), 2, 2, false, 16, ra, 0, r));
+            } else if (op == OP_VCVT) {
+                if (lane != T_I16 || y) { return "vcvt form"; }
+                if (lirVregType(f, a) == T_V256) {
+                    // the high 128 bits to xmm1 (vextracti128), then vpackuswb r, a, xmm1
+                    xe(s, push<int>(x64VexRR(xiNew(), true, 1, 3, false, 57, ra, 0, 1), 1));
+                    rb = 1;
+                }
+                xe(s, x64VexRR(xiNew(), false, 1, 1, false, 103, r, ra, rb));
+            } else {
+                if (lane == T_I64 && k == OP_MUL) {
+                    // vpmullq (EVEX.512.66.0F38.W1 40, AVX-512DQ): lir_opt emits an i64 multiply at 512 bits only
+                    if (ty != T_V512) { return "i64 multiply width"; }
+                    if (fv >= 0 && b == fv) { xe(s, xiVxRM(ty, 1, 2, true, 64, r, ra, xiFoldedMem(s), lirBytes(ty))); } else { xe(s, xiVxRR(ty, 1, 2, true, 64, r, ra, rb)); }
+                    if (xiXmm(s, d) != r) { xiStV(f, s, d, r); }
+                    return "";
+                }
+                let code = xiVopCode(lane, k);
+                if (code < 0) { return "unsupported vector op"; }
+                let mut pp = 1;
+                if (lane == T_F32) { pp = 0; }
+                // EVEX.W1 for the f64 lanes, and for the q forms of the integer operations (paddq, psubq, pand, por, pxor)
+                let w = lane == T_F64 || (lane == T_I64 && ty == T_V512);
+                if (fv >= 0 && b == fv) { xe(s, xiVxRM(ty, pp, 1, w, code, r, ra, xiFoldedMem(s), lirBytes(ty))); } else { xe(s, xiVxRR(ty, pp, 1, w, code, r, ra, rb)); }
+            }
+        }
+    }
+    if (xiXmm(s, d) != r) { xiStV(f, s, d, r); }
+    return "";
+}
+
+/// The byte after 0F of vop k on lanes of type lane (66-prefixed except f32), or -1.
+func xiVopCode(lane: int, k: int) -> int {
+    if (lane == T_F64 || lane == T_F32) {
+        if (k == OP_FADD) { return 88; }
+        if (k == OP_FMUL) { return 89; }
+        if (k == OP_FSUB) { return 92; }
+        if (k == OP_FDIV) { return 94; }
+        return -1;
+    }
+    if (k == OP_AND) { return 219; }
+    if (k == OP_OR) { return 235; }
+    if (k == OP_XOR) { return 239; }
+    let w = lirBytes(lane);
+    let mut base = -1;
+    if (k == OP_ADD) { base = 252; }
+    if (k == OP_SUB) { base = 248; }
+    if (base >= 0) {
+        // padd/psub b w d, then paddq D4 / psubq FB
+        if (w == 8 && k == OP_ADD) { return 212; }
+        if (w == 8) { return 251; }
+        if (w == 4) { return base + 2; }
+        return base + w - 1;
+    }
+    if (k == OP_MUL && w == 2) { return 213; }
+    if (k == LV_MULHU && w == 2) { return 228; }
+    // byte lanes: pminub, psubusb, psadbw (the sums go to 64-bit lanes)
+    if (k == LV_UMIN && w == 1) { return 218; }
+    if (k == LV_USUBS && w == 1) { return 216; }
+    if (k == LV_SAD && w == 1) { return 246; }
+    return -1;
+}
+
+/// The vector instructions (SSE2): d computed in its xmm register, or in xmm0 and stored to its
+/// 16-byte slot; xmm1 holds a second operand that has no register.
+func xiVec(f: LirFunc, s: int, i: int) -> string {
+    if (xiAvx(s)) { return xiVecAvx(f, s, i); }
+    let op = lirOp(f, i);
+    // lir_opt puts a VZU only after 256- or 512-bit code, so the CPU has AVX: a block that holds
+    // no wide value itself (a loop exit) still clears the upper halves
+    if (op == OP_VZU) {
+        xe(s, x64Vzeroupper(xiNew()));
+        return "";
+    }
+    let d = lirDst(f, i);
+    let lane = lirImm(f, i);
+    let k = lirImm2(f, i);
+    if (op == OP_VSTORE) {
+        if (!x64Fits32(lirImm(f, i))) { return "store offset out of range"; }
+        let v = lirArg(f, i, 0);
+        let mut rv = xiXmm(s, v);
+        if (rv < 0) {
+            xiLdV(f, s, 0, v);
+            rv = 0;
+        }
+        xe(s, x64VStore(xiNew(), k, xiAddr(f, s, i, 1), rv));
+        return "";
+    }
+    let mut r = xiXmm(s, d);
+    if (r < 0) { r = 0; }
+    if (op == OP_VLOAD) {
+        if (!x64Fits32(lirImm(f, i))) { return "load offset out of range"; }
+        xe(s, x64VLoad(xiNew(), k, r, xiAddr(f, s, i, 0)));
+    } else if (op == OP_VSPLAT) {
+        let a = lirArg(f, i, 0);
+        if (lane == T_F64 || lane == T_F32) {
+            xiLdX(s, r, a);
+            if (lane == T_F64) { xe(s, x64POp(xiNew(), 20, r, r)); } else { xe(s, x64Pshuf(xiNew(), 102, r, r, 0)); }
+        } else {
+            xiLd(s, XI_RAX, a);
+            if (lane == T_I64) {
+                xe(s, x64MovqToX(xiNew(), r, XI_RAX));
+                xe(s, x64POp(xiNew(), 108, r, r));
+            } else {
+                // movd; bytes to words (punpcklbw); word 0 to the low four (pshuflw); dword 0 everywhere
+                xe(s, x64MovdToX(xiNew(), r, XI_RAX));
+                if (lane == T_I8) { xe(s, x64POp(xiNew(), 96, r, r)); }
+                if (lane != T_I32) { xe(s, x64Pshuf(xiNew(), 242, r, r, 0)); }
+                xe(s, x64Pshuf(xiNew(), 102, r, r, 0));
+            }
+        }
+    } else {
+        // vop / vcvt: r = a, then r op= b (b in its register, or in xmm1)
+        let mut a = lirArg(f, i, 0);
+        let mut b = lirArg(f, i, 1);
+        let shift = op == OP_VOP && (k == OP_LSHR || k == OP_SHL);
+        if (!shift && a != b && xiXmm(s, b) == r && xiXmm(s, a) != r) {
+            // b already in d's register: commutative ops swap, the rest work in xmm0
+            let comm = op == OP_VOP && (k == OP_ADD || k == OP_MUL || k == OP_AND || k == OP_OR || k == OP_XOR || k == OP_FADD || k == OP_FMUL || k == LV_MULHU || k == LV_UMIN || k == LV_SAD);
+            if (comm) {
+                b = a;
+                a = lirArg(f, i, 1);
+            } else {
+                r = 0;
+            }
+        }
+        xiLdV(f, s, r, a);
+        if (shift) {
+            let w = lirBytes(lane);
+            if (!xiKonst(s, b) || w == 1) { return "vector shift"; }
+            let mut sop = 113;
+            if (w == 4) { sop = 114; }
+            if (w == 8) { sop = 115; }
+            let mut ext = 2;
+            if (k == OP_SHL) { ext = 6; }
+            xe(s, x64PShiftI(xiNew(), sop, ext, r, xiKv(s, b)));
+        } else if (op == OP_VCVT && k == VC_ZEXTLO) {
+            // interleave with zero: punpcklbw / punpcklwd / punpckldq
+            xe(s, x64POp(xiNew(), 239, 1, 1));
+            let w = lirBytes(lane);
+            let mut code = 96;
+            if (w == 2) { code = 97; }
+            if (w == 4) { code = 98; }
+            xe(s, x64POp(xiNew(), code, r, 1));
+        } else {
+            let mut rb = r;
+            if (a != b) {
+                rb = xiXmm(s, b);
+                if (rb < 0) {
+                    xiLdV(f, s, 1, b);
+                    rb = 1;
+                }
+            }
+            if (op == OP_VCVT) {
+                if (lane != T_I16) { return "vcvt lane"; }
+                xe(s, x64POp(xiNew(), 103, r, rb));
+            } else {
+                let code = xiVopCode(lane, k);
+                if (code < 0) { return "unsupported vector op"; }
+                if (lane == T_F32) { xe(s, x64FArith(xiNew(), 0, code, r, rb)); } else { xe(s, x64POp(xiNew(), code, r, rb)); }
+            }
+        }
+    }
+    if (xiXmm(s, d) != r) { xiStV(f, s, d, r); }
+    return "";
+}
+
+func xiInst(f: LirFunc, s: int, i: int) -> string {
+    let op = lirOp(f, i);
+    let ty = lirTy(f, i);
+    let d = lirDst(f, i);
+    if (xiMeta(s, 17) == i + 1) {
+        // folded into the instruction before it (xiMulLea)
+        rvSet(xiC(s, XI_META), 17, 0);
+        return "";
+    }
+    if (xiMeta(s, 42) > 0) {
+        // the op, the gep and the store of a read-modify-write emitted at its load (xiRmw)
+        if (i == xiMeta(s, 42) - 1) { rvSet(xiC(s, XI_META), 42, 0); }
+        return "";
+    }
+    if ((op >= OP_VSPLAT && op <= OP_VCVT) || op == OP_VLOAD || op == OP_VSTORE || op == OP_VZU) { return xiVec(f, s, i); }
+    if (op == OP_ICONST || op == OP_FCONST) {
+        if (rvGet(xiC(s, XI_KDEF), d) >= 0) { return ""; }
+        xiImm(s, XI_RAX, lirImm(f, i));
+        xiCanon(s, XI_RAX, ty);
+        xiSt(s, d, XI_RAX);
+        return "";
+    }
+    if (op == OP_MUL && ty == T_I64 && xiMulLea(f, s, i)) { return ""; }
+    if (op == OP_AND && xiMeta(s, 28) == 1 && rvGet(xiC(s, XI_UCNT), d) == 1) {
+        // x & y compared with 0 by the next instruction: `test x, y` sets the same ZF
+        let nx = xiNextCode(f, s, i);
+        if (nx >= 0 && lirOp(f, nx) == OP_ICMP && (lirImm(f, nx) == P_EQ || lirImm(f, nx) == P_NE) && lirArg(f, nx, 0) == d && lirArg(f, nx, 1) != d && xiKonst(s, lirArg(f, nx, 1)) && xiKv(s, lirArg(f, nx, 1)) == 0) {
+            rvSet(xiC(s, XI_META), 27, i + 1);
+            return "";
+        }
+    }
+    if (op == OP_ADD || op == OP_SUB || op == OP_AND || op == OP_OR || op == OP_XOR || op == OP_MUL) {
+        let mut x = lirArg(f, i, 0);
+        let mut y = lirArg(f, i, 1);
+        let comm = op != OP_SUB;
+        if (comm && xiKonst(s, x) && !xiKonst(s, y)) {
+            x = lirArg(f, i, 1);
+            y = lirArg(f, i, 0);
+        }
+        let fv = xiMeta(s, 31) - 1;
+        if (fv >= 0 && (x == fv || y == fv)) {
+            // one operand is a load folded into this instruction (xiLoadFold; commutative when it is x)
+            if (x == fv) {
+                x = y;
+                y = fv;
+            }
+            let fm = xiFoldedScalar(s);
+            let mut ft = xiOut(s, d);
+            if (ft == fm.base || ft == fm.index) { ft = XI_RAX; }
+            xiLd(s, ft, x);
+            if (op == OP_MUL) {
+                xe(s, x64ImulRM(xiNew(), 8, ft, fm));
+            } else {
+                let mut falu = X64_ADD;
+                if (op == OP_SUB) { falu = X64_SUB; }
+                if (op == OP_OR) { falu = X64_OR; }
+                if (op == OP_XOR) { falu = X64_XOR; }
+                xe(s, x64AluRM(xiNew(), falu, 8, ft, fm));
+            }
+            if (ft == XI_RAX) { xiSt(s, d, XI_RAX); }
+            return "";
+        }
+        let mut t = xiOut(s, d);
+        if (t != XI_RAX && xiReg(s, y) == t && xiReg(s, x) != t) {
+            if (comm) {
+                let z = x;
+                x = y;
+                y = z;
+            } else {
+                t = XI_RAX;
+            }
+        }
+        if (xiMeta(s, 28) == 1 && ((op == OP_SUB && xiKonst(s, x) && xiKv(s, x) == 0 && !xiKonst(s, y)) || (op == OP_XOR && xiKonst(s, y) && xiKv(s, y) == -1 && !xiKonst(s, x)))) {
+            // 0 - y and x ^ -1: neg and not
+            let mut src = y;
+            let mut ext = X64_NEG;
+            if (op == OP_XOR) {
+                src = x;
+                ext = X64_NOT;
+            }
+            xiLd(s, t, src);
+            xe(s, x64Unary(xiNew(), ext, 8, t));
+            xiCanon(s, t, ty);
+            if (t == XI_RAX) { xiSt(s, d, XI_RAX); }
+            return "";
+        }
+        // x +- c into another register: one lea instead of mov + add (no flags: not before a chk)
+        let nx = lirNext(f, i);
+        if (ty == T_I64 && (op == OP_ADD || op == OP_SUB) && xiKonst(s, y) && xiReg(s, x) >= 0 && xiReg(s, x) != t && x64Fits32(xiKv(s, y)) && xiKv(s, y) != -2147483648 && (nx < 0 || lirOp(f, nx) != OP_CHK)) {
+            let mut c = xiKv(s, y);
+            if (op == OP_SUB) { c = 0 - c; }
+            xe(s, x64Lea(xiNew(), 8, t, x64Mem(xiReg(s, x), X64_NONE, 1, c)));
+            if (t == XI_RAX) { xiSt(s, d, XI_RAX); }
+            return "";
+        }
+        // x + y into a third register: one lea instead of mov + add (no flags: not before a chk)
+        if (ty == T_I64 && op == OP_ADD && xiMeta(s, 38) == 1 && xiReg(s, x) >= 0 && xiReg(s, y) >= 0 && xiReg(s, x) != t && xiReg(s, y) != t && (nx < 0 || lirOp(f, nx) != OP_CHK)) {
+            xe(s, x64Lea(xiNew(), 8, t, x64Mem(xiReg(s, x), xiReg(s, y), 1, 0)));
+            if (t == XI_RAX) { xiSt(s, d, XI_RAX); }
+            return "";
+        }
+        if (op == OP_AND && ty == T_I64 && xiMeta(s, 38) == 1 && xiKonst(s, y) && xiReg(s, x) >= 0 && (xiKv(s, y) == 255 || xiKv(s, y) == 65535 || xiKv(s, y) == 4294967295)) {
+            // a mask of the low 8, 16 or 32 bits: one zero-extending move, whatever t is
+            if (xiKv(s, y) == 255) { xe(s, x64Extend(xiNew(), false, 4, t, 1, xiReg(s, x))); }
+            if (xiKv(s, y) == 65535) { xe(s, x64Extend(xiNew(), false, 4, t, 2, xiReg(s, x))); }
+            if (xiKv(s, y) == 4294967295) { xe(s, x64MovRR(xiNew(), 4, t, xiReg(s, x))); }
+            if (t == XI_RAX) { xiSt(s, d, XI_RAX); }
+            return "";
+        }
+        xiLd(s, t, x);
+        let mut alu = X64_ADD;
+        if (op == OP_SUB) { alu = X64_SUB; }
+        if (op == OP_AND) { alu = X64_AND; }
+        if (op == OP_OR) { alu = X64_OR; }
+        if (op == OP_XOR) { alu = X64_XOR; }
+        if (xiKonst(s, y)) {
+            if (op == OP_MUL) { xe(s, x64ImulRRI(xiNew(), 8, t, t, xiKv(s, y))); } else { xe(s, x64AluRI(xiNew(), alu, 8, t, xiKv(s, y))); }
+        } else if (op != OP_MUL && xiSpilled(s, y)) {
+            xe(s, x64AluRM(xiNew(), alu, 8, t, xiV(s, y)));
+        } else {
+            let r = xiIn(s, y, XI_RCX);
+            if (op == OP_MUL) { xe(s, x64ImulRR(xiNew(), 8, t, r)); } else { xe(s, x64AluRR(xiNew(), alu, 8, t, r)); }
+        }
+        xiCanon(s, t, ty);
+        if (t == XI_RAX) { xiSt(s, d, XI_RAX); }
+        return "";
+    }
+    if ((op == OP_SREM || op == OP_UREM) && xiKonst(s, lirArg(f, i, 1)) && xiLog2(xiKv(s, lirArg(f, i, 1))) > 0 && x64Fits32(xiKv(s, lirArg(f, i, 1)) - 1) && rvGet(xiC(s, XI_UCNT), d) == 1) {
+        // x % 2^k compared with 0 by the next instruction: that compare tests the low bits
+        let nx = lirNext(f, i);
+        if (nx >= 0 && lirOp(f, nx) == OP_ICMP && (lirImm(f, nx) == P_EQ || lirImm(f, nx) == P_NE) && lirArg(f, nx, 0) == d && xiKonst(s, lirArg(f, nx, 1)) && xiKv(s, lirArg(f, nx, 1)) == 0) {
+            rvSet(xiC(s, XI_META), 16, i + 1);
+            return "";
+        }
+    }
+    if (op >= OP_SDIV && op <= OP_UREM && xiKonst(s, lirArg(f, i, 1)) && xiLog2(xiKv(s, lirArg(f, i, 1))) > 0) {
+        // division by a power of two 2^k: shifts (signed: negative dividends biased by 2^k - 1)
+        let k = xiLog2(xiKv(s, lirArg(f, i, 1)));
+        let t = xiOut(s, d);
+        xiLd(s, t, lirArg(f, i, 0));
+        if (op == OP_UDIV || op == OP_UREM) {
+            xiZext(s, t, ty);
+            if (op == OP_UDIV) {
+                xe(s, x64ShiftRI(xiNew(), X64_SHR, 8, t, k));
+            } else if (k < 31) {
+                xe(s, x64AluRI(xiNew(), X64_AND, 8, t, xiKv(s, lirArg(f, i, 1)) - 1));
+            } else {
+                xe(s, x64ShiftRI(xiNew(), X64_SHL, 8, t, 64 - k));
+                xe(s, x64ShiftRI(xiNew(), X64_SHR, 8, t, 64 - k));
+            }
+        } else {
+            // rcx = (x < 0 ? 2^k - 1 : 0) + x; k = 1 needs only the sign bit
+            xe(s, x64MovRR(xiNew(), 8, XI_RCX, t));
+            if (k > 1) { xe(s, x64ShiftRI(xiNew(), X64_SAR, 8, XI_RCX, 63)); }
+            xe(s, x64ShiftRI(xiNew(), X64_SHR, 8, XI_RCX, 64 - k));
+            xe(s, x64AluRR(xiNew(), X64_ADD, 8, XI_RCX, t));
+            xe(s, x64ShiftRI(xiNew(), X64_SAR, 8, XI_RCX, k));
+            if (op == OP_SDIV) {
+                xe(s, x64MovRR(xiNew(), 8, t, XI_RCX));
+            } else {
+                xe(s, x64ShiftRI(xiNew(), X64_SHL, 8, XI_RCX, k));
+                xe(s, x64AluRR(xiNew(), X64_SUB, 8, t, XI_RCX));
+            }
+        }
+        xiCanon(s, t, ty);
+        if (t == XI_RAX) { xiSt(s, d, XI_RAX); }
+        return "";
+    }
+    if ((op == OP_UDIV || op == OP_UREM) && lirImm(f, i) == 2 && xiKonst(s, lirArg(f, i, 1)) && xiKv(s, lirArg(f, i, 1)) >= 3 && xiKv(s, lirArg(f, i, 1)) <= 2147483648 && xiLog2(xiKv(s, lirArg(f, i, 1))) < 0) {
+        // a dividend below 2^63 (lir_opt's imm 2): q = MULHU(n, m) >> (l - 1) with m = floor(2^(63 + l) / c) + 1,
+        // whose error is below c <= 2^l = 2^((63 + l) - 63)
+        let c = xiKv(s, lirArg(f, i, 1));
+        let l = xiCeilLog2(c);
+        let rx = xiIn(s, lirArg(f, i, 0), XI_RCX);
+        // lir_opt's third operand: the multiplier in a register (hoisted out of the loop), so BMI2
+        // `mulx` replaces movabs + mul (rdx is its implicit factor)
+        let mut rk = -1;
+        if (lirNArgs(f, i) == 3) { rk = xiReg(s, lirArg(f, i, 2)); }
+        if (rk >= 0 && op == OP_UDIV) {
+            // the quotient goes straight to d's register (mulx reads its sources before it writes)
+            let t = xiOut(s, d);
+            xe(s, x64MovRR(xiNew(), 8, XI_RDX, rx));
+            xe(s, x64Mulx(xiNew(), t, t, rk));
+            xe(s, x64ShiftRI(xiNew(), X64_SHR, 8, t, l - 1));
+            xiCanon(s, t, ty);
+            if (t == XI_RAX) { xiSt(s, d, XI_RAX); }
+            return "";
+        }
+        if (rk >= 0) {
+            xe(s, x64MovRR(xiNew(), 8, XI_RDX, rx));
+            xe(s, x64Mulx(xiNew(), XI_RDX, XI_RAX, rk));
+        } else {
+            xiImm(s, XI_RAX, loMagic(c, l));
+            xe(s, x64Unary(xiNew(), X64_MUL, 8, rx));
+        }
+        xe(s, x64ShiftRI(xiNew(), X64_SHR, 8, XI_RDX, l - 1));
+        let t = xiOut(s, d);
+        if (op == OP_UDIV) {
+            xe(s, x64MovRR(xiNew(), 8, t, XI_RDX));
+        } else {
+            // q * c: for c = 2^j +- 1 a shift and a sub or add (2 cycles on the chain, not 3)
+            let jm = xiLog2(c + 1);
+            let jp = xiLog2(c - 1);
+            if (jm >= 2 || jp >= 2) {
+                xe(s, x64MovRR(xiNew(), 8, XI_RAX, XI_RDX));
+                if (jm >= 2) {
+                    xe(s, x64ShiftRI(xiNew(), X64_SHL, 8, XI_RAX, jm));
+                    xe(s, x64AluRR(xiNew(), X64_SUB, 8, XI_RAX, XI_RDX));
+                } else {
+                    xe(s, x64ShiftRI(xiNew(), X64_SHL, 8, XI_RAX, jp));
+                    xe(s, x64AluRR(xiNew(), X64_ADD, 8, XI_RAX, XI_RDX));
+                }
+                xe(s, x64MovRR(xiNew(), 8, XI_RDX, XI_RAX));
+            } else {
+                xe(s, x64ImulRRI(xiNew(), 8, XI_RDX, XI_RDX, c));
+            }
+            if (t != rx) { xe(s, x64MovRR(xiNew(), 8, t, rx)); }
+            xe(s, x64AluRR(xiNew(), X64_SUB, 8, t, XI_RDX));
+        }
+        xiCanon(s, t, ty);
+        if (t == XI_RAX) { xiSt(s, d, XI_RAX); }
+        return "";
+    }
+    if ((op == OP_SDIV || op == OP_SREM) && xiKonst(s, lirArg(f, i, 1)) && (xiKv(s, lirArg(f, i, 1)) >= 3 || xiKv(s, lirArg(f, i, 1)) <= -3)) {
+        let dv = xiKv(s, lirArg(f, i, 1));
+        let mut a = dv;
+        if (a < 0) { a = 0 - a; }
+        if (xiLog2(a) < 0) {
+            // q = SRA(n + MULSH(m', n), l - 1) - XSIGN(n), negated for a negative divisor (Granlund-Montgomery)
+            let l = xiCeilLog2(a);
+            // n stays in its register (rcx if it has none); the result goes to d's register
+            let rx = xiIn(s, lirArg(f, i, 0), XI_RCX);
+            xe(s, x64MovRR(xiNew(), 8, XI_RAX, rx));
+            xiImm(s, XI_RDX, loMagic(a, l));
+            xe(s, x64Unary(xiNew(), X64_IMUL, 8, XI_RDX));
+            xe(s, x64AluRR(xiNew(), X64_ADD, 8, XI_RDX, rx));
+            xe(s, x64ShiftRI(xiNew(), X64_SAR, 8, XI_RDX, l - 1));
+            xe(s, x64MovRR(xiNew(), 8, XI_RAX, rx));
+            xe(s, x64ShiftRI(xiNew(), X64_SAR, 8, XI_RAX, 63));
+            xe(s, x64AluRR(xiNew(), X64_SUB, 8, XI_RDX, XI_RAX));
+            if (dv < 0) { xe(s, x64Unary(xiNew(), X64_NEG, 8, XI_RDX)); }
+            let t = xiOut(s, d);
+            if (op == OP_SDIV) {
+                xe(s, x64MovRR(xiNew(), 8, t, XI_RDX));
+            } else {
+                // q * dv: for dv = 2^j +- 1 a shift and an add or sub (2 cycles on the chain, not 3)
+                let jm = xiLog2(dv + 1);
+                let jp = xiLog2(dv - 1);
+                if (jm >= 2 || jp >= 2) {
+                    xe(s, x64MovRR(xiNew(), 8, XI_RAX, XI_RDX));
+                    if (jm >= 2) {
+                        xe(s, x64ShiftRI(xiNew(), X64_SHL, 8, XI_RAX, jm));
+                        xe(s, x64AluRR(xiNew(), X64_SUB, 8, XI_RAX, XI_RDX));
+                    } else {
+                        xe(s, x64ShiftRI(xiNew(), X64_SHL, 8, XI_RAX, jp));
+                        xe(s, x64AluRR(xiNew(), X64_ADD, 8, XI_RAX, XI_RDX));
+                    }
+                    xe(s, x64MovRR(xiNew(), 8, XI_RDX, XI_RAX));
+                } else {
+                    xe(s, x64ImulRRI(xiNew(), 8, XI_RDX, XI_RDX, dv));
+                }
+                if (t != rx) { xe(s, x64MovRR(xiNew(), 8, t, rx)); }
+                xe(s, x64AluRR(xiNew(), X64_SUB, 8, t, XI_RDX));
+            }
+            xiCanon(s, t, ty);
+            if (t == XI_RAX) { xiSt(s, d, XI_RAX); }
+            return "";
+        }
+    }
+    if ((op == OP_SHL || op == OP_LSHR || op == OP_ASHR) && xiKonst(s, lirArg(f, i, 1))) {
+        // by a constant: in d's register with an immediate count (no rcx round trip)
+        let k = xiKv(s, lirArg(f, i, 1)) & (lirBits(ty) - 1);
+        let t = xiOut(s, d);
+        xiLd(s, t, lirArg(f, i, 0));
+        let mut ext = X64_SHL;
+        if (op == OP_LSHR) {
+            ext = X64_SHR;
+            xiZext(s, t, ty);
+        }
+        if (op == OP_ASHR) { ext = X64_SAR; }
+        if (k != 0) { xe(s, x64ShiftRI(xiNew(), ext, 8, t, k)); }
+        xiCanon(s, t, ty);
+        if (t == XI_RAX) { xiSt(s, d, XI_RAX); }
+        return "";
+    }
+    if (op >= OP_ADD && op <= OP_ASHR) {
+        xiLd(s, XI_RAX, lirArg(f, i, 0));
+        xiLd(s, XI_RCX, lirArg(f, i, 1));
+        xiIntBin(s, op, ty, (op == OP_UDIV || op == OP_UREM) && xiMeta(s, 45) == 1 && (ty == T_I32 || (ty == T_I64 && lirImm(f, i) == 3)));
+        xiCanon(s, XI_RAX, ty);
+        xiSt(s, d, XI_RAX);
+        return "";
+    }
+    if (op == OP_NEG || op == OP_NOT) {
+        xiLd(s, XI_RAX, lirArg(f, i, 0));
+        let mut ext = X64_NEG;
+        if (op == OP_NOT) { ext = X64_NOT; }
+        xe(s, x64Unary(xiNew(), ext, 8, XI_RAX));
+        xiCanon(s, XI_RAX, ty);
+        xiSt(s, d, XI_RAX);
+        return "";
+    }
+    if (op == OP_BSWAP) {
+        let t = xiOut(s, d);
+        xiLd(s, t, lirArg(f, i, 0));
+        xe(s, x64Bswap(xiNew(), lirBytes(ty), t));
+        let u = xiUser(f, s, i, d);
+        // only stored (the store writes the low bytes): no canonical form needed
+        if (!(ty == T_I32 && u >= 0 && lirOp(f, u) == OP_STORE && lirTy(f, u) == T_I32 && lirArg(f, u, 0) == d && lirArg(f, u, 1) != d)) { xiCanon(s, t, ty); }
+        if (t == XI_RAX) { xiSt(s, d, XI_RAX); }
+        return "";
+    }
+    if (op == OP_CLZ) {
+        let bits = lirBits(ty);
+        xiLd(s, XI_RAX, lirArg(f, i, 0));
+        xiZext(s, XI_RAX, ty);
+        xe(s, x64MovRI(xiNew(), 4, XI_RCX, bits));
+        xe(s, x64TestRR(xiNew(), 8, XI_RAX, XI_RAX));
+        let p = xiJ(s, X64_CC_E);
+        xe(s, x64OpRR(xiNew(), false, 8, 0, 4029, XI_RAX, XI_RAX, false));
+        xe(s, x64AluRI(xiNew(), X64_XOR, 4, XI_RAX, 63));
+        if (bits < 64) { xe(s, x64AluRI(xiNew(), X64_SUB, 4, XI_RAX, 64 - bits)); }
+        xe(s, x64MovRR(xiNew(), 8, XI_RCX, XI_RAX));
+        xiHere(s, p);
+        xiSt(s, d, XI_RCX);
+        return "";
+    }
+    if (op >= OP_FADD && op <= OP_FDIV) {
+        let mut fop = X64_FADD;
+        if (op == OP_FSUB) { fop = X64_FSUB; }
+        if (op == OP_FMUL) { fop = X64_FMUL; }
+        if (op == OP_FDIV) { fop = X64_FDIV; }
+        let dx = xiXmm(s, d);
+        if (xiMeta(s, 31) > 0) {
+            // an operand is a load folded into this instruction (xiLoadFold; commutative when it is x)
+            let fv = xiMeta(s, 31) - 1;
+            let mut x = lirArg(f, i, 0);
+            if (x == fv) { x = lirArg(f, i, 1); }
+            let fm = xiFoldedScalar(s);
+            if (xiMeta(s, 40) == 1) {
+                let mut xr = xiXmm(s, x);
+                if (xr < 0) {
+                    xiLdX(s, 0, x);
+                    xr = 0;
+                }
+                xe(s, x64VFArithM(xiNew(), xiPrec(ty), fop, dx, xr, fm));
+                return "";
+            }
+            xiLdX(s, dx, x);
+            xe(s, x64FArithM(xiNew(), xiPrec(ty), fop, dx, fm));
+            return "";
+        }
+        if (xiMeta(s, 40) == 1) {
+            // v op dst, x, y: both sources are read before dst is written, so any xmm pair works
+            let mut xr = xiXmm(s, lirArg(f, i, 0));
+            if (xr < 0) {
+                xiLdX(s, 0, lirArg(f, i, 0));
+                xr = 0;
+            }
+            let mut yr = xiXmm(s, lirArg(f, i, 1));
+            if (yr < 0) {
+                xiLdX(s, 1, lirArg(f, i, 1));
+                yr = 1;
+            }
+            if (dx >= 0) {
+                xe(s, x64VFArith(xiNew(), xiPrec(ty), fop, dx, xr, yr));
+                return "";
+            }
+            xe(s, x64VFArith(xiNew(), xiPrec(ty), fop, 0, xr, yr));
+            xiStX(s, d, ty);
+            return "";
+        }
+        if (dx >= 0) {
+            // straight into d's xmm (f32: the low half of x is canonical, so the result stays so)
+            let mut x = lirArg(f, i, 0);
+            let mut y = lirArg(f, i, 1);
+            let mut ok = true;
+            if (xiXmm(s, y) == dx && xiXmm(s, x) != dx) {
+                if (op == OP_FADD || op == OP_FMUL) {
+                    x = lirArg(f, i, 1);
+                    y = lirArg(f, i, 0);
+                } else {
+                    ok = false;
+                }
+            }
+            if (ok) {
+                xiLdX(s, dx, x);
+                let mut yx = xiXmm(s, y);
+                if (yx < 0) {
+                    xiLdX(s, 1, y);
+                    yx = 1;
+                }
+                xe(s, x64FArith(xiNew(), xiPrec(ty), fop, dx, yx));
+                return "";
+            }
+        }
+        xiLdX(s, 0, lirArg(f, i, 0));
+        let mut yx = xiXmm(s, lirArg(f, i, 1));
+        if (yx < 0) {
+            xiLdX(s, 1, lirArg(f, i, 1));
+            yx = 1;
+        }
+        xe(s, x64FArith(xiNew(), xiPrec(ty), fop, 0, yx));
+        xiStX(s, d, ty);
+        return "";
+    }
+    if (op == OP_FNEG) {
+        xiLd(s, XI_RAX, lirArg(f, i, 0));
+        if (ty == T_F32) { xe(s, x64MovRI(xiNew(), 4, XI_RCX, 2147483648)); } else { xiImm(s, XI_RCX, -9223372036854775807 - 1); }
+        xe(s, x64AluRR(xiNew(), X64_XOR, 8, XI_RAX, XI_RCX));
+        xiSt(s, d, XI_RAX);
+        return "";
+    }
+    if (op == OP_FSQRT && xiMeta(s, 40) == 1) {
+        // vsqrt dst, x, x: no copy; both sources are x, so no false dependency on dst
+        let mut xr = xiXmm(s, lirArg(f, i, 0));
+        if (xr < 0) {
+            xiLdX(s, 0, lirArg(f, i, 0));
+            xr = 0;
+        }
+        let dx = xiXmm(s, d);
+        if (dx >= 0) {
+            xe(s, x64VFArith(xiNew(), xiPrec(ty), X64_FSQRT, dx, xr, xr));
+            return "";
+        }
+        xe(s, x64VFArith(xiNew(), xiPrec(ty), X64_FSQRT, 0, xr, xr));
+        xiStX(s, d, ty);
+        return "";
+    }
+    if (op == OP_FSQRT) {
+        xiLdX(s, 0, lirArg(f, i, 0));
+        xe(s, x64FArith(xiNew(), xiPrec(ty), X64_FSQRT, 0, 0));
+        xiStX(s, d, ty);
+        return "";
+    }
+    if (op == OP_ICMP) {
+        let a0 = lirArg(f, i, 0);
+        let b = lirArg(f, i, 1);
+        if (xiMeta(s, 29) == 1 && xiMeta(s, 16) == 0 && xiMeta(s, 27) == 0 && xiMeta(s, 31) == 0) {
+            let cn = xiNextCode(f, s, i);
+            if (cn >= 0 && lirOp(f, cn) == OP_CBR && lirArg(f, cn, 0) == d && rvGet(xiC(s, XI_UCNT), d) == 1) { xiCopiesFirst(f, s, i, cn); }
+        }
+        let cstart = xiLen(s);
+        let sr = xiMeta(s, 16) > 0 && lirDst(f, xiMeta(s, 16) - 1) == a0;
+        let sa = xiMeta(s, 27) > 0 && lirDst(f, xiMeta(s, 27) - 1) == a0;
+        let fv = xiMeta(s, 31) - 1;
+        let mut ra = XI_RAX;
+        if (fv >= 0 && fv == a0) {
+            // the first operand is a load folded into the compare: cmp [m], imm or register
+            ra = XI_RAX;
+        } else if (sa) {
+            let ai = xiMeta(s, 27) - 1;
+            rvSet(xiC(s, XI_META), 27, 0);
+            let mut ax = lirArg(f, ai, 0);
+            let mut ay = lirArg(f, ai, 1);
+            if (xiKonst(s, ax) && !xiKonst(s, ay)) {
+                ax = lirArg(f, ai, 1);
+                ay = lirArg(f, ai, 0);
+            }
+            let rx = xiIn(s, ax, XI_RAX);
+            if (xiKonst(s, ay) && x64Fits32(xiKv(s, ay))) {
+                xe(s, x64TestRI(xiNew(), 8, rx, xiKv(s, ay)));
+            } else {
+                xe(s, x64TestRR(xiNew(), 8, rx, xiIn(s, ay, XI_RCX)));
+            }
+        } else if (sr) {
+            // ZF of x & (2^k - 1)
+            let si = xiMeta(s, 16) - 1;
+            xe(s, x64TestRI(xiNew(), 8, xiIn(s, lirArg(f, si, 0), XI_RAX), xiKv(s, lirArg(f, si, 1)) - 1));
+            rvSet(xiC(s, XI_META), 16, 0);
+        } else {
+            ra = xiIn(s, a0, XI_RAX);
+        }
+        if (sr || sa) {
+        } else if (fv >= 0) {
+            let fm = xiFoldedScalar(s);
+            if (fv == a0) {
+                if (xiKonst(s, b)) { xe(s, x64AluMI(xiNew(), X64_CMP, 8, fm, xiKv(s, b))); } else { xe(s, x64AluMR(xiNew(), X64_CMP, 8, fm, xiReg(s, b))); }
+            } else {
+                xe(s, x64AluRM(xiNew(), X64_CMP, 8, ra, fm));
+            }
+        } else if (xiKonst(s, b)) {
+            xe(s, x64AluRI(xiNew(), X64_CMP, 8, ra, xiKv(s, b)));
+        } else if (xiSpilled(s, b)) {
+            xe(s, x64AluRM(xiNew(), X64_CMP, 8, ra, xiV(s, b)));
+        } else {
+            xe(s, x64AluRR(xiNew(), X64_CMP, 8, ra, xiIn(s, b, XI_RCX)));
+        }
+        let cc = xiIcmpCC(lirImm(f, i));
+        let nx = xiNextCode(f, s, i);
+        let sel = nx >= 0 && lirOp(f, nx) == OP_SELECT && !lirIsFloat(lirTy(f, nx));
+        if (nx >= 0 && (lirOp(f, nx) == OP_CBR || sel) && lirArg(f, nx, 0) == d && rvGet(xiC(s, XI_UCNT), d) == 1) {
+            rvSet(xiC(s, XI_META), 9, d + 1);
+            rvSet(xiC(s, XI_META), 10, cc);
+            if (!sel) { rvSet(xiC(s, XI_META), 18, cstart + 1); }
+            return "";
+        }
+        if (xiMeta(s, 38) == 1 && xiReg(s, d) >= 0 && xiReg(s, d) != XI_RAX) {
+            // setcc al, then the zero-extension straight into d's register (not setcc + movzx + mov)
+            xe(s, x64Setcc(xiNew(), cc, XI_RAX));
+            xe(s, x64Extend(xiNew(), false, 4, xiReg(s, d), 1, XI_RAX));
+            return "";
+        }
+        xiSetcc(s, cc);
+        xiSt(s, d, XI_RAX);
+        return "";
+    }
+    if (op == OP_FCMP) {
+        // ordered </<=/>/>= or uno used only by the branch right after it: ucomi + jcc
+        let p = lirImm(f, i);
+        let nx = xiNextCode(f, s, i);
+        if ((p == F_OGT || p == F_OGE || p == F_OLT || p == F_OLE || p == F_UNO) && nx >= 0 && lirOp(f, nx) == OP_CBR && lirArg(f, nx, 0) == d && rvGet(xiC(s, XI_UCNT), d) == 1) {
+            let mut xa = xiXmm(s, lirArg(f, i, 0));
+            if (xa < 0) {
+                xiLdX(s, 0, lirArg(f, i, 0));
+                xa = 0;
+            }
+            let mut xb = xiXmm(s, lirArg(f, i, 1));
+            if (xb < 0) {
+                xiLdX(s, 1, lirArg(f, i, 1));
+                xb = 1;
+            }
+            let mut cc = X64_CC_A;
+            if (p == F_OLT || p == F_OLE) { xe(s, x64Ucomi(xiNew(), xiPrec(ty), xb, xa)); } else { xe(s, x64Ucomi(xiNew(), xiPrec(ty), xa, xb)); }
+            if (p == F_OGE || p == F_OLE) { cc = X64_CC_AE; }
+            if (p == F_UNO) { cc = X64_CC_P; }
+            rvSet(xiC(s, XI_META), 9, d + 1);
+            rvSet(xiC(s, XI_META), 10, cc);
+            return "";
+        }
+        xiLdX(s, 0, lirArg(f, i, 0));
+        xiLdX(s, 1, lirArg(f, i, 1));
+        xiFcmp(s, lirImm(f, i), xiPrec(ty));
+        xiSt(s, d, XI_RAX);
+        return "";
+    }
+    if (op == OP_SELECT && !lirIsFloat(ty)) {
+        // d = false value, then cmov the true one (flags from a fused icmp, else test c)
+        let c = lirArg(f, i, 0);
+        let mut cc = X64_CC_NE;
+        if (xiMeta(s, 9) == c + 1) {
+            cc = xiMeta(s, 10);
+            rvSet(xiC(s, XI_META), 9, 0);
+        } else {
+            let rc = xiIn(s, c, XI_RDX);
+            xe(s, x64TestRR(xiNew(), 4, rc, rc));
+        }
+        let mut a = lirArg(f, i, 1);
+        let mut b = lirArg(f, i, 2);
+        if (xiMeta(s, 28) == 1 && lirBits(ty) >= 8 && xiKonst(s, a) && xiKonst(s, b) && xiKv(s, a) + xiKv(s, b) == 1 && (xiKv(s, a) == 0 || xiKv(s, a) == 1)) {
+            // select c, 1, 0 (or 0, 1): setcc and movzx
+            if (xiKv(s, a) == 0) { cc = xiNegCC(cc); }
+            xiSetcc(s, cc);
+            xiSt(s, d, XI_RAX);
+            return "";
+        }
+        let t = xiOut(s, d);
+        if (t != XI_RAX && xiReg(s, a) == t && xiReg(s, b) != t) {
+            a = lirArg(f, i, 2);
+            b = lirArg(f, i, 1);
+            cc = xiNegCC(cc);
+        }
+        xiLdKeepFlags(s, t, b);
+        let mut ra = xiReg(s, a);
+        if (ra < 0) {
+            xiLdKeepFlags(s, XI_RCX, a);
+            ra = XI_RCX;
+        }
+        xe(s, x64Cmov(xiNew(), cc, 8, t, ra));
+        if (t == XI_RAX) { xiSt(s, d, XI_RAX); }
+        return "";
+    }
+    if (op == OP_SELECT) {
+        xiLd(s, XI_RAX, lirArg(f, i, 2));
+        xiLd(s, XI_RCX, lirArg(f, i, 1));
+        xiLd(s, XI_RDX, lirArg(f, i, 0));
+        xe(s, x64TestRR(xiNew(), 4, XI_RDX, XI_RDX));
+        xe(s, x64Cmov(xiNew(), X64_CC_NE, 8, XI_RAX, XI_RCX));
+        xiSt(s, d, XI_RAX);
+        return "";
+    }
+    if (op == OP_CHK) {
+        xiLd(s, XI_RAX, lirArg(f, i, 0));
+        xiLd(s, XI_RCX, lirArg(f, i, 1));
+        let k = lirImm(f, i);
+        if (k == 0) { xe(s, x64AluRR(xiNew(), X64_ADD, 8, XI_RAX, XI_RCX)); }
+        if (k == 1) { xe(s, x64AluRR(xiNew(), X64_SUB, 8, XI_RAX, XI_RCX)); }
+        if (k == 2) { xe(s, x64ImulRR(xiNew(), 8, XI_RAX, XI_RCX)); }
+        if (lirBits(ty) == 64) {
+            xiSetcc(s, X64_CC_O);
+        } else {
+            // narrow operands cannot overflow 64 bits: compare with the truncated result
+            xe(s, x64MovRR(xiNew(), 8, XI_RDX, XI_RAX));
+            xiCanon(s, XI_RDX, ty);
+            xe(s, x64AluRR(xiNew(), X64_CMP, 8, XI_RAX, XI_RDX));
+            xiSetcc(s, X64_CC_NE);
+        }
+        xiSt(s, d, XI_RAX);
+        return "";
+    }
+    if (op >= OP_SEXT && op <= OP_BITCAST) { return xiConv(f, s, i, op, ty, d); }
+    if (op == OP_LOAD) {
+        if (!x64Fits32(lirImm(f, i))) { return "load offset out of range"; }
+        if (xiRmw(f, s, i)) { return ""; }
+        let m = xiAddr(f, s, i, 0);
+        if (xiLoadFold(f, s, i, xiNextCode(f, s, i))) {
+            rvSet(xiC(s, XI_META), 31, d + 1);
+            rvSet(xiC(s, XI_META), 32, m.base);
+            rvSet(xiC(s, XI_META), 33, m.index);
+            rvSet(xiC(s, XI_META), 34, m.scale);
+            rvSet(xiC(s, XI_META), 35, m.disp);
+            return "";
+        }
+        if (lirIsFloat(ty) && xiXmm(s, d) >= 0) {
+            xe(s, x64FLoad(xiNew(), xiPrec(ty), xiXmm(s, d), m));
+            xiPend(s);
+            return "";
+        }
+        let t = xiOut(s, d);
+        let u = xiUser(f, s, i, d);
+        if ((ty == T_I8 || ty == T_I16) && u >= 0 && lirOp(f, u) == OP_ZEXT) {
+            // its only use zero-extends it: movzx now, and the zext is a move
+            xe(s, x64ExtendM(xiNew(), false, 4, t, lirBytes(ty), m));
+            xiPend(s);
+            rvSet(xiC(s, XI_META), 20, d + 1);
+        } else if (ty == T_I32 && u >= 0 && lirOp(f, u) == OP_ZEXT && xiMeta(s, 46) == 1) {
+            // the same for an i32: mov r32, [m] zero-extends
+            xe(s, x64Load(xiNew(), 4, t, m));
+            xiPend(s);
+            rvSet(xiC(s, XI_META), 20, d + 1);
+        } else {
+            xiLoadTy(s, t, m, ty);
+            xiPend(s);
+        }
+        if (t == XI_RAX) { xiSt(s, d, XI_RAX); }
+        return "";
+    }
+    if (op == OP_STORE) {
+        if (!x64Fits32(lirImm(f, i))) { return "store offset out of range"; }
+        let v = lirArg(f, i, 0);
+        if (lirIsFloat(ty) && xiXmm(s, v) >= 0) {
+            xe(s, x64FStore(xiNew(), xiPrec(ty), xiAddr(f, s, i, 1), xiXmm(s, v)));
+            xiPend(s);
+            return "";
+        }
+        if (!lirIsFloat(ty) && xiKonst(s, v)) {
+            xe(s, x64StoreI(xiNew(), lirBytes(ty), xiAddr(f, s, i, 1), xiKv(s, v)));
+            return "";
+        }
+        let rv = xiIn(s, v, XI_RAX);
+        xe(s, x64Store(xiNew(), lirBytes(ty), xiAddr(f, s, i, 1), rv));
+        xiPend(s);
+        return "";
+    }
+    if (op == OP_ADDRSLOT) {
+        xe(s, x64Lea(xiNew(), 8, XI_RAX, xiFm(s, 0 - rvGet(xiC(s, XI_SOFF), lirImm(f, i)))));
+        xiSt(s, d, XI_RAX);
+        return "";
+    }
+    if (op == OP_ADDRSYM) {
+        if (xiAdrFold(f, s, i)) {
+            rvSet(xiC(s, XI_META), 49, i + 1);
+            return "";
+        }
+        xe(s, x64Lea(xiNew(), 8, XI_RAX, x64Mem(X64_RIP, X64_NONE, 1, 0)));
+        xiRelocLast(s, lirSymOf(f, i), XI_REL32);
+        xiSt(s, d, XI_RAX);
+        return "";
+    }
+    if (op == OP_GEP && xiFoldGep(f, s, i)) {
+        rvSet(xiC(s, XI_META), 12, i);
+        return "";
+    }
+    if (op == OP_GEP && (lirImm2(f, i) == 1 || lirImm2(f, i) == 2 || lirImm2(f, i) == 4 || lirImm2(f, i) == 8) && x64Fits32(lirImm(f, i))) {
+        let t = xiOut(s, d);
+        let rb = xiIn(s, lirArg(f, i, 0), XI_RAX);
+        let x = lirArg(f, i, 1);
+        if (xiKonst(s, x) && x64Fits32(lirImm(f, i) + xiKv(s, x) * lirImm2(f, i))) {
+            xe(s, x64Lea(xiNew(), 8, t, x64Mem(rb, X64_NONE, 1, lirImm(f, i) + xiKv(s, x) * lirImm2(f, i))));
+        } else {
+            xe(s, x64Lea(xiNew(), 8, t, x64Mem(rb, xiIn(s, x, XI_RCX), lirImm2(f, i), lirImm(f, i))));
+        }
+        if (t == XI_RAX) { xiSt(s, d, XI_RAX); }
+        // a load right after it (the gep has other uses) still takes the address mode, so it does
+        // not wait for the lea (quicksort's `a[j]`, loaded here and stored in another block)
+        let nx = xiNextCode(f, s, i);
+        let xr = xiReg(s, x);
+        if (nx >= 0 && lirOp(f, nx) == OP_LOAD && lirArg(f, nx, 0) == d && xiReg(s, lirArg(f, i, 0)) == rb && rb != t && (xiKonst(s, x) || (xr >= 0 && xr != t)) && x64Fits32(lirImm(f, i) + lirImm(f, nx))) {
+            rvSet(xiC(s, XI_META), 12, i);
+        }
+        return "";
+    }
+    if (op == OP_GEP) {
+        xiLd(s, XI_RAX, lirArg(f, i, 0));
+        xiLd(s, XI_RCX, lirArg(f, i, 1));
+        let scale = lirImm2(f, i);
+        if (scale != 1) {
+            if (x64Fits32(scale)) { xe(s, x64ImulRRI(xiNew(), 8, XI_RCX, XI_RCX, scale)); } else {
+                xiImm(s, XI_RDX, scale);
+                xe(s, x64ImulRR(xiNew(), 8, XI_RCX, XI_RDX));
+            }
+        }
+        xe(s, x64AluRR(xiNew(), X64_ADD, 8, XI_RAX, XI_RCX));
+        let off = lirImm(f, i);
+        if (off != 0) {
+            xiImm(s, XI_RDX, off);
+            xe(s, x64AluRR(xiNew(), X64_ADD, 8, XI_RAX, XI_RDX));
+        }
+        xiSt(s, d, XI_RAX);
+        return "";
+    }
+    if (op == OP_MEMCPY || op == OP_MEMSET || op == OP_MEMMOVE) {
+        xiLd(s, xiArgReg(s, 0), lirArg(f, i, 0));
+        xiLd(s, xiArgReg(s, 1), lirArg(f, i, 1));
+        xiLd(s, xiArgReg(s, 2), lirArg(f, i, 2));
+        let mut k = 1;
+        if (op == OP_MEMSET) { k = 2; }
+        if (op == OP_MEMMOVE) { k = 3; }
+        xiCallSym(s, xiMeta(s, k));
+        return "";
+    }
+    if (op == OP_ATOMIC) {
+        xiAtomic(s, f, i);
+        return "";
+    }
+    if (op == OP_FENCE) {
+        xe(s, x64Mfence(xiNew()));
+        return "";
+    }
+    if (op == OP_TLSADDR && xiSysv(s)) {
+        // local-exec: rax = fs:[0] (the thread pointer) + the symbol's TP offset
+        xe(s, x64Load(push<int>(xiNew(), 100), 8, XI_RAX, x64Mem(X64_NONE, X64_NONE, 1, 0)));
+        xe(s, x64Lea(xiNew(), 8, XI_RAX, x64Mem(XI_RAX, X64_NONE, 1, 65536)));
+        xiRelocLast(s, lirSymOf(f, i), XI_TPOFF);
+        xiSt(s, d, XI_RAX);
+        return "";
+    }
+    if (op == OP_TLSADDR) {
+        // rax = TEB.ThreadLocalStoragePointer[_tls_index] + section offset of the symbol
+        xe(s, x64Load(push<int>(xiNew(), 101), 8, XI_RAX, x64Mem(X64_NONE, X64_NONE, 1, 88)));
+        xe(s, x64Load(xiNew(), 4, XI_RCX, x64Mem(X64_RIP, X64_NONE, 1, 0)));
+        xiRelocLast(s, xiMeta(s, 5), XI_REL32);
+        xe(s, x64Load(xiNew(), 8, XI_RAX, x64Mem(XI_RAX, XI_RCX, 8, 0)));
+        if (xiAdrFold(f, s, i)) {
+            // the access adds the symbol's section offset itself
+            rvSet(xiC(s, XI_META), 49, i + 1);
+            xiSt(s, d, XI_RAX);
+            return "";
+        }
+        xe(s, x64Lea(xiNew(), 8, XI_RAX, x64Mem(XI_RAX, X64_NONE, 1, 65536)));
+        xiRelocLast(s, lirSymOf(f, i), XI_SECREL);
+        xiSt(s, d, XI_RAX);
+        return "";
+    }
+    if (op == OP_CALL || op == OP_CALLIND) {
+        xiCall(f, s, i, op == OP_CALLIND);
+        return "";
+    }
+    let off = fget(f, F_IA, i);
+    if (op == OP_BR) {
+        let t = lirArg(f, i, 0);
+        xiCopies(f, s, t, off + 2, lirArg(f, i, 1));
+        xiJEnd(s, t);
+        return "";
+    }
+    if (op == OP_CBR) {
+        let t = lirArg(f, i, 1);
+        let nt = lirArg(f, i, 2);
+        let fo = 3 + nt;
+        let fb = lirArg(f, i, fo);
+        let nf = lirArg(f, i, fo + 1);
+        let c = lirArg(f, i, 0);
+        let mut cc = X64_CC_NE;
+        if (xiMeta(s, 9) == c + 1) {
+            cc = xiMeta(s, 10);
+            rvSet(xiC(s, XI_META), 9, 0);
+        } else {
+            let tstart = xiLen(s);
+            let rc = xiIn(s, c, XI_RAX);
+            xe(s, x64TestRR(xiNew(), 4, rc, rc));
+            rvSet(xiC(s, XI_META), 18, tstart + 1);
+        }
+        if (xiMeta(s, 30) == i + 1) {
+            // the true edge's copies are done (xiCopiesFirst)
+            rvSet(xiC(s, XI_META), 30, 0);
+            xiJBlock(s, cc, t);
+            xiJEnd(s, fb);
+            return "";
+        }
+        // an edge whose arguments already sit in its parameters needs no copies: a plain jcc
+        let tq = xiNoCopies(f, s, t, off + 3, nt);
+        let fq = xiNoCopies(f, s, fb, off + fo + 2, nf);
+        if (tq && fq && t == xiMeta(s, 11)) {
+            rvSet(xiC(s, XI_FALL), t, 1);
+            xiJBlock(s, xiNegCC(cc), fb);
+            return "";
+        }
+        if (tq) {
+            xiJBlock(s, cc, t);
+        } else {
+            let p = xiJ(s, xiNegCC(cc));
+            xiCopies(f, s, t, off + 3, nt);
+            xiJBlock(s, -1, t);
+            xiHere(s, p);
+        }
+        xiCopies(f, s, fb, off + fo + 2, nf);
+        xiJEnd(s, fb);
+        return "";
+    }
+    if (op == OP_SWITCH) {
+        xiLd(s, XI_RAX, lirArg(f, i, 0));
+        for (let mut k = 0; k < lirArg(f, i, 2); k = k + 1) {
+            let key = lirArg(f, i, 3 + k * 2);
+            if (x64Fits32(key)) { xe(s, x64AluRI(xiNew(), X64_CMP, 8, XI_RAX, key)); } else {
+                xiImm(s, XI_RCX, key);
+                xe(s, x64AluRR(xiNew(), X64_CMP, 8, XI_RAX, XI_RCX));
+            }
+            xiJBlock(s, X64_CC_E, lirArg(f, i, 4 + k * 2));
+        }
+        xiJEnd(s, lirArg(f, i, 1));
+        return "";
+    }
+    if (op == OP_RET) {
+        if (lirNArgs(f, i) > 0) {
+            let v = lirArg(f, i, 0);
+            xiLd(s, XI_RAX, v);
+            if (lirIsFloat(lirVregType(f, v))) { xe(s, x64MovqToX(xiNew(), 0, XI_RAX)); }
+        }
+        // the saved xmm, then the Win64 epilogue form: add rsp, frame; the pops; pop rbp; ret.
+        // Built first: a ret on the last byte of a 32-byte window (Intel's JCC erratum) gets one
+        // NOP in front of the epilogue, which the unwinder needs unbroken (geomean 1.20x to 1.17x;
+        // padding every jump and call too cost more in executed NOPs than it won)
+        let mask = xiMask(s);
+        let mut e = xiNew();
+        let mut xk = 0;
+        for (let mut r = 6; r < 16; r = r + 1) {
+            if (xiSaved(xiMeta(s, 15), r)) {
+                e = x64FLoad(e, 0, r, x64Mem(XI_RSP, X64_NONE, 1, xiMeta(s, 14) + 16 * xk));
+                xk = xk + 1;
+            }
+        }
+        e = x64AluRI(e, X64_ADD, 8, XI_RSP, xiMeta(s, 13));
+        for (let mut r = 15; r >= 0; r = r - 1) {
+            if (xiSaved(mask, r)) { e = x64Pop(e, r); }
+        }
+        if (xiSysv(s)) { e = x64Pop(e, XI_RBP); }
+        if ((xiLen(s) + veclen<int>(e)) % 32 == 31) { rvPush(rvGet(s, XI_CODE), 144); }
+        xe(s, e);
+        rvPush(xiC(s, XI_EPI), xiLen(s));
+        xe(s, x64Ret(xiNew()));
+        return "";
+    }
+    if (op == OP_UNREACHABLE || op == OP_TRAP) {
+        xe(s, x64Ud2(xiNew()));
+        return "";
+    }
+    return "unsupported op " + intstr(op);
+}
+
+/// Conversions: ty is the result type, the source type comes from the operand.
+func xiConv(f: LirFunc, s: int, i: int, op: int, ty: int, d: int) -> string {
+    let a = lirArg(f, i, 0);
+    let src = lirVregType(f, a);
+    if (op == OP_FPTOSI || op == OP_FPTOUI) {
+        // Limit: fptoui.i64 above 2^63 is not handled (Stage 3 never emits fptoui)
+        if (op == OP_FPTOUI && lirBits(ty) == 64) { return "unsupported fptoui to i64"; }
+        xiLdX(s, 0, a);
+        xe(s, x64CvtFToInt(xiNew(), xiPrec(src), 8, XI_RAX, 0));
+        xiCanon(s, XI_RAX, ty);
+        xiSt(s, d, XI_RAX);
+        return "";
+    }
+    if (op == OP_FPEXT || op == OP_FPTRUNC) {
+        let dx = xiXmm(s, d);
+        if (dx >= 0 && xiMeta(s, 44) == 1) {
+            // register to register, no trip through xmm0. A source in another xmm register: xorps first, the cvt
+            // only writes the low lane and would wait for dx's last writer. The upper bits of dx stay as they are
+            // (an f32 keeps whatever is there, see xiStX)
+            let xs = xiXmm(s, a);
+            if (xs >= 0 && xs != dx) {
+                xe(s, x64Xorps(xiNew(), dx, dx));
+                xe(s, x64CvtF(xiNew(), xiPrec(src), dx, xs));
+            } else {
+                xiLdX(s, dx, a);
+                xe(s, x64CvtF(xiNew(), xiPrec(src), dx, dx));
+            }
+            return "";
+        }
+        xiLdX(s, 0, a);
+        xe(s, x64CvtF(xiNew(), xiPrec(src), 0, 0));
+        xiStX(s, d, ty);
+        return "";
+    }
+    if (!lirIsFloat(ty) && !lirIsFloat(src)) {
+        // values are kept canonical (sign-extended, i1 as 0/1): a bitcast, a sign extension and a
+        // zext of i1 are moves; the rest work in d's register
+        if (op == OP_BITCAST || (op == OP_SEXT && src != T_I1) || (op == OP_ZEXT && src == T_I1)) {
+            xiMove(s, d, a);
+            return "";
+        }
+        if (op == OP_ZEXT && xiMeta(s, 20) == a + 1) {
+            // a was loaded zero-extended for this use
+            rvSet(xiC(s, XI_META), 20, 0);
+            xiMove(s, d, a);
+            return "";
+        }
+        let u = xiUser(f, s, i, d);
+        if (op == OP_TRUNC && u >= 0 && ((lirOp(f, u) == OP_STORE && lirTy(f, u) == ty && lirArg(f, u, 0) == d && lirArg(f, u, 1) != d) || (lirOp(f, u) == OP_BSWAP && ty == T_I32 && lirTy(f, u) == T_I32))) {
+            // only stored, which writes the low bytes, or only byte-swapped as 32 bits: no canonical form needed
+            xiMove(s, d, a);
+            return "";
+        }
+        let t = xiOut(s, d);
+        xiLd(s, t, a);
+        if (op == OP_SEXT) { xe(s, x64Unary(xiNew(), X64_NEG, 8, t)); }
+        if (op == OP_ZEXT) { xiZext(s, t, src); }
+        xiCanon(s, t, ty);
+        if (t == XI_RAX) { xiSt(s, d, XI_RAX); }
+        return "";
+    }
+    if (op == OP_SITOFP) {
+        // cvtsi2sd writes only the low lane: xorps first, or the result waits for the register's
+        // last writer (a divsd of the previous iteration, a false loop-carried dependency)
+        let mut dx = xiXmm(s, d);
+        if (ty != T_F64) { dx = -1; }
+        let mut t = 0;
+        if (dx >= 0) { t = dx; }
+        if (xiMeta(s, 31) > 0) {
+            let fm = xiFoldedScalar(s);
+            xe(s, x64Xorps(xiNew(), t, t));
+            xe(s, x64CvtIntToFM(xiNew(), xiPrec(ty), 8, t, fm));
+            if (dx < 0) { xiStX(s, d, ty); }
+            return "";
+        }
+        let ra = xiIn(s, a, XI_RAX);
+        xe(s, x64Xorps(xiNew(), t, t));
+        xe(s, x64CvtIntToF(xiNew(), xiPrec(ty), 8, t, ra));
+        if (dx < 0) { xiStX(s, d, ty); }
+        return "";
+    }
+    xiLd(s, XI_RAX, a);
+    if (op == OP_UITOFP) {
+        xe(s, x64Xorps(xiNew(), 0, 0));
+        if (lirBits(src) < 64) {
+            xiZext(s, XI_RAX, src);
+            xe(s, x64CvtIntToF(xiNew(), xiPrec(ty), 8, 0, XI_RAX));
+        } else {
+            // top bit set: halve (keeping the low bit for rounding), convert, double
+            xe(s, x64TestRR(xiNew(), 8, XI_RAX, XI_RAX));
+            let neg = xiJ(s, X64_CC_S);
+            xe(s, x64CvtIntToF(xiNew(), xiPrec(ty), 8, 0, XI_RAX));
+            let done = xiJ(s, -1);
+            xiHere(s, neg);
+            xe(s, x64MovRR(xiNew(), 8, XI_RCX, XI_RAX));
+            xe(s, x64ShiftRI(xiNew(), X64_SHR, 8, XI_RCX, 1));
+            xe(s, x64AluRI(xiNew(), X64_AND, 4, XI_RAX, 1));
+            xe(s, x64AluRR(xiNew(), X64_OR, 8, XI_RCX, XI_RAX));
+            xe(s, x64CvtIntToF(xiNew(), xiPrec(ty), 8, 0, XI_RCX));
+            xe(s, x64FArith(xiNew(), xiPrec(ty), X64_FADD, 0, 0));
+            xiHere(s, done);
+        }
+        xiStX(s, d, ty);
+        return "";
+    }
+    if (op == OP_SEXT && src == T_I1) { xe(s, x64Unary(xiNew(), X64_NEG, 8, XI_RAX)); }
+    if (op == OP_ZEXT) { xiZext(s, XI_RAX, src); }
+    xiCanon(s, XI_RAX, ty);
+    xiSt(s, d, XI_RAX);
+    return "";
+}
+
+/// An i64 iconst that no instruction can take as an immediate.
+func xiBigK(f: LirFunc, i: int) -> bool {
+    return lirOp(f, i) == OP_ICONST && (lirTy(f, i) == T_I64 || lirTy(f, i) == T_PTR) && !x64Fits32(lirImm(f, i));
+}
+
+func xiFunc(m: LirModule, f: LirFunc, s: int) -> string {
+    xiLiveFree(s);
+    // vreg locations: allocated registers, else slots
+    let loc = xiC(s, XI_LOC);
+    rvTruncate(loc, 0);
+    let kdef = xiC(s, XI_KDEF);
+    let kval = xiC(s, XI_KVAL);
+    rvTruncate(kdef, 0);
+    rvTruncate(kval, 0);
+    for (let mut v = 0; v < lirNumVregs(f); v = v + 1) {
+        rvPush(kdef, -1);
+        rvPush(kval, 0);
+    }
+    let mut ra = -1;
+    let mut fr = -1;
+    rvSet(xiC(s, XI_META), 21, 0);
+    for (let mut v = 0; v < lirNumVregs(f); v = v + 1) {
+        if (lirVregType(f, v) == T_V256 || lirVregType(f, v) == T_V512) { rvSet(xiC(s, XI_META), 21, 1); }
+    }
+    if (xiMeta(s, 8) != 0) {
+        let mut nregs = 8;
+        let mut ncaller = 4;
+        let mut nxc = 10;
+        let mut nx = 4;
+        let mut nxs = 2;
+        if (xiSysv(s)) {
+            nregs = 5;
+            ncaller = 6;
+            nxc = 0;
+            nx = 14;
+            nxs = 8;
+        }
+        // floats first, into xmm (Win64: callee-saved xmm6-15, then caller-saved xmm2-5; SysV
+        // caller-saved xmm2-15; the last nxs are not argument registers); everything else, unplaced
+        // floats included, into GPRs
+        let want = rvFilled(lirNumVregs(f), 0);
+        let mut nfl = 0;
+        for (let mut v = 0; v < lirNumVregs(f); v = v + 1) {
+            if (lirIsFloat(lirVregType(f, v)) || lirIsVec(lirVregType(f, v))) {
+                rvSet(want, v, 1);
+                nfl = nfl + 1;
+            }
+        }
+        if (nfl > 0) { fr = raAlloc(f, nxc, nx, nxs, want); }
+        // (vectors without an xmm register take a 16-byte slot, never a GPR)
+        for (let mut v = 0; v < lirNumVregs(f); v = v + 1) {
+            if ((fr >= 0 && rvGet(fr, v) >= 0) || lirIsVec(lirVregType(f, v))) { rvSet(want, v, 0); } else { rvSet(want, v, 1); }
+        }
+        // an integer constant beyond imm32 is a movabs at every use when rematerialized: it competes
+        // for a register like any value, and is rematerialized only when it gets none
+        for (let mut k = 0; k < lirNumLaid(f); k = k + 1) {
+            let mut i = lirFirst(f, lirLaid(f, k));
+            while (i >= 0) {
+                if (xiBigK(f, i)) { rvSet(want, lirDst(f, i), 2); }
+                i = lirNext(f, i);
+            }
+        }
+        ra = raAlloc(f, nregs, ncaller, 2, want);
+        rvFree(want);
+        for (let mut k = 0; k < lirNumLaid(f); k = k + 1) {
+            let mut i = lirFirst(f, lirLaid(f, k));
+            while (i >= 0) {
+                if ((lirOp(f, i) == OP_ICONST || lirOp(f, i) == OP_FCONST) && !(xiBigK(f, i) && rvGet(ra, lirDst(f, i)) >= 0)) {
+                    rvSet(kdef, lirDst(f, i), lirTy(f, i));
+                    rvSet(kval, lirDst(f, i), lirImm(f, i));
+                }
+                i = lirNext(f, i);
+            }
+        }
+    }
+    let mut mask = 0;
+    let mut xmask = 0;
+    let mut nslot = 0;
+    for (let mut v = 0; v < lirNumVregs(f); v = v + 1) {
+        let mut k = -1;
+        if (ra >= 0) { k = rvGet(ra, v); }
+        if (fr >= 0 && rvGet(fr, v) >= 0) {
+            let xk = rvGet(fr, v);
+            if (!xiSysv(s) && xk < 10) {
+                rvPush(loc, 22 + xk);
+                if (!xiSaved(xmask, 6 + xk)) { xmask = xmask + (1 << (6 + xk)); }
+            } else if (!xiSysv(s)) {
+                rvPush(loc, 8 + xk);
+            } else {
+                rvPush(loc, 18 + xk);
+            }
+        } else if (k >= 0) {
+            let r = xiRaReg(s, k);
+            rvPush(loc, r);
+            let mut callee = k < 8;
+            if (xiSysv(s)) { callee = k < 5; }
+            if (callee && !xiSaved(mask, r)) { mask = mask + (1 << r); }
+        } else if (rvGet(kdef, v) >= 0) {
+            rvPush(loc, -1000000000);   // never addressed
+        } else {
+            // a vector spans 2 or 4 slots: [8 * loc, 8 * loc + 16 or 32)
+            nslot = nslot + 1;
+            if (lirIsVec(lirVregType(f, v))) { nslot = nslot + lirBytes(lirVregType(f, v)) / 8 - 1; }
+            rvPush(loc, 0 - nslot);
+        }
+    }
+    if (ra >= 0) { rvFree(ra); }
+    if (fr >= 0) { rvFree(fr); }
+    let ucnt = xiC(s, XI_UCNT);
+    rvTruncate(ucnt, 0);
+    for (let mut v = 0; v < lirNumVregs(f); v = v + 1) { rvPush(ucnt, 0); }
+    let ops = rvNew();
+    for (let mut k = 0; k < lirNumLaid(f); k = k + 1) {
+        let mut i = lirFirst(f, lirLaid(f, k));
+        while (i >= 0) {
+            loVregPos(f, i, ops);
+            for (let mut j = 0; j < rvLen(ops); j = j + 1) {
+                let v = fget(f, F_POOL, rvGet(ops, j));
+                rvSet(ucnt, v, rvGet(ucnt, v) + 1);
+            }
+            i = lirNext(f, i);
+        }
+    }
+    rvFree(ops);
+    let mut pushed = 0;
+    for (let mut r = 0; r < 16; r = r + 1) {
+        if (xiSaved(mask, r)) { pushed = pushed + 8; }
+    }
+    rvPush(xiC(s, XI_SAVE), mask);
+    rvSet(xiC(s, XI_META), 7, pushed);
+    // frame below the pushed registers: vreg slots, allocas, outgoing arguments
+    let soff = xiC(s, XI_SOFF);
+    rvTruncate(soff, 0);
+    // only slots whose address is taken get space; a function without calls needs no outgoing area
+    // (Win64 shadow space)
+    let used = rvFilled(lirNumSlots(f), 0);
+    let mut maxCall = 0;
+    for (let mut k = 0; k < lirNumLaid(f); k = k + 1) {
+        let mut i = lirFirst(f, lirLaid(f, k));
+        while (i >= 0) {
+            let op = lirOp(f, i);
+            let n = lirNArgs(f, i);
+            if (op == OP_ADDRSLOT) { rvSet(used, lirImm(f, i), 1); }
+            if (op == OP_CALL || op == OP_CALLIND || op == OP_MEMCPY || op == OP_MEMSET || op == OP_MEMMOVE) {
+                if (maxCall < 4) { maxCall = 4; }
+            }
+            if (op == OP_CALL && n > maxCall) { maxCall = n; }
+            if (op == OP_CALLIND && n - 1 > maxCall) { maxCall = n - 1; }
+            i = lirNext(f, i);
+        }
+    }
+    let mut o = pushed + 8 * nslot;
+    for (let mut sl = 0; sl < lirNumSlots(f); sl = sl + 1) {
+        let mut al = fget(f, F_SALIGN, sl);
+        if (al < 1) { al = 1; }
+        if (al > 16) { return "slot alignment above 16"; }
+        if (rvGet(used, sl) != 0) { o = xiAlign(o + fget(f, F_SSIZE, sl), al); }
+        rvPush(soff, o);
+    }
+    rvFree(used);
+
+    // saved xmm6-15 sit right above the outgoing arguments (16-aligned, from rsp)
+    let xbase = xiAlign(8 * maxCall, 16);
+    let mut nxsave = 0;
+    for (let mut r = 6; r < 16; r = r + 1) {
+        if (xiSaved(xmask, r)) { nxsave = nxsave + 1; }
+    }
+    let mut frame = xiAlign(o + 16 * nxsave + xbase, 16) - pushed;
+    if (frame == 0) { frame = 16; }    // unwind info and the checker expect an allocation
+    if (!xiSysv(s)) { frame = frame + 8; }   // where a saved rbp would sit (xiFm)
+    rvSet(xiC(s, XI_META), 13, frame);
+    rvSet(xiC(s, XI_META), 14, xbase);
+    rvSet(xiC(s, XI_META), 15, xmask);
+    let boff = xiC(s, XI_BOFF);
+    rvSet(xiC(s, XI_META), 19, -1);
+    rvTruncate(boff, 0);
+    for (let mut b = 0; b < lirNumBlocks(f); b = b + 1) { rvPush(boff, -1); }
+    let fall = xiC(s, XI_FALL);
+    rvTruncate(fall, 0);
+    for (let mut b = 0; b < lirNumBlocks(f); b = b + 1) { rvPush(fall, 0); }
+    rvTruncate(xiC(s, XI_FIXP), 0);
+    rvTruncate(xiC(s, XI_FIXB), 0);
+
+    // prologue (__chkstk probes the pages of frames of 4 KB or more; it keeps rcx rdx r8 r9)
+    let fstart = xiLen(s);
+    let funw = xiC(s, XI_FUNW);
+    let mut lastLine = lirDeclLine(f);
+    if (lastLine > 0) {
+        rvPush(xiC(s, XI_LPOS), fstart);
+        rvPush(xiC(s, XI_LLINE), lastLine);
+    }
+    if (xiSysv(s)) {
+        xe(s, x64Push(xiNew(), XI_RBP));
+        rvPush(funw, xiLen(s) - fstart);
+        xe(s, x64MovRR(xiNew(), 8, XI_RBP, XI_RSP));
+        rvPush(funw, xiLen(s) - fstart);
+    } else {
+        // no frame pointer: the push and mov ends are 0
+        rvPush(funw, 0);
+        rvPush(funw, 0);
+    }
+    for (let mut r = 0; r < 16; r = r + 1) {
+        if (xiSaved(mask, r)) { xe(s, x64Push(xiNew(), r)); }
+    }
+    if (frame >= 4096 && xiSysv(s)) {
+        // inline probe (stack-clash protection): touch every page on the way down
+        xe(s, x64MovRI(xiNew(), 4, XI_RAX, frame));
+        let top = xiLen(s);
+        xe(s, x64AluRI(xiNew(), X64_SUB, 8, XI_RSP, 4096));
+        xe(s, x64StoreI(xiNew(), 1, x64Mem(XI_RSP, X64_NONE, 1, 0), 0));
+        xe(s, x64AluRI(xiNew(), X64_SUB, 8, XI_RAX, 4096));
+        xe(s, x64AluRI(xiNew(), X64_CMP, 8, XI_RAX, 4096));
+        xe(s, x64Jcc32(xiNew(), X64_CC_A, top - (xiLen(s) + 6)));
+        xe(s, x64AluRR(xiNew(), X64_SUB, 8, XI_RSP, XI_RAX));
+    } else if (frame >= 4096) {
+        xe(s, x64MovRI(xiNew(), 4, XI_RAX, frame));
+        xiCallSym(s, xiMeta(s, 4));
+        xe(s, x64AluRR(xiNew(), X64_SUB, 8, XI_RSP, XI_RAX));
+    } else {
+        xe(s, x64AluRI(xiNew(), X64_SUB, 8, XI_RSP, frame));
+    }
+    rvPush(funw, xiLen(s) - fstart);
+    rvPush(funw, frame);
+    let mut xk = 0;
+    for (let mut r = 6; r < 16; r = r + 1) {
+        if (xiSaved(xmask, r)) {
+            xe(s, x64FStore(xiNew(), 0, x64Mem(XI_RSP, X64_NONE, 1, xbase + 16 * xk), r));
+            xk = xk + 1;
+        }
+    }
+    let xsv = xiC(s, XI_XSV);
+    rvPush(xsv, xmask);
+    rvPush(xsv, xiLen(s) - fstart);
+    rvPush(xsv, xbase);
+    // parameters: register k (Win64: position k; SysV: the k-th integer or float), else the stack
+    // slot at [rbp + 16 + 8j] (Win64: j = position, past the shadow space; SysV: j-th stack argument)
+    let entry = lirEntry(f);
+    let mut ni = 0;
+    let mut nx = 0;
+    let mut ns = 0;
+    for (let mut k = 0; k < lirNumParams(f); k = k + 1) {
+        let p = lirBlockParam(f, entry, k);
+        let ty = lirParamTy(f, k);
+        let fl = lirIsFloat(ty);
+        let mut reg = -1;
+        let mut slot = k;
+        if (xiSysv(s)) {
+            if (fl && nx < 8) { reg = nx; }
+            if (!fl && ni < 6) { reg = ni; }
+            if (reg < 0) {
+                slot = ns;
+                ns = ns + 1;
+            }
+            if (fl) { nx = nx + 1; } else { ni = ni + 1; }
+        } else if (k < 4) {
+            reg = k;
+        }
+        if (reg >= 0) {
+            if (fl) {
+                xe(s, x64MovqFromX(xiNew(), XI_RAX, reg));
+                xiCanon(s, XI_RAX, ty);
+                xiSt(s, p, XI_RAX);
+            } else {
+                xiCanon(s, xiArgReg(s, reg), ty);
+                xiSt(s, p, xiArgReg(s, reg));
+            }
+        } else {
+            xe(s, x64Load(xiNew(), 8, XI_RAX, xiFm(s, 16 + 8 * slot)));
+            xiCanon(s, XI_RAX, ty);
+            xiSt(s, p, XI_RAX);
+        }
+    }
+    for (let mut k = 0; k < lirNumLaid(f); k = k + 1) {
+        let b = lirLaid(f, k);
+        rvSet(boff, b, xiLen(s));
+        let mut nextB = -1;
+        if (k + 1 < lirNumLaid(f)) { nextB = lirLaid(f, k + 1); }
+        rvSet(xiC(s, XI_META), 11, nextB);
+        rvSet(xiC(s, XI_META), 12, -1);
+        rvSet(xiC(s, XI_META), 9, 0);
+        rvSet(xiC(s, XI_META), 18, 0);
+        rvSet(xiC(s, XI_META), 19, b);
+        rvSet(xiC(s, XI_META), 21, xiBlockAvx(f, b));
+        let mut i = lirFirst(f, b);
+        while (i >= 0) {
+            let srcLine = lirLine(f, i);
+            if (srcLine > 0 && srcLine != lastLine) {
+                rvPush(xiC(s, XI_LPOS), xiLen(s));
+                rvPush(xiC(s, XI_LLINE), srcLine);
+                lastLine = srcLine;
+            }
+            xiArgDirect(f, s, i);
+            let err = xiInst(f, s, i);
+            if (err != "") { return lirFuncName(m, f) + ": " + err; }
+            // a load folded into the next instruction (xiLoadFold) that the next one did not take would be lost
+            // (rematerialized constants in between emit nothing: xiNextCode skips them too)
+            let remat = (lirOp(f, i) == OP_ICONST || lirOp(f, i) == OP_FCONST) && rvGet(xiC(s, XI_KDEF), lirDst(f, i)) >= 0;
+            if (xiMeta(s, 31) > 0 && lirOp(f, i) != OP_LOAD && !remat) { return lirFuncName(m, f) + ": folded load not consumed"; }
+            i = lirNext(f, i);
+        }
+        let pb = xiC(s, XI_PADB);
+        if (rvLen(pb) > 0) {
+            xiPadLoop(s, rvGet(pb, 0));
+            rvTruncate(pb, 0);
+        }
+    }
+    let fixp = xiC(s, XI_FIXP);
+    let fixb = xiC(s, XI_FIXB);
+    for (let mut k = 0; k < rvLen(fixp); k = k + 1) {
+        let target = rvGet(boff, rvGet(fixb, k));
+        if (target < 0) { return lirFuncName(m, f) + ": branch to a block that is not laid out"; }
+        let pos = rvGet(fixp, k);
+        xiPut32(s, pos, target - (pos + 4));
+    }
+    return "";
+}
+
+/// Generates code for every function of m (Win64 ABI, or System V when sysv). Interns the helper
+/// symbols it calls.
+pub func xiModule(m: LirModule, sysv: bool) -> XiOut {
+    let s = rvNew();
+    for (let mut c = 0; c < XI_NCOLS; c = c + 1) { rvPush(s, rvNew()); }
+    let meta = xiC(s, XI_META);
+    rvPush(meta, 0);
+    rvPush(meta, lirSym(m, "memcpy"));
+    rvPush(meta, lirSym(m, "memset"));
+    rvPush(meta, lirSym(m, "memmove"));
+    rvPush(meta, lirSym(m, "__chkstk"));
+    rvPush(meta, lirSym(m, "_tls_index"));
+    if (sysv) { rvPush(meta, 1); } else { rvPush(meta, 0); }
+    rvPush(meta, 0);
+    if (env("SALIVO_KILN_RA", "1") != "0") { rvPush(meta, 1); } else { rvPush(meta, 0); }
+    rvPush(meta, 0);
+    rvPush(meta, 0);
+    rvPush(meta, -1);
+    rvPush(meta, -1);
+    rvPush(meta, 0);
+    rvPush(meta, 0);
+    rvPush(meta, 0);
+    rvPush(meta, 0);
+    rvPush(meta, 0);
+    rvPush(meta, 0);
+    rvPush(meta, -1);
+    rvPush(meta, 0);
+    rvPush(meta, 0);
+    for (let mut q = 0; q < 5; q = q + 1) { rvPush(meta, 0); }
+    // 27: and folded into the compare after it (instruction + 1, 0 none); 28: peepholes on
+    rvPush(meta, 0);
+    if (env("SALIVO_KILN_PEEP", "1") != "0") { rvPush(meta, 1); } else { rvPush(meta, 0); }
+    // 29: copies before the compare on (a loop's back edge); 30: cbr (instruction + 1) whose true edge copies are done
+    if (env("SALIVO_KILN_CPF", "1") != "0") { rvPush(meta, 1); } else { rvPush(meta, 0); }
+    rvPush(meta, 0);
+    // 31: load vreg + 1 folded into the next instruction (0 none), 32-35: its base, index, scale, displacement;
+    // 36: load folding on
+    for (let mut q = 0; q < 5; q = q + 1) { rvPush(meta, 0); }
+    if (env("SALIVO_KILN_LDF", "1") != "0") { rvPush(meta, 1); } else { rvPush(meta, 0); }
+    // 37: xiLiveAt's live-in matrix + 1 for the current function (0 none)
+    rvPush(meta, 0);
+    // 38: x & 255, 65535, 2^32 - 1 as movzx / mov r32, x + y into a third register as lea (SALIVO_KILN_ANDZX)
+    if (env("SALIVO_KILN_ANDZX", "1") != "0") { rvPush(meta, 1); } else { rvPush(meta, 0); }
+    // 39: a non-seq_cst atomic store as a plain mov (SALIVO_KILN_ATOMX)
+    if (env("SALIVO_KILN_ATOMX", "1") != "0") { rvPush(meta, 1); } else { rvPush(meta, 0); }
+    // 40: scalar FP arithmetic as three-operand VEX when the whole program may use AVX (SALIVO_KILN_VEXS)
+    rvPush(meta, xiVexScalar());
+    // 41: read-modify-write folding (SALIVO_KILN_RMW); 42: last instruction (+ 1) of the sequence xiRmw emitted
+    if (env("SALIVO_KILN_RMW", "1") != "0") { rvPush(meta, 1); } else { rvPush(meta, 0); }
+    rvPush(meta, 0);
+    // 43: a float argument of a Win64 call goes to the GPR twin only for a variadic, indirect or unknown callee
+    // (SALIVO_KILN_FTWIN); 44: fpext/fptrunc register to register (SALIVO_KILN_FEXT); 45: unsigned division with
+    // 32-bit operands as div r32 (SALIVO_KILN_DIV32); 46: an i32 load whose only use is a zext as mov r32, [m]
+    // (SALIVO_KILN_U32LD); 47: a global or TLS address folded into the load/store that uses it (SALIVO_KILN_ADRF)
+    if (env("SALIVO_KILN_FTWIN", "1") != "0") { rvPush(meta, 1); } else { rvPush(meta, 0); }
+    if (env("SALIVO_KILN_FEXT", "1") != "0") { rvPush(meta, 1); } else { rvPush(meta, 0); }
+    if (env("SALIVO_KILN_DIV32", "1") != "0") { rvPush(meta, 1); } else { rvPush(meta, 0); }
+    if (env("SALIVO_KILN_U32LD", "1") != "0") { rvPush(meta, 1); } else { rvPush(meta, 0); }
+    if (env("SALIVO_KILN_ADRF", "1") != "0") { rvPush(meta, 1); } else { rvPush(meta, 0); }
+    // 48: the module (its externs tell which callees are variadic); 49: the addrsym/tlsaddr (instruction + 1) whose
+    // address the load or store after it takes as its memory operand (0 none); 50: relocation (symbol + 1, 0 none) and
+    // 51: its type, that operand left to apply after the access is emitted
+    rvPush(meta, m.h);
+    rvPush(meta, 0);
+    rvPush(meta, 0);
+    rvPush(meta, 0);
+    for (let mut fi = 0; fi < lirNumFuncs(m); fi = fi + 1) {
+        // functions start 64-aligned, so the JCC-erratum padding (xiPadHeadBranch) and xiPadLoop see final
+        // addresses mod 32 and 64 (int3 padding)
+        while (xiLen(s) % 64 != 0) { rvPush(xiC(s, XI_CODE), 204); }
+        rvPush(xiC(s, XI_FOFF), xiLen(s));
+        rvPush(xiC(s, XI_LFUN), rvLen(xiC(s, XI_LPOS)));
+        let err = xiFunc(m, lirFunc(m, fi), s);
+        if (err != "") { return XiOut { s: s, err: err }; }
+    }
+    xiLiveFree(s);
+    return XiOut { s: s, err: "" };
+}

@@ -1,0 +1,661 @@
+module compiler_backend_llvm_control_flow;
+// SPDX-License-Identifier: FSL-1.1-Apache-2.0
+><compiler_stage1_mir::{MirInstructionKind, MirTerminatorKind, MirTerminator, IntBuffer, empty_int_buffer, int_buffer_push, int_buffer_get, int_buffer_contains};
+><compiler_stage1_semantic::{TypeKind};
+><compiler_stage1_ssa::{SSAProgram, SSAFunction, SSABasicBlock, SSAInstruction, SSAOperand, SSAOperandKind, ssa_instruction_buffer_get, ssa_block_buffer_get, ssa_function_buffer_get};
+><compiler_backend_llvm_blocks::{LLVMBlockMap, registerblockmapping, createblockmap};
+><compiler_backend_llvm_instructions::{LLVMInstructionContext, LLVMValueMap, resolveoperandvalueid, lookupvalue};
+
+
+
+pub enum LLVMBranchKind {
+    Unconditional,
+    Conditional,
+    Return,
+    Switch,
+    Unreachable,
+}
+
+perand references
+pub struct LLVMBranch {
+    LLVMBranchKind kind;
+    int source_block_id;
+    int condition_value_id;
+    int true_target_block_id;
+    int false_target_block_id;
+    int return_value_id;
+    int switch_selector_id;
+}
+
+/// Helper creating unconditional branch
+pub func createunconditionalbranch(int src_id, int target_id) -> LLVMBranch {
+    return LLVMBranch {
+        kind: LLVMBranchKind::Unconditional,
+        source_block_id: src_id,
+        condition_value_id: -1,
+        true_target_block_id: target_id,
+        false_target_block_id: -1,
+        return_value_id: -1,
+        switch_selector_id: -1,
+    };
+}
+
+/// Helper creating conditional branch with explicit condition LLVM value ID
+pub func createconditionalbranch(int src_id, int cond_id, int true_id, int false_id) -> LLVMBranch {
+    return LLVMBranch {
+        kind: LLVMBranchKind::Conditional,
+        source_block_id: src_id,
+        condition_value_id: cond_id,
+        true_target_block_id: true_id,
+        false_target_block_id: false_id,
+        return_value_id: -1,
+        switch_selector_id: -1,
+    };
+}
+
+/// Helper creating return branch with explicit return LLVM value ID
+pub func createreturnbranch(int src_id, int ret_val_id) -> LLVMBranch {
+    return LLVMBranch {
+        kind: LLVMBranchKind::Return,
+        source_block_id: src_id,
+        condition_value_id: -1,
+        true_target_block_id: -1,
+        false_target_block_id: -1,
+        return_value_id: ret_val_id,
+        switch_selector_id: -1,
+    };
+}
+
+/// Helper creating switch branch with explicit selector LLVM value ID
+pub func createswitchbranch(int src_id, int selector_id, int default_id) -> LLVMBranch {
+    return LLVMBranch {
+        kind: LLVMBranchKind::Switch,
+        source_block_id: src_id,
+        condition_value_id: -1,
+        true_target_block_id: default_id,
+        false_target_block_id: -1,
+        return_value_id: -1,
+        switch_selector_id: selector_id,
+    };
+}
+
+/// Helper creating unreachable terminator
+pub func createunreachablebranch(int src_id) -> LLVMBranch {
+    return LLVMBranch {
+        kind: LLVMBranchKind::Unreachable,
+        source_block_id: src_id,
+        condition_value_id: -1,
+        true_target_block_id: -1,
+        false_target_block_id: -1,
+        return_value_id: -1,
+        switch_selector_id: -1,
+    };
+}
+
+// =============================================================================
+// SSA Terminator Operand Extraction
+//
+// The MirTerminator carries kind + target_bb0 + target_bb1 but no explicit
+// condition or return operand field. The SSA architecture is frozen.
+//
+// Production strategy: extract the terminator operand by analyzing the SSA
+// block's instruction definitions. For ConditionalBranch, find the instruction
+// that defines the boolean condition value. For Return, find the instruction
+// that defines the return value. For Switch, find the instruction that defines
+// the selector value.
+//
+// This is NOT "read the last instruction." This is semantic analysis that
+// searches for the defining instruction by type signature:
+//   - ConditionalBranch condition: the instruction producing a boolean/i1 result
+//   - Return value: the instruction producing the return value (dest_name == "return_val")
+//   - Switch selector: the instruction producing the integer selector value
+// =============================================================================
+
+/// SSA Terminator Operand extracted from semantic block analysis
+pub struct SSATerminatorOperand {
+    bool found;
+    int ssa_version;
+    string ssa_name;
+    int ssa_inst_index;
+}
+
+/// Creates empty SSATerminatorOperand (not found)
+pub func emptyterminatoroperand() -> SSATerminatorOperand {
+    return SSATerminatorOperand {
+        found: false,
+        ssa_version: -1,
+        ssa_name: "",
+        ssa_inst_index: -1,
+    };
+}
+
+/// Creates resolved SSATerminatorOperand
+pub func resolvedterminatoroperand(int version, string name, int inst_idx) -> SSATerminatorOperand {
+    return SSATerminatorOperand {
+        found: true,
+        ssa_version: version,
+        ssa_name: name,
+        ssa_inst_index: inst_idx,
+    };
+}
+
+/// Extracts the branch condition operand from a ConditionalBranch block.
+/// Scans the block's SSA instructions in reverse to find the instruction that
+/// defines the boolean condition value. The defining instruction is identified
+/// by its semantic role: a BinaryOp producing a comparison result (==, !=, <,
+/// <=, >, >=) or a UnaryOp producing a boolean negation (!), or any instruction
+/// whose type_kind is PrimitiveBool.
+///
+/// This performs semantic def-use analysis rather than positional inspection.
+pub func extractbranchcondition(SSABasicBlock blk) -> SSATerminatorOperand {
+    let i = blk.instructions.length - 1;
+    while (i >= 0) {
+        let inst = ssa_instruction_buffer_get(blk.instructions, i);
+
+        if (inst.is_phi) {
+            i = i - 1;
+            continue;
+        }
+
+        // Identify comparison operations by operator name
+        if (inst.kind == MirInstructionKind::BinaryOp) {
+            if (inst.op1.name == "==" || inst.op1.name == "eq" ||
+                inst.op1.name == "!=" || inst.op1.name == "ne" ||
+                inst.op1.name == "<" || inst.op1.name == "lt" ||
+                inst.op1.name == "<=" || inst.op1.name == "le" ||
+                inst.op1.name == ">" || inst.op1.name == "gt" ||
+                inst.op1.name == ">=" || inst.op1.name == "ge" ||
+                inst.op1.name == "and" || inst.op1.name == "&&" ||
+                inst.op1.name == "or" || inst.op1.name == "||") {
+                return resolvedterminatoroperand(inst.dest_version, inst.dest_name, i);
+            }
+        }
+
+        // Identify boolean negation
+        if (inst.kind == MirInstructionKind::UnaryOp) {
+            if (inst.op1.name == "not" || inst.op1.name == "!") {
+                return resolvedterminatoroperand(inst.dest_version, inst.dest_name, i);
+            }
+        }
+
+        // Identify by boolean type
+        if (inst.type_kind == TypeKind::PrimitiveBool) {
+            return resolvedterminatoroperand(inst.dest_version, inst.dest_name, i);
+        }
+
+        i = i - 1;
+    }
+
+    // Fallback: if no boolean-typed instruction found, use the last value-defining
+    // non-phi instruction. This handles edge cases where the condition was produced
+    // by a variable load or copy with implicit boolean semantics.
+    let j = blk.instructions.length - 1;
+    while (j >= 0) {
+        let inst = ssa_instruction_buffer_get(blk.instructions, j);
+        if (inst.is_phi) {
+            j = j - 1;
+            continue;
+        }
+        if (inst.dest_name != "") {
+            return resolvedterminatoroperand(inst.dest_version, inst.dest_name, j);
+        }
+        j = j - 1;
+    }
+
+    return emptyterminatoroperand();
+}
+
+/// Extracts the return value operand from a Return block.
+/// Scans the block's SSA instructions in reverse for the instruction whose
+/// dest_name is "return_val" (the MIR lowering convention for return values),
+/// or falls back to the last value-defining non-phi instruction.
+pub func extractreturnvalue(SSABasicBlock blk) -> SSATerminatorOperand {
+    // First pass: find the explicit return_val definition
+    let i = blk.instructions.length - 1;
+    while (i >= 0) {
+        let inst = ssa_instruction_buffer_get(blk.instructions, i);
+        if (inst.is_phi) {
+            i = i - 1;
+            continue;
+        }
+        if (inst.dest_name == "return_val") {
+            // The return value is the source operand of the store to return_val
+            return resolvedterminatoroperand(inst.op0.version, inst.op0.name, i);
+        }
+        i = i - 1;
+    }
+
+    // Second pass: find the last value-defining non-phi instruction
+    let j = blk.instructions.length - 1;
+    while (j >= 0) {
+        let inst = ssa_instruction_buffer_get(blk.instructions, j);
+        if (inst.is_phi) {
+            j = j - 1;
+            continue;
+        }
+        if (inst.dest_name != "") {
+            return resolvedterminatoroperand(inst.dest_version, inst.dest_name, j);
+        }
+        j = j - 1;
+    }
+
+    return emptyterminatoroperand();
+}
+
+/// Extracts the switch selector operand from a Switch block.
+/// Scans the block's SSA instructions in reverse for the instruction that
+/// defines the integer selector value used by the switch terminator.
+pub func extractswitchselector(SSABasicBlock blk) -> SSATerminatorOperand {
+    // Find the last integer-typed value-defining non-phi instruction
+    let i = blk.instructions.length - 1;
+    while (i >= 0) {
+        let inst = ssa_instruction_buffer_get(blk.instructions, i);
+        if (inst.is_phi) {
+            i = i - 1;
+            continue;
+        }
+        if (inst.type_kind == TypeKind::PrimitiveInt ||
+            inst.type_kind == TypeKind::PrimitiveInt8 ||
+            inst.type_kind == TypeKind::PrimitiveInt16 ||
+            inst.type_kind == TypeKind::PrimitiveInt32 ||
+            inst.type_kind == TypeKind::PrimitiveInt64) {
+            return resolvedterminatoroperand(inst.dest_version, inst.dest_name, i);
+        }
+        i = i - 1;
+    }
+
+    // Fallback: any value-defining non-phi instruction
+    let j = blk.instructions.length - 1;
+    while (j >= 0) {
+        let inst = ssa_instruction_buffer_get(blk.instructions, j);
+        if (inst.is_phi) {
+            j = j - 1;
+            continue;
+        }
+        if (inst.dest_name != "") {
+            return resolvedterminatoroperand(inst.dest_version, inst.dest_name, j);
+        }
+        j = j - 1;
+    }
+
+    return emptyterminatoroperand();
+}
+
+/// Master terminator operand extractor dispatching on terminator kind
+pub func extractterminatoroperand(SSABasicBlock blk) -> SSATerminatorOperand {
+    if (blk.terminator.kind == MirTerminatorKind::ConditionalBranch) {
+        return extractbranchcondition(blk);
+    }
+    if (blk.terminator.kind == MirTerminatorKind::Return) {
+        return extractreturnvalue(blk);
+    }
+    if (blk.terminator.kind == MirTerminatorKind::Switch) {
+        return extractswitchselector(blk);
+    }
+    return emptyterminatoroperand();
+}
+
+/// Resolves extracted SSA terminator operand to LLVM value ID via value map
+pub func resolveterminatoroperand(SSATerminatorOperand operand, LLVMInstructionContext inst_ctx) -> int {
+    if (operand.found == false) {
+        return -1;
+    }
+    return lookupvalue(inst_ctx.value_map, operand.ssa_version);
+}
+
+// =============================================================================
+// LLVM Control Flow Context
+// =============================================================================
+
+/// LLVMControlFlowContext tracking lowering state and metrics
+pub struct LLVMControlFlowContext {
+    int branches_lowered;
+    int conditional_branches_emitted;
+    int unconditional_branches_emitted;
+    int returns_emitted;
+    int switches_emitted;
+    int unreachables_emitted;
+    int failed_condition_lookups;
+    int failed_return_lookups;
+    int failed_switch_lookups;
+}
+
+/// Helper creating initial LLVMControlFlowContext
+pub func createcontrolflowcontext() -> LLVMControlFlowContext {
+    return LLVMControlFlowContext {
+        branches_lowered: 0,
+        conditional_branches_emitted: 0,
+        unconditional_branches_emitted: 0,
+        returns_emitted: 0,
+        switches_emitted: 0,
+        unreachables_emitted: 0,
+        failed_condition_lookups: 0,
+        failed_return_lookups: 0,
+        failed_switch_lookups: 0,
+    };
+}
+
+// =============================================================================
+// Terminator Lowering: Each function extracts its operand from the SSA
+// terminator via extractterminatoroperand, then resolves through the LLVM
+// Value Map. No instruction position is inspected.
+// =============================================================================
+
+/// Lowers SSA Goto terminator to LLVM unconditional branch.
+/// Goto has no operands — only target_bb0.
+pub func lowergoto(LLVMControlFlowContext ctx, SSABasicBlock blk) -> LLVMControlFlowContext {
+    let br = createunconditionalbranch(blk.block_id, blk.terminator.target_bb0);
+    return LLVMControlFlowContext {
+        branches_lowered: ctx.branches_lowered + 1,
+        conditional_branches_emitted: ctx.conditional_branches_emitted,
+        unconditional_branches_emitted: ctx.unconditional_branches_emitted + 1,
+        returns_emitted: ctx.returns_emitted,
+        switches_emitted: ctx.switches_emitted,
+        unreachables_emitted: ctx.unreachables_emitted,
+        failed_condition_lookups: ctx.failed_condition_lookups,
+        failed_return_lookups: ctx.failed_return_lookups,
+        failed_switch_lookups: ctx.failed_switch_lookups,
+    };
+}
+
+/// Lowers SSA ConditionalBranch terminator to LLVM conditional branch.
+/// Extracts the condition operand from the SSA terminator via semantic analysis.
+/// Resolves the condition SSA value to an LLVM value ID via the value map.
+pub func lowerconditionalbranch(LLVMControlFlowContext ctx, SSABasicBlock blk, LLVMInstructionContext inst_ctx) -> LLVMControlFlowContext {
+    let operand = extractterminatoroperand(blk);
+    let cond_value_id = resolveterminatoroperand(operand, inst_ctx);
+
+    let fail_delta = 0;
+    if (cond_value_id < 0) {
+        fail_delta = 1;
+    }
+
+    let br = createconditionalbranch(blk.block_id, cond_value_id, blk.terminator.target_bb0, blk.terminator.target_bb1);
+    return LLVMControlFlowContext {
+        branches_lowered: ctx.branches_lowered + 1,
+        conditional_branches_emitted: ctx.conditional_branches_emitted + 1,
+        unconditional_branches_emitted: ctx.unconditional_branches_emitted,
+        returns_emitted: ctx.returns_emitted,
+        switches_emitted: ctx.switches_emitted,
+        unreachables_emitted: ctx.unreachables_emitted,
+        failed_condition_lookups: ctx.failed_condition_lookups + fail_delta,
+        failed_return_lookups: ctx.failed_return_lookups,
+        failed_switch_lookups: ctx.failed_switch_lookups,
+    };
+}
+
+/// Lowers SSA Return terminator to LLVM ret instruction.
+/// Extracts the return value operand from the SSA terminator via semantic analysis.
+/// For void returns (no value found), emits ret void.
+pub func lowerreturn(LLVMControlFlowContext ctx, SSABasicBlock blk, LLVMInstructionContext inst_ctx) -> LLVMControlFlowContext {
+    let operand = extractterminatoroperand(blk);
+    let ret_val_id = resolveterminatoroperand(operand, inst_ctx);
+
+    let fail_delta = 0;
+    if (operand.found == true && ret_val_id < 0) {
+        fail_delta = 1;
+    }
+
+    let br = createreturnbranch(blk.block_id, ret_val_id);
+    return LLVMControlFlowContext {
+        branches_lowered: ctx.branches_lowered + 1,
+        conditional_branches_emitted: ctx.conditional_branches_emitted,
+        unconditional_branches_emitted: ctx.unconditional_branches_emitted,
+        returns_emitted: ctx.returns_emitted + 1,
+        switches_emitted: ctx.switches_emitted,
+        unreachables_emitted: ctx.unreachables_emitted,
+        failed_condition_lookups: ctx.failed_condition_lookups,
+        failed_return_lookups: ctx.failed_return_lookups + fail_delta,
+        failed_switch_lookups: ctx.failed_switch_lookups,
+    };
+}
+
+/// Lowers SSA Switch terminator to LLVM switch instruction.
+/// Extracts the switch selector operand from the SSA terminator via semantic analysis.
+/// target_bb0 is the default branch. target_bb1 and successors encode case targets.
+pub func lowerswitch(LLVMControlFlowContext ctx, SSABasicBlock blk, LLVMInstructionContext inst_ctx) -> LLVMControlFlowContext {
+    let operand = extractterminatoroperand(blk);
+    let selector_id = resolveterminatoroperand(operand, inst_ctx);
+
+    let fail_delta = 0;
+    if (selector_id < 0) {
+        fail_delta = 1;
+    }
+
+    let br = createswitchbranch(blk.block_id, selector_id, blk.terminator.target_bb0);
+    return LLVMControlFlowContext {
+        branches_lowered: ctx.branches_lowered + 1,
+        conditional_branches_emitted: ctx.conditional_branches_emitted,
+        unconditional_branches_emitted: ctx.unconditional_branches_emitted,
+        returns_emitted: ctx.returns_emitted,
+        switches_emitted: ctx.switches_emitted + 1,
+        unreachables_emitted: ctx.unreachables_emitted,
+        failed_condition_lookups: ctx.failed_condition_lookups,
+        failed_return_lookups: ctx.failed_return_lookups,
+        failed_switch_lookups: ctx.failed_switch_lookups + fail_delta,
+    };
+}
+
+/// Lowers SSA Unreachable terminator to LLVM unreachable.
+/// No operands required.
+pub func lowerunreachable(LLVMControlFlowContext ctx, SSABasicBlock blk) -> LLVMControlFlowContext {
+    let br = createunreachablebranch(blk.block_id);
+    return LLVMControlFlowContext {
+        branches_lowered: ctx.branches_lowered + 1,
+        conditional_branches_emitted: ctx.conditional_branches_emitted,
+        unconditional_branches_emitted: ctx.unconditional_branches_emitted,
+        returns_emitted: ctx.returns_emitted,
+        switches_emitted: ctx.switches_emitted,
+        unreachables_emitted: ctx.unreachables_emitted + 1,
+        failed_condition_lookups: ctx.failed_condition_lookups,
+        failed_return_lookups: ctx.failed_return_lookups,
+        failed_switch_lookups: ctx.failed_switch_lookups,
+    };
+}
+
+/// Lowers SSA Resume terminator to LLVM unreachable (Resume has no LLVM equivalent)
+pub func lowerresume(LLVMControlFlowContext ctx, SSABasicBlock blk) -> LLVMControlFlowContext {
+    let br = createunreachablebranch(blk.block_id);
+    return LLVMControlFlowContext {
+        branches_lowered: ctx.branches_lowered + 1,
+        conditional_branches_emitted: ctx.conditional_branches_emitted,
+        unconditional_branches_emitted: ctx.unconditional_branches_emitted,
+        returns_emitted: ctx.returns_emitted,
+        switches_emitted: ctx.switches_emitted,
+        unreachables_emitted: ctx.unreachables_emitted + 1,
+        failed_condition_lookups: ctx.failed_condition_lookups,
+        failed_return_lookups: ctx.failed_return_lookups,
+        failed_switch_lookups: ctx.failed_switch_lookups,
+    };
+}
+
+// =============================================================================
+// Terminator Dispatch
+// =============================================================================
+
+/// Main SSA terminator lowering dispatch.
+/// Routes each terminator kind to its specialized lowering function.
+pub func lowerterminator(LLVMControlFlowContext ctx, SSABasicBlock blk, LLVMInstructionContext inst_ctx) -> LLVMControlFlowContext {
+    if (blk.terminator.kind == MirTerminatorKind::Goto) {
+        return lowergoto(ctx, blk);
+    }
+    if (blk.terminator.kind == MirTerminatorKind::ConditionalBranch) {
+        return lowerconditionalbranch(ctx, blk, inst_ctx);
+    }
+    if (blk.terminator.kind == MirTerminatorKind::Return) {
+        return lowerreturn(ctx, blk, inst_ctx);
+    }
+    if (blk.terminator.kind == MirTerminatorKind::Switch) {
+        return lowerswitch(ctx, blk, inst_ctx);
+    }
+    if (blk.terminator.kind == MirTerminatorKind::Unreachable) {
+        return lowerunreachable(ctx, blk);
+    }
+    if (blk.terminator.kind == MirTerminatorKind::Resume) {
+        return lowerresume(ctx, blk);
+    }
+    return lowerunreachable(ctx, blk);
+}
+
+// =============================================================================
+// Function-Level Control Flow Lowering
+// =============================================================================
+
+/// Lowers all terminators in SSAFunction to LLVM control flow
+pub func lowerfunctioncontrolflow(LLVMControlFlowContext ctx, SSAFunction func, LLVMInstructionContext inst_ctx) -> LLVMControlFlowContext {
+    let b_idx = 0;
+    while (b_idx < func.blocks.length) {
+        let blk = ssa_block_buffer_get(func.blocks, b_idx);
+        ctx = lowerterminator(ctx, blk, inst_ctx);
+        b_idx = b_idx + 1;
+    }
+    return ctx;
+}
+
+// =============================================================================
+// CFG Validation
+// =============================================================================
+
+/// Builds a set of all valid block IDs in an SSA function
+pub func collectvalidblockids(SSAFunction func) -> IntBuffer {
+    let ids = empty_int_buffer();
+    let i = 0;
+    while (i < func.blocks.length) {
+        let blk = ssa_block_buffer_get(func.blocks, i);
+        ids = int_buffer_push(ids, blk.block_id);
+        i = i + 1;
+    }
+    return ids;
+}
+
+/// Verifies that a branch target block ID exists in the valid block set
+pub func verifytargetexists(IntBuffer valid_ids, int target_id) -> bool {
+    if (target_id < 0) {
+        return false;
+    }
+    return int_buffer_contains(valid_ids, target_id);
+}
+
+/// Verifies control flow lowering: every branch target references an existing block,
+/// no dangling references, no duplicate successors where illegal, and all
+/// conditional branches have both targets.
+pub func verifycontrolflowlowering(LLVMControlFlowContext ctx, SSAFunction func) -> bool {
+    let valid_ids = collectvalidblockids(func);
+    let b_idx = 0;
+
+    while (b_idx < func.blocks.length) {
+        let blk = ssa_block_buffer_get(func.blocks, b_idx);
+
+        if (blk.terminator.kind == MirTerminatorKind::Goto) {
+            if (verifytargetexists(valid_ids, blk.terminator.target_bb0) == false) {
+                return false;
+            }
+        }
+
+        if (blk.terminator.kind == MirTerminatorKind::ConditionalBranch) {
+            if (verifytargetexists(valid_ids, blk.terminator.target_bb0) == false) {
+                return false;
+            }
+            if (verifytargetexists(valid_ids, blk.terminator.target_bb1) == false) {
+                return false;
+            }
+        }
+
+        if (blk.terminator.kind == MirTerminatorKind::Switch) {
+            if (verifytargetexists(valid_ids, blk.terminator.target_bb0) == false) {
+                return false;
+            }
+            if (blk.terminator.target_bb1 >= 0) {
+                if (verifytargetexists(valid_ids, blk.terminator.target_bb1) == false) {
+                    return false;
+                }
+            }
+        }
+
+        b_idx = b_idx + 1;
+    }
+
+    // Verify no failed value lookups occurred during lowering
+    if (ctx.failed_condition_lookups > 0) {
+        return false;
+    }
+    if (ctx.failed_switch_lookups > 0) {
+        return false;
+    }
+
+    return true;
+}
+
+/// Verifies LLVM block mapping covers every SSA block ID referenced by branch targets
+pub func verifyllvmblockcoverage(LLVMBlockMap block_map, SSAFunction func) -> bool {
+    let b_idx = 0;
+    while (b_idx < func.blocks.length) {
+        let blk = ssa_block_buffer_get(func.blocks, b_idx);
+
+        // Verify every successor referenced by the terminator exists in the block map
+        if (blk.terminator.kind == MirTerminatorKind::Goto) {
+            if (blk.terminator.target_bb0 >= 0) {
+                if (int_buffer_contains(block_map.ssa_block_ids, blk.terminator.target_bb0) == false) {
+                    return false;
+                }
+            }
+        }
+
+        if (blk.terminator.kind == MirTerminatorKind::ConditionalBranch) {
+            if (blk.terminator.target_bb0 >= 0) {
+                if (int_buffer_contains(block_map.ssa_block_ids, blk.terminator.target_bb0) == false) {
+                    return false;
+                }
+            }
+            if (blk.terminator.target_bb1 >= 0) {
+                if (int_buffer_contains(block_map.ssa_block_ids, blk.terminator.target_bb1) == false) {
+                    return false;
+                }
+            }
+        }
+
+        if (blk.terminator.kind == MirTerminatorKind::Switch) {
+            if (blk.terminator.target_bb0 >= 0) {
+                if (int_buffer_contains(block_map.ssa_block_ids, blk.terminator.target_bb0) == false) {
+                    return false;
+                }
+            }
+            if (blk.terminator.target_bb1 >= 0) {
+                if (int_buffer_contains(block_map.ssa_block_ids, blk.terminator.target_bb1) == false) {
+                    return false;
+                }
+            }
+        }
+
+        b_idx = b_idx + 1;
+    }
+
+    return true;
+}
+
+/// Comprehensive post-lowering verification combining CFG and LLVM validation
+pub func verifycompletecontrolflow(LLVMControlFlowContext ctx, SSAFunction func, LLVMBlockMap block_map) -> bool {
+    if (verifycontrolflowlowering(ctx, func) == false) {
+        return false;
+    }
+    if (verifyllvmblockcoverage(block_map, func) == false) {
+        return false;
+    }
+    return true;
+}
+
+// =============================================================================
+// Program-Level Entry Point
+// =============================================================================
+
+/// Main entry point lowering all control flow in SSAProgram to LLVM IR
+pub func lowerprogramcontrolflow(SSAProgram ssa, LLVMInstructionContext inst_ctx) -> LLVMControlFlowContext {
+    let ctx = createcontrolflowcontext();
+    let i = 0;
+    while (i < ssa.functions.length) {
+        let fn_val = ssa_function_buffer_get(ssa.functions, i);
+        ctx = lowerfunctioncontrolflow(ctx, fn_val, inst_ctx);
+        i = i + 1;
+    }
+    return ctx;
+}

@@ -1,0 +1,421 @@
+module runtime.net;
+// SPDX-License-Identifier: Apache-2.0
+
+// =============================================================================
+// Port of crates/salivo_backend/src/salivo_net_runtime.c to Salivo (Phase 8 Step 0 Pilot)
+//
+// Exported C functions ported:
+// 1. salivo_net_listen_addr(bind_ip: string, port: int) -> int
+//    Listens on TCP address and port. Returns socket handle 1..1024 on success, -1 on error.
+//    Error paths: socket creation failure (-1), bind failure (-1), listen failure (-1),
+//    handle allocation failure (-1).
+// 2. salivo_net_listen(port: int) -> int
+//    Calls salivo_net_listen_addr("127.0.0.1", port). Returns handle or -1.
+// 3. salivo_net_connect_addr(target_ip: string, port: int) -> int
+//    Connects to TCP address and port, sets TCP_NODELAY and buffer sizes. Returns handle or -1.
+//    Error paths: socket creation failure (-1), connect failure (-1), handle allocation failure (-1).
+// 4. salivo_net_connect(port: int) -> int
+//    Calls salivo_net_connect_addr("127.0.0.1", port). Returns handle or -1.
+// 5. salivo_net_accept(listener_handle: int) -> int
+//    Accepts client connection from listener, records peer IP/port in slot. Returns client handle or -1.
+//    Error paths: invalid listener handle (-1), inactive listener (-1), accept failure (-1),
+//    client handle allocation failure (-1).
+// 6. salivo_net_send(handle: int, data: string) -> int
+//    Sends NUL-terminated string data over TCP socket. Returns bytes sent, 0 on null/empty, or -1 on error.
+//    Error paths: invalid handle (-1), send syscall failure (-1).
+// 7. salivo_net_last_recv() -> int
+//    Returns thread-local byte count of last recv call (> 0 bytes, 0 closed, -1 error).
+// 8. salivo_net_recv(handle: int, max_bytes: int) -> string
+//    Receives up to max_bytes into fresh heap string; updates last_recv.
+//    Error paths: invalid handle (""), alloc failure (""), recv failure ("" with last_recv = -1).
+// 9. salivo_net_close(handle: int) -> int
+//    Shuts down and closes socket handle, frees slot in table. Safe for double-close.
+//    Error paths: handle < 1 or handle > 1024 returns -1.
+// 10. salivo_net_resolve(hostname: string) -> string
+//     Resolves hostname to IPv4/IPv6 address string via getaddrinfo. Returns "" on failure.
+//     Error paths: null/empty hostname (""), getaddrinfo failure (""), no AF_INET/AF_INET6 address ("").
+// 11. salivo_net_reverse_lookup(ip_str: string) -> string
+//     Resolves IP string to host name via getaddrinfo + getnameinfo. Fallback to ip_str on failure.
+//     Error paths: null/empty ("127.0.0.1"), getaddrinfo failure (ip_str), getnameinfo failure (ip_str).
+// 12. salivo_net_send_buf(handle: int, buf_ptr: int, len_bytes: int) -> int
+//     Sends raw memory buffer over TCP socket. Returns bytes sent, 0 on null/empty, or -1 on error.
+//     Error paths: invalid handle (-1), send syscall failure (-1).
+// 13. salivo_net_recv_buf(handle: int, buf_ptr: int, max_bytes: int) -> int
+//     Receives bytes into caller-provided raw buffer. Returns bytes received, 0 on closed, -1 on error.
+//     Error paths: invalid handle (-1), null/empty buf (0), recv failure (-1).
+// 14. salivo_net_get_peer_ipv4(handle: int) -> int
+//     Parses peer IP string as packed integer (a<<24)|(b<<16)|(c<<8)|d.
+//     Error paths: invalid handle (-1), inactive handle (-1), unparseable IP (-1).
+// 15. salivo_net_get_peer_ip(handle: int) -> string
+//     Returns peer IP address as fresh string.
+//     Error paths: invalid/inactive handle or empty peer IP returns "0.0.0.0".
+// 16. salivo_net_get_peer_port(handle: int) -> int
+//     Returns peer port number. Returns 0 if invalid or inactive handle.
+// =============================================================================
+
+extern "c" func salivo_rt_smalloc(n: int) -> int;
+extern "c" func salivo_net_x_malloc(size: int) -> int = "malloc";
+extern "c" func salivo_net_x_calloc(count: int, size: int) -> int = "calloc";
+extern "c" func salivo_net_x_free(ptr: int) = "free";
+
+// Thread-local record of last recv bytes: > 0 bytes, 0 closed, -1 error
+threadlocal let mut salivo_net_last_recv_val: int = 0;
+
+// Socket table, one per process like C's static g_socket_table: 1025 slots of 128 bytes, zeroed.
+// Slot: sock +0, active +8, listener +16, port +24, peer_port +32, peer_ip[64] +40.
+// salivo_net_cell[0] holds its address. The first use allocates it; atomicCas publishes it once, a thread that loses
+// the race frees its copy. (A static [int; 16400] would add 131 KB to every Kiln executable.)
+shared let mut salivo_net_cell: [int; 1];
+
+/// Returns the base pointer of the 1025-slot socket table (0 if out of memory)
+func salivo_net_table_ptr() -> int {
+    let cell = salivo_net_cell;
+    let cur = atomicLoad(cell);
+    if (cur != 0) { return cur; }
+    let fresh = salivo_net_x_calloc(1025, 128);
+    if (fresh == 0) { return 0; }
+    let prev = atomicCas(cell, 0, fresh);
+    if (prev == 0) { return fresh; }
+    salivo_net_x_free(fresh);
+    return prev;
+}
+
+/// Allocates an active socket slot (1..1024), returns -1 if full
+func salivo_net_alloc_handle(s: int, is_listener: int, port: int) -> int {
+    let tab = salivo_net_table_ptr();
+    if (tab == 0) { return 0 - 1; }
+    for (let mut i = 1; i <= 1024; i = i + 1) {
+        let base = i * 128;
+        let active = rtmemreadi64(tab, base + 8);
+        if (active == 0) {
+            rtmemwritei64(tab, base, s);
+            rtmemwritei64(tab, base + 8, 1);
+            rtmemwritei64(tab, base + 16, is_listener);
+            rtmemwritei64(tab, base + 24, port);
+            rtmemwritei64(tab, base + 32, 0); // peer_port
+            rtmemwritebyte(tab, base + 40, 0); // peer_ip[0] = 0
+            return i;
+        }
+    }
+    return 0 - 1;
+}
+
+/// Gets the OS socket for a handle, or -1 if invalid or inactive
+func salivo_net_get_socket(handle: int) -> int {
+    if (handle < 1 || handle > 1024) {
+        return 0 - 1;
+    }
+    let tab = salivo_net_table_ptr();
+    if (tab == 0) { return 0 - 1; }
+    let base = handle * 128;
+    let active = rtmemreadi64(tab, base + 8);
+    if (active == 0) {
+        return 0 - 1;
+    }
+    return rtmemreadi64(tab, base);
+}
+
+/// Allocates a new string of length n from program's string heap (caller owns it)
+func salivo_net_out_str(src_ptr: int, n: int) -> string {
+    let r = salivo_rt_smalloc(n + 1);
+    if (r == 0) {
+        return "";
+    }
+    if (n > 0 && src_ptr != 0) {
+        rtmemcopy(src_ptr, r, n);
+    }
+    rtmemwritebyte(r, n, 0);
+    return rtptrtostr(r);
+}
+
+/// Allocates a new string from a NUL-terminated C string pointer
+func salivo_net_out_cstr(src_ptr: int) -> string {
+    if (src_ptr == 0) {
+        return salivo_net_out_str(0, 0);
+    }
+    let mut n = 0;
+    while (rtmemreadbyte(src_ptr, n) != 0) {
+        n = n + 1;
+    }
+    return salivo_net_out_str(src_ptr, n);
+}
+
+/// Allocates a fresh heap string from a string literal (for caller reclaiming)
+func salivo_net_out_lit(s: string) -> string {
+    let p = rtstrtoptr(s);
+    if (p == 0) {
+        return salivo_net_out_str(0, 0);
+    }
+    let mut n = 0;
+    while (rtmemreadbyte(p, n) != 0) {
+        n = n + 1;
+    }
+    return salivo_net_out_str(p, n);
+}
+
+// -----------------------------------------------------------------------------
+// Exported Runtime API
+// -----------------------------------------------------------------------------
+
+pub func salivo_net_listen_addr(bind_ip: string, port: int) -> int {
+    let ip_ptr = rtstrtoptr(bind_ip);
+    let s = salivo_net_os_listen_addr(ip_ptr, port);
+    if (s == 0 - 1) {
+        return 0 - 1;
+    }
+    let handle = salivo_net_alloc_handle(s, 1, port);
+    if (handle < 0) {
+        salivo_net_os_shutdown_close(s);
+        return 0 - 1;
+    }
+    return handle;
+}
+
+pub func salivo_net_listen(port: int) -> int {
+    return salivo_net_listen_addr("127.0.0.1", port);
+}
+
+pub func salivo_net_connect_addr(target_ip: string, port: int) -> int {
+    let ip_ptr = rtstrtoptr(target_ip);
+    let s = salivo_net_os_connect_addr(ip_ptr, port);
+    if (s == 0 - 1) {
+        return 0 - 1;
+    }
+    let handle = salivo_net_alloc_handle(s, 0, port);
+    if (handle < 0) {
+        salivo_net_os_shutdown_close(s);
+        return 0 - 1;
+    }
+    return handle;
+}
+
+pub func salivo_net_connect(port: int) -> int {
+    return salivo_net_connect_addr("127.0.0.1", port);
+}
+
+pub func salivo_net_accept(listener_handle: int) -> int {
+    let listener_s = salivo_net_get_socket(listener_handle);
+    if (listener_s == 0 - 1) {
+        return 0 - 1;
+    }
+    let tab = salivo_net_table_ptr();
+    let listener_base = listener_handle * 128;
+    if (rtmemreadi64(tab, listener_base + 16) == 0) {
+        // Not a listener
+        return 0 - 1;
+    }
+    
+    // Allocate temporary buffers for peer info
+    let peer_ip_buf = salivo_net_x_malloc(64);
+    for (let mut i = 0; i < 64; i = i + 1) { rtmemwritebyte(peer_ip_buf, i, 0); }
+    let peer_port_buf = salivo_net_x_malloc(8);
+    rtmemwritei64(peer_port_buf, 0, 0);
+    
+    let client_s = salivo_net_os_accept(listener_s, peer_ip_buf, peer_port_buf);
+    if (client_s == 0 - 1) {
+        salivo_net_x_free(peer_ip_buf);
+        salivo_net_x_free(peer_port_buf);
+        return 0 - 1;
+    }
+    
+    let client_handle = salivo_net_alloc_handle(client_s, 0, 0);
+    if (client_handle < 0) {
+        salivo_net_os_shutdown_close(client_s);
+        salivo_net_x_free(peer_ip_buf);
+        salivo_net_x_free(peer_port_buf);
+        return 0 - 1;
+    }
+    
+    let client_base = client_handle * 128;
+    // Copy peer IP and peer port into slot
+    rtmemcopy(peer_ip_buf, tab + client_base + 40, 64);
+    let port_val = rtmemreadi64(peer_port_buf, 0);
+    rtmemwritei64(tab, client_base + 32, port_val);
+    
+    salivo_net_x_free(peer_ip_buf);
+    salivo_net_x_free(peer_port_buf);
+    return client_handle;
+}
+
+pub func salivo_net_send(handle: int, data: string) -> int {
+    let s = salivo_net_get_socket(handle);
+    if (s == 0 - 1) { return 0 - 1; }
+    let ptr = rtstrtoptr(data);
+    if (ptr == 0) { return 0; }
+    let mut len = 0;
+    while (rtmemreadbyte(ptr, len) != 0) {
+        len = len + 1;
+    }
+    if (len == 0) { return 0; }
+    return salivo_net_os_send(s, ptr, len);
+}
+
+pub func salivo_net_last_recv() -> int {
+    return salivo_net_last_recv_val;
+}
+
+pub func salivo_net_recv(handle: int, max_bytes: int) -> string {
+    salivo_net_last_recv_val = 0 - 1;
+    let s = salivo_net_get_socket(handle);
+    if (s == 0 - 1) {
+        return salivo_net_out_lit("");
+    }
+    let mut cap = max_bytes;
+    if (cap <= 0) { cap = 4096; }
+    if (cap > 104857600) { cap = 104857600; } // 100 MB max bound
+    
+    let tmp_buf = salivo_net_x_malloc(cap + 1);
+    if (tmp_buf == 0) {
+        return salivo_net_out_lit("");
+    }
+    
+    let recvd = salivo_net_os_recv(s, tmp_buf, cap);
+    if (recvd < 0) {
+        salivo_net_last_recv_val = 0 - 1;
+    } else {
+        salivo_net_last_recv_val = recvd;
+    }
+    
+    let mut n = recvd;
+    if (n < 0) { n = 0; }
+    rtmemwritebyte(tmp_buf, n, 0);
+    let res = salivo_net_out_str(tmp_buf, n);
+    salivo_net_x_free(tmp_buf);
+    return res;
+}
+
+pub func salivo_net_close(handle: int) -> int {
+    if (handle < 1 || handle > 1024) {
+        return 0 - 1;
+    }
+    let tab = salivo_net_table_ptr();
+    if (tab == 0) { return 0 - 1; }
+    let base = handle * 128;
+    let active = rtmemreadi64(tab, base + 8);
+    if (active == 0) {
+        return 0; // Safe double close
+    }
+    let s = rtmemreadi64(tab, base);
+    salivo_net_os_shutdown_close(s);
+    rtmemwritei64(tab, base + 8, 0); // is_active = 0
+    rtmemwritei64(tab, base, 0 - 1); // sock = INVALID_SOCKET
+    return 0;
+}
+
+pub func salivo_net_resolve(hostname: string) -> string {
+    let host_ptr = rtstrtoptr(hostname);
+    if (host_ptr == 0 || rtmemreadbyte(host_ptr, 0) == 0) {
+        return salivo_net_out_lit("");
+    }
+    let ip_buf = salivo_net_x_malloc(46); // INET6_ADDRSTRLEN = 46
+    for (let mut i = 0; i < 46; i = i + 1) { rtmemwritebyte(ip_buf, i, 0); }
+    
+    let ok = salivo_net_os_resolve(host_ptr, ip_buf);
+    if (ok == 0) {
+        salivo_net_x_free(ip_buf);
+        return salivo_net_out_lit("");
+    }
+    let res = salivo_net_out_cstr(ip_buf);
+    salivo_net_x_free(ip_buf);
+    return res;
+}
+
+pub func salivo_net_reverse_lookup(ip_str: string) -> string {
+    let ip_ptr = rtstrtoptr(ip_str);
+    if (ip_ptr == 0 || rtmemreadbyte(ip_ptr, 0) == 0) {
+        return salivo_net_out_lit("127.0.0.1");
+    }
+    let host_buf = salivo_net_x_malloc(1025); // NI_MAXHOST = 1025
+    for (let mut i = 0; i < 1025; i = i + 1) { rtmemwritebyte(host_buf, i, 0); }
+    
+    let ok = salivo_net_os_reverse_lookup(ip_ptr, host_buf);
+    if (ok == 0) {
+        salivo_net_x_free(host_buf);
+        return salivo_net_out_cstr(ip_ptr);
+    }
+    let res = salivo_net_out_cstr(host_buf);
+    salivo_net_x_free(host_buf);
+    return res;
+}
+
+pub func salivo_net_send_buf(handle: int, buf_ptr: int, len_bytes: int) -> int {
+    let s = salivo_net_get_socket(handle);
+    if (s == 0 - 1) { return 0 - 1; }
+    if (buf_ptr == 0 || len_bytes <= 0) { return 0; }
+    return salivo_net_os_send(s, buf_ptr, len_bytes);
+}
+
+pub func salivo_net_recv_buf(handle: int, buf_ptr: int, max_bytes: int) -> int {
+    let s = salivo_net_get_socket(handle);
+    if (s == 0 - 1) { return 0 - 1; }
+    if (buf_ptr == 0 || max_bytes <= 0) { return 0; }
+    let recvd = salivo_net_os_recv(s, buf_ptr, max_bytes);
+    if (recvd < 0) { return 0 - 1; }
+    return recvd;
+}
+
+pub func salivo_net_get_peer_ipv4(handle: int) -> int {
+    if (handle < 1 || handle > 1024) { return 0 - 1; }
+    let tab = salivo_net_table_ptr();
+    if (tab == 0) { return 0 - 1; }
+    let base = handle * 128;
+    if (rtmemreadi64(tab, base + 8) == 0) { return 0 - 1; }
+    let ip_ptr = tab + base + 40;
+    if (rtmemreadbyte(ip_ptr, 0) == 0) { return 0 - 1; }
+    
+    let mut a = 0;
+    let mut b = 0;
+    let mut c = 0;
+    let mut d = 0;
+    let mut part = 0;
+    let mut val = 0;
+    let mut digits = 0;
+    let mut i = 0;
+    let mut ok = true;
+    while (ok) {
+        let ch = rtmemreadbyte(ip_ptr, i);
+        if (ch >= 48 && ch <= 57) { // '0'..'9'
+            val = val * 10 + (ch - 48);
+            digits = digits + 1;
+            if (val > 255) { ok = false; }
+        } else if (ch == 46 || ch == 0) { // '.' or NUL
+            if (digits == 0) { ok = false; }
+            if (part == 0) { a = val; }
+            else if (part == 1) { b = val; }
+            else if (part == 2) { c = val; }
+            else if (part == 3) { d = val; }
+            part = part + 1;
+            val = 0;
+            digits = 0;
+            if (ch == 0) { break; }
+        } else {
+            ok = false;
+        }
+        i = i + 1;
+    }
+    if (!ok || part != 4) {
+        return 0 - 1;
+    }
+    return (a << 24) | (b << 16) | (c << 8) | d;
+}
+
+pub func salivo_net_get_peer_ip(handle: int) -> string {
+    if (handle < 1 || handle > 1024) { return salivo_net_out_lit("0.0.0.0"); }
+    let tab = salivo_net_table_ptr();
+    if (tab == 0) { return salivo_net_out_lit("0.0.0.0"); }
+    let base = handle * 128;
+    if (rtmemreadi64(tab, base + 8) == 0) { return salivo_net_out_lit("0.0.0.0"); }
+    let ip_ptr = tab + base + 40;
+    if (rtmemreadbyte(ip_ptr, 0) == 0) { return salivo_net_out_lit("0.0.0.0"); }
+    return salivo_net_out_cstr(ip_ptr);
+}
+
+pub func salivo_net_get_peer_port(handle: int) -> int {
+    if (handle < 1 || handle > 1024) { return 0; }
+    let tab = salivo_net_table_ptr();
+    if (tab == 0) { return 0; }
+    let base = handle * 128;
+    if (rtmemreadi64(tab, base + 8) == 0) { return 0; }
+    return rtmemreadi64(tab, base + 32);
+}
+

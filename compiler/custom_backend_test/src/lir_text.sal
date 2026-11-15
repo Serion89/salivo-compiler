@@ -1,0 +1,970 @@
+module compiler.custom_backend_test.lir_text;
+// SPDX-License-Identifier: FSL-1.1-Apache-2.0
+
+// LIR text format: printer and parser. The printer's output is canonical: parsing it and printing
+// again gives the same bytes. Comments start with ';' and run to the end of the line.
+//
+//   extern @puts(ptr, ...) -> i32 import "msvcrt.dll"
+//
+//   global @msg rodata align 1 = x:68690a00 p:@table+8 z:16
+//
+//   func export @main(i64) -> i64 {
+//     slot s0 16 align 8
+//   b0(v0: i64):
+//     v1 = iconst.i64 2
+//     v2 = mul.i64 v0, v1
+//     cbr v3, b1(v2), b2
+//   b1(v4: i64):
+//     ret v4
+//   }
+
+><salivo.std.collections::{Vec, vecNew, push, get, set, veclen};
+><salivo.std.text::{byteAtUnchecked, chr, join};
+><compiler.stage3.native.rawvec::{rvNew, rvLen, rvGet, rvSet, rvPush, rvFree, rvFilled};
+><compiler.stage3.native.lir::{LirModule, LirFunc, lirModuleNew, lirFuncNew, lirFuncName, lirAddFunc, lirSym, lirSymName, lirAddGlobal, lirAddReloc, lirAddExtern, lirNumGlobals, lirNumExterns, lirNumFuncs, lirFunc, lirDefVreg, lirVregType, lirNewBlock, lirLayoutBlock, lirNumLaid, lirLaid, lirSetBlockParams, lirAddSlot, lirAppend, lirNumBlocks, lirNumSlots, lirFlags, lirRetTy, lirNumParams, lirParamTy, lirOp, lirTy, lirDst, lirNArgs, lirImm, lirImm2, lirSymOf, lirNext, lirFirst, lirBlockParam, lirBlockParamCount, fget, mget, mlen, lirTypeName, lirTypeFromName, lirOpName, lirOpFromName, lirIcmpName, lirFcmpName, lirChkName, lirAtomicName, lirGlobalKindName, lirCallAttrName, T_VOID, T_I1, T_PTR, OP_ICONST, OP_FCONST, OP_ICMP, OP_FCMP, OP_CHK, OP_LOAD, OP_STORE, OP_ADDRSLOT, OP_ADDRSYM, OP_GEP, OP_MEMCPY, OP_MEMSET, OP_MEMMOVE, OP_ATOMIC, OP_FENCE, OP_TLSADDR, OP_CALL, OP_CALLIND, OP_BR, OP_CBR, OP_SWITCH, OP_RET, OP_UNREACHABLE, OP_TRAP, FN_EXPORT, F_SSIZE, F_SALIGN, F_POOL, F_IA, M_GSYM, M_GKIND, M_GALIGN, M_GOFF, M_GLEN, M_GDATA, M_RGLOB, M_ROFF, M_RSYM, M_RADD, M_ESYM, M_ERET, M_EPOFF, M_EPCNT, M_EPOOL, M_EVAR, M_EDLL, M_GFLAGS, lirSetGlobalExport, OP_VSPLAT, OP_VOP, OP_VCVT, OP_VLOAD, OP_VSTORE, LV_MULHU, LV_UMIN, LV_USUBS, LV_SAD, VC_ZEXTLO, VC_PACKUS, T_V128, T_V256, T_V512};
+
+// ---------------------------------------------------------------- printer
+
+/// 0x-prefixed lowercase hex of the 64-bit pattern, no leading zeros.
+pub func lirHex(v: int) -> string {
+    let digits = "0123456789abcdef";
+    let mut s = "";
+    let mut started = false;
+    for (let mut i = 15; i >= 0; i = i - 1) {
+        let d = (v >> (i * 4)) & 15;
+        if (d != 0 || started || i == 0) {
+            s = s + digits:slice(d, d + 1);
+            started = true;
+        }
+    }
+    return "0x" + s;
+}
+
+func ltHexByte(b: int) -> string {
+    let digits = "0123456789abcdef";
+    return digits:slice(b / 16, b / 16 + 1) + digits:slice(b % 16, b % 16 + 1);
+}
+
+func ltV(v: int) -> string { return "v" + intstr(v); }
+
+func ltB(b: int) -> string { return "b" + intstr(b); }
+
+func ltSym(m: LirModule, s: int) -> string { return "@" + lirSymName(m, s); }
+
+/// "v1, v2" for n pool entries starting at pool offset off
+func ltVlist(f: LirFunc, off: int, n: int) -> string {
+    let mut s = "";
+    for (let mut i = 0; i < n; i = i + 1) {
+        if (i > 0) { s = s + ", "; }
+        s = s + ltV(fget(f, F_POOL, off + i));
+    }
+    return s;
+}
+
+/// "b3" or "b3(v1, v2)" for a branch target at pool offset off (target, nargs, args...)
+func ltTarget(f: LirFunc, off: int) -> string {
+    let n = fget(f, F_POOL, off + 1);
+    let s = ltB(fget(f, F_POOL, off));
+    if (n == 0) { return s; }
+    return s + "(" + ltVlist(f, off + 2, n) + ")";
+}
+
+func ltAttrs(flags: int) -> string {
+    if (flags == 0) { return ""; }
+    let mut s = " [";
+    let mut first = true;
+    let mut bit = 1;
+    while (bit <= 128) {
+        if ((flags & bit) != 0) {
+            if (!first) { s = s + ", "; }
+            s = s + lirCallAttrName(bit);
+            first = false;
+        }
+        bit = bit * 2;
+    }
+    return s + "]";
+}
+
+func ltVopName(k: int) -> string {
+    if (k == LV_MULHU) { return "mulhu"; }
+    if (k == LV_UMIN) { return "umin"; }
+    if (k == LV_USUBS) { return "usubs"; }
+    if (k == LV_SAD) { return "sad"; }
+    return lirOpName(k);
+}
+
+func ltVcvtName(k: int) -> string {
+    if (k == VC_ZEXTLO) { return "zextlo"; }
+    if (k == VC_PACKUS) { return "packus"; }
+    return "?";
+}
+
+/// OP_VOP sub-operation named by w, or -1 (the scalar opcodes the vector form supports, plus mulhu).
+func ltVopFromName(w: string) -> int {
+    if (w == "mulhu") { return LV_MULHU; }
+    if (w == "umin") { return LV_UMIN; }
+    if (w == "usubs") { return LV_USUBS; }
+    if (w == "sad") { return LV_SAD; }
+    let k = lirOpFromName(w);
+    if (k == OP_ADD || k == OP_SUB || k == OP_MUL || k == OP_AND || k == OP_OR || k == OP_XOR || k == OP_SHL || k == OP_LSHR) { return k; }
+    if (k >= OP_FADD && k <= OP_FDIV) { return k; }
+    return -1;
+}
+
+func ltVcvtFromName(w: string) -> int {
+    if (w == "zextlo") { return VC_ZEXTLO; }
+    if (w == "packus") { return VC_PACKUS; }
+    return -1;
+}
+
+/// One instruction, without indentation.
+pub func lirPrintInst(m: LirModule, f: LirFunc, i: int) -> string {
+    let op = lirOp(f, i);
+    let ty = lirTypeName(lirTy(f, i));
+    let dst = lirDst(f, i);
+    let off = fget(f, F_IA, i);
+    let n = lirNArgs(f, i);
+    let imm = lirImm(f, i);
+    let mut lhs = "";
+    if (dst >= 0) { lhs = ltV(dst) + " = "; }
+    let name = lirOpName(op);
+    if (op == OP_ICONST) { return lhs + name + "." + ty + " " + intstr(imm); }
+    if (op == OP_FCONST) { return lhs + name + "." + ty + " " + lirHex(imm); }
+    if (op == OP_ICMP) { return lhs + name + "." + lirIcmpName(imm) + "." + ty + " " + ltVlist(f, off, n); }
+    if (op == OP_FCMP) { return lhs + name + "." + lirFcmpName(imm) + "." + ty + " " + ltVlist(f, off, n); }
+    if (op == OP_CHK) { return lhs + name + "." + lirChkName(imm) + "." + ty + " " + ltVlist(f, off, n); }
+    if (op == OP_LOAD) { return lhs + name + "." + ty + " " + ltVlist(f, off, n) + ", " + intstr(imm); }
+    if (op == OP_STORE) { return name + "." + ty + " " + ltVlist(f, off, n) + ", " + intstr(imm); }
+    // vector ops: operands, then the lane type / kind (vsplat, vop, vcvt) or offset and byte width (vload, vstore)
+    if (op == OP_VSPLAT) { return lhs + name + "." + ty + " " + ltVlist(f, off, n) + ", " + lirTypeName(imm); }
+    if (op == OP_VOP) { return lhs + name + "." + ty + " " + ltVlist(f, off, n) + ", " + lirTypeName(imm) + ", " + ltVopName(lirImm2(f, i)); }
+    if (op == OP_VCVT) { return lhs + name + "." + ty + " " + ltVlist(f, off, n) + ", " + lirTypeName(imm) + ", " + ltVcvtName(lirImm2(f, i)); }
+    if (op == OP_VLOAD || op == OP_VSTORE) { return lhs + name + "." + ty + " " + ltVlist(f, off, n) + ", " + intstr(imm) + ", " + intstr(lirImm2(f, i)); }
+    if (op == OP_ADDRSLOT) { return lhs + name + " s" + intstr(imm); }
+    if (op == OP_ADDRSYM || op == OP_TLSADDR) { return lhs + name + " " + ltSym(m, lirSymOf(f, i)); }
+    if (op == OP_GEP) { return lhs + name + " " + ltVlist(f, off, n) + ", " + intstr(lirImm2(f, i)) + ", " + intstr(imm); }
+    if (op == OP_MEMCPY || op == OP_MEMSET || op == OP_MEMMOVE) { return name + " " + ltVlist(f, off, n); }
+    if (op == OP_ATOMIC) { return lhs + name + "." + lirAtomicName(imm) + "." + ty + " " + ltVlist(f, off, n); }
+    if (op == OP_FENCE || op == OP_UNREACHABLE || op == OP_TRAP) { return name; }
+    if (op == OP_CALL) {
+        return lhs + name + "." + ty + " " + ltSym(m, lirSymOf(f, i)) + "(" + ltVlist(f, off, n) + ")" + ltAttrs(imm);
+    }
+    if (op == OP_CALLIND) {
+        return lhs + name + "." + ty + " " + ltV(fget(f, F_POOL, off)) + "(" + ltVlist(f, off + 1, n - 1) + ")" + ltAttrs(imm);
+    }
+    if (op == OP_BR) { return name + " " + ltTarget(f, off); }
+    if (op == OP_CBR) {
+        let toff = off + 1;
+        let foff = toff + 2 + fget(f, F_POOL, toff + 1);
+        return name + " " + ltV(fget(f, F_POOL, off)) + ", " + ltTarget(f, toff) + ", " + ltTarget(f, foff);
+    }
+    if (op == OP_SWITCH) {
+        let mut s = name + "." + ty + " " + ltV(fget(f, F_POOL, off)) + ", " + ltB(fget(f, F_POOL, off + 1)) + " [";
+        let cases = fget(f, F_POOL, off + 2);
+        for (let mut k = 0; k < cases; k = k + 1) {
+            if (k > 0) { s = s + ", "; }
+            s = s + intstr(fget(f, F_POOL, off + 3 + k * 2)) + ": " + ltB(fget(f, F_POOL, off + 4 + k * 2));
+        }
+        return s + "]";
+    }
+    if (op == OP_RET) {
+        if (n == 0) { return name; }
+        return name + " " + ltVlist(f, off, n);
+    }
+    // arithmetic, select, conversions
+    return lhs + name + "." + ty + " " + ltVlist(f, off, n);
+}
+
+func ltParamList(f: LirFunc) -> string {
+    let mut s = "";
+    for (let mut i = 0; i < lirNumParams(f); i = i + 1) {
+        if (i > 0) { s = s + ", "; }
+        s = s + lirTypeName(lirParamTy(f, i));
+    }
+    return s;
+}
+
+func ltExternParams(m: LirModule, e: int) -> string {
+    let mut s = "";
+    let off = mget(m, M_EPOFF, e);
+    for (let mut i = 0; i < mget(m, M_EPCNT, e); i = i + 1) {
+        if (i > 0) { s = s + ", "; }
+        s = s + lirTypeName(mget(m, M_EPOOL, off + i));
+    }
+    return s;
+}
+
+func ltFunc(m: LirModule, f: LirFunc, lines: Vec<string>) -> Vec<string> {
+    let mut out = lines;
+    let mut head = "func ";
+    if ((lirFlags(f) & FN_EXPORT) != 0) { head = head + "export "; }
+    head = head + "@" + lirFuncName(m, f) + "(" + ltParamList(f) + ") -> " + lirTypeName(lirRetTy(f)) + " {";
+    out = push<string>(out, head);
+    for (let mut s = 0; s < lirNumSlots(f); s = s + 1) {
+        out = push<string>(out, "  slot s" + intstr(s) + " " + intstr(fget(f, F_SSIZE, s)) + " align " + intstr(fget(f, F_SALIGN, s)));
+    }
+    for (let mut k = 0; k < lirNumLaid(f); k = k + 1) {
+        let b = lirLaid(f, k);
+        let mut h = ltB(b);
+        let pc = lirBlockParamCount(f, b);
+        if (pc > 0) {
+            h = h + "(";
+            for (let mut p = 0; p < pc; p = p + 1) {
+                let v = lirBlockParam(f, b, p);
+                if (p > 0) { h = h + ", "; }
+                h = h + ltV(v) + ": " + lirTypeName(lirVregType(f, v));
+            }
+            h = h + ")";
+        }
+        out = push<string>(out, h + ":");
+        let mut i = lirFirst(f, b);
+        while (i >= 0) {
+            out = push<string>(out, "  " + lirPrintInst(m, f, i));
+            i = lirNext(f, i);
+        }
+    }
+    return push<string>(out, "}");
+}
+
+func ltRelocAt(m: LirModule, g: int, off: int) -> int {
+    for (let mut r = 0; r < mlen(m, M_RGLOB); r = r + 1) {
+        if (mget(m, M_RGLOB, r) == g && mget(m, M_ROFF, r) == off) { return r; }
+    }
+    return -1;
+}
+
+/// Length of the run of zero bytes at p (a relocation ends it).
+func ltZeroRun(m: LirModule, g: int, p: int, n: int) -> int {
+    let base = mget(m, M_GOFF, g);
+    let mut q = p;
+    while (q < n && mget(m, M_GDATA, base + q) == 0 && ltRelocAt(m, g, q) < 0) { q = q + 1; }
+    return q - p;
+}
+
+func ltGlobal(m: LirModule, g: int) -> string {
+    let mut s = "global ";
+    if (mget(m, M_GFLAGS, g) != 0) { s = s + "export "; }
+    s = s + ltSym(m, mget(m, M_GSYM, g)) + " " + lirGlobalKindName(mget(m, M_GKIND, g));
+    s = s + " align " + intstr(mget(m, M_GALIGN, g)) + " =";
+    let base = mget(m, M_GOFF, g);
+    let n = mget(m, M_GLEN, g);
+    if (n == 0) { return s + " z:0"; }
+    let mut p = 0;
+    let mut hex = "";
+    while (p < n) {
+        let r = ltRelocAt(m, g, p);
+        if (r >= 0) {
+            if (hex != "") {
+                s = s + " x:" + hex;
+                hex = "";
+            }
+            s = s + " p:" + ltSym(m, mget(m, M_RSYM, r));
+            let add = mget(m, M_RADD, r);
+            if (add > 0) { s = s + "+" + intstr(add); }
+            if (add < 0) { s = s + intstr(add); }
+            p = p + 8;
+        } else {
+            let z = ltZeroRun(m, g, p, n);
+            if (z >= 4) {
+                if (hex != "") {
+                    s = s + " x:" + hex;
+                    hex = "";
+                }
+                s = s + " z:" + intstr(z);
+                p = p + z;
+            } else {
+                hex = hex + ltHexByte(mget(m, M_GDATA, base + p));
+                p = p + 1;
+            }
+        }
+    }
+    if (hex != "") { s = s + " x:" + hex; }
+    return s;
+}
+
+func ltExtern(m: LirModule, e: int) -> string {
+    let mut s = "extern " + ltSym(m, mget(m, M_ESYM, e)) + "(" + ltExternParams(m, e);
+    if (mget(m, M_EVAR, e) != 0) {
+        if (mget(m, M_EPCNT, e) > 0) { s = s + ", "; }
+        s = s + "...";
+    }
+    s = s + ") -> " + lirTypeName(mget(m, M_ERET, e));
+    let dll = mget(m, M_EDLL, e);
+    if (dll >= 0) { s = s + " import \"" + lirSymName(m, dll) + "\""; }
+    return s;
+}
+
+/// Canonical text: externs, then globals, then functions, each group followed by a blank line.
+pub func lirPrintModule(m: LirModule) -> string {
+    let mut lines = vecNew<string>();
+    for (let mut e = 0; e < lirNumExterns(m); e = e + 1) { lines = push<string>(lines, ltExtern(m, e)); }
+    if (lirNumExterns(m) > 0) { lines = push<string>(lines, ""); }
+    for (let mut g = 0; g < lirNumGlobals(m); g = g + 1) { lines = push<string>(lines, ltGlobal(m, g)); }
+    if (lirNumGlobals(m) > 0) { lines = push<string>(lines, ""); }
+    for (let mut fi = 0; fi < lirNumFuncs(m); fi = fi + 1) {
+        if (fi > 0) { lines = push<string>(lines, ""); }
+        lines = ltFunc(m, lirFunc(m, fi), lines);
+    }
+    return join(lines, "\n") + "\n";
+}
+
+// ---------------------------------------------------------------- parser
+
+/// Parser result: the module, or err = "LIR0xx line N: message".
+pub struct LirParse { m: LirModule, err: string }
+
+// Parser state: s is a rawvec [inFunc, current block, line, function handle, layout-order rawvec].
+// Line handlers return "" or the error text.
+struct LtState { m: LirModule, s: int }
+
+const LTS_INFUNC: int = 0;
+const LTS_CUR: int = 1;
+const LTS_LINE: int = 2;
+const LTS_FH: int = 3;
+const LTS_ORDER: int = 4;
+
+func ltGetI(st: LtState, k: int) -> int { return rvGet(st.s, k); }
+func ltSetI(st: LtState, k: int, v: int) { rvSet(st.s, k, v); }
+func ltF(st: LtState) -> LirFunc { return LirFunc { h: rvGet(st.s, LTS_FH) }; }
+
+func ltFail(st: LtState, code: string, msg: string) -> string {
+    return code + " line " + intstr(ltGetI(st, LTS_LINE)) + ": " + msg;
+}
+
+func ltIsWordByte(c: int) -> bool {
+    return (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c == 95 || c == 46 || c == 36 || c == 64;
+}
+
+/// Tokens of one line: words (including @names and numbers), "->", "...", strings (kept with
+/// their opening quote) and single punctuation characters.
+func ltLex(bytes: Vec<int>, start: int, end: int) -> Vec<string> {
+    let mut toks = vecNew<string>();
+    let mut i = start;
+    while (i < end) {
+        let c = get<int>(bytes, i);
+        if (c == 59) { return toks; }
+        if (c == 32 || c == 9 || c == 13) {
+            i = i + 1;
+        } else if (c == 45 && i + 1 < end && get<int>(bytes, i + 1) == 62) {
+            toks = push<string>(toks, "->");
+            i = i + 2;
+        } else if (c == 46 && i + 2 < end && get<int>(bytes, i + 1) == 46 && get<int>(bytes, i + 2) == 46) {
+            toks = push<string>(toks, "...");
+            i = i + 3;
+        } else if (c == 34) {
+            let mut s = "\"";
+            i = i + 1;
+            while (i < end && get<int>(bytes, i) != 34) {
+                s = s + chr(get<int>(bytes, i));
+                i = i + 1;
+            }
+            toks = push<string>(toks, s);
+            i = i + 1;
+        } else if (ltIsWordByte(c) || (c == 45 && i + 1 < end && get<int>(bytes, i + 1) >= 48 && get<int>(bytes, i + 1) <= 57)) {
+            let mut s = chr(c);
+            i = i + 1;
+            while (i < end && ltIsWordByte(get<int>(bytes, i))) {
+                s = s + chr(get<int>(bytes, i));
+                i = i + 1;
+            }
+            toks = push<string>(toks, s);
+        } else {
+            toks = push<string>(toks, chr(c));
+            i = i + 1;
+        }
+    }
+    return toks;
+}
+
+func ltTk(t: Vec<string>, i: int) -> string {
+    if (i < 0 || i >= veclen<string>(t)) { return ""; }
+    return get<string>(t, i);
+}
+
+func ltDigit(c: int) -> int {
+    if (c >= 48 && c <= 57) { return c - 48; }
+    if (c >= 97 && c <= 102) { return c - 87; }
+    if (c >= 65 && c <= 70) { return c - 55; }
+    return -1;
+}
+
+/// Whether w is a decimal (optionally negative) or 0x-hex integer.
+func ltIsNum(w: string) -> bool {
+    let n = len(w);
+    if (n == 0) { return false; }
+    let mut i = 0;
+    if (byteAtUnchecked(w, 0) == 45) { i = 1; }
+    if (i >= n) { return false; }
+    if (n - i > 2 && byteAtUnchecked(w, i) == 48 && byteAtUnchecked(w, i + 1) == 120) {
+        for (let mut k = i + 2; k < n; k = k + 1) {
+            if (ltDigit(byteAtUnchecked(w, k)) < 0) { return false; }
+        }
+        return true;
+    }
+    for (let mut k = i; k < n; k = k + 1) {
+        let c = byteAtUnchecked(w, k);
+        if (c < 48 || c > 57) { return false; }
+    }
+    return true;
+}
+
+/// Value of a word accepted by ltIsNum; hex wraps to 64 bits, decimal covers the full i64 range.
+func ltNum(w: string) -> int {
+    let n = len(w);
+    let mut i = 0;
+    let neg = byteAtUnchecked(w, 0) == 45;
+    if (neg) { i = 1; }
+    let mut v = 0;
+    if (n - i > 2 && byteAtUnchecked(w, i + 1) == 120) {
+        for (let mut k = i + 2; k < n; k = k + 1) { v = (v << 4) | ltDigit(byteAtUnchecked(w, k)); }
+        if (neg) { return 0 - v; }
+        return v;
+    }
+    for (let mut k = i; k < n; k = k + 1) { v = v * 10 - (byteAtUnchecked(w, k) - 48); }
+    if (neg) { return v; }
+    return 0 - v;
+}
+
+/// "<p><digits>" -> the number, or -1 (v/b/s names)
+func ltIdOf(w: string, p: int) -> int {
+    let n = len(w);
+    if (n < 2 || byteAtUnchecked(w, 0) != p) { return -1; }
+    let mut v = 0;
+    for (let mut k = 1; k < n; k = k + 1) {
+        let c = byteAtUnchecked(w, k);
+        if (c < 48 || c > 57) { return -1; }
+        v = v * 10 + c - 48;
+    }
+    return v;
+}
+
+func ltVreg(w: string) -> int { return ltIdOf(w, 118); }
+func ltBlockId(w: string) -> int { return ltIdOf(w, 98); }
+
+/// "@name" -> "name", else ""
+func ltSymName(w: string) -> string {
+    if (len(w) < 2 || byteAtUnchecked(w, 0) != 64) { return ""; }
+    return w:slice(1, len(w));
+}
+
+func ltSplitDots(w: string) -> Vec<string> {
+    let mut parts = vecNew<string>();
+    let n = len(w);
+    let mut start = 0;
+    for (let mut k = 0; k <= n; k = k + 1) {
+        if (k == n || byteAtUnchecked(w, k) == 46) {
+            parts = push<string>(parts, w:slice(start, k));
+            start = k + 1;
+        }
+    }
+    return parts;
+}
+
+/// Creates blocks (not laid out) until block id b exists.
+func ltEnsureBlock(f: LirFunc, b: int) {
+    while (lirNumBlocks(f) <= b) { lirNewBlock(f); }
+}
+
+/// Types in "(T, T, ...)" starting at token i (which must be "("); ltTypesEnd gives the index after ")".
+func ltTypes(t: Vec<string>, i: int) -> Vec<int> {
+    let mut tys = vecNew<int>();
+    let mut k = i + 1;
+    while (ltTk(t, k) != ")" && ltTk(t, k) != "") {
+        if (ltTk(t, k) != "," && ltTk(t, k) != "...") { tys = push<int>(tys, lirTypeFromName(ltTk(t, k))); }
+        k = k + 1;
+    }
+    return tys;
+}
+
+func ltTypesEnd(t: Vec<string>, i: int) -> int {
+    let mut k = i + 1;
+    while (ltTk(t, k) != ")" && ltTk(t, k) != "") { k = k + 1; }
+    return k + 1;
+}
+
+func ltHasVariadic(t: Vec<string>, i: int) -> bool {
+    let mut k = i + 1;
+    while (ltTk(t, k) != ")" && ltTk(t, k) != "") {
+        if (ltTk(t, k) == "...") { return true; }
+        k = k + 1;
+    }
+    return false;
+}
+
+func ltHasNeg(v: Vec<int>) -> bool {
+    for (let mut k = 0; k < veclen<int>(v); k = k + 1) {
+        if (get<int>(v, k) < 0) { return true; }
+    }
+    return false;
+}
+
+func ltExternLine(st: LtState, t: Vec<string>) -> string {
+    let name = ltSymName(ltTk(t, 1));
+    if (name == "" || ltTk(t, 2) != "(") { return ltFail(st, "LIR001", "expected extern @name(...)"); }
+    let tys = ltTypes(t, 2);
+    let k = ltTypesEnd(t, 2);
+    let ret = lirTypeFromName(ltTk(t, k + 1));
+    if (ltTk(t, k) != "->" || ret < 0 || ltHasNeg(tys)) { return ltFail(st, "LIR002", "bad extern signature"); }
+    let mut dll = "";
+    if (ltTk(t, k + 2) == "import") {
+        let q = ltTk(t, k + 3);
+        if (len(q) < 1) { return ltFail(st, "LIR001", "expected import \"dll\""); }
+        dll = q:slice(1, len(q));
+    }
+    lirAddExtern(st.m, name, ret, tys, ltHasVariadic(t, 2), dll);
+    return "";
+}
+
+func ltGlobalKind(w: string) -> int {
+    for (let mut k = 0; k < 4; k = k + 1) {
+        if (lirGlobalKindName(k) == w) { return k; }
+    }
+    return -1;
+}
+
+func ltGlobalLine(st: LtState, t0: Vec<string>) -> string {
+    // "global export @x ..." is "global @x ..." plus the export flag
+    let mut exported = false;
+    let mut t = t0;
+    if (ltTk(t0, 1) == "export") {
+        exported = true;
+        t = vecNew<string>();
+        for (let mut q = 0; q < veclen<string>(t0); q = q + 1) {
+            if (q != 1) { t = push<string>(t, get<string>(t0, q)); }
+        }
+    }
+    let name = ltSymName(ltTk(t, 1));
+    let kind = ltGlobalKind(ltTk(t, 2));
+    if (name == "" || kind < 0 || ltTk(t, 3) != "align" || !ltIsNum(ltTk(t, 4)) || ltTk(t, 5) != "=") {
+        return ltFail(st, "LIR001", "expected global @name <kind> align N = ...");
+    }
+    let mut data = vecNew<int>();
+    let mut relocs = vecNew<string>();
+    let mut roffs = vecNew<int>();
+    let mut radds = vecNew<int>();
+    let mut k = 6;
+    while (k < veclen<string>(t)) {
+        let item = ltTk(t, k);
+        if (ltTk(t, k + 1) != ":") { return ltFail(st, "LIR001", "expected x:, z: or p: item"); }
+        let v = ltTk(t, k + 2);
+        if (item == "x") {
+            let n = len(v);
+            if (n % 2 != 0) { return ltFail(st, "LIR001", "odd hex length"); }
+            for (let mut q = 0; q < n; q = q + 2) {
+                data = push<int>(data, ltDigit(byteAtUnchecked(v, q)) * 16 + ltDigit(byteAtUnchecked(v, q + 1)));
+            }
+            k = k + 3;
+        } else if (item == "z") {
+            for (let mut q = 0; q < ltNum(v); q = q + 1) { data = push<int>(data, 0); }
+            k = k + 3;
+        } else if (item == "p") {
+            let s = ltSymName(v);
+            if (s == "") { return ltFail(st, "LIR001", "expected p:@sym"); }
+            let mut add = 0;
+            k = k + 3;
+            if (ltTk(t, k) == "+") {
+                add = ltNum(ltTk(t, k + 1));
+                k = k + 2;
+            } else if (ltIsNum(ltTk(t, k)) && byteAtUnchecked(ltTk(t, k), 0) == 45) {
+                add = ltNum(ltTk(t, k));
+                k = k + 1;
+            }
+            relocs = push<string>(relocs, s);
+            roffs = push<int>(roffs, veclen<int>(data));
+            radds = push<int>(radds, add);
+            for (let mut q = 0; q < 8; q = q + 1) { data = push<int>(data, 0); }
+        } else {
+            return ltFail(st, "LIR001", "unknown global item " + item);
+        }
+    }
+    let g = lirAddGlobal(st.m, name, kind, ltNum(ltTk(t, 4)), data);
+    if (exported) { lirSetGlobalExport(st.m, g); }
+    for (let mut q = 0; q < veclen<string>(relocs); q = q + 1) {
+        lirAddReloc(st.m, g, get<int>(roffs, q), get<string>(relocs, q), get<int>(radds, q));
+    }
+    return "";
+}
+
+func ltFuncLine(st: LtState, t: Vec<string>) -> string {
+    let mut k = 1;
+    let mut flags = 0;
+    if (ltTk(t, k) == "export") {
+        flags = FN_EXPORT;
+        k = k + 1;
+    }
+    let name = ltSymName(ltTk(t, k));
+    if (name == "" || ltTk(t, k + 1) != "(") { return ltFail(st, "LIR001", "expected func @name(...)"); }
+    let tys = ltTypes(t, k + 1);
+    let e = ltTypesEnd(t, k + 1);
+    let ret = lirTypeFromName(ltTk(t, e + 1));
+    if (ltTk(t, e) != "->" || ret < 0 || ltHasNeg(tys)) { return ltFail(st, "LIR002", "bad function signature"); }
+    if (ltTk(t, e + 2) != "{") { return ltFail(st, "LIR001", "expected {"); }
+    ltSetI(st, LTS_FH, lirFuncNew(st.m, name, flags, ret, tys).h);
+    rvFree(rvGet(st.s, LTS_ORDER));
+    ltSetI(st, LTS_ORDER, rvNew());
+    ltSetI(st, LTS_INFUNC, 1);
+    ltSetI(st, LTS_CUR, -1);
+    return "";
+}
+
+func ltEndFunc(st: LtState) {
+    let f = ltF(st);
+    let order = rvGet(st.s, LTS_ORDER);
+    for (let mut k = 0; k < rvLen(order); k = k + 1) { lirLayoutBlock(f, rvGet(order, k)); }
+    lirAddFunc(st.m, f);
+    ltSetI(st, LTS_INFUNC, 0);
+}
+
+func ltSlotLine(st: LtState, t: Vec<string>) -> string {
+    let f = ltF(st);
+    let id = ltIdOf(ltTk(t, 1), 115);
+    if (id != lirNumSlots(f) || !ltIsNum(ltTk(t, 2)) || ltTk(t, 3) != "align" || !ltIsNum(ltTk(t, 4))) {
+        return ltFail(st, "LIR001", "expected slot s<next> SIZE align A");
+    }
+    lirAddSlot(f, ltNum(ltTk(t, 2)), ltNum(ltTk(t, 4)));
+    return "";
+}
+
+func ltBlockLine(st: LtState, t: Vec<string>) -> string {
+    let f = ltF(st);
+    let b = ltBlockId(ltTk(t, 0));
+    ltEnsureBlock(f, b);
+    let order = rvGet(st.s, LTS_ORDER);
+    for (let mut q = 0; q < rvLen(order); q = q + 1) {
+        if (rvGet(order, q) == b) { return ltFail(st, "LIR001", "block b" + intstr(b) + " defined twice"); }
+    }
+    rvPush(order, b);
+    ltSetI(st, LTS_CUR, b);
+    let mut params = vecNew<int>();
+    if (ltTk(t, 1) == "(") {
+        let mut k = 2;
+        while (ltTk(t, k) != ")") {
+            let v = ltVreg(ltTk(t, k));
+            let ty = lirTypeFromName(ltTk(t, k + 2));
+            if (v < 0 || ltTk(t, k + 1) != ":" || ty < 0) { return ltFail(st, "LIR001", "bad block parameter"); }
+            if (lirVregType(f, v) >= 0) { return ltFail(st, "LIR003", "v" + intstr(v) + " defined twice"); }
+            lirDefVreg(f, v, ty);
+            params = push<int>(params, v);
+            k = k + 3;
+            if (ltTk(t, k) == ",") { k = k + 1; }
+        }
+        if (ltTk(t, k + 1) != ":") { return ltFail(st, "LIR001", "expected : after block header"); }
+    } else if (ltTk(t, 1) != ":") {
+        return ltFail(st, "LIR001", "expected : after block name");
+    }
+    lirSetBlockParams(f, b, params);
+    return "";
+}
+
+/// Vregs in a comma-separated list from token i up to (not including) token stop ("" = end of line).
+/// A token that is not a vreg gives -2.
+func ltVregList(t: Vec<string>, i: int, stop: string) -> Vec<int> {
+    let mut vs = vecNew<int>();
+    let mut k = i;
+    while (k < veclen<string>(t) && ltTk(t, k) != stop) {
+        if (ltTk(t, k) != ",") {
+            let v = ltVreg(ltTk(t, k));
+            if (v < 0) { vs = push<int>(vs, -2); } else { vs = push<int>(vs, v); }
+        }
+        k = k + 1;
+    }
+    return vs;
+}
+
+func ltListEnd(t: Vec<string>, i: int, stop: string) -> int {
+    let mut k = i;
+    while (k < veclen<string>(t) && ltTk(t, k) != stop) { k = k + 1; }
+    return k;
+}
+
+/// Appends branch target at token i ("bN" or "bN(v, ...)") to pool as target, nargs, args...
+func ltTargetArgs(t: Vec<string>, i: int, pool: Vec<int>) -> Vec<int> {
+    let mut p = push<int>(pool, ltBlockId(ltTk(t, i)));
+    if (ltTk(t, i + 1) == "(") {
+        let vs = ltVregList(t, i + 2, ")");
+        p = push<int>(p, veclen<int>(vs));
+        for (let mut k = 0; k < veclen<int>(vs); k = k + 1) { p = push<int>(p, get<int>(vs, k)); }
+    } else {
+        p = push<int>(p, 0);
+    }
+    return p;
+}
+
+func ltTargetEnd(t: Vec<string>, i: int) -> int {
+    if (ltTk(t, i + 1) == "(") { return ltListEnd(t, i + 2, ")") + 1; }
+    return i + 1;
+}
+
+func ltPredIndex(w: string, isF: bool) -> int {
+    for (let mut p = 0; p < 10; p = p + 1) {
+        if (!isF && lirIcmpName(p) == w) { return p; }
+        if (isF && p < 8 && lirFcmpName(p) == w) { return p; }
+    }
+    return -1;
+}
+
+func ltKindIndex(w: string, atomic: bool) -> int {
+    for (let mut k = 0; k < 7; k = k + 1) {
+        if (!atomic && k < 3 && lirChkName(k) == w) { return k; }
+        if (atomic && lirAtomicName(k) == w) { return k; }
+    }
+    return -1;
+}
+
+func ltAttrBits(t: Vec<string>, i: int) -> int {
+    if (ltTk(t, i) != "[") { return 0; }
+    let mut bits = 0;
+    let mut k = i + 1;
+    while (ltTk(t, k) != "]" && ltTk(t, k) != "") {
+        let mut bit = 1;
+        while (bit <= 128) {
+            if (lirCallAttrName(bit) == ltTk(t, k)) { bits = bits | bit; }
+            bit = bit * 2;
+        }
+        k = k + 1;
+    }
+    return bits;
+}
+
+/// Type of an instruction's destination.
+pub func lirDstType(op: int, ty: int) -> int {
+    if (op == OP_ICMP || op == OP_FCMP || op == OP_CHK) { return T_I1; }
+    if (op == OP_ADDRSLOT || op == OP_ADDRSYM || op == OP_GEP || op == OP_TLSADDR) { return T_PTR; }
+    if (op == OP_VSPLAT || op == OP_VOP || op == OP_VCVT || op == OP_VLOAD) {
+        if (ty == T_V256 || ty == T_V512) { return ty; }
+        return T_V128;
+    }
+    return ty;
+}
+
+func ltPart(parts: Vec<string>, i: int) -> string {
+    if (i >= veclen<string>(parts)) { return ""; }
+    return get<string>(parts, i);
+}
+
+func ltDropLast(v: Vec<int>) -> Vec<int> {
+    let mut out = vecNew<int>();
+    for (let mut k = 0; k + 1 < veclen<int>(v); k = k + 1) { out = push<int>(out, get<int>(v, k)); }
+    return out;
+}
+
+/// Creates (without laying out) every block a branch names.
+func ltEnsureTargets(f: LirFunc, op: int, args: Vec<int>) {
+    if (op == OP_BR) {
+        ltEnsureBlock(f, get<int>(args, 0));
+        return;
+    }
+    if (op == OP_CBR) {
+        ltEnsureBlock(f, get<int>(args, 1));
+        ltEnsureBlock(f, get<int>(args, 3 + get<int>(args, 2)));
+        return;
+    }
+    ltEnsureBlock(f, get<int>(args, 1));
+    let cases = get<int>(args, 2);
+    for (let mut k = 0; k < cases; k = k + 1) { ltEnsureBlock(f, get<int>(args, 4 + k * 2)); }
+}
+
+/// Branch operands that must be vregs (the rest of the pool holds targets, counts and keys).
+func ltBranchVregsOk(op: int, args: Vec<int>) -> bool {
+    if (op == OP_BR) { return get<int>(args, 0) >= 0 && !ltHasNegFrom(args, 2, get<int>(args, 1)); }
+    if (op == OP_CBR) {
+        let nt = get<int>(args, 2);
+        let fo = 3 + nt;
+        return get<int>(args, 0) >= 0 && get<int>(args, 1) >= 0 && get<int>(args, fo) >= 0 && !ltHasNegFrom(args, 3, nt) && !ltHasNegFrom(args, fo + 2, get<int>(args, fo + 1));
+    }
+    return get<int>(args, 0) >= 0 && get<int>(args, 1) >= 0;
+}
+
+func ltHasNegFrom(v: Vec<int>, from: int, n: int) -> bool {
+    for (let mut k = 0; k < n; k = k + 1) {
+        if (get<int>(v, from + k) < 0) { return true; }
+    }
+    return false;
+}
+
+func ltInstLine(st: LtState, t: Vec<string>) -> string {
+    let f = ltF(st);
+    let cur = ltGetI(st, LTS_CUR);
+    if (cur < 0) { return ltFail(st, "LIR001", "instruction before the first block"); }
+    let mut k = 0;
+    let mut dst = -1;
+    if (ltTk(t, 1) == "=") {
+        dst = ltVreg(ltTk(t, 0));
+        if (dst < 0) { return ltFail(st, "LIR001", "bad destination"); }
+        k = 2;
+    }
+    let parts = ltSplitDots(ltTk(t, k));
+    let mn = get<string>(parts, 0);
+    let mut op = lirOpFromName(mn);
+    if (op < 0) { return ltFail(st, "LIR002", "unknown opcode " + mn); }
+    let mut ty = T_VOID;
+    let mut imm = 0;
+    let mut imm2 = 0;
+    let mut sym = -1;
+    let mut args = vecNew<int>();
+    let a = k + 1;
+    let np = veclen<string>(parts);
+    // the type is the last dotted part of every typed mnemonic
+    if (np >= 2) {
+        ty = lirTypeFromName(get<string>(parts, np - 1));
+        if (ty < 0) { return ltFail(st, "LIR002", "unknown type in " + ltTk(t, k)); }
+    }
+    if (op == OP_ICMP || op == OP_FCMP) {
+        imm = ltPredIndex(ltPart(parts, 1), op == OP_FCMP);
+        if (imm < 0 || np != 3) { return ltFail(st, "LIR002", "bad predicate"); }
+        args = ltVregList(t, a, "");
+    } else if (op == OP_CHK || op == OP_ATOMIC) {
+        imm = ltKindIndex(ltPart(parts, 1), op == OP_ATOMIC);
+        if (imm < 0 || np != 3) { return ltFail(st, "LIR002", "bad " + mn + " kind"); }
+        args = ltVregList(t, a, "");
+    } else if (op == OP_ICONST || op == OP_FCONST) {
+        if (!ltIsNum(ltTk(t, a))) { return ltFail(st, "LIR001", "expected a number"); }
+        imm = ltNum(ltTk(t, a));
+    } else if (op == OP_LOAD || op == OP_STORE) {
+        let e = veclen<string>(t) - 1;
+        if (!ltIsNum(ltTk(t, e)) || ltTk(t, e - 1) != ",") { return ltFail(st, "LIR001", "expected offset"); }
+        imm = ltNum(ltTk(t, e));
+        args = ltDropLast(ltVregList(t, a, ""));
+    } else if (op == OP_VSPLAT) {
+        let e = veclen<string>(t) - 1;
+        imm = lirTypeFromName(ltTk(t, e));
+        if (imm < 0 || ltTk(t, e - 1) != ",") { return ltFail(st, "LIR001", "expected vsplat v, lanetype"); }
+        args = ltDropLast(ltVregList(t, a, ""));
+    } else if (op == OP_VOP || op == OP_VCVT) {
+        let e = veclen<string>(t) - 1;
+        imm = lirTypeFromName(ltTk(t, e - 2));
+        if (op == OP_VOP) { imm2 = ltVopFromName(ltTk(t, e)); } else { imm2 = ltVcvtFromName(ltTk(t, e)); }
+        if (imm < 0 || imm2 < 0 || ltTk(t, e - 1) != "," || ltTk(t, e - 3) != ",") { return ltFail(st, "LIR001", "expected " + mn + " a, b, lanetype, kind"); }
+        args = ltDropLast(ltDropLast(ltVregList(t, a, "")));
+    } else if (op == OP_VLOAD || op == OP_VSTORE) {
+        let e = veclen<string>(t) - 1;
+        if (!ltIsNum(ltTk(t, e)) || !ltIsNum(ltTk(t, e - 2)) || ltTk(t, e - 1) != "," || ltTk(t, e - 3) != ",") { return ltFail(st, "LIR001", "expected " + mn + " operands, offset, width"); }
+        imm = ltNum(ltTk(t, e - 2));
+        imm2 = ltNum(ltTk(t, e));
+        args = ltDropLast(ltDropLast(ltVregList(t, a, "")));
+    } else if (op == OP_ADDRSYM) {
+        let s = ltIdOf(ltTk(t, a), 115);
+        if (s >= 0) {
+            op = OP_ADDRSLOT;
+            imm = s;
+        } else {
+            let name = ltSymName(ltTk(t, a));
+            if (name == "") { return ltFail(st, "LIR001", "expected s<N> or @name"); }
+            sym = lirSym(st.m, name);
+        }
+    } else if (op == OP_TLSADDR) {
+        let name = ltSymName(ltTk(t, a));
+        if (name == "") { return ltFail(st, "LIR001", "expected @name"); }
+        sym = lirSym(st.m, name);
+    } else if (op == OP_GEP) {
+        if (!ltIsNum(ltTk(t, a + 4)) || !ltIsNum(ltTk(t, a + 6))) { return ltFail(st, "LIR001", "expected gep base, idx, scale, off"); }
+        args = ltVregList(t, a, "");
+        if (veclen<int>(args) != 4) { return ltFail(st, "LIR001", "expected gep base, idx, scale, off"); }
+        args = ltDropLast(ltDropLast(args));
+        imm2 = ltNum(ltTk(t, a + 4));
+        imm = ltNum(ltTk(t, a + 6));
+    } else if (op == OP_CALL || op == OP_CALLIND) {
+        if (ltTk(t, a + 1) != "(") { return ltFail(st, "LIR001", "expected ( after callee"); }
+        if (op == OP_CALL) {
+            let name = ltSymName(ltTk(t, a));
+            if (name == "") { return ltFail(st, "LIR001", "expected @callee"); }
+            sym = lirSym(st.m, name);
+        } else {
+            let cv = ltVreg(ltTk(t, a));
+            if (cv < 0) { return ltFail(st, "LIR001", "bad operand"); }
+            args = push<int>(args, cv);
+        }
+        let vs = ltVregList(t, a + 2, ")");
+        for (let mut q = 0; q < veclen<int>(vs); q = q + 1) { args = push<int>(args, get<int>(vs, q)); }
+        imm = ltAttrBits(t, ltListEnd(t, a + 2, ")") + 1);
+    } else if (op == OP_BR) {
+        args = ltTargetArgs(t, a, args);
+    } else if (op == OP_CBR) {
+        args = push<int>(args, ltVreg(ltTk(t, a)));
+        if (ltTk(t, a + 1) != ",") { return ltFail(st, "LIR001", "expected cbr cond, T, F"); }
+        args = ltTargetArgs(t, a + 2, args);
+        let e = ltTargetEnd(t, a + 2);
+        if (ltTk(t, e) != ",") { return ltFail(st, "LIR001", "expected , before the false target"); }
+        args = ltTargetArgs(t, e + 1, args);
+    } else if (op == OP_SWITCH) {
+        args = push<int>(args, ltVreg(ltTk(t, a)));
+        args = push<int>(args, ltBlockId(ltTk(t, a + 2)));
+        if (ltTk(t, a + 3) != "[") { return ltFail(st, "LIR001", "expected [ cases ]"); }
+        let mut q = a + 4;
+        let mut keys = vecNew<int>();
+        while (ltTk(t, q) != "]" && ltTk(t, q) != "") {
+            if (ltTk(t, q) == ",") { q = q + 1; }
+            if (!ltIsNum(ltTk(t, q)) || ltTk(t, q + 1) != ":" || ltBlockId(ltTk(t, q + 2)) < 0) { return ltFail(st, "LIR001", "bad switch case"); }
+            keys = push<int>(push<int>(keys, ltNum(ltTk(t, q))), ltBlockId(ltTk(t, q + 2)));
+            q = q + 3;
+        }
+        args = push<int>(args, veclen<int>(keys) / 2);
+        for (let mut z = 0; z < veclen<int>(keys); z = z + 1) { args = push<int>(args, get<int>(keys, z)); }
+    } else if (op == OP_RET) {
+        args = ltVregList(t, a, "");
+        ty = lirRetTy(f);
+    } else {
+        args = ltVregList(t, a, "");
+    }
+    if (op == OP_BR || op == OP_CBR || op == OP_SWITCH) {
+        if (!ltBranchVregsOk(op, args)) { return ltFail(st, "LIR001", "bad branch operand"); }
+        ltEnsureTargets(f, op, args);
+    } else if (ltHasNeg(args)) {
+        return ltFail(st, "LIR001", "bad operand");
+    }
+    if (dst >= 0) {
+        if (lirVregType(f, dst) >= 0) { return ltFail(st, "LIR003", "v" + intstr(dst) + " defined twice"); }
+        lirDefVreg(f, dst, lirDstType(op, ty));
+    }
+    lirAppend(f, cur, op, ty, dst, args, imm, imm2, sym);
+    return "";
+}
+
+/// Parses LIR text. On error the result's err is "LIR0xx line N: message".
+pub func lirParse(text: string) -> LirParse {
+    let n = len(text);
+    let mut bytes = vecNew<int>();
+    for (let mut i = 0; i < n; i = i + 1) { bytes = push<int>(bytes, byteAtUnchecked(text, i)); }
+    let m = lirModuleNew();
+    let s = rvFilled(5, 0);
+    rvSet(s, LTS_CUR, -1);
+    rvSet(s, LTS_ORDER, rvNew());
+    let st = LtState { m: m, s: s };
+    let mut err = "";
+    let mut start = 0;
+    let mut i = 0;
+    while (err == "" && i <= n) {
+        if (i == n || get<int>(bytes, i) == 10) {
+            ltSetI(st, LTS_LINE, ltGetI(st, LTS_LINE) + 1);
+            let t = ltLex(bytes, start, i);
+            start = i + 1;
+            if (veclen<string>(t) > 0) {
+                let w = ltTk(t, 0);
+                if (ltGetI(st, LTS_INFUNC) == 0) {
+                    if (w == "extern") {
+                        err = ltExternLine(st, t);
+                    } else if (w == "global") {
+                        err = ltGlobalLine(st, t);
+                    } else if (w == "func") {
+                        err = ltFuncLine(st, t);
+                    } else {
+                        err = ltFail(st, "LIR001", "unexpected " + w);
+                    }
+                } else if (w == "}") {
+                    ltEndFunc(st);
+                } else if (w == "slot") {
+                    err = ltSlotLine(st, t);
+                } else if (ltBlockId(w) >= 0 && (ltTk(t, 1) == ":" || ltTk(t, 1) == "(")) {
+                    err = ltBlockLine(st, t);
+                } else {
+                    err = ltInstLine(st, t);
+                }
+            }
+        }
+        i = i + 1;
+    }
+    if (err == "" && ltGetI(st, LTS_INFUNC) != 0) { err = ltFail(st, "LIR001", "missing } at the end of a function"); }
+    rvFree(rvGet(s, LTS_ORDER));
+    rvFree(s);
+    return LirParse { m: m, err: err };
+}

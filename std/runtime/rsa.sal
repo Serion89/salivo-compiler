@@ -1,0 +1,729 @@
+module runtime.rsa;
+// SPDX-License-Identifier: Apache-2.0
+
+// =============================================================================
+// Phase 8, unit U2: RSA PKCS#1 v1.5 with SHA-256 (JWT RS256) in Salivo. Ports salivo_rsa.inc (same exported
+// symbols and signatures): salivo_rsa_key_pem_str, salivo_rsa_key_jwk_str, salivo_rs256_verify, salivo_rs256_sign_str.
+//
+// Keys come from PEM (SubjectPublicKeyInfo, PKCS#1 public, PKCS#1 private, PKCS#8 private) or from a JWK's n / e and
+// are handed to Salivo code as one normalized string "rsa1:<n hex>:<e hex>:<d hex>" (d empty for a public key).
+// Big numbers are little-endian 32-bit limbs up to 4096-bit moduli. Modular exponentiation is Montgomery
+// multiplication with a fixed 4-bit window whose table lookup reads every entry, and the private exponent always
+// runs over the full modulus length, so signing time and memory access do not depend on the key's bits. No
+// branch and no index below depends on a limb or a bit of a secret; the only branches are on lengths.
+//
+// String arguments and results of the exports are plain addresses (`int`), like every `string` slot.
+//
+// A call works in one zeroed block of 20480 bytes (libc calloc), wiped before it is freed:
+//   +0 n (RsaBn: 128 limbs of 4 bytes, then the limb count as an 8-byte value at +512; 520 bytes)
+//   +520 e, +1040 d (same shape)
+//   +1560 Montgomery context: n (520), n0inv (+520 from it = 2080), rr (RsaBn at 2088), k (2608)
+//   +2616 t (130 limbs), +3136 tmp (128 limbs), +3648 table 16 x 512, +11840 one, +12352 acc, +12864 sel,
+//   +13376 r, +13888 s/x (RsaBn), +14408 rb (RsaBn), +14928 cb (RsaBn), +15448 chk, +15960 em, +16472 out,
+//   +16984 got, +17496 back, +18008 sig, +18520 buf, +19032 v (129 limbs), +19552 hash (32 bytes)
+// Limbs are read and written as 32-bit words, so a product of two limbs plus two limbs fits 64 bits (as in the C);
+// a 64-bit value is held in an int and `>> 32` is masked back to 32 bits.
+// A small per-thread block (salivo_rsa_tls, 640 bytes) holds the DER cursor (+0 tag, +8 length), the key parts
+// (+16 pointers, +40 lengths) and the JWK buffers (+80 modulus bytes, +600 exponent bytes).
+// =============================================================================
+
+extern "c" func salivo_rt_smalloc(n: int) -> int;
+extern "c" func salivo_rsa_x_calloc(count: int, size: int) -> int = "calloc";
+extern "c" func salivo_rsa_x_malloc(size: int) -> int = "malloc";
+extern "c" func salivo_rsa_x_free(p: int) = "free";
+
+threadlocal let mut salivo_rsa_tls: [int; 80];
+
+/// A new string of n bytes copied from src (an empty one when n is 0 or src is null)
+func salivo_rsa_out_str(src: int, n: int) -> int {
+    let r = salivo_rt_smalloc(n + 1);
+    if (r == 0) { return rtstrtoptr(""); }
+    if (n > 0 && src != 0) { rtmemcopy(src, r, n); }
+    rtmemwritebyte(r, n, 0);
+    return r;
+}
+
+func salivo_rsa_u32(p: int, i: int) -> int {
+    return rtmemreadu32(p, i * 4);
+}
+
+// ---------------------------------------------------------------------------
+// Big numbers
+// ---------------------------------------------------------------------------
+
+/// Big-endian bytes into limbs (k limbs, high limbs beyond the buffer are zero); -1 if it does not fit
+func salivo_rsa_bn_from_bytes(a: int, b: int, len: int, k: int) -> int {
+    salivo_crypto_wipe(a, 520);
+    let mut p = b;
+    let mut n = len;
+    while (n > 0 && rtmemreadbyte(p, 0) == 0) {
+        p = p + 1;
+        n = n - 1;
+    }
+    if (n > k * 4 || k > 128) { return 0 - 1; }
+    for (let mut i = 0; i < n; i = i + 1) {
+        let bit = (n - 1 - i) * 8;
+        let li = (bit >> 5) * 4;
+        rtmemwritei32(a, li, rtmemreadu32(a, li) | (rtmemreadbyte(p, i) << (bit & 31)));
+    }
+    rtmemwritei64(a, 512, k);
+    return 0;
+}
+
+func salivo_rsa_bn_to_bytes(a: int, out: int, len: int) {
+    let cnt = rtmemreadi64(a, 512);
+    for (let mut i = 0; i < len; i = i + 1) {
+        let bit = (len - 1 - i) * 8;
+        let li = bit >> 5;
+        let mut v = 0;
+        if (li < cnt) { v = (rtmemreadu32(a, li * 4) >> (bit & 31)) & 255; }
+        rtmemwritebyte(out, i, v);
+    }
+}
+
+/// 1 when a >= b over k limbs, without a branch on the limbs
+func salivo_rsa_bn_ge(a: int, b: int, k: int) -> int {
+    let mut gt = 0;
+    let mut lt = 0;
+    let mut i = k - 1;
+    while (i >= 0) {
+        let x = rtmemreadu32(a, i * 4);
+        let y = rtmemreadu32(b, i * 4);
+        let open = 1 ^ (gt | lt);
+        let g = (((y - x) >> 63) & 1) & open;
+        let l = (((x - y) >> 63) & 1) & open;
+        gt = gt | g;
+        lt = lt | l;
+        i = i - 1;
+    }
+    return 1 ^ lt;
+}
+
+/// r = a - (mask ? b : 0) over k limbs (mask is 0 or 0xFFFFFFFF); returns the borrow
+func salivo_rsa_bn_sub_masked(r: int, a: int, b: int, k: int, mask: int) -> int {
+    let mut borrow = 0;
+    for (let mut i = 0; i < k; i = i + 1) {
+        let d = rtmemreadu32(a, i * 4) - (rtmemreadu32(b, i * 4) & mask) - borrow;
+        rtmemwritei32(r, i * 4, d);
+        borrow = (d >> 63) & 1;
+    }
+    return borrow;
+}
+
+/// Montgomery product r = a * b / R mod n (CIOS), constant time. w: the work block. r may be a or b.
+func salivo_rsa_mont_mul(w: int, r: int, a: int, b: int) {
+    let k = rtmemreadi64(w, 2608);
+    let n0inv = rtmemreadi64(w, 2080);
+    let t = w + 2616;
+    let nw = w + 1560;
+    let tmp = w + 3136;
+    let k4 = k * 4;
+    for (let mut j = 0; j < k + 2; j = j + 1) { rtmemwritei32(t, j * 4, 0); }
+    let nw0 = rtmemreadu32(nw, 0);
+    for (let mut i = 0; i < k; i = i + 1) {
+        let bi = rtmemreadu32(b, i * 4);
+        let mut c = 0;
+        let mut o = 0;
+        while (o + 8 <= k4) {
+            let sa = rtmemreadu32(t, o) + rtmemreadu32(a, o) * bi + c;
+            rtmemwritei32(t, o, sa);
+            let ca = (sa >> 32) & 4294967295;
+            let sb = rtmemreadu32(t, o + 4) + rtmemreadu32(a, o + 4) * bi + ca;
+            rtmemwritei32(t, o + 4, sb);
+            c = (sb >> 32) & 4294967295;
+            o = o + 8;
+        }
+        while (o < k4) {
+            let s = rtmemreadu32(t, o) + rtmemreadu32(a, o) * bi + c;
+            rtmemwritei32(t, o, s);
+            c = (s >> 32) & 4294967295;
+            o = o + 4;
+        }
+        let s1 = rtmemreadu32(t, k4) + c;
+        rtmemwritei32(t, k4, s1);
+        rtmemwritei32(t, k4 + 4, (s1 >> 32) & 4294967295);
+        let t0 = rtmemreadu32(t, 0);
+        let u = (t0 * n0inv) & 4294967295;
+        c = ((t0 + u * nw0) >> 32) & 4294967295;
+        o = 4;
+        while (o + 8 <= k4) {
+            let s2a = rtmemreadu32(t, o) + u * rtmemreadu32(nw, o) + c;
+            rtmemwritei32(t, o - 4, s2a);
+            let c2a = (s2a >> 32) & 4294967295;
+            let s2b = rtmemreadu32(t, o + 4) + u * rtmemreadu32(nw, o + 4) + c2a;
+            rtmemwritei32(t, o, s2b);
+            c = (s2b >> 32) & 4294967295;
+            o = o + 8;
+        }
+        while (o < k4) {
+            let s2 = rtmemreadu32(t, o) + u * rtmemreadu32(nw, o) + c;
+            rtmemwritei32(t, o - 4, s2);
+            c = (s2 >> 32) & 4294967295;
+            o = o + 4;
+        }
+        let s3 = rtmemreadu32(t, k4) + c;
+        rtmemwritei32(t, k4 - 4, s3);
+        rtmemwritei32(t, k4, rtmemreadu32(t, k4 + 4) + ((s3 >> 32) & 4294967295));
+    }
+    // t < 2n: subtract n once when t >= n (t[k] set means t >= R > n)
+    let borrow = salivo_rsa_bn_sub_masked(tmp, t, nw, k, 4294967295);
+    let tk = rtmemreadu32(t, k4);
+    let use_sub = (0 - ((((0 - tk) >> 63) & 1) | (1 ^ borrow))) & 4294967295;
+    for (let mut i = 0; i < k; i = i + 1) {
+        rtmemwritei32(r, i * 4, (rtmemreadu32(tmp, i * 4) & use_sub) | (rtmemreadu32(t, i * 4) & (use_sub ^ 4294967295)));
+    }
+    salivo_crypto_wipe(t, k4 + 8);
+    salivo_crypto_wipe(tmp, k4);
+}
+
+/// Montgomery context from the modulus at w+0: n0inv, R^2 mod n. -1 for an even or short (under 512 bits) modulus.
+func salivo_rsa_mont_init(w: int) -> int {
+    let mut k = rtmemreadi64(w, 512);
+    while (k > 1 && rtmemreadu32(w, (k - 1) * 4) == 0) { k = k - 1; }
+    if ((rtmemreadu32(w, 0) & 1) == 0 || k < 16) { return 0 - 1; }
+    let mn = w + 1560;
+    rtmemcopy(w, mn, 520);
+    rtmemwritei64(mn, 512, k);
+    rtmemwritei64(w, 2608, k);
+    let n0 = rtmemreadu32(w, 0);
+    let mut x = 1;
+    for (let mut i = 0; i < 5; i = i + 1) { x = (x * ((2 - ((n0 * x) & 4294967295)) & 4294967295)) & 4294967295; }
+    rtmemwritei64(w, 2080, (0 - x) & 4294967295);
+    // rr = R^2 mod n (R = 2^(32k)). n is public, so this may branch on its length. v = 2^(32(k-1)) < n; 33 doublings
+    // with a conditional subtraction give 2R mod n = mont(2); mont(2)^e = mont(2^e), and with e = 32k that is R * R.
+    // Square and double along the bits of e: 11 Montgomery squarings instead of 64k doublings.
+    let v = w + 19032;
+    salivo_crypto_wipe(v, 516);
+    rtmemwritei32(v, (k - 1) * 4, 1);
+    for (let mut i = 0; i < 33; i = i + 1) { salivo_rsa_double_mod(w, v, k); }
+    let e = 32 * k;
+    let mut top = 0;
+    while ((e >> (top + 1)) != 0) { top = top + 1; }
+    let mut b = top - 1;
+    while (b >= 0) {
+        salivo_rsa_mont_mul(w, v, v, v);
+        if (((e >> b) & 1) != 0) { salivo_rsa_double_mod(w, v, k); }
+        b = b - 1;
+    }
+    salivo_crypto_wipe(w + 2088, 520);
+    rtmemcopy(v, w + 2088, k * 4);
+    rtmemwritei64(w, 2088 + 512, k);
+    return 0;
+}
+
+/// v = 2 * v mod n over k limbs (v < n), conditional subtraction without a branch
+func salivo_rsa_double_mod(w: int, v: int, k: int) {
+    let mn = w + 1560;
+    let tmp = w + 3136;
+    let mut carry = 0;
+    for (let mut j = 0; j < k; j = j + 1) {
+        let x2 = rtmemreadu32(v, j * 4);
+        rtmemwritei32(v, j * 4, (x2 << 1) | carry);
+        carry = x2 >> 31;
+    }
+    let borrow = salivo_rsa_bn_sub_masked(tmp, v, mn, k, 4294967295);
+    let use = (0 - (carry | (1 ^ borrow))) & 4294967295;
+    for (let mut j = 0; j < k; j = j + 1) {
+        rtmemwritei32(v, j * 4, (rtmemreadu32(tmp, j * 4) & use) | (rtmemreadu32(v, j * 4) & (use ^ 4294967295)));
+    }
+}
+
+/// r = base^exp mod n over exp_bits bits of exp (a multiple of 4), fixed window, constant-time table lookup.
+/// exp: an RsaBn. base and r: k limbs.
+func salivo_rsa_mod_exp(w: int, r: int, base: int, exp: int, exp_bits: int) {
+    let k = rtmemreadi64(w, 2608);
+    let rr = w + 2088;
+    let table = w + 3648;
+    let one = w + 11840;
+    let acc = w + 12352;
+    let sel = w + 12864;
+    let expn = rtmemreadi64(exp, 512);
+    salivo_crypto_wipe(one, 512);
+    rtmemwritei32(one, 0, 1);
+    salivo_rsa_mont_mul(w, table, one, rr);              // 1 in Montgomery form
+    salivo_rsa_mont_mul(w, table + 512, base, rr);       // base in Montgomery form
+    for (let mut i = 2; i < 16; i = i + 1) { salivo_rsa_mont_mul(w, table + i * 512, table + (i - 1) * 512, table + 512); }
+    rtmemcopy(table, acc, k * 4);
+    let mut bit = exp_bits - 4;
+    while (bit >= 0) {
+        for (let mut s = 0; s < 4; s = s + 1) { salivo_rsa_mont_mul(w, acc, acc, acc); }
+        let mut win = 0;
+        for (let mut b = 3; b >= 0; b = b - 1) {
+            let pos = bit + b;
+            let mut limb = 0;
+            if ((pos >> 5) < expn) { limb = rtmemreadu32(exp, (pos >> 5) * 4); }
+            win = (win << 1) | ((limb >> (pos & 31)) & 1);
+        }
+        salivo_crypto_wipe(sel, k * 4);
+        for (let mut t = 0; t < 16; t = t + 1) {
+            let x = win ^ t;
+            let mask = (0 - (1 ^ (((0 - x) >> 63) & 1))) & 4294967295;
+            let row = table + t * 512;
+            for (let mut j = 0; j < k; j = j + 1) {
+                rtmemwritei32(sel, j * 4, rtmemreadu32(sel, j * 4) | (rtmemreadu32(row, j * 4) & mask));
+            }
+        }
+        salivo_rsa_mont_mul(w, acc, acc, sel);
+        bit = bit - 4;
+    }
+    salivo_rsa_mont_mul(w, r, acc, one);                 // out of Montgomery form
+    salivo_crypto_wipe(table, 8192);
+    salivo_crypto_wipe(acc, 512);
+    salivo_crypto_wipe(sel, 512);
+}
+
+// ---------------------------------------------------------------------------
+// Encodings
+// ---------------------------------------------------------------------------
+
+/// Base64 (url = 0) or base64url (url = 1) into out; whitespace and '=' are skipped; -1 bad char or overflow.
+/// One flat loop (the alphabet test is inline), since a PEM body is a few KB.
+func salivo_rsa_b64_decode(s: int, n: int, url: int, out: int, cap: int) -> int {
+    let mut acc = 0;
+    let mut bits = 0;
+    let mut len = 0;
+    let c62 = 43 + url * 2;
+    let c63 = 47 + url * 48;
+    for (let mut i = 0; i < n; i = i + 1) {
+        let c = rtmemreadbyte(s, i);
+        let mut v = 0 - 1;
+        if (c >= 97) {
+            if (c <= 122) { v = c - 71; }
+        } else if (c >= 65) {
+            if (c <= 90) { v = c - 65; }
+        } else if (c >= 48) {
+            if (c <= 57) { v = c + 4; }
+        }
+        if (v < 0) {
+            if (c == c62) { v = 62; }
+            else if (c == c63) { v = 63; }
+            else if (c == 61 || c == 32 || c == 13 || c == 10 || c == 9) { continue; }
+            else { return 0 - 1; }
+        }
+        acc = ((acc << 6) | v) & 16777215;
+        bits = bits + 6;
+        if (bits >= 8) {
+            bits = bits - 8;
+            if (len >= cap) { return 0 - 1; }
+            rtmemwritebyte(out, len, (acc >> bits) & 255);
+            len = len + 1;
+        }
+    }
+    return len;
+}
+
+func salivo_rsa_b64url_char(v: int) -> int {
+    if (v < 26) { return 65 + v; }
+    if (v < 52) { return 97 + v - 26; }
+    if (v < 62) { return 48 + v - 52; }
+    if (v == 62) { return 45; }
+    return 95;
+}
+
+/// base64url without padding of the n bytes at b, as a new string
+func salivo_rsa_b64url_encode(b: int, n: int) -> int {
+    let mut olen = (n / 3) * 4;
+    if (n % 3 != 0) { olen = olen + n % 3 + 1; }
+    let r = salivo_rt_smalloc(olen + 1);
+    if (r == 0) { return rtstrtoptr(""); }
+    let mut o = 0;
+    let mut i = 0;
+    while (i < n) {
+        let mut v = rtmemreadbyte(b, i) << 16;
+        if (i + 1 < n) { v = v | (rtmemreadbyte(b, i + 1) << 8); }
+        if (i + 2 < n) { v = v | rtmemreadbyte(b, i + 2); }
+        rtmemwritebyte(r, o, salivo_rsa_b64url_char((v >> 18) & 63));
+        rtmemwritebyte(r, o + 1, salivo_rsa_b64url_char((v >> 12) & 63));
+        o = o + 2;
+        if (i + 1 < n) {
+            rtmemwritebyte(r, o, salivo_rsa_b64url_char((v >> 6) & 63));
+            o = o + 1;
+        }
+        if (i + 2 < n) {
+            rtmemwritebyte(r, o, salivo_rsa_b64url_char(v & 63));
+            o = o + 1;
+        }
+        i = i + 3;
+    }
+    rtmemwritebyte(r, o, 0);
+    return r;
+}
+
+func salivo_rsa_hexval(c: int) -> int {
+    if (c >= 48 && c <= 57) { return c - 48; }
+    if (c >= 97 && c <= 102) { return c - 97 + 10; }
+    if (c >= 65 && c <= 70) { return c - 65 + 10; }
+    return 0 - 1;
+}
+
+// ---------------------------------------------------------------------------
+// DER
+// ---------------------------------------------------------------------------
+
+/// One TLV at p (< end): the content start is returned, the tag is stored at tls+0 and the content length at tls+8;
+/// 0 when malformed
+func salivo_rsa_der_tlv(p: int, end: int) -> int {
+    let tls = salivo_rsa_tls;
+    if (end - p < 2) { return 0; }
+    rtmemwritei64(tls, 0, rtmemreadbyte(p, 0));
+    let mut len = rtmemreadbyte(p, 1);
+    let mut q = p + 2;
+    if ((len & 128) != 0) {
+        let nb = len & 127;
+        if (nb == 0 || nb > 4 || end - q < nb) { return 0; }
+        len = 0;
+        for (let mut i = 0; i < nb; i = i + 1) {
+            len = (len << 8) | rtmemreadbyte(q, 0);
+            q = q + 1;
+        }
+    }
+    if (end - q < len) { return 0; }
+    rtmemwritei64(tls, 8, len);
+    return q;
+}
+
+/// The INTEGER fields of the SEQUENCE content at seq (up to max), as (pointer, length) pairs at out; how many were read
+func salivo_rsa_der_ints(seq: int, len: int, out: int, max: int) -> int {
+    let tls = salivo_rsa_tls;
+    let mut p = seq;
+    let end = seq + len;
+    let mut count = 0;
+    while (p < end && count < max) {
+        let c = salivo_rsa_der_tlv(p, end);
+        if (c == 0 || rtmemreadi64(tls, 0) != 2) { break; }
+        let cl = rtmemreadi64(tls, 8);
+        rtmemwritei64(out, count * 16, c);
+        rtmemwritei64(out, count * 16 + 8, cl);
+        count = count + 1;
+        p = c + cl;
+    }
+    return count;
+}
+
+/// "rsa1:<n>:<e>:<d>" in hex from big-endian spans (d may be empty; np = 0 means empty)
+func salivo_rsa_key_string(np: int, nl: int, ep: int, el: int, dp: int, dl: int) -> int {
+    let cap = 8 + 2 * (nl + el + dl);
+    let s = salivo_rsa_x_malloc(cap);
+    if (s == 0) { return salivo_rsa_out_str(0, 0); }
+    rtmemwritei32(s, 0, 828470130); // "rsa1"
+    rtmemwritebyte(s, 4, 58);
+    let mut o = 5;
+    for (let mut part = 0; part < 3; part = part + 1) {
+        let mut p = np;
+        let mut n = nl;
+        if (part == 1) { p = ep; n = el; }
+        if (part == 2) { p = dp; n = dl; }
+        let mut i = 0;
+        while (i < n && rtmemreadbyte(p, i) == 0) { i = i + 1; }  // DER sign byte
+        while (i < n) {
+            let b = rtmemreadbyte(p, i);
+            let hi = b >> 4;
+            let lo = b & 15;
+            rtmemwritebyte(s, o, hi + 48 + (((9 - hi) >> 63) & 39));
+            rtmemwritebyte(s, o + 1, lo + 48 + (((9 - lo) >> 63) & 39));
+            o = o + 2;
+            i = i + 1;
+        }
+        if (part < 2) {
+            rtmemwritebyte(s, o, 58);
+            o = o + 1;
+        }
+    }
+    let r = salivo_rsa_out_str(s, o);
+    salivo_crypto_wipe(s, cap);
+    salivo_rsa_x_free(s);
+    return r;
+}
+
+/// Normalized key from DER: PKCS#1 public/private, SubjectPublicKeyInfo, PKCS#8 private; "" if unknown
+func salivo_rsa_key_from_der(der: int, len: int, depth: int) -> int {
+    let tls = salivo_rsa_tls;
+    if (depth > 2) { return salivo_rsa_out_str(0, 0); }
+    let c = salivo_rsa_der_tlv(der, der + len);
+    if (c == 0 || rtmemreadi64(tls, 0) != 48) { return salivo_rsa_out_str(0, 0); }
+    let cl = rtmemreadi64(tls, 8);
+    // nine (pointer, length) pairs; one set per depth (the recursion is at most three deep)
+    let ints = salivo_rsa_x_calloc(1, 160);
+    if (ints == 0) { return salivo_rsa_out_str(0, 0); }
+    let r = salivo_rsa_key_from_seq(c, cl, depth, ints);
+    salivo_rsa_x_free(ints);
+    return r;
+}
+
+func salivo_rsa_key_from_seq(c: int, cl: int, depth: int, ints: int) -> int {
+    let tls = salivo_rsa_tls;
+    let ni = salivo_rsa_der_ints(c, cl, ints, 9);
+    if (ni == 2) {
+        return salivo_rsa_key_string(rtmemreadi64(ints, 0), rtmemreadi64(ints, 8), rtmemreadi64(ints, 16), rtmemreadi64(ints, 24), 0, 0);
+    }
+    if (ni == 9) {
+        return salivo_rsa_key_string(rtmemreadi64(ints, 16), rtmemreadi64(ints, 24), rtmemreadi64(ints, 32), rtmemreadi64(ints, 40),
+            rtmemreadi64(ints, 48), rtmemreadi64(ints, 56));
+    }
+    // SPKI { AlgorithmIdentifier, BIT STRING } or PKCS#8 { INTEGER 0, AlgorithmIdentifier, OCTET STRING }
+    let mut p = c;
+    let end = c + cl;
+    if (ni == 1) {
+        let c2 = salivo_rsa_der_tlv(p, end);
+        if (c2 == 0) { return salivo_rsa_out_str(0, 0); }
+        p = c2 + rtmemreadi64(tls, 8);  // skip the version INTEGER
+    }
+    let ca = salivo_rsa_der_tlv(p, end);
+    if (ca == 0 || rtmemreadi64(tls, 0) != 48) { return salivo_rsa_out_str(0, 0); }
+    let la = rtmemreadi64(tls, 8);
+    let co = salivo_rsa_der_tlv(ca, ca + la);
+    // rsaEncryption 1.2.840.113549.1.1.1 = 2a 86 48 86 f7 0d 01 01 01
+    if (co == 0 || rtmemreadi64(tls, 0) != 6 || rtmemreadi64(tls, 8) != 9 ||
+        rtmemreadi64(co, 0) != 72354425775621674 || rtmemreadbyte(co, 8) != 1) {
+        return salivo_rsa_out_str(0, 0); // not rsaEncryption
+    }
+    p = ca + la;
+    let cb = salivo_rsa_der_tlv(p, end);
+    if (cb == 0) { return salivo_rsa_out_str(0, 0); }
+    let tb = rtmemreadi64(tls, 0);
+    let lb = rtmemreadi64(tls, 8);
+    if (tb == 3 && lb > 1 && rtmemreadbyte(cb, 0) == 0) { return salivo_rsa_key_from_der(cb + 1, lb - 1, depth + 1); } // BIT STRING
+    if (tb == 4) { return salivo_rsa_key_from_der(cb, lb, depth + 1); }                                              // OCTET STRING
+    return salivo_rsa_out_str(0, 0);
+}
+
+// ---------------------------------------------------------------------------
+// Exported
+// ---------------------------------------------------------------------------
+
+
+/// Offset of lit (a string starting with '-') in the slen bytes at s, searching from offset from; -1 when absent. Eight
+/// bytes at a time are tested for the first byte; a flagged word is checked position by position.
+func salivo_rsa_find(s: int, slen: int, from: int, lit: string) -> int {
+    let lp = rtstrtoptr(lit);
+    let ll = salivo_crypto_strlen(lp);
+    let c0 = rtmemreadbyte(lp, 0);
+    let pat = c0 * 72340172838076673;
+    let mut i = from;
+    while (i < slen) {
+        let mut cand = i;
+        if (i + 8 <= slen) {
+            let v = rtmemreadi64(s, i) ^ pat;
+            let z = (v - 72340172838076673) & (~v) & -9187201950435737472;
+            if (z == 0) {
+                i = i + 8;
+                continue;
+            }
+            cand = i;
+            i = i + 8;
+            for (let mut j = 0; j < 8; j = j + 1) {
+                let q = cand + j;
+                if (q + ll <= slen && rtmemreadbyte(s, q) == c0) {
+                    let mut k = 1;
+                    while (k < ll && rtmemreadbyte(s, q + k) == rtmemreadbyte(lp, k)) { k = k + 1; }
+                    if (k == ll) { return q; }
+                }
+            }
+        } else {
+            let q = i;
+            i = i + 1;
+            if (q + ll <= slen && rtmemreadbyte(s, q) == c0) {
+                let mut k = 1;
+                while (k < ll && rtmemreadbyte(s, q + k) == rtmemreadbyte(lp, k)) { k = k + 1; }
+                if (k == ll) { return q; }
+            }
+        }
+    }
+    return 0 - 1;
+}
+
+/// Normalized key from a PEM block (any of the four RSA forms); "" when it is not one
+pub func salivo_rsa_key_pem_str(pp: int) -> int {
+    if (pp == 0) { return salivo_rsa_out_str(0, 0); }
+    let plen = salivo_crypto_strlen(pp);
+    let h1 = salivo_rsa_find(pp, plen, 0, "-----BEGIN ");
+    if (h1 < 0) { return salivo_rsa_out_str(0, 0); }
+    let h2 = salivo_rsa_find(pp, plen, h1 + 11, "-----");
+    if (h2 < 0) { return salivo_rsa_out_str(0, 0); }
+    let b = h2 + 5;
+    let e = salivo_rsa_find(pp, plen, b, "-----END ");
+    if (e < 0) { return salivo_rsa_out_str(0, 0); }
+    let cap = e - b;
+    let der = salivo_rsa_x_malloc(cap + 1);
+    if (der == 0) { return salivo_rsa_out_str(0, 0); }
+    let n = salivo_rsa_b64_decode(pp + b, cap, 0, der, cap);
+    let mut r = 0;
+    if (n > 0) { r = salivo_rsa_key_from_der(der, n, 0); } else { r = salivo_rsa_out_str(0, 0); }
+    salivo_crypto_wipe(der, cap);
+    salivo_rsa_x_free(der);
+    return r;
+}
+
+/// Normalized public key from a JWK's base64url n and e; "" when they do not decode
+pub func salivo_rsa_key_jwk_str(np: int, ep: int) -> int {
+    if (np == 0 || ep == 0) { return salivo_rsa_out_str(0, 0); }
+    let tls = salivo_rsa_tls;
+    let nb = tls + 80;
+    let eb = tls + 600;
+    let nl = salivo_rsa_b64_decode(np, salivo_crypto_strlen(np), 1, nb, 513);
+    let el = salivo_rsa_b64_decode(ep, salivo_crypto_strlen(ep), 1, eb, 16);
+    if (nl <= 0 || el <= 0) { return salivo_rsa_out_str(0, 0); }
+    return salivo_rsa_key_string(nb, nl, eb, el, 0, 0);
+}
+
+/// Parses "rsa1:n:e:d" into n (w+0), e (w+520) and d (w+1040), sized to the modulus; returns the modulus byte length
+/// or -1. Whether d is present is stored at w+19584.
+func salivo_rsa_parse_key(w: int, key: int) -> int {
+    if (key == 0) { return 0 - 1; }
+    let tls = salivo_rsa_tls;
+    let prefix = rtstrtoptr("rsa1:");
+    for (let mut i = 0; i < 5; i = i + 1) {
+        if (rtmemreadbyte(key, i) != rtmemreadbyte(prefix, i)) { return 0 - 1; }
+    }
+    let mut p = key + 5;
+    for (let mut i = 0; i < 3; i = i + 1) {
+        let mut q = p;
+        if (i < 2) {
+            while (rtmemreadbyte(q, 0) != 58 && rtmemreadbyte(q, 0) != 0) { q = q + 1; }
+            if (rtmemreadbyte(q, 0) == 0) { return 0 - 1; }
+        } else {
+            q = p + salivo_crypto_strlen(p);
+        }
+        rtmemwritei64(tls, 16 + i * 8, p);
+        rtmemwritei64(tls, 40 + i * 8, q - p);
+        p = q + 1;
+    }
+    let l0 = rtmemreadi64(tls, 40);
+    let l1 = rtmemreadi64(tls, 48);
+    let l2 = rtmemreadi64(tls, 56);
+    if (l0 == 0 || (l0 & 1) != 0 || l0 / 2 > 512 || l1 == 0 || (l1 & 1) != 0 || (l2 & 1) != 0) { return 0 - 1; }
+    let buf = w + 18520;
+    let nbytes = l0 / 2;
+    let k = (nbytes + 3) / 4;
+    for (let mut i = 0; i < 3; i = i + 1) {
+        let bl = rtmemreadi64(tls, 40 + i * 8) / 2;
+        let src = rtmemreadi64(tls, 16 + i * 8);
+        if (bl > 512) { return 0 - 1; }
+        for (let mut j = 0; j < bl; j = j + 1) {
+            let hi = salivo_rsa_hexval(rtmemreadbyte(src, 2 * j));
+            let lo = salivo_rsa_hexval(rtmemreadbyte(src, 2 * j + 1));
+            if (hi < 0 || lo < 0) { return 0 - 1; }
+            rtmemwritebyte(buf, j, hi * 16 + lo);
+        }
+        if (salivo_rsa_bn_from_bytes(w + i * 520, buf, bl, k) != 0) { return 0 - 1; }
+    }
+    salivo_crypto_wipe(buf, 512);
+    if (l2 > 0) { rtmemwritei64(w, 19584, 1); } else { rtmemwritei64(w, 19584, 0); }
+    return nbytes;
+}
+
+/// EMSA-PKCS1-v1_5 encoding of SHA-256(msg) into em (len bytes); -1 when the modulus is too small
+func salivo_rsa_emsa_sha256(w: int, msg: int, em: int, len: int) -> int {
+    if (len < 62) { return 0 - 1; }
+    let h = w + 19552;
+    salivo_crypto_sha256_buf(msg, salivo_crypto_strlen(msg), h);
+    let ps = len - 3 - 19 - 32;
+    rtmemwritebyte(em, 0, 0);
+    rtmemwritebyte(em, 1, 1);
+    rtmemfill(em + 2, 255, ps);
+    rtmemwritebyte(em, 2 + ps, 0);
+    let d = em + 3 + ps;
+    // 30 31 30 0d 06 09 60 86 48 01 65 03 04 02 01 05 00 04 20 (DigestInfo prefix for SHA-256)
+    rtmemwritei64(d, 0, -8763994953267269328);
+    rtmemwritei64(d, 8, 360571661426426184);
+    rtmemwritebyte(d, 16, 0);
+    rtmemwritebyte(d, 17, 4);
+    rtmemwritebyte(d, 18, 32);
+    rtmemcopy(h, d + 19, 32);
+    return 0;
+}
+
+/// Bits of a public exponent rounded up to the window size (public: its length may show)
+func salivo_rsa_pub_bits(e: int) -> int {
+    let mut top = 0;
+    let mut i = rtmemreadi64(e, 512) * 32 - 1;
+    while (i >= 0) {
+        if (((rtmemreadu32(e, (i >> 5) * 4) >> (i & 31)) & 1) != 0) {
+            top = i + 1;
+            break;
+        }
+        i = i - 1;
+    }
+    if (top < 4) { return 4; }
+    return (top + 3) / 4 * 4;
+}
+
+/// Limbs r (k of them) as an RsaBn at rb
+func salivo_rsa_bn_set(rb: int, r: int, k: int) {
+    salivo_crypto_wipe(rb, 520);
+    rtmemcopy(r, rb, k * 4);
+    rtmemwritei64(rb, 512, k);
+}
+
+/// RS256 check of a base64url signature over msg: 1 valid, 0 invalid, -1 unusable key
+pub func salivo_rs256_verify(kp: int, mp: int, sp: int) -> int {
+    let w = salivo_rsa_x_calloc(1, 20480);
+    if (w == 0) { return 0 - 1; }
+    let res = salivo_rsa_verify_in(w, kp, mp, sp);
+    salivo_crypto_wipe(w, 20480);
+    salivo_rsa_x_free(w);
+    return res;
+}
+
+func salivo_rsa_verify_in(w: int, kp: int, mp: int, sp: int) -> int {
+    let len = salivo_rsa_parse_key(w, kp);
+    if (len < 0 || mp == 0 || sp == 0) { return 0 - 1; }
+    if (salivo_rsa_mont_init(w) != 0) { return 0 - 1; }
+    let k = rtmemreadi64(w, 2608);
+    let sig = w + 18008;
+    let em = w + 15960;
+    let got = w + 16984;
+    let sl = salivo_rsa_b64_decode(sp, salivo_crypto_strlen(sp), 1, sig, 512);
+    if (sl != len) { return 0; }
+    let s = w + 13888;
+    if (salivo_rsa_bn_from_bytes(s, sig, sl, k) != 0) { return 0; }
+    if (salivo_rsa_bn_ge(s, w + 1560, k) != 0) { return 0; } // s must be below n
+    if (salivo_rsa_emsa_sha256(w, mp, em, len) != 0) { return 0 - 1; }
+    let r = w + 13376;
+    salivo_rsa_mod_exp(w, r, s, w + 520, salivo_rsa_pub_bits(w + 520));
+    let rb = w + 14408;
+    salivo_rsa_bn_set(rb, r, k);
+    salivo_rsa_bn_to_bytes(rb, got, len);
+    let mut diff = 0;
+    for (let mut i = 0; i < len; i = i + 1) { diff = diff | (rtmemreadbyte(got, i) ^ rtmemreadbyte(em, i)); }
+    if (diff == 0) { return 1; }
+    return 0;
+}
+
+/// RS256 signature of msg as base64url; "" when the key has no private exponent or is unusable
+pub func salivo_rs256_sign_str(kp: int, mp: int) -> int {
+    let w = salivo_rsa_x_calloc(1, 20480);
+    if (w == 0) { return salivo_rsa_out_str(0, 0); }
+    let res = salivo_rsa_sign_in(w, kp, mp);
+    salivo_crypto_wipe(w, 20480);
+    salivo_rsa_x_free(w);
+    return res;
+}
+
+func salivo_rsa_sign_in(w: int, kp: int, mp: int) -> int {
+    let len = salivo_rsa_parse_key(w, kp);
+    if (len < 0 || rtmemreadi64(w, 19584) == 0 || mp == 0) { return salivo_rsa_out_str(0, 0); }
+    if (salivo_rsa_mont_init(w) != 0) { return salivo_rsa_out_str(0, 0); }
+    let k = rtmemreadi64(w, 2608);
+    let em = w + 15960;
+    let out = w + 16472;
+    if (salivo_rsa_emsa_sha256(w, mp, em, len) != 0) { return salivo_rsa_out_str(0, 0); }
+    let x = w + 13888;
+    if (salivo_rsa_bn_from_bytes(x, em, len, k) != 0) { return salivo_rsa_out_str(0, 0); }
+    let r = w + 13376;
+    salivo_rsa_mod_exp(w, r, x, w + 1040, 32 * k); // full-length exponent: time independent of d
+    let rb = w + 14408;
+    salivo_rsa_bn_set(rb, r, k);
+    salivo_rsa_bn_to_bytes(rb, out, len);
+    // fault check: the signature must verify under e before it leaves
+    let chk = w + 15448;
+    salivo_rsa_mod_exp(w, chk, r, w + 520, salivo_rsa_pub_bits(w + 520));
+    let cb = w + 14928;
+    salivo_rsa_bn_set(cb, chk, k);
+    let back = w + 17496;
+    salivo_rsa_bn_to_bytes(cb, back, len);
+    let mut diff = 0;
+    for (let mut i = 0; i < len; i = i + 1) { diff = diff | (rtmemreadbyte(back, i) ^ rtmemreadbyte(em, i)); }
+    if (diff != 0) { return salivo_rsa_out_str(0, 0); }
+    return salivo_rsa_b64url_encode(out, len);
+}

@@ -1,0 +1,130 @@
+module dbpool;
+
+// Pool behaviour against SALIVO_DB_URL (postgres or mysql); SALIVO_DB_BADURL has a wrong password.
+><salivo.std.collections::{Vec, vecNew, push, get};
+><salivo.std.thread::{spawnwith, join, Thread};
+><salivo.std.db::{DbPool, DbConn, DbRows, dbOpen, dbOpenError, poolOk, dbAcquire, connOk, dbError, poolError, dbQuery, dbExec, dbBegin, dbInTxn, rowsOk, cellText, poolStat, setIdleCheck, dbDriver};
+
+global let g_pool = 0;
+
+func pidSql(DbPool pool) -> string {
+    if (dbDriver(pool) == 2) { return "SELECT pg_backend_pid()"; }
+    return "SELECT CONNECTION_ID()";
+}
+
+func killSql(DbPool pool, string pid) -> string {
+    if (dbDriver(pool) == 2) { return "SELECT pg_terminate_backend(" + pid + ")"; }
+    return "KILL " + pid;
+}
+
+func count(DbPool pool) -> string {
+    let c = dbAcquire(pool);
+    if (!connOk(c)) {
+        return "checkout failed: " + poolError(pool);
+    }
+    let r = dbQuery(c, "SELECT n FROM s364_counter");
+    if (!rowsOk(r)) {
+        return "query failed: " + dbError(c);
+    }
+    return cellText(r, 0, 0);
+}
+
+// Starts a transaction, deletes, and returns without committing: the drop must roll back
+func abandonTransaction(DbPool pool) -> bool {
+    let c = dbAcquire(pool);
+    dbBegin(c);
+    dbExec(c, "UPDATE s364_counter SET n = -1");
+    return dbInTxn(c);
+}
+
+func worker(int iters) -> int {
+    let pool = DbPool { handle: g_pool };
+    let mut done = 0;
+    for (let mut i = 0; i < iters; i = i + 1) {
+        let c = dbAcquire(pool);
+        if (connOk(c) && dbExec(c, "UPDATE s364_counter SET n = n + 1") == 1) {
+            done = done + 1;
+        }
+    }
+    return done;
+}
+
+func holdTwoThenTimeout(DbPool pool) -> int {
+    let a = dbAcquire(pool);
+    let b = dbAcquire(pool);
+    let third = dbAcquire(pool);
+    outln("third ", connOk(third), " ", third.handle, " ", poolError(pool));
+    return poolStat(pool, 6);
+}
+
+func killFrom(DbPool pool, string pid) -> bool {
+    let k = dbAcquire(pool);
+    let r = dbQuery(k, killSql(pool, pid));
+    let ok = rowsOk(r) || len(dbError(k)) == 0;
+    // termination is asynchronous: wait until the server no longer lists the victim
+    let mut probe = "SELECT count(*) FROM pg_stat_activity WHERE pid = " + pid;
+    if (dbDriver(pool) == 3) { probe = "SELECT COUNT(*) FROM information_schema.processlist WHERE id = " + pid; }
+    let mut left = "1";
+    let mut tries = 0;
+    while (left != "0" && tries < 200) {
+        let q = dbQuery(k, probe);
+        left = cellText(q, 0, 0);
+        tries = tries + 1;
+    }
+    return ok && left == "0";
+}
+
+// Kills the server side of a checked-out connection from a second one, then returns both to the
+// pool: the killer first, so the dead connection is the next one handed out
+func killIdleBackend(DbPool pool) -> bool {
+    let victim = dbAcquire(pool);
+    let r = dbQuery(victim, pidSql(pool));
+    let pid = cellText(r, 0, 0);
+    return killFrom(pool, pid);
+}
+
+func setupTable(DbPool pool) -> string {
+    let setup = dbAcquire(pool);
+    dbExec(setup, "DROP TABLE IF EXISTS s364_counter");
+    dbExec(setup, "CREATE TABLE s364_counter (n INT)");
+    dbExec(setup, "INSERT INTO s364_counter VALUES (0)");
+    let r = dbQuery(setup, "SELECT n FROM s364_counter");
+    return cellText(r, 0, 0);
+}
+
+func main() -> int {
+    let bad = dbOpen(env("SALIVO_DB_BADURL", ""), 2, 2000);
+    outln("badauth ", poolOk(bad), " ", len(dbOpenError()) > 0);
+
+    let pool = dbOpen(env("SALIVO_DB_URL", ""), 2, 300);
+    if (!poolOk(pool)) {
+        outln("open failed: " + dbOpenError());
+        return 1;
+    }
+    outln("setup ", setupTable(pool));
+
+    outln("timeouts ", holdTwoThenTimeout(pool));
+
+    outln("abandoned-in-txn ", abandonTransaction(pool));
+    outln("after-drop ", count(pool), " rollbacks ", poolStat(pool, 8));
+
+    // 6 threads x 25 checkouts over a pool of 2
+    g_pool = pool.handle;
+    let mut ts = vecNew<Thread>();
+    for (let mut t = 0; t < 6; t = t + 1) {
+        ts = push<Thread>(ts, spawnwith(worker, 25));
+    }
+    let mut total = 0;
+    for (let mut t = 0; t < 6; t = t + 1) {
+        let th = get<Thread>(ts, t);
+        total = total + join(th);
+    }
+    outln("threads ", total, " counter ", count(pool), " open<=max ", poolStat(pool, 0) <= 2);
+
+    // A backend killed while its connection is idle in the pool: the next checkout health-checks it
+    outln("killed ", killIdleBackend(pool));
+    setIdleCheck(pool, 0);
+    let broken_before = poolStat(pool, 7);
+    outln("recovered ", count(pool), " broken+ ", poolStat(pool, 7) > broken_before);
+    return 0;
+}

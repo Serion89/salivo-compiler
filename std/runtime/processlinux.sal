@@ -1,0 +1,867 @@
+module runtime.processlinux;
+// SPDX-License-Identifier: Apache-2.0
+
+// Linux OS implementation of child processes, shell runs, process control and pseudo-terminals (Phase 8, Module 3c,
+// Linux port). Ported line by line from crates/salivo_backend/src/salivo_fsx.inc (section 6) and salivo_sys_runtime.c
+// (terminate, alive, spawn, reap, run*); the C code is the specification, including every return value and
+// every place where it retries EINTR. macOS keeps the C runtime.
+//
+// After fork the child calls only setsid, open, ioctl, dup2, close, setenv (pty only), execv and _exit: every argv
+// array, window size and path is built before fork, and nothing is allocated in the child.
+//
+// Constants (Linux x86-64 and arm64, musl and glibc): O_RDWR 2, O_NOCTTY 0x100, O_NONBLOCK 0x800, O_CLOEXEC 0x80000,
+// F_GETFL 3, F_SETFL 4, SIGHUP 1, SIGKILL 9, SIGPIPE 13, SIGTERM 15, SIG_IGN 1, WNOHANG 1, POLLIN 1, POLLOUT 4,
+// EPERM 1, ESRCH 3, EINTR 4, ECHILD 10, EAGAIN 11, TIOCSCTTY 0x540E, TIOCSWINSZ 0x5414,
+// struct winsize (termios.h): ws_row u16 +0, ws_col u16 +2, ws_xpixel u16 +4, ws_ypixel u16 +6
+// struct pollfd (poll.h): fd i32 +0, events i16 +4, revents i16 +6; struct timespec: tv_sec +0, tv_nsec +8
+// SYS_INVALID_ARG -7, SYS_OS -8, SYS_INVALID_HANDLE -10, no free slot -11, SYS_UNSUPPORTED -12.
+//
+// Statics: the child table (64 slots) and the run table (64 slots) are lazily allocated blocks published with atomicCas,
+// each with a pthread mutex initialised on the block (C: fsx_child_mtx, g_run_mu). The pty table stays in C (see the
+// end of the file).
+//
+// The backend's IR already declares libc fflush (ptr) and several other stdio functions, so fflush(NULL) is called
+// as fflush_unlocked, the same function in musl and glibc.
+
+extern "c" func salivo_proc_x_malloc(size: int) -> int = "malloc";
+extern "c" func salivo_proc_x_calloc(count: int, size: int) -> int = "calloc";
+extern "c" func salivo_proc_x_realloc(ptr: int, size: int) -> int = "realloc";
+extern "c" func salivo_proc_x_free(ptr: int) = "free";
+extern "c" func salivo_proc_x_errno_location() -> int = "__errno_location";
+extern "c" func salivo_proc_x_open(path: int, flags: i32) -> i32 = "open";
+extern "c" func salivo_proc_x_close(fd: i32) -> i32 = "close";
+extern "c" func salivo_proc_x_read(fd: i32, buf: int, n: int) -> int = "read";
+extern "c" func salivo_proc_x_write(fd: i32, buf: int, n: int) -> int = "write";
+extern "c" func salivo_proc_x_lseek(fd: i32, off: int, whence: i32) -> int = "lseek";
+extern "c" func salivo_proc_x_pipe2(fds: int, flags: i32) -> i32 = "pipe2";
+extern "c" func salivo_proc_x_fork() -> i32 = "fork";
+extern "c" func salivo_proc_x_dup2(oldfd: i32, newfd: i32) -> i32 = "dup2";
+extern "c" func salivo_proc_x_execv(path: int, argv: int) -> i32 = "execv";
+extern "c" func salivo_proc_x_exit(code: i32) = "_exit";
+extern "c" func salivo_proc_x_kill(pid: i32, sig: i32) -> i32 = "kill";
+extern "c" func salivo_proc_x_waitpid(pid: i32, status: int, options: i32) -> i32 = "waitpid";
+extern "c" func salivo_proc_x_signal(sig: i32, handler: int) -> int = "signal";
+extern "c" func salivo_proc_x_setsid() -> i32 = "setsid";
+extern "c" func salivo_proc_x_ioctl(fd: i32, req: int, arg: int) -> i32 = "ioctl";
+extern "c" func salivo_proc_x_fcntl(fd: i32, cmd: i32, arg: i32) -> i32 = "fcntl";
+extern "c" func salivo_proc_x_poll(fds: int, nfds: int, timeout: i32) -> i32 = "poll";
+extern "c" func salivo_proc_x_posix_openpt(flags: i32) -> i32 = "posix_openpt";
+extern "c" func salivo_proc_x_grantpt(fd: i32) -> i32 = "grantpt";
+extern "c" func salivo_proc_x_unlockpt(fd: i32) -> i32 = "unlockpt";
+extern "c" func salivo_proc_x_ptsname(fd: i32) -> int = "ptsname";
+extern "c" func salivo_proc_x_setenv(name: int, value: int, overwrite: i32) -> i32 = "setenv";
+extern "c" func salivo_proc_x_usleep(us: i32) -> i32 = "usleep";
+extern "c" func salivo_proc_x_nanosleep(req: int, rem: int) -> i32 = "nanosleep";
+extern "c" func salivo_proc_x_fflush(stream: int) -> i32 = "fflush_unlocked";
+extern "c" func salivo_proc_x_mkstemp(tmpl: int) -> i32 = "mkstemp";
+extern "c" func salivo_proc_x_unlink(path: int) -> i32 = "unlink";
+extern "c" func salivo_proc_x_pthread_mutex_init(m: int, attr: int) -> i32 = "pthread_mutex_init";
+extern "c" func salivo_proc_x_pthread_mutex_lock(m: int) -> i32 = "pthread_mutex_lock";
+extern "c" func salivo_proc_x_pthread_mutex_unlock(m: int) -> i32 = "pthread_mutex_unlock";
+
+// -----------------------------------------------------------------------------
+// Helpers
+// -----------------------------------------------------------------------------
+
+func salivo_proc_errno() -> int {
+    let p = salivo_proc_x_errno_location();
+    let raw = (rtmemreadbyte(p, 0) & 255) | ((rtmemreadbyte(p, 1) & 255) << 8) | ((rtmemreadbyte(p, 2) & 255) << 16) | ((rtmemreadbyte(p, 3) & 255) << 24);
+    if ((raw & 2147483648) != 0) { return raw | (0 - 4294967296); }
+    return raw;
+}
+
+func salivo_proc_cstrlen(p: int) -> int {
+    if (p == 0) { return 0; }
+    let mut n = 0;
+    while (rtmemreadbyte(p, n) != 0) { n = n + 1; }
+    return n;
+}
+
+func salivo_proc_read_i32(p: int) -> int {
+    let raw = (rtmemreadbyte(p, 0) & 255) | ((rtmemreadbyte(p, 1) & 255) << 8) | ((rtmemreadbyte(p, 2) & 255) << 16) | ((rtmemreadbyte(p, 3) & 255) << 24);
+    if ((raw & 2147483648) != 0) { return raw | (0 - 4294967296); }
+    return raw;
+}
+
+func salivo_proc_write_i32(p: int, v: int) {
+    rtmemwritebyte(p, 0, v & 255);
+    rtmemwritebyte(p, 1, (v >> 8) & 255);
+    rtmemwritebyte(p, 2, (v >> 16) & 255);
+    rtmemwritebyte(p, 3, (v >> 24) & 255);
+}
+
+/// Exit code of a wait status: WIFEXITED ? WEXITSTATUS : 128 + (WIFSIGNALED ? WTERMSIG : 0)
+func salivo_proc_exit_code(st: int) -> int {
+    let sig = st & 127;
+    if (sig == 0) { return (st >> 8) & 255; }
+    if (sig != 127) { return 128 + sig; }
+    return 128;
+}
+
+/// A pollfd for fd and events in a fresh 8-byte block (0 when out of memory)
+func salivo_proc_pollfd(fd: int, events: int) -> int {
+    let p = salivo_proc_x_calloc(1, 8);
+    if (p == 0) { return 0; }
+    salivo_proc_write_i32(p, fd);
+    rtmemwritebyte(p, 4, events & 255);
+    rtmemwritebyte(p, 5, (events >> 8) & 255);
+    return p;
+}
+
+/// One block holding an argv table and a private copy of args: args split on '\n' into one argument each, an empty
+/// args giving { path }. The table is at the start of the block (NULL ended); free the block once. 0 when out of memory.
+func salivo_proc_argv_build(path: int, args: int) -> int {
+    let n = salivo_proc_cstrlen(args);
+    let mut nl = 0;
+    let mut i = 0;
+    while (i < n) {
+        if (rtmemreadbyte(args, i) == 10) { nl = nl + 1; }
+        i = i + 1;
+    }
+    let count = nl + 2;
+    let tab = (count + 1) * 8;
+    let blk = salivo_proc_x_calloc(1, tab + n + 1);
+    if (blk == 0) { return 0; }
+    let buf = blk + tab;
+    if (n > 0) { rtmemcopy(args, buf, n); }
+    rtmemwritebyte(buf, n, 0);
+    if (n == 0) {
+        rtmemwritei64(blk, 0, path);
+        return blk;
+    }
+    let mut argc = 0;
+    let mut tok = buf;
+    let mut k = 0;
+    while (k < n) {
+        if (rtmemreadbyte(buf, k) == 10) {
+            rtmemwritebyte(buf, k, 0);
+            rtmemwritei64(blk, argc * 8, tok);
+            argc = argc + 1;
+            tok = buf + k + 1;
+        }
+        k = k + 1;
+    }
+    rtmemwritei64(blk, argc * 8, tok);
+    return blk;
+}
+
+/// { "sh", "-c", cmd, NULL } for execv("/bin/sh", ...), like execl("/bin/sh", "sh", "-c", cmd, NULL); 0 when out of memory
+func salivo_proc_sh_argv(cmd: int) -> int {
+    let a = salivo_proc_x_calloc(1, 32);
+    if (a == 0) { return 0; }
+    rtmemwritei64(a, 0, rtstrtoptr("sh"));
+    rtmemwritei64(a, 8, rtstrtoptr("-c"));
+    rtmemwritei64(a, 16, cmd);
+    return a;
+}
+
+// -----------------------------------------------------------------------------
+// Child processes with streaming pipes (up to 64, lock-guarded)
+// State block: mutex +0 (64 bytes); slot i (0..63) at 64 + i * 80: active +0, pid +8, in_w +16, out_r[0] +24,
+// out_r[1] +32, eof[0] +40, eof[1] +48, reaped +56, code +64
+// -----------------------------------------------------------------------------
+
+shared let mut salivo_proc_child_cell: [int; 1];
+
+func salivo_proc_child_state() -> int {
+    let cell = salivo_proc_child_cell;
+    let cur = atomicLoad(cell);
+    if (cur != 0) { return cur; }
+    let fresh = salivo_proc_x_calloc(1, 64 + 64 * 80);
+    if (fresh == 0) { return 0; }
+    let m: int = salivo_proc_x_pthread_mutex_init(fresh, 0);
+    let prev = atomicCas(cell, 0, fresh);
+    if (prev == 0) { return fresh; }
+    salivo_proc_x_free(fresh);
+    return prev;
+}
+
+/// The slot of handle h when it is active, else 0 (the caller holds the lock)
+func salivo_proc_child_get(st: int, h: int) -> int {
+    if (h < 1 || h > 64) { return 0; }
+    let c = st + 64 + (h - 1) * 80;
+    if (rtmemreadi64(c, 0) == 0) { return 0; }
+    return c;
+}
+
+/// Closes every pipe end of a failed child_open that was opened (fds start at -1; only fds from the OS are closed)
+func salivo_proc_child_fail(fds: int) -> int {
+    let mut i = 0;
+    while (i < 6) {
+        let fd = salivo_proc_read_i32(fds + i * 4);
+        if (fd >= 0) { let c: int = salivo_proc_x_close(fd); }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+func salivo_proc_os_child_open(cmd_ptr: int) -> int {
+    if (cmd_ptr == 0 || rtmemreadbyte(cmd_ptr, 0) == 0) { return 0 - 1; }
+    let st = salivo_proc_child_state();
+    if (st == 0) { return 0 - 1; }
+    let argv = salivo_proc_sh_argv(cmd_ptr);
+    // pipe fds: pin +0/+4, pout +8/+12, perr +16/+20; all start at -1
+    let fds = salivo_proc_x_malloc(32);
+    if (argv == 0 || fds == 0) {
+        salivo_proc_x_free(argv);
+        salivo_proc_x_free(fds);
+        return 0 - 1;
+    }
+    let mut i = 0;
+    while (i < 6) { salivo_proc_write_i32(fds + i * 4, 0 - 1); i = i + 1; }
+    // O_CLOEXEC (0x80000 = 524288)
+    let p1: int = salivo_proc_x_pipe2(fds, 524288);
+    let mut bad = p1 != 0;
+    if (!bad) {
+        let p2: int = salivo_proc_x_pipe2(fds + 8, 524288);
+        bad = p2 != 0;
+    }
+    if (!bad) {
+        let p3: int = salivo_proc_x_pipe2(fds + 16, 524288);
+        bad = p3 != 0;
+    }
+    if (bad) {
+        let r = salivo_proc_child_fail(fds);
+        salivo_proc_x_free(argv);
+        salivo_proc_x_free(fds);
+        return r;
+    }
+    let pin_r = salivo_proc_read_i32(fds);
+    let pin_w = salivo_proc_read_i32(fds + 4);
+    let pout_r = salivo_proc_read_i32(fds + 8);
+    let pout_w = salivo_proc_read_i32(fds + 12);
+    let perr_r = salivo_proc_read_i32(fds + 16);
+    let perr_w = salivo_proc_read_i32(fds + 20);
+    let binsh = rtstrtoptr("/bin/sh");
+    let pid: int = salivo_proc_x_fork();
+    if (pid == 0) {
+        // dup2 clears close-on-exec on 0, 1 and 2; every other pipe end closes at exec
+        let d0: int = salivo_proc_x_dup2(pin_r, 0);
+        let d1: int = salivo_proc_x_dup2(pout_w, 1);
+        let d2: int = salivo_proc_x_dup2(perr_w, 2);
+        let x: int = salivo_proc_x_execv(binsh, argv);
+        salivo_proc_x_exit(127);
+    }
+    if (pid < 0) {
+        let r = salivo_proc_child_fail(fds);
+        salivo_proc_x_free(argv);
+        salivo_proc_x_free(fds);
+        return r;
+    }
+    let c1: int = salivo_proc_x_close(pin_r);
+    let c2: int = salivo_proc_x_close(pout_w);
+    let c3: int = salivo_proc_x_close(perr_w);
+    // writing to a child that exited must fail with EPIPE, not kill this process (SIG_IGN = 1)
+    let sg = salivo_proc_x_signal(13, 1);
+    salivo_proc_x_free(argv);
+    salivo_proc_x_free(fds);
+
+    let lk: int = salivo_proc_x_pthread_mutex_lock(st);
+    let mut slot = 0 - 1;
+    let mut s = 0;
+    while (s < 64) {
+        let c = st + 64 + s * 80;
+        if (rtmemreadi64(c, 0) == 0) {
+            slot = s;
+            rtmemwritei64(c, 8, pid);
+            rtmemwritei64(c, 16, pin_w);
+            rtmemwritei64(c, 24, pout_r);
+            rtmemwritei64(c, 32, perr_r);
+            rtmemwritei64(c, 40, 0);
+            rtmemwritei64(c, 48, 0);
+            rtmemwritei64(c, 56, 0);
+            rtmemwritei64(c, 64, 0);
+            rtmemwritei64(c, 0, 1);
+            break;
+        }
+        s = s + 1;
+    }
+    let u: int = salivo_proc_x_pthread_mutex_unlock(st);
+    if (slot < 0) {
+        // table full: stop the child and release everything
+        let k: int = salivo_proc_x_kill(pid, 9);
+        let w: int = salivo_proc_x_waitpid(pid, 0, 0);
+        let c4: int = salivo_proc_x_close(pin_w);
+        let c5: int = salivo_proc_x_close(pout_r);
+        let c6: int = salivo_proc_x_close(perr_r);
+        return 0 - 1;
+    }
+    return slot + 1;
+}
+
+func salivo_proc_os_child_write(h: int, s_ptr: int) -> int {
+    if (s_ptr == 0) { return 0 - 1; }
+    let n = salivo_proc_cstrlen(s_ptr);
+    let st = salivo_proc_child_state();
+    if (st == 0) { return 0 - 1; }
+    let lk: int = salivo_proc_x_pthread_mutex_lock(st);
+    let c = salivo_proc_child_get(st, h);
+    let mut w = 0 - 1;
+    if (c != 0) { w = rtmemreadi64(c, 16); }
+    let u: int = salivo_proc_x_pthread_mutex_unlock(st);
+    if (w < 0) { return 0 - 1; }
+    let mut done = 0;
+    while (done < n) {
+        let k = salivo_proc_x_write(w, s_ptr + done, n - done);
+        if (k < 0) {
+            if (salivo_proc_errno() == 4) { continue; } // EINTR
+            if (done > 0) { return done; }
+            return 0 - 1;
+        }
+        done = done + k;
+    }
+    return n;
+}
+
+func salivo_proc_os_child_close_input(h: int) -> int {
+    let st = salivo_proc_child_state();
+    if (st == 0) { return 0 - 1; }
+    let lk: int = salivo_proc_x_pthread_mutex_lock(st);
+    let c = salivo_proc_child_get(st, h);
+    let mut r = 0 - 1;
+    if (c != 0 && rtmemreadi64(c, 16) >= 0) {
+        let x: int = salivo_proc_x_close(rtmemreadi64(c, 16));
+        rtmemwritei64(c, 16, 0 - 1);
+        r = 0;
+    }
+    let u: int = salivo_proc_x_pthread_mutex_unlock(st);
+    return r;
+}
+
+func salivo_proc_os_child_read_str(h: int, stream: int, timeout_ms: int) -> string {
+    if (stream != 0 && stream != 1) { return ""; }
+    let st = salivo_proc_child_state();
+    if (st == 0) { return ""; }
+    let lk: int = salivo_proc_x_pthread_mutex_lock(st);
+    let c = salivo_proc_child_get(st, h);
+    if (c == 0 || rtmemreadi64(c, 40 + stream * 8) != 0) {
+        let u: int = salivo_proc_x_pthread_mutex_unlock(st);
+        return "";
+    }
+    let fd = rtmemreadi64(c, 24 + stream * 8);
+    let u1: int = salivo_proc_x_pthread_mutex_unlock(st);
+    let pfd = salivo_proc_pollfd(fd, 1); // POLLIN
+    if (pfd == 0) { return ""; }
+    let mut tmo = timeout_ms;
+    if (timeout_ms < 0) { tmo = 0 - 1; }
+    let mut pr: int = salivo_proc_x_poll(pfd, 1, tmo);
+    while (pr < 0 && salivo_proc_errno() == 4) { pr = salivo_proc_x_poll(pfd, 1, tmo); }
+    salivo_proc_x_free(pfd);
+    if (pr <= 0) { return ""; }
+    let buf = salivo_proc_x_malloc(65536);
+    if (buf == 0) { return ""; }
+    let mut got = salivo_proc_x_read(fd, buf, 65536);
+    while (got < 0 && salivo_proc_errno() == 4) { got = salivo_proc_x_read(fd, buf, 65536); }
+    if (got <= 0) {
+        salivo_proc_x_free(buf);
+        let lk2: int = salivo_proc_x_pthread_mutex_lock(st);
+        if (salivo_proc_child_get(st, h) == c) { rtmemwritei64(c, 40 + stream * 8, 1); }
+        let u2: int = salivo_proc_x_pthread_mutex_unlock(st);
+        return "";
+    }
+    let res = salivo_proc_out_str(buf, got);
+    salivo_proc_x_free(buf);
+    return res;
+}
+
+func salivo_proc_os_child_eof(h: int, stream: int) -> int {
+    if (stream != 0 && stream != 1) { return 1; }
+    let st = salivo_proc_child_state();
+    if (st == 0) { return 1; }
+    let lk: int = salivo_proc_x_pthread_mutex_lock(st);
+    let c = salivo_proc_child_get(st, h);
+    let mut r = 1;
+    if (c != 0) { r = rtmemreadi64(c, 40 + stream * 8); }
+    let u: int = salivo_proc_x_pthread_mutex_unlock(st);
+    return r;
+}
+
+func salivo_proc_os_child_wait(h: int, timeout_ms: int) -> int {
+    let st = salivo_proc_child_state();
+    if (st == 0) { return 0 - 1; }
+    let lk: int = salivo_proc_x_pthread_mutex_lock(st);
+    let c = salivo_proc_child_get(st, h);
+    if (c == 0) {
+        let u: int = salivo_proc_x_pthread_mutex_unlock(st);
+        return 0 - 1;
+    }
+    if (rtmemreadi64(c, 56) != 0) {
+        let code = rtmemreadi64(c, 64);
+        let u: int = salivo_proc_x_pthread_mutex_unlock(st);
+        return code;
+    }
+    let pid = rtmemreadi64(c, 8);
+    let u1: int = salivo_proc_x_pthread_mutex_unlock(st);
+    let status = salivo_proc_x_calloc(1, 8);
+    if (status == 0) { return 0 - 1; }
+    let mut waited = 0;
+    while (true) {
+        rtmemwritei64(status, 0, 0);
+        let w: int = salivo_proc_x_waitpid(pid, status, 1); // WNOHANG
+        let mut err = 0;
+        if (w < 0) { err = salivo_proc_errno(); }
+        if (w == pid || (w < 0 && err != 4)) {
+            let mut code = 1;
+            if (w >= 0) { code = salivo_proc_exit_code(salivo_proc_read_i32(status)); }
+            salivo_proc_x_free(status);
+            let lk2: int = salivo_proc_x_pthread_mutex_lock(st);
+            if (salivo_proc_child_get(st, h) == c && rtmemreadi64(c, 56) == 0) {
+                rtmemwritei64(c, 56, 1);
+                rtmemwritei64(c, 64, code);
+            }
+            if (salivo_proc_child_get(st, h) == c) { code = rtmemreadi64(c, 64); }
+            let u2: int = salivo_proc_x_pthread_mutex_unlock(st);
+            return code;
+        }
+        if (timeout_ms >= 0 && waited >= timeout_ms) {
+            salivo_proc_x_free(status);
+            return 0 - 1;
+        }
+        // polls every 5 ms (no pidfd before Linux 5.3), like C
+        let sl: int = salivo_proc_x_usleep(5000);
+        waited = waited + 5;
+    }
+    return 0 - 1;
+}
+
+func salivo_proc_os_child_kill(h: int) -> int {
+    let st = salivo_proc_child_state();
+    if (st == 0) { return 0 - 1; }
+    let lk: int = salivo_proc_x_pthread_mutex_lock(st);
+    let c = salivo_proc_child_get(st, h);
+    let mut r = 0 - 1;
+    if (c != 0 && rtmemreadi64(c, 56) == 0) {
+        let k: int = salivo_proc_x_kill(rtmemreadi64(c, 8), 9);
+        if (k == 0) { r = 0; }
+    }
+    let u: int = salivo_proc_x_pthread_mutex_unlock(st);
+    return r;
+}
+
+func salivo_proc_os_child_free(h: int) -> int {
+    let st = salivo_proc_child_state();
+    if (st == 0) { return 0 - 1; }
+    let lk: int = salivo_proc_x_pthread_mutex_lock(st);
+    let c = salivo_proc_child_get(st, h);
+    if (c == 0) {
+        let u: int = salivo_proc_x_pthread_mutex_unlock(st);
+        return 0 - 1;
+    }
+    let pid = rtmemreadi64(c, 8);
+    let in_w = rtmemreadi64(c, 16);
+    let out0 = rtmemreadi64(c, 24);
+    let out1 = rtmemreadi64(c, 32);
+    let reaped = rtmemreadi64(c, 56);
+    rtmemfill(c, 0, 80);
+    let u: int = salivo_proc_x_pthread_mutex_unlock(st);
+    if (reaped == 0) {
+        let w: int = salivo_proc_x_waitpid(pid, 0, 1); // WNOHANG
+        if (w == 0) {
+            let k: int = salivo_proc_x_kill(pid, 9);
+            let mut w2: int = salivo_proc_x_waitpid(pid, 0, 0);
+            while (w2 < 0 && salivo_proc_errno() == 4) { w2 = salivo_proc_x_waitpid(pid, 0, 0); }
+        }
+    }
+    if (in_w >= 0) { let c0: int = salivo_proc_x_close(in_w); }
+    let c1: int = salivo_proc_x_close(out0);
+    let c2: int = salivo_proc_x_close(out1);
+    return 0;
+}
+
+// -----------------------------------------------------------------------------
+// salivo_sys_run: a command through /bin/sh -c with stdin text, stdout and stderr captured through temporary files
+// State block: mutex +0 (64 bytes); slot h (1..64) at 64 + h * 32: used +0, code +8, out +16, err +24
+// -----------------------------------------------------------------------------
+
+shared let mut salivo_proc_run_cell: [int; 1];
+
+func salivo_proc_run_state() -> int {
+    let cell = salivo_proc_run_cell;
+    let cur = atomicLoad(cell);
+    if (cur != 0) { return cur; }
+    let fresh = salivo_proc_x_calloc(1, 64 + 65 * 32);
+    if (fresh == 0) { return 0; }
+    let m: int = salivo_proc_x_pthread_mutex_init(fresh, 0);
+    let prev = atomicCas(cell, 0, fresh);
+    if (prev == 0) { return fresh; }
+    salivo_proc_x_free(fresh);
+    return prev;
+}
+
+/// An anonymous temporary file (the file tmpfile() makes: created in /tmp, unlinked at once); its fd or -1
+func salivo_proc_tmpfile() -> int {
+    let tmpl = salivo_proc_x_malloc(32);
+    if (tmpl == 0) { return 0 - 1; }
+    let lit = rtstrtoptr("/tmp/salivo_run_XXXXXX");
+    rtmemcopy(lit, tmpl, 22);
+    rtmemwritebyte(tmpl, 22, 0);
+    let fd: int = salivo_proc_x_mkstemp(tmpl);
+    if (fd >= 0) { let u: int = salivo_proc_x_unlink(tmpl); }
+    salivo_proc_x_free(tmpl);
+    return fd;
+}
+
+/// Everything in the file from offset 0 as a NUL-terminated heap block (0 when out of memory)
+func salivo_proc_slurp(fd: int) -> int {
+    let off = salivo_proc_x_lseek(fd, 0, 0);
+    let mut cap = 4096;
+    let mut buf = salivo_proc_x_malloc(cap);
+    if (buf == 0) { return 0; }
+    let mut n = 0;
+    while (true) {
+        let r = salivo_proc_x_read(fd, buf + n, cap - n - 1);
+        if (r < 0) {
+            if (salivo_proc_errno() == 4) { continue; }
+            break;
+        }
+        if (r == 0) { break; }
+        n = n + r;
+        if (n + 1 >= cap) {
+            cap = cap * 2;
+            let nb = salivo_proc_x_realloc(buf, cap);
+            if (nb == 0) { salivo_proc_x_free(buf); return 0; }
+            buf = nb;
+        }
+    }
+    rtmemwritebyte(buf, n, 0);
+    return buf;
+}
+
+/// Writes all of the C string s to fd (EINTR retried), then rewinds it
+func salivo_proc_fill(fd: int, s: int) {
+    let n = salivo_proc_cstrlen(s);
+    let mut done = 0;
+    while (done < n) {
+        let k = salivo_proc_x_write(fd, s + done, n - done);
+        if (k < 0) {
+            if (salivo_proc_errno() == 4) { continue; }
+            break;
+        }
+        done = done + k;
+    }
+    let off = salivo_proc_x_lseek(fd, 0, 0);
+}
+
+func salivo_proc_os_sys_run(cmd_ptr: int, input_ptr: int) -> int {
+    if (cmd_ptr == 0 || rtmemreadbyte(cmd_ptr, 0) == 0) { return 0 - 7; } // SYS_INVALID_ARG
+    let fin = salivo_proc_tmpfile();
+    let fout = salivo_proc_tmpfile();
+    let ferr = salivo_proc_tmpfile();
+    let mut code = 0 - 8; // SYS_OS
+    if (fin >= 0 && fout >= 0 && ferr >= 0) {
+        if (input_ptr != 0 && rtmemreadbyte(input_ptr, 0) != 0) {
+            salivo_proc_fill(fin, input_ptr);
+        } else {
+            let off = salivo_proc_x_lseek(fin, 0, 0);
+        }
+        let argv = salivo_proc_sh_argv(cmd_ptr);
+        if (argv != 0) {
+            let fl: int = salivo_proc_x_fflush(0);
+            let binsh = rtstrtoptr("/bin/sh");
+            let pid: int = salivo_proc_x_fork();
+            if (pid == 0) {
+                let d0: int = salivo_proc_x_dup2(fin, 0);
+                let d1: int = salivo_proc_x_dup2(fout, 1);
+                let d2: int = salivo_proc_x_dup2(ferr, 2);
+                let x: int = salivo_proc_x_execv(binsh, argv);
+                salivo_proc_x_exit(127);
+            }
+            if (pid > 0) {
+                let status = salivo_proc_x_calloc(1, 8);
+                if (status != 0) {
+                    let mut w: int = salivo_proc_x_waitpid(pid, status, 0);
+                    while (w < 0 && salivo_proc_errno() == 4) { w = salivo_proc_x_waitpid(pid, status, 0); }
+                    // ECHILD: someone else (sys.reap) collected it; the exit status is lost
+                    if (w < 0) {
+                        code = 1;
+                    } else {
+                        code = salivo_proc_exit_code(salivo_proc_read_i32(status));
+                    }
+                    salivo_proc_x_free(status);
+                }
+            }
+            salivo_proc_x_free(argv);
+        }
+    }
+    let mut h = 0 - 10; // SYS_INVALID_HANDLE
+    if (code == 0 - 8) { h = 0 - 8; }
+    if (code != 0 - 8) {
+        let out = salivo_proc_slurp(fout);
+        let err = salivo_proc_slurp(ferr);
+        h = 0 - 10;
+        let st = salivo_proc_run_state();
+        if (st != 0) {
+            let lk: int = salivo_proc_x_pthread_mutex_lock(st);
+            let mut i = 1;
+            while (i <= 64) {
+                let r = st + 64 + i * 32;
+                if (rtmemreadi64(r, 0) == 0) {
+                    rtmemwritei64(r, 8, code);
+                    rtmemwritei64(r, 16, out);
+                    rtmemwritei64(r, 24, err);
+                    rtmemwritei64(r, 0, 1);
+                    h = i;
+                    break;
+                }
+                i = i + 1;
+            }
+            let u: int = salivo_proc_x_pthread_mutex_unlock(st);
+        }
+        if (h < 0) {
+            salivo_proc_x_free(out);
+            salivo_proc_x_free(err);
+            h = 0 - 11;
+        }
+    }
+    if (fin >= 0) { let c: int = salivo_proc_x_close(fin); }
+    if (fout >= 0) { let c: int = salivo_proc_x_close(fout); }
+    if (ferr >= 0) { let c: int = salivo_proc_x_close(ferr); }
+    return h;
+}
+
+func salivo_proc_run_get(st: int, h: int) -> int {
+    if (h < 1 || h > 64) { return 0; }
+    let r = st + 64 + h * 32;
+    if (rtmemreadi64(r, 0) == 0) { return 0; }
+    return r;
+}
+
+func salivo_proc_os_sys_run_code(h: int) -> int {
+    let st = salivo_proc_run_state();
+    if (st == 0) { return 0 - 10; }
+    let lk: int = salivo_proc_x_pthread_mutex_lock(st);
+    let r = salivo_proc_run_get(st, h);
+    let mut c = 0 - 10; // SYS_INVALID_HANDLE
+    if (r != 0) { c = rtmemreadi64(r, 8); }
+    let u: int = salivo_proc_x_pthread_mutex_unlock(st);
+    return c;
+}
+
+func salivo_proc_os_sys_run_out(h: int) -> string {
+    let st = salivo_proc_run_state();
+    if (st == 0) { return ""; }
+    let lk: int = salivo_proc_x_pthread_mutex_lock(st);
+    let r = salivo_proc_run_get(st, h);
+    let mut s = "";
+    if (r != 0) { s = salivo_proc_out_cstr(rtmemreadi64(r, 16)); }
+    let u: int = salivo_proc_x_pthread_mutex_unlock(st);
+    return s;
+}
+
+func salivo_proc_os_sys_run_err(h: int) -> string {
+    let st = salivo_proc_run_state();
+    if (st == 0) { return ""; }
+    let lk: int = salivo_proc_x_pthread_mutex_lock(st);
+    let r = salivo_proc_run_get(st, h);
+    let mut s = "";
+    if (r != 0) { s = salivo_proc_out_cstr(rtmemreadi64(r, 24)); }
+    let u: int = salivo_proc_x_pthread_mutex_unlock(st);
+    return s;
+}
+
+func salivo_proc_os_sys_run_free(h: int) -> int {
+    let st = salivo_proc_run_state();
+    if (st == 0) { return 0 - 10; }
+    let lk: int = salivo_proc_x_pthread_mutex_lock(st);
+    let r = salivo_proc_run_get(st, h);
+    if (r != 0) {
+        salivo_proc_x_free(rtmemreadi64(r, 16));
+        salivo_proc_x_free(rtmemreadi64(r, 24));
+        rtmemfill(r, 0, 32);
+    }
+    let u: int = salivo_proc_x_pthread_mutex_unlock(st);
+    if (r != 0) { return 0; }
+    return 0 - 10;
+}
+
+// -----------------------------------------------------------------------------
+// terminate, alive, spawn, reap
+// -----------------------------------------------------------------------------
+
+/// 1 while the process exists and has not exited (a zombie waiting for its parent counts as ended): the state letter
+/// after the last ')' of /proc/<pid>/stat is not Z or X
+func salivo_proc_running(pid: int) -> int {
+    let path = salivo_proc_x_malloc(64);
+    let buf = salivo_proc_x_malloc(256);
+    if (path == 0 || buf == 0) {
+        salivo_proc_x_free(path);
+        salivo_proc_x_free(buf);
+        return 0;
+    }
+    // "/proc/" + decimal pid + "/stat"
+    rtmemcopy(rtstrtoptr("/proc/"), path, 6);
+    let mut n = 6;
+    let mut digits = 1;
+    let mut t = pid;
+    if (pid < 0) { t = 0 - pid; }
+    let mut u = t / 10;
+    while (u > 0) { digits = digits + 1; u = u / 10; }
+    if (pid < 0) { rtmemwritebyte(path, n, 45); n = n + 1; }
+    let mut k = digits - 1;
+    let mut x = t;
+    while (k >= 0) {
+        rtmemwritebyte(path, n + k, 48 + (x % 10));
+        x = x / 10;
+        k = k - 1;
+    }
+    n = n + digits;
+    rtmemcopy(rtstrtoptr("/stat"), path + n, 5);
+    rtmemwritebyte(path, n + 5, 0);
+    // slurp up to 255 bytes
+    let fd: int = salivo_proc_x_open(path, 0);
+    let mut len = 0;
+    if (fd >= 0) {
+        while (len < 255) {
+            let r = salivo_proc_x_read(fd, buf + len, 255 - len);
+            if (r < 0) {
+                if (salivo_proc_errno() == 4) { continue; }
+                break;
+            }
+            if (r == 0) { break; }
+            len = len + r;
+        }
+        let c: int = salivo_proc_x_close(fd);
+    }
+    rtmemwritebyte(buf, len, 0);
+    let mut res = 0;
+    if (len > 0) {
+        // strrchr(buf, ')')
+        let mut close = 0 - 1;
+        let mut i = 0;
+        while (rtmemreadbyte(buf, i) != 0) {
+            if (rtmemreadbyte(buf, i) == 41) { close = i; }
+            i = i + 1;
+        }
+        if (close >= 0 && rtmemreadbyte(buf, close + 1) != 0) {
+            // close[2] is the state letter: it is the NUL when the file ends there, which counts as running like C
+            let s = rtmemreadbyte(buf, close + 2);
+            if (s != 90 && s != 88) { res = 1; }
+        }
+    }
+    salivo_proc_x_free(path);
+    salivo_proc_x_free(buf);
+    return res;
+}
+
+/// Like TerminateProcess: SIGTERM first; a program that ignores it (an interactive shell) gets SIGKILL after 300 ms
+func salivo_proc_os_sys_terminate(pid: int) -> int {
+    if (pid <= 1) { return 0 - 7; } // SYS_INVALID_ARG
+    let k: int = salivo_proc_x_kill(pid, 15); // SIGTERM
+    if (k != 0) { return 0 - salivo_proc_errno(); }
+    let ts = salivo_proc_x_calloc(1, 16);
+    if (ts == 0) { return 0 - 8; }
+    let mut i = 0;
+    while (i < 30) {
+        rtmemwritei64(ts, 0, 0);
+        rtmemwritei64(ts, 8, 10000000);
+        let sl: int = salivo_proc_x_nanosleep(ts, 0);
+        if (salivo_proc_running(pid) == 0) {
+            salivo_proc_x_free(ts);
+            return 0;
+        }
+        i = i + 1;
+    }
+    salivo_proc_x_free(ts);
+    let k2: int = salivo_proc_x_kill(pid, 9); // SIGKILL
+    if (k2 == 0) { return 0; }
+    let e = salivo_proc_errno();
+    if (e == 3) { return 0; } // ESRCH
+    return 0 - e;
+}
+
+func salivo_proc_os_sys_alive(pid: int) -> int {
+    if (pid <= 0) { return 0; }
+    let k: int = salivo_proc_x_kill(pid, 0);
+    if (k == 0) { return 1; }
+    if (salivo_proc_errno() == 1) { return 1; } // EPERM
+    return 0;
+}
+
+func salivo_proc_os_sys_spawn(path_ptr: int, args_ptr: int, tty_ptr: int) -> int {
+    if (path_ptr == 0 || rtmemreadbyte(path_ptr, 0) == 0) { return 0 - 7; } // SYS_INVALID_ARG
+    // argv lives in the parent's memory until exec copies it
+    let argv = salivo_proc_argv_build(path_ptr, args_ptr);
+    if (argv == 0) { return 0 - 8; } // SYS_OS
+    let fl: int = salivo_proc_x_fflush(0);
+    let pid: int = salivo_proc_x_fork();
+    if (pid == 0) {
+        let sid: int = salivo_proc_x_setsid();
+        if (tty_ptr != 0 && rtmemreadbyte(tty_ptr, 0) != 0) {
+            let fd: int = salivo_proc_x_open(tty_ptr, 2); // O_RDWR
+            if (fd >= 0) {
+                let i1: int = salivo_proc_x_ioctl(fd, 21518, 1); // TIOCSCTTY
+                let d0: int = salivo_proc_x_dup2(fd, 0);
+                let d1: int = salivo_proc_x_dup2(fd, 1);
+                let d2: int = salivo_proc_x_dup2(fd, 2);
+                if (fd > 2) { let c: int = salivo_proc_x_close(fd); }
+            }
+        }
+        let x: int = salivo_proc_x_execv(path_ptr, argv);
+        salivo_proc_x_exit(127);
+    }
+    let mut r = pid;
+    if (pid <= 0) { r = 0 - salivo_proc_errno(); }
+    salivo_proc_x_free(argv);
+    return r;
+}
+
+func salivo_proc_os_sys_reap(block: int) -> int {
+    let status = salivo_proc_x_calloc(1, 8);
+    if (status == 0) { return 0 - 8; }
+    let mut options = 1; // WNOHANG
+    if (block != 0) { options = 0; }
+    let pid: int = salivo_proc_x_waitpid(0 - 1, status, options);
+    let mut e = 0;
+    if (pid < 0) { e = salivo_proc_errno(); }
+    salivo_proc_x_free(status);
+    if (pid < 0) {
+        if (e == 10) { return 0 - 10; } // ECHILD: SYS_INVALID_HANDLE
+        return 0 - e;
+    }
+    return pid;
+}
+
+// -----------------------------------------------------------------------------
+// Pseudo-terminals: left in C. salivo_gfx_linux.inc (the Linux window event loop, salivo_sys_ev_wait) polls the C table
+// g_pty[] directly to wake on pty output and to mark hung-up ptys, so the table cannot move to Salivo before the
+// Linux windowing runtime does. The C functions are renamed salivo_sys_x_pty_* in salivo_sys_runtime.c (Linux only);
+// the public salivo_sys_pty_* symbols come from the facade (process.sal), which reaches them through these.
+// -----------------------------------------------------------------------------
+
+extern "c" func salivo_proc_x_pty_open(path: int, args: int, cols: int, rows: int) -> int = "salivo_sys_x_pty_open";
+extern "c" func salivo_proc_x_pty_read(h: int) -> int = "salivo_sys_x_pty_read";
+extern "c" func salivo_proc_x_pty_ready(h: int) -> int = "salivo_sys_x_pty_ready";
+extern "c" func salivo_proc_x_pty_write(h: int, text: int) -> int = "salivo_sys_x_pty_write";
+extern "c" func salivo_proc_x_pty_resize(h: int, cols: int, rows: int) -> int = "salivo_sys_x_pty_resize";
+extern "c" func salivo_proc_x_pty_state(h: int) -> int = "salivo_sys_x_pty_state";
+extern "c" func salivo_proc_x_pty_close(h: int) -> int = "salivo_sys_x_pty_close";
+
+func salivo_proc_os_sys_pty_open(path_ptr: int, args_ptr: int, cols: int, rows: int) -> int {
+    return salivo_proc_x_pty_open(path_ptr, args_ptr, cols, rows);
+}
+
+func salivo_proc_os_sys_pty_read(h: int) -> string {
+    let p = salivo_proc_x_pty_read(h); // a new string from the runtime's string heap, owned by the caller
+    if (p == 0) { return ""; }
+    return rtptrtostr(p);
+}
+
+func salivo_proc_os_sys_pty_ready(h: int) -> int {
+    return salivo_proc_x_pty_ready(h);
+}
+
+func salivo_proc_os_sys_pty_write(h: int, text_ptr: int) -> int {
+    return salivo_proc_x_pty_write(h, text_ptr);
+}
+
+func salivo_proc_os_sys_pty_resize(h: int, cols: int, rows: int) -> int {
+    return salivo_proc_x_pty_resize(h, cols, rows);
+}
+
+func salivo_proc_os_sys_pty_state(h: int) -> int {
+    return salivo_proc_x_pty_state(h);
+}
+
+func salivo_proc_os_sys_pty_close(h: int) -> int {
+    return salivo_proc_x_pty_close(h);
+}

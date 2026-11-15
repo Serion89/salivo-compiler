@@ -1,0 +1,743 @@
+module compiler.stage3.native.lir;
+// SPDX-License-Identifier: FSL-1.1-Apache-2.0
+
+// LIR: the native backend's IR. Typed, block-structured, virtual registers, explicit memory.
+// Operands are always vregs (constants come from iconst/fconst), so an instruction's operand list
+// is a plain slice of the shared pool. Blocks take parameters instead of phis; branches pass args.
+//
+// Storage: every table is a raw-memory column (rawvec.sal), and LirFunc/LirModule are int
+// handles to a table of columns, so copies share storage and nothing is visible to the
+// ownership system. Nested Vec values and struct field assignment are avoided on purpose: the
+// Rust pipeline that builds Stage 3 frees live buffers through stale nested-Vec copies and
+// miscompiles field assignment (DECISIONS.md D1.1). Free with lirModuleFree.
+
+><salivo.std.collections::{Vec, vecNew, push, get, set, veclen};
+
+
+><compiler.stage3.native.rawvec::{rvNew, rvWithCap, rvLen, rvGet, rvSet, rvPush, rvFree, rvTruncate};
+><compiler.stage3.native.sys::{nsCharAt, nsChr, nsRead64};
+
+// ---- types ----
+pub const T_VOID: int = 0;
+pub const T_I1: int = 1;
+pub const T_I8: int = 2;
+pub const T_I16: int = 3;
+pub const T_I32: int = 4;
+pub const T_I64: int = 5;
+pub const T_F32: int = 6;
+pub const T_F64: int = 7;
+pub const T_PTR: int = 8;
+pub const T_V128: int = 9;      // 128-bit vector; ops name the lane type (x86-64 SSE2 only)
+pub const T_V256: int = 10;     // 256-bit vector (x86-64 AVX2 only)
+pub const T_V512: int = 11;     // 512-bit vector (x86-64 AVX-512 only)
+pub const T_COUNT: int = 12;
+
+// ---- opcodes ----
+pub const OP_ICONST: int = 1;      // dst = imm
+pub const OP_FCONST: int = 2;      // dst = float with IEEE bit pattern imm (f32: low 32 bits)
+pub const OP_ADD: int = 10;        // binary integer ops: dst = a op b (wrapping)
+pub const OP_SUB: int = 11;
+pub const OP_MUL: int = 12;
+pub const OP_SDIV: int = 13;
+pub const OP_UDIV: int = 14;
+pub const OP_SREM: int = 15;
+pub const OP_UREM: int = 16;
+pub const OP_AND: int = 17;
+pub const OP_OR: int = 18;
+pub const OP_XOR: int = 19;
+pub const OP_SHL: int = 20;        // shift amounts are taken modulo the bit width
+pub const OP_LSHR: int = 21;
+pub const OP_ASHR: int = 22;
+pub const OP_NEG: int = 23;        // unary integer ops
+pub const OP_NOT: int = 24;
+pub const OP_CLZ: int = 25;        // count leading zeros (bit width for 0)
+pub const OP_VSPLAT: int = 26;     // dst:v128 = every lane imm-typed a (scalar)
+pub const OP_VOP: int = 27;        // dst:v128 = lanes (type imm) a <imm2> b: add sub mul and or xor,
+                                   // fadd fsub fmul fdiv, lshr shl (b a constant i64), LV_MULHU
+pub const OP_VCVT: int = 28;       // dst = lanes of type imm converted: imm2 VC_ZEXTLO, VC_PACKUS
+pub const OP_BSWAP: int = 29;      // dst = a with its bytes reversed (i32, i64)
+pub const OP_FADD: int = 30;       // binary float ops
+pub const OP_FSUB: int = 31;
+pub const OP_FMUL: int = 32;
+pub const OP_FDIV: int = 33;
+pub const OP_FNEG: int = 34;       // unary float ops
+pub const OP_FSQRT: int = 35;
+pub const OP_ICMP: int = 40;       // dst:i1 = a <imm pred> b, ity = operand type
+pub const OP_FCMP: int = 41;
+pub const OP_SELECT: int = 42;     // dst = c ? a : b
+pub const OP_CHK: int = 43;        // dst:i1 = signed overflow of a <imm: 0 add, 1 sub, 2 mul> b
+pub const OP_SEXT: int = 50;       // conversions: ity = result type, source type from the operand
+pub const OP_ZEXT: int = 51;
+pub const OP_TRUNC: int = 52;
+pub const OP_SITOFP: int = 53;
+pub const OP_UITOFP: int = 54;
+pub const OP_FPTOSI: int = 55;
+pub const OP_FPTOUI: int = 56;
+pub const OP_FPEXT: int = 57;
+pub const OP_FPTRUNC: int = 58;
+pub const OP_BITCAST: int = 59;
+pub const OP_LOAD: int = 60;       // dst = *(ity*)(ptr + imm)                args: ptr
+pub const OP_STORE: int = 61;      // *(ity*)(ptr + imm) = val                args: val, ptr
+pub const OP_ADDRSLOT: int = 62;   // dst:ptr = address of slot imm
+pub const OP_ADDRSYM: int = 63;    // dst:ptr = address of global/function isym
+pub const OP_GEP: int = 64;        // dst:ptr = base + idx * imm2 + imm      args: base, idx
+pub const OP_MEMCPY: int = 65;     // args: dst, src, len
+pub const OP_MEMSET: int = 66;     // args: dst, byteval, len
+pub const OP_MEMMOVE: int = 67;
+pub const OP_VLOAD: int = 68;      // dst = imm2 (8, 16 or 32) bytes at ptr + imm, upper rest zero   args: ptr
+pub const OP_VSTORE: int = 69;     // the low imm2 (8, 16 or 32) bytes of val to ptr + imm            args: val, ptr
+                                   // with a third argument (v512 only): a byte mask, only the bytes whose mask byte is 0xFF are written
+pub const OP_ATOMIC: int = 70;     // imm = kind; sequentially consistent
+pub const OP_FENCE: int = 71;
+pub const OP_TLSADDR: int = 72;    // dst:ptr = this thread's address of tls global isym
+pub const OP_VZU: int = 73;        // clears the upper halves of the vector registers after 256-bit code
+pub const OP_CALL: int = 80;       // dst = isym(args...); imm = call attributes
+pub const OP_CALLIND: int = 81;    // dst = args[0](args[1..]); imm = call attributes
+pub const OP_BR: int = 90;         // pool: target, nargs, args...
+pub const OP_CBR: int = 91;        // pool: cond, t, nt, targs..., f, nf, fargs...
+pub const OP_SWITCH: int = 92;     // pool: value, default, ncases, (key, target)*
+pub const OP_RET: int = 93;        // args: [] or [value]
+pub const OP_UNREACHABLE: int = 94;
+pub const OP_TRAP: int = 95;
+
+// OP_VOP sub-operation beyond the scalar opcodes: unsigned high half of the lane product
+pub const LV_MULHU: int = 96;
+// Byte-lane (lane type i8) sub-operations: unsigned minimum (pminub), unsigned saturating subtract
+// (psubusb), and the sum of absolute differences per group of eight bytes into 64-bit lanes (psadbw)
+pub const LV_UMIN: int = 97;
+pub const LV_USUBS: int = 98;
+pub const LV_SAD: int = 99;
+// OP_VCVT kinds (the result's type sets the lane count): zero-extend the source's first lanes to
+// twice the width; narrow the lanes of a then b (signed, saturated to the unsigned half width)
+pub const VC_ZEXTLO: int = 0;
+pub const VC_PACKUS: int = 1;
+
+// icmp predicates
+pub const P_EQ: int = 0;
+pub const P_NE: int = 1;
+pub const P_SLT: int = 2;
+pub const P_SLE: int = 3;
+pub const P_SGT: int = 4;
+pub const P_SGE: int = 5;
+pub const P_ULT: int = 6;
+pub const P_ULE: int = 7;
+pub const P_UGT: int = 8;
+pub const P_UGE: int = 9;
+
+// fcmp predicates (o = ordered: false if either is NaN; une = true if unordered or not equal)
+pub const F_OEQ: int = 0;
+pub const F_ONE: int = 1;
+pub const F_OLT: int = 2;
+pub const F_OLE: int = 3;
+pub const F_OGT: int = 4;
+pub const F_OGE: int = 5;
+pub const F_UNO: int = 6;
+pub const F_UNE: int = 7;
+
+// atomic kinds (imm of OP_ATOMIC)
+pub const A_LOAD: int = 0;         // dst = *ptr                 args: ptr
+pub const A_STORE: int = 1;        // *ptr = val                 args: val, ptr
+pub const A_ADD: int = 2;          // dst = old; *ptr += val     args: ptr, val
+pub const A_XCHG: int = 3;
+pub const A_AND: int = 4;
+pub const A_OR: int = 5;
+pub const A_CAS: int = 6;          // dst = old; if old == exp: *ptr = new   args: ptr, exp, new
+
+// call attributes (bitmask in imm of calls)
+pub const C_NORETURN: int = 1;
+pub const C_NOUNWIND: int = 2;
+pub const C_RCINC: int = 4;
+pub const C_RCDEC: int = 8;
+pub const C_OWNS: int = 16;
+pub const C_BORROWS: int = 32;
+pub const C_ALLOC: int = 64;
+pub const C_FREE: int = 128;
+
+// global kinds
+pub const G_DATA: int = 0;
+pub const G_RODATA: int = 1;
+pub const G_BSS: int = 2;
+pub const G_TLS: int = 3;
+
+// function flags
+pub const FN_EXPORT: int = 1;
+
+// ---- function columns ----
+pub const F_META: int = 0;     // [flags, retTy, name symbol, current line, declaration line]
+pub const F_PTYS: int = 1;     // param types
+pub const F_VTY: int = 2;      // vreg -> type (-1 = undefined)
+pub const F_IOP: int = 3;      // instruction columns
+pub const F_ITY: int = 4;
+pub const F_IDST: int = 5;
+pub const F_IA: int = 6;       // pool offset of operands
+pub const F_IAN: int = 7;      // operand count
+pub const F_IMM: int = 8;
+pub const F_IMM2: int = 9;
+pub const F_ISYM: int = 10;
+pub const F_IBLK: int = 11;
+pub const F_INEXT: int = 12;
+pub const F_IPREV: int = 13;
+pub const F_POOL: int = 14;
+pub const F_BFIRST: int = 15;  // block columns
+pub const F_BLAST: int = 16;
+pub const F_BPOFF: int = 17;
+pub const F_BPCNT: int = 18;
+pub const F_BPOOL: int = 19;
+pub const F_BORDER: int = 20;  // layout order (only laid-out blocks have bodies)
+pub const F_SSIZE: int = 21;   // slot columns
+pub const F_SALIGN: int = 22;
+pub const F_ILINE: int = 23;   // instruction -> source line (debug file << 20 | line, 0 = none)
+pub const F_NCOLS: int = 24;
+
+/// One function: a handle to a table of raw columns (copies share storage).
+pub struct LirFunc { h: int }
+
+// ---- module columns ----
+pub const M_GSYM: int = 0;     // globals
+pub const M_GKIND: int = 1;
+pub const M_GALIGN: int = 2;
+pub const M_GOFF: int = 3;
+pub const M_GLEN: int = 4;
+pub const M_GDATA: int = 5;
+pub const M_RGLOB: int = 6;    // relocations
+pub const M_ROFF: int = 7;
+pub const M_RSYM: int = 8;
+pub const M_RADD: int = 9;
+pub const M_ESYM: int = 10;    // externs
+pub const M_ERET: int = 11;
+pub const M_EPOFF: int = 12;
+pub const M_EPCNT: int = 13;
+pub const M_EPOOL: int = 14;
+pub const M_EVAR: int = 15;
+pub const M_EDLL: int = 16;    // dll name symbol, -1 = none
+pub const M_FUNCS: int = 17;   // function handles
+pub const M_SOFF: int = 18;    // symbol table: name bytes live in M_SBYTES
+pub const M_SLEN: int = 19;
+pub const M_SBYTES: int = 20;
+pub const M_SHASH: int = 21;   // open-addressing index: slot -> symbol + 1 (0 = empty)
+pub const M_SFUNC: int = 22;   // symbol -> function index, global index, extern index (-1 = none)
+pub const M_SGLOB: int = 23;
+pub const M_SEXT: int = 24;
+pub const M_GFLAGS: int = 25;  // global flags (FN_EXPORT = visible to other objects)
+pub const M_DFILE: int = 26;   // debug source files (symbols holding the paths); a line's file is its index
+pub const M_NCOLS: int = 27;
+
+/// A whole program: a handle to a table of raw columns.
+pub struct LirModule { h: int }
+
+// ---- column access ----
+
+func lxCol(table: int, c: int) -> int { return nsRead64(nsRead64(table, 16), c * 8); }
+
+func lxTable(n: int) -> int {
+    let t = rvWithCap(n);
+    for (let mut k = 0; k < n; k = k + 1) { rvPush(t, rvNew()); }
+    return t;
+}
+
+/// Column c of f (a rawvec handle).
+pub func fcol(f: LirFunc, c: int) -> int { return lxCol(f.h, c); }
+pub func fget(f: LirFunc, c: int, i: int) -> int { return rvGet(lxCol(f.h, c), i); }
+pub func fset(f: LirFunc, c: int, i: int, v: int) { rvSet(lxCol(f.h, c), i, v); }
+pub func flen(f: LirFunc, c: int) -> int { return rvLen(lxCol(f.h, c)); }
+pub func fpush(f: LirFunc, c: int, v: int) { rvPush(lxCol(f.h, c), v); }
+
+pub func mcol(m: LirModule, c: int) -> int { return lxCol(m.h, c); }
+pub func mget(m: LirModule, c: int, i: int) -> int { return rvGet(lxCol(m.h, c), i); }
+pub func mlen(m: LirModule, c: int) -> int { return rvLen(lxCol(m.h, c)); }
+pub func mpush(m: LirModule, c: int, v: int) { rvPush(lxCol(m.h, c), v); }
+
+// ---- functions ----
+
+pub func lirFuncNew(m: LirModule, name: string, flags: int, retTy: int, ptys: Vec<int>) -> LirFunc {
+    let f = LirFunc { h: lxTable(F_NCOLS) };
+    fpush(f, F_META, flags);
+    fpush(f, F_META, retTy);
+    fpush(f, F_META, lirSym(m, name));
+    fpush(f, F_META, 0);
+    fpush(f, F_META, 0);
+    for (let mut k = 0; k < veclen<int>(ptys); k = k + 1) { fpush(f, F_PTYS, get<int>(ptys, k)); }
+    return f;
+}
+
+// Source lines (debug info): file index << 20 | line, 0 when unknown. lirAppend gives each new
+// instruction the function's current line.
+pub func lirSetLine(f: LirFunc, line: int) { fset(f, F_META, 3, line); }
+pub func lirCurLine(f: LirFunc) -> int { return fget(f, F_META, 3); }
+pub func lirLine(f: LirFunc, i: int) -> int { return fget(f, F_ILINE, i); }
+pub func lirSetDeclLine(f: LirFunc, line: int) { fset(f, F_META, 4, line); }
+pub func lirDeclLine(f: LirFunc) -> int { return fget(f, F_META, 4); }
+pub func lirLineFile(line: int) -> int { return line / 1048576; }
+pub func lirLineNo(line: int) -> int { return line % 1048576; }
+
+pub func lirFlags(f: LirFunc) -> int { return fget(f, F_META, 0); }
+pub func lirRetTy(f: LirFunc) -> int { return fget(f, F_META, 1); }
+pub func lirFuncSym(f: LirFunc) -> int { return fget(f, F_META, 2); }
+pub func lirFuncName(m: LirModule, f: LirFunc) -> string { return lirSymName(m, lirFuncSym(f)); }
+pub func lirNumParams(f: LirFunc) -> int { return flen(f, F_PTYS); }
+pub func lirParamTy(f: LirFunc, k: int) -> int { return fget(f, F_PTYS, k); }
+pub func lirNumInsts(f: LirFunc) -> int { return flen(f, F_IOP); }
+pub func lirNumBlocks(f: LirFunc) -> int { return flen(f, F_BFIRST); }
+pub func lirNumVregs(f: LirFunc) -> int { return flen(f, F_VTY); }
+pub func lirNumSlots(f: LirFunc) -> int { return flen(f, F_SSIZE); }
+
+/// Type of vreg v, or -1 if it is not defined.
+pub func lirVregType(f: LirFunc, v: int) -> int {
+    if (v < 0 || v >= flen(f, F_VTY)) { return -1; }
+    return fget(f, F_VTY, v);
+}
+
+/// Defines vreg v with type ty, growing the table (gaps stay -1).
+pub func lirDefVreg(f: LirFunc, v: int, ty: int) {
+    while (flen(f, F_VTY) <= v) { fpush(f, F_VTY, -1); }
+    fset(f, F_VTY, v, ty);
+}
+
+/// A fresh vreg of type ty.
+pub func lirNewVreg(f: LirFunc, ty: int) -> int {
+    let v = flen(f, F_VTY);
+    fpush(f, F_VTY, ty);
+    return v;
+}
+
+/// Creates a block without laying it out; returns its id.
+pub func lirNewBlock(f: LirFunc) -> int {
+    let b = flen(f, F_BFIRST);
+    fpush(f, F_BFIRST, -1);
+    fpush(f, F_BLAST, -1);
+    fpush(f, F_BPOFF, flen(f, F_BPOOL));
+    fpush(f, F_BPCNT, 0);
+    return b;
+}
+
+/// Appends block b to the layout order.
+pub func lirLayoutBlock(f: LirFunc, b: int) { fpush(f, F_BORDER, b); }
+pub func lirNumLaid(f: LirFunc) -> int { return flen(f, F_BORDER); }
+pub func lirLaid(f: LirFunc, k: int) -> int { return fget(f, F_BORDER, k); }
+
+/// Sets block b's parameters (vregs already defined); they become contiguous at the end of bpool.
+pub func lirSetBlockParams(f: LirFunc, b: int, vs: Vec<int>) {
+    fset(f, F_BPOFF, b, flen(f, F_BPOOL));
+    for (let mut k = 0; k < veclen<int>(vs); k = k + 1) { fpush(f, F_BPOOL, get<int>(vs, k)); }
+    fset(f, F_BPCNT, b, veclen<int>(vs));
+}
+
+pub func lirBlockParam(f: LirFunc, b: int, k: int) -> int { return fget(f, F_BPOOL, fget(f, F_BPOFF, b) + k); }
+pub func lirBlockParamCount(f: LirFunc, b: int) -> int { return fget(f, F_BPCNT, b); }
+pub func lirEntry(f: LirFunc) -> int { return fget(f, F_BORDER, 0); }
+
+/// Adds a stack slot; returns its id.
+pub func lirAddSlot(f: LirFunc, size: int, align: int) -> int {
+    let s = flen(f, F_SSIZE);
+    fpush(f, F_SSIZE, size);
+    fpush(f, F_SALIGN, align);
+    return s;
+}
+
+/// Appends an instruction to the end of block b (args are copied into the pool); returns its id.
+pub func lirAppend(f: LirFunc, b: int, op: int, ty: int, dst: int, args: Vec<int>, imm: int, imm2: int, sym: int) -> int {
+    let id = flen(f, F_IOP);
+    fpush(f, F_IOP, op);
+    fpush(f, F_ITY, ty);
+    fpush(f, F_IDST, dst);
+    fpush(f, F_IA, flen(f, F_POOL));
+    fpush(f, F_IAN, veclen<int>(args));
+    for (let mut i = 0; i < veclen<int>(args); i = i + 1) { fpush(f, F_POOL, get<int>(args, i)); }
+    fpush(f, F_IMM, imm);
+    fpush(f, F_IMM2, imm2);
+    fpush(f, F_ISYM, sym);
+    fpush(f, F_IBLK, b);
+    fpush(f, F_ILINE, fget(f, F_META, 3));
+    let last = fget(f, F_BLAST, b);
+    fpush(f, F_INEXT, -1);
+    fpush(f, F_IPREV, last);
+    if (last < 0) { fset(f, F_BFIRST, b, id); } else { fset(f, F_INEXT, last, id); }
+    fset(f, F_BLAST, b, id);
+    return id;
+}
+
+pub func lirOp(f: LirFunc, i: int) -> int { return fget(f, F_IOP, i); }
+pub func lirTy(f: LirFunc, i: int) -> int { return fget(f, F_ITY, i); }
+pub func lirDst(f: LirFunc, i: int) -> int { return fget(f, F_IDST, i); }
+pub func lirNArgs(f: LirFunc, i: int) -> int { return fget(f, F_IAN, i); }
+pub func lirImm(f: LirFunc, i: int) -> int { return fget(f, F_IMM, i); }
+pub func lirImm2(f: LirFunc, i: int) -> int { return fget(f, F_IMM2, i); }
+pub func lirSymOf(f: LirFunc, i: int) -> int { return fget(f, F_ISYM, i); }
+pub func lirNext(f: LirFunc, i: int) -> int { return fget(f, F_INEXT, i); }
+pub func lirFirst(f: LirFunc, b: int) -> int { return fget(f, F_BFIRST, b); }
+pub func lirLast(f: LirFunc, b: int) -> int { return fget(f, F_BLAST, b); }
+
+/// Operand k of instruction i (raw pool entry; meaning depends on the opcode).
+pub func lirArg(f: LirFunc, i: int, k: int) -> int { return fget(f, F_POOL, fget(f, F_IA, i) + k); }
+
+pub func lirIsTerminator(op: int) -> bool { return op >= OP_BR && op <= OP_TRAP; }
+
+pub func lirIsFloat(ty: int) -> bool { return ty == T_F32 || ty == T_F64; }
+
+pub func lirIsVec(ty: int) -> bool { return ty == T_V128 || ty == T_V256 || ty == T_V512; }
+
+pub func lirIsInt(ty: int) -> bool {
+    if (ty == T_PTR) { return true; }
+    return ty >= T_I1 && ty <= T_I64;
+}
+
+/// Bit width of a type (ptr = 64, void = 0, v128 = 128).
+pub func lirBits(ty: int) -> int {
+    if (ty == T_V128) { return 128; }
+    if (ty == T_V256) { return 256; }
+    if (ty == T_V512) { return 512; }
+    if (ty == T_I1) { return 1; }
+    if (ty == T_I8) { return 8; }
+    if (ty == T_I16) { return 16; }
+    if (ty == T_I32 || ty == T_F32) { return 32; }
+    if (ty == T_VOID) { return 0; }
+    return 64;
+}
+
+/// Size in memory (i1 takes one byte).
+pub func lirBytes(ty: int) -> int {
+    if (ty == T_I1) { return 1; }
+    return lirBits(ty) / 8;
+}
+
+/// Releases every column of f.
+pub func lirFuncFree(f: LirFunc) {
+    for (let mut c = 0; c < F_NCOLS; c = c + 1) { rvFree(fcol(f, c)); }
+    rvFree(f.h);
+}
+
+// ---- modules ----
+
+pub func lirModuleNew() -> LirModule {
+    let m = LirModule { h: lxTable(M_NCOLS) };
+    for (let mut i = 0; i < 1024; i = i + 1) { mpush(m, M_SHASH, 0); }
+    return m;
+}
+
+/// Releases the module and all its functions.
+pub func lirModuleFree(m: LirModule) {
+    for (let mut i = 0; i < lirNumFuncs(m); i = i + 1) { lirFuncFree(lirFunc(m, i)); }
+    for (let mut c = 0; c < M_NCOLS; c = c + 1) { rvFree(mcol(m, c)); }
+    rvFree(m.h);
+}
+
+pub func lirNumSyms(m: LirModule) -> int { return mlen(m, M_SOFF); }
+
+/// Debug source file k's path; files are added in id order (lirAddDebugFile returns the index).
+pub func lirAddDebugFile(m: LirModule, path: string) -> int {
+    mpush(m, M_DFILE, lirSym(m, path));
+    return mlen(m, M_DFILE) - 1;
+}
+pub func lirNumDebugFiles(m: LirModule) -> int { return mlen(m, M_DFILE); }
+pub func lirDebugFile(m: LirModule, k: int) -> string { return lirSymName(m, mget(m, M_DFILE, k)); }
+
+pub func lirSymName(m: LirModule, s: int) -> string {
+    let off = mget(m, M_SOFF, s);
+    let n = mget(m, M_SLEN, s);
+    let bytes = mcol(m, M_SBYTES);
+    let mut out = "";
+    for (let mut i = 0; i < n; i = i + 1) { out = out + nsChr(rvGet(bytes, off + i)); }
+    return out;
+}
+
+func lxHash(name: string, n: int) -> int {
+    let mut h = 5381;
+    for (let mut i = 0; i < n; i = i + 1) { h = (h * 33 + nsCharAt(name, i)) & 268435455; }
+    return h;
+}
+
+func lxSymIs(m: LirModule, s: int, name: string, n: int) -> bool {
+    if (mget(m, M_SLEN, s) != n) { return false; }
+    let off = mget(m, M_SOFF, s);
+    let bytes = mcol(m, M_SBYTES);
+    for (let mut i = 0; i < n; i = i + 1) {
+        if (rvGet(bytes, off + i) != nsCharAt(name, i)) { return false; }
+    }
+    return true;
+}
+
+/// Index of name in the symbol table, or -1.
+pub func lirFindSym(m: LirModule, name: string) -> int {
+    let n = len(name);
+    let cap = mlen(m, M_SHASH);
+    let mut k = lxHash(name, n) & (cap - 1);
+    while (true) {
+        let e = mget(m, M_SHASH, k);
+        if (e == 0) { return -1; }
+        if (lxSymIs(m, e - 1, name, n)) { return e - 1; }
+        k = (k + 1) & (cap - 1);
+    }
+    return -1;
+}
+
+func lxHashInsert(m: LirModule, s: int, h: int) {
+    let cap = mlen(m, M_SHASH);
+    let mut k = h & (cap - 1);
+    while (mget(m, M_SHASH, k) != 0) { k = (k + 1) & (cap - 1); }
+    rvSet(mcol(m, M_SHASH), k, s + 1);
+}
+
+/// Hash of symbol s's stored bytes (same function as lxHash).
+func lxSymHash(m: LirModule, s: int) -> int {
+    let off = mget(m, M_SOFF, s);
+    let bytes = mcol(m, M_SBYTES);
+    let mut h = 5381;
+    for (let mut i = 0; i < mget(m, M_SLEN, s); i = i + 1) { h = (h * 33 + rvGet(bytes, off + i)) & 268435455; }
+    return h;
+}
+
+/// Interns name; returns its index.
+pub func lirSym(m: LirModule, name: string) -> int {
+    let found = lirFindSym(m, name);
+    if (found >= 0) { return found; }
+    let n = len(name);
+    let s = mlen(m, M_SOFF);
+    mpush(m, M_SOFF, mlen(m, M_SBYTES));
+    mpush(m, M_SLEN, n);
+    for (let mut i = 0; i < n; i = i + 1) { mpush(m, M_SBYTES, nsCharAt(name, i)); }
+    mpush(m, M_SFUNC, -1);
+    mpush(m, M_SGLOB, -1);
+    mpush(m, M_SEXT, -1);
+    // keep the index at most half full
+    if ((s + 1) * 2 > mlen(m, M_SHASH)) {
+        let cap = mlen(m, M_SHASH) * 2;
+        let t = mcol(m, M_SHASH);
+        rvTruncate(t, 0);
+        for (let mut i = 0; i < cap; i = i + 1) { rvPush(t, 0); }
+        for (let mut q = 0; q < s; q = q + 1) { lxHashInsert(m, q, lxSymHash(m, q)); }
+    }
+    lxHashInsert(m, s, lxHash(name, n));
+    return s;
+}
+
+pub func lirNumFuncs(m: LirModule) -> int { return mlen(m, M_FUNCS); }
+pub func lirFunc(m: LirModule, i: int) -> LirFunc { return LirFunc { h: mget(m, M_FUNCS, i) }; }
+pub func lirAddFunc(m: LirModule, f: LirFunc) {
+    rvSet(mcol(m, M_SFUNC), lirFuncSym(f), mlen(m, M_FUNCS));
+    mpush(m, M_FUNCS, f.h);
+}
+
+/// Function index for a symbol, or -1.
+pub func lirFindFuncSym(m: LirModule, sym: int) -> int {
+    if (sym < 0) { return -1; }
+    return mget(m, M_SFUNC, sym);
+}
+
+/// Adds a global with initial bytes `data` (bss/tls pass their zero bytes); returns its index.
+pub func lirAddGlobal(m: LirModule, name: string, kind: int, align: int, data: Vec<int>) -> int {
+    let g = mlen(m, M_GSYM);
+    let sym = lirSym(m, name);
+    rvSet(mcol(m, M_SGLOB), sym, g);
+    mpush(m, M_GSYM, sym);
+    mpush(m, M_GFLAGS, 0);
+    mpush(m, M_GKIND, kind);
+    mpush(m, M_GALIGN, align);
+    mpush(m, M_GOFF, mlen(m, M_GDATA));
+    mpush(m, M_GLEN, veclen<int>(data));
+    for (let mut i = 0; i < veclen<int>(data); i = i + 1) { mpush(m, M_GDATA, get<int>(data, i)); }
+    return g;
+}
+
+pub func lirNumGlobals(m: LirModule) -> int { return mlen(m, M_GSYM); }
+
+/// Marks global g visible to other objects.
+pub func lirSetGlobalExport(m: LirModule, g: int) { rvSet(mcol(m, M_GFLAGS), g, FN_EXPORT); }
+
+/// Adds an 8-byte pointer relocation: global g at offset off holds the address of sym + addend.
+pub func lirAddReloc(m: LirModule, g: int, off: int, sym: string, addend: int) {
+    mpush(m, M_RGLOB, g);
+    mpush(m, M_ROFF, off);
+    mpush(m, M_RSYM, lirSym(m, sym));
+    mpush(m, M_RADD, addend);
+}
+
+pub func lirAddExtern(m: LirModule, name: string, ret: int, ptys: Vec<int>, variadic: bool, dll: string) {
+    let sym = lirSym(m, name);
+    rvSet(mcol(m, M_SEXT), sym, mlen(m, M_ESYM));
+    mpush(m, M_ESYM, sym);
+    mpush(m, M_ERET, ret);
+    mpush(m, M_EPOFF, mlen(m, M_EPOOL));
+    mpush(m, M_EPCNT, veclen<int>(ptys));
+    for (let mut i = 0; i < veclen<int>(ptys); i = i + 1) { mpush(m, M_EPOOL, get<int>(ptys, i)); }
+    let mut v = 0;
+    if (variadic) { v = 1; }
+    mpush(m, M_EVAR, v);
+    let mut d = -1;
+    if (dll != "") { d = lirSym(m, dll); }
+    mpush(m, M_EDLL, d);
+}
+
+pub func lirNumExterns(m: LirModule) -> int { return mlen(m, M_ESYM); }
+
+pub func lirFindGlobal(m: LirModule, sym: int) -> int {
+    if (sym < 0) { return -1; }
+    return mget(m, M_SGLOB, sym);
+}
+
+pub func lirFindExtern(m: LirModule, sym: int) -> int {
+    if (sym < 0) { return -1; }
+    return mget(m, M_SEXT, sym);
+}
+
+// ---- names for the text format ----
+
+pub func lirTypeName(ty: int) -> string {
+    if (ty == T_VOID) { return "void"; }
+    if (ty == T_I1) { return "i1"; }
+    if (ty == T_I8) { return "i8"; }
+    if (ty == T_I16) { return "i16"; }
+    if (ty == T_I32) { return "i32"; }
+    if (ty == T_I64) { return "i64"; }
+    if (ty == T_F32) { return "f32"; }
+    if (ty == T_F64) { return "f64"; }
+    if (ty == T_PTR) { return "ptr"; }
+    if (ty == T_V128) { return "v128"; }
+    if (ty == T_V256) { return "v256"; }
+    if (ty == T_V512) { return "v512"; }
+    return "?";
+}
+
+pub func lirTypeFromName(s: string) -> int {
+    for (let mut t = 0; t < T_COUNT; t = t + 1) {
+        if (lirTypeName(t) == s) { return t; }
+    }
+    return -1;
+}
+
+pub func lirOpName(op: int) -> string {
+    if (op == OP_ICONST) { return "iconst"; }
+    if (op == OP_FCONST) { return "fconst"; }
+    if (op == OP_ADD) { return "add"; }
+    if (op == OP_SUB) { return "sub"; }
+    if (op == OP_MUL) { return "mul"; }
+    if (op == OP_SDIV) { return "sdiv"; }
+    if (op == OP_UDIV) { return "udiv"; }
+    if (op == OP_SREM) { return "srem"; }
+    if (op == OP_UREM) { return "urem"; }
+    if (op == OP_AND) { return "and"; }
+    if (op == OP_OR) { return "or"; }
+    if (op == OP_XOR) { return "xor"; }
+    if (op == OP_SHL) { return "shl"; }
+    if (op == OP_LSHR) { return "lshr"; }
+    if (op == OP_ASHR) { return "ashr"; }
+    if (op == OP_NEG) { return "neg"; }
+    if (op == OP_NOT) { return "not"; }
+    if (op == OP_CLZ) { return "clz"; }
+    if (op == OP_BSWAP) { return "bswap"; }
+    if (op == OP_VSPLAT) { return "vsplat"; }
+    if (op == OP_VOP) { return "vop"; }
+    if (op == OP_VCVT) { return "vcvt"; }
+    if (op == OP_FADD) { return "fadd"; }
+    if (op == OP_FSUB) { return "fsub"; }
+    if (op == OP_FMUL) { return "fmul"; }
+    if (op == OP_FDIV) { return "fdiv"; }
+    if (op == OP_FNEG) { return "fneg"; }
+    if (op == OP_FSQRT) { return "fsqrt"; }
+    if (op == OP_ICMP) { return "icmp"; }
+    if (op == OP_FCMP) { return "fcmp"; }
+    if (op == OP_SELECT) { return "select"; }
+    if (op == OP_CHK) { return "chk"; }
+    if (op == OP_SEXT) { return "sext"; }
+    if (op == OP_ZEXT) { return "zext"; }
+    if (op == OP_TRUNC) { return "trunc"; }
+    if (op == OP_SITOFP) { return "sitofp"; }
+    if (op == OP_UITOFP) { return "uitofp"; }
+    if (op == OP_FPTOSI) { return "fptosi"; }
+    if (op == OP_FPTOUI) { return "fptoui"; }
+    if (op == OP_FPEXT) { return "fpext"; }
+    if (op == OP_FPTRUNC) { return "fptrunc"; }
+    if (op == OP_BITCAST) { return "bitcast"; }
+    if (op == OP_LOAD) { return "load"; }
+    if (op == OP_STORE) { return "store"; }
+    if (op == OP_ADDRSLOT || op == OP_ADDRSYM) { return "addr"; }
+    if (op == OP_GEP) { return "gep"; }
+    if (op == OP_MEMCPY) { return "memcpy"; }
+    if (op == OP_MEMSET) { return "memset"; }
+    if (op == OP_MEMMOVE) { return "memmove"; }
+    if (op == OP_VLOAD) { return "vload"; }
+    if (op == OP_VSTORE) { return "vstore"; }
+    if (op == OP_ATOMIC) { return "atomic"; }
+    if (op == OP_FENCE) { return "fence"; }
+    if (op == OP_TLSADDR) { return "tls_addr"; }
+    if (op == OP_VZU) { return "vzeroupper"; }
+    if (op == OP_CALL) { return "call"; }
+    if (op == OP_CALLIND) { return "call_ind"; }
+    if (op == OP_BR) { return "br"; }
+    if (op == OP_CBR) { return "cbr"; }
+    if (op == OP_SWITCH) { return "switch"; }
+    if (op == OP_RET) { return "ret"; }
+    if (op == OP_UNREACHABLE) { return "unreachable"; }
+    if (op == OP_TRAP) { return "trap"; }
+    return "?";
+}
+
+/// Opcode for a mnemonic ("addr" gives OP_ADDRSYM; the parser switches to OP_ADDRSLOT for slots).
+pub func lirOpFromName(s: string) -> int {
+    for (let mut op = 1; op <= OP_TRAP; op = op + 1) {
+        if (op != OP_ADDRSLOT && lirOpName(op) == s) { return op; }
+    }
+    return -1;
+}
+
+pub func lirIcmpName(p: int) -> string {
+    if (p == P_EQ) { return "eq"; }
+    if (p == P_NE) { return "ne"; }
+    if (p == P_SLT) { return "slt"; }
+    if (p == P_SLE) { return "sle"; }
+    if (p == P_SGT) { return "sgt"; }
+    if (p == P_SGE) { return "sge"; }
+    if (p == P_ULT) { return "ult"; }
+    if (p == P_ULE) { return "ule"; }
+    if (p == P_UGT) { return "ugt"; }
+    if (p == P_UGE) { return "uge"; }
+    return "?";
+}
+
+pub func lirFcmpName(p: int) -> string {
+    if (p == F_OEQ) { return "oeq"; }
+    if (p == F_ONE) { return "one"; }
+    if (p == F_OLT) { return "olt"; }
+    if (p == F_OLE) { return "ole"; }
+    if (p == F_OGT) { return "ogt"; }
+    if (p == F_OGE) { return "oge"; }
+    if (p == F_UNO) { return "uno"; }
+    if (p == F_UNE) { return "une"; }
+    return "?";
+}
+
+pub func lirChkName(k: int) -> string {
+    if (k == 0) { return "sadd"; }
+    if (k == 1) { return "ssub"; }
+    if (k == 2) { return "smul"; }
+    return "?";
+}
+
+pub func lirAtomicName(k: int) -> string {
+    if (k == A_LOAD) { return "load"; }
+    if (k == A_STORE) { return "store"; }
+    if (k == A_ADD) { return "add"; }
+    if (k == A_XCHG) { return "xchg"; }
+    if (k == A_AND) { return "and"; }
+    if (k == A_OR) { return "or"; }
+    if (k == A_CAS) { return "cas"; }
+    return "?";
+}
+
+pub func lirGlobalKindName(k: int) -> string {
+    if (k == G_DATA) { return "data"; }
+    if (k == G_RODATA) { return "rodata"; }
+    if (k == G_BSS) { return "bss"; }
+    return "tls";
+}
+
+pub func lirCallAttrName(bit: int) -> string {
+    if (bit == C_NORETURN) { return "noreturn"; }
+    if (bit == C_NOUNWIND) { return "nounwind"; }
+    if (bit == C_RCINC) { return "rc_inc"; }
+    if (bit == C_RCDEC) { return "rc_dec"; }
+    if (bit == C_OWNS) { return "owns"; }
+    if (bit == C_BORROWS) { return "borrows"; }
+    if (bit == C_ALLOC) { return "alloc"; }
+    if (bit == C_FREE) { return "free"; }
+    return "?";
+}

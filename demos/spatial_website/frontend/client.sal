@@ -1,0 +1,753 @@
+module spatial_client;
+
+// Task Manager client (Salivo WebAssembly). Renders the shell, keeps the view state (page,
+// sort, search, selection, expanded groups), asks the server (backend/server.sal) for the
+// current view, and applies the HTML records it returns. Also runs the context menu, the
+// End task dialog, the update speed control and the hardware cube.
+
+><salivo.std.browser::{
+    domById, domWindow, domDocument, domParent, domAttr, domHasAttr, domSetAttr, domRemoveAttr,
+    domSetText, jsGetObj, jsGetStr, jsSetStr, jsGetInt, jsGetBool, jsCall, jsCallStr, jsRelease,
+    addEvent, currentEvent, timerStart, timerRepeat, timerCancel, fetchStart, fetchStatus, fetchBody
+};
+><salivo.std.ui::{component, mount, uiEl, uiAttr, uiBind, uiOn, uiText, uiAdd, uiAddIf, uiComp};
+
+global let mut g_page = "processes";
+global let mut g_perf = "cpu";
+global let mut g_cv = "0";
+global let mut g_q = "";
+global let mut g_af = "all";
+global let mut g_open = "";
+global let mut g_sel_p = "";
+global let mut g_sel_d = "";
+global let mut g_sort_processes = "mem:1";
+global let mut g_sort_details = "mem:1";
+global let mut g_sort_history = "cputime:1";
+global let mut g_sort_startup = "name:0";
+global let mut g_sort_users = "mem:1";
+global let mut g_sort_services = "name:0";
+global let mut g_poll = 1000;
+global let mut g_timer = 0;
+global let mut g_busy = 0;
+global let mut g_again = 0;
+global let mut g_menu_sel = "";
+global let mut g_menu_page = "";
+global let mut g_mx = 0;
+global let mut g_my = 0;
+
+// Cube rotation in tenths of a degree
+global let mut g_cube = 0;
+global let mut g_rx = -200;
+global let mut g_ry = -350;
+global let mut g_vx = 0;
+global let mut g_vy = 0;
+global let mut g_drag = 0;
+global let mut g_lx = 0;
+global let mut g_ly = 0;
+global let mut g_moved = 0;
+global let mut g_hover = 0;
+
+func ps(c: bool, a: string, b: string) -> string { if (c) { return a; } return b; }
+func abs(v: int) -> int { if (v < 0) { return 0 - v; } return v; }
+func clamp(v: int, lo: int, hi: int) -> int { if (v < lo) { return lo; } if (v > hi) { return hi; } return v; }
+
+func idxOf(s: string, needle: string, from: int) -> int {
+    let n = len(s);
+    let m = len(needle);
+    let mut i = from;
+    while (i + m <= n) {
+        let mut j = 0;
+        while (j < m && rtcharat(s, i + j) == rtcharat(needle, j)) { j = j + 1; }
+        if (j == m) { return i; }
+        i = i + 1;
+    }
+    return -1;
+}
+
+/// Percent-encodes a query value
+func enc(s: string) -> string {
+    let hex = "0123456789ABCDEF";
+    let mut out = "";
+    let mut start = 0;
+    for (let mut i = 0; i < len(s); i = i + 1) {
+        let c = rtcharat(s, i);
+        let keep = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 45 || c == 46 || c == 95 || c == 126;
+        if (!keep) {
+            let b = (c + 256) % 256;
+            out = out + slice(s, start, i) + "%" + slice(hex, b / 16, b / 16 + 1) + slice(hex, b % 16, b % 16 + 1);
+            start = i + 1;
+        }
+    }
+    return out + slice(s, start, len(s));
+}
+
+// ---- View state ----
+
+func sortOf(page: string) -> string {
+    if (page == "processes") { return g_sort_processes; }
+    if (page == "details") { return g_sort_details; }
+    if (page == "history") { return g_sort_history; }
+    if (page == "startup") { return g_sort_startup; }
+    if (page == "users") { return g_sort_users; }
+    if (page == "services") { return g_sort_services; }
+    return "name:0";
+}
+
+func setSort(page: string, v: string) {
+    if (page == "processes") { g_sort_processes = v; }
+    if (page == "details") { g_sort_details = v; }
+    if (page == "history") { g_sort_history = v; }
+    if (page == "startup") { g_sort_startup = v; }
+    if (page == "users") { g_sort_users = v; }
+    if (page == "services") { g_sort_services = v; }
+}
+
+func selOf(page: string) -> string { return ps(page == "details", g_sel_d, ps(page == "processes", g_sel_p, "")); }
+
+func setSel(page: string, v: string) {
+    if (page == "processes") { g_sel_p = v; }
+    if (page == "details") { g_sel_d = v; }
+}
+
+func isText(key: string) -> bool {
+    return key == "name" || key == "publisher" || key == "display" || key == "source" || key == "command" ||
+        key == "exe" || key == "status" || key == "state" || key == "start" || key == "desc";
+}
+
+func viewUrl() -> string {
+    let s = sortOf(g_page);
+    let colon = idxOf(s, ":", 0);
+    return "api/view?page=" + g_page + "&perf=" + g_perf + "&cv=" + g_cv + "&q=" + enc(g_q) +
+        "&sort=" + slice(s, 0, colon) + "&desc=" + slice(s, colon + 1, len(s)) + "&open=" + enc(g_open) +
+        "&sel=" + enc(selOf(g_page)) + "&af=" + g_af;
+}
+
+// ---- Applying server records ----
+
+func setHtml(id: string, html: string) {
+    let el = domById(id);
+    if (el > 0) {
+        let r = jsSetStr(el, "innerHTML", html);
+        let x = jsRelease(el);
+    }
+}
+
+func setClass(id: string, cls: string) {
+    let el = domById(id);
+    if (el > 0) {
+        let r = jsSetStr(el, "className", cls);
+        let x = jsRelease(el);
+    }
+}
+
+func apply(body: string) {
+    let marker = "\n<<<";
+    let mut at = idxOf(body, marker, 0);
+    while (at >= 0) {
+        let headStart = at + 4;
+        let nl = idxOf(body, "\n", headStart);
+        if (nl < 0) { return; }
+        let head = slice(body, headStart, nl);
+        let next = idxOf(body, marker, nl);
+        let end = if_end(next, len(body));
+        applyRecord(head, slice(body, nl + 1, end));
+        at = next;
+    }
+}
+
+func if_end(next: int, n: int) -> int { if (next < 0) { return n; } return next; }
+
+/// head is "<kind> <id>" or "<kind> <id> <attribute>"
+func applyRecord(head: string, payload: string) {
+    let kind = slice(head, 0, 1);
+    let rest = slice(head, 2, len(head));
+    if (kind == "p") {
+        g_poll = strint(rest);
+        return;
+    }
+    if (kind == "h") { setHtml(rest, payload); return; }
+    if (kind == "c") { setClass(rest, payload); return; }
+    let sp = idxOf(rest, " ", 0);
+    let id = ps(sp > 0, slice(rest, 0, sp), rest);
+    let el = domById(id);
+    if (el <= 0) { return; }
+    if (kind == "t") { let s = domSetText(el, payload); }
+    if (kind == "a" && sp > 0) {
+        let attr = slice(rest, sp + 1, len(rest));
+        if (payload == "") { let a = domRemoveAttr(el, attr); } else { let b = domSetAttr(el, attr, payload); }
+    }
+    let x = jsRelease(el);
+}
+
+func onTick(ctx: int) -> int {
+    g_timer = 0;
+    refresh();
+    return 0;
+}
+
+func schedule(ms: int) {
+    if (g_timer > 0) { let c = timerCancel(g_timer); }
+    g_timer = timerStart(ms, onTick, 0);
+}
+
+func onView(ctx: int) -> int {
+    g_busy = 0;
+    let res = currentEvent();
+    if (fetchStatus(res) == 200) {
+        apply(fetchBody(res));
+        schedule(g_poll);
+    } else {
+        let t = domById("live-text");
+        if (t > 0) { let s = domSetText(t, "Offline"); let x = jsRelease(t); }
+        setClass("live-dot", "live-dot");
+        schedule(2000);
+    }
+    if (g_again == 1) {
+        g_again = 0;
+        refresh();
+    }
+    return 0;
+}
+
+func refresh() {
+    if (g_busy == 1) {
+        g_again = 1;
+        return;
+    }
+    g_busy = 1;
+    let h = fetchStart("GET", viewUrl(), "", "", onView, 0);
+    if (h < 0) { g_busy = 0; }
+}
+
+// ---- Navigation ----
+
+func show(page: string) {
+    g_page = page;
+    let pages = "processes,performance,activity,history,startup,users,details,services";
+    let mut start = 0;
+    for (let mut i = 0; i <= len(pages); i = i + 1) {
+        if (i == len(pages) || rtcharat(pages, i) == 44) {
+            let p = slice(pages, start, i);
+            setClass("page-" + p, ps(p == page, "page active", "page"));
+            setClass("nav-" + p, ps(p == page, "nav-item active", "nav-item"));
+            start = i + 1;
+        }
+    }
+    hideMenu();
+    refresh();
+}
+
+/// data-go value: "cpu" (a Performance resource), "processes", or "<page>|<selection>"
+func go(target: string) {
+    if (target == "cpu" || target == "mem" || target == "disk" || target == "net" || target == "gpu") {
+        g_perf = target;
+        show("performance");
+        return;
+    }
+    let bar = idxOf(target, "|", 0);
+    if (bar < 0) {
+        show(target);
+        return;
+    }
+    let page = slice(target, 0, bar);
+    setSel(page, slice(target, bar + 1, len(target)));
+    show(page);
+}
+
+func navProcesses(ctx: int) -> int { show("processes"); return 0; }
+func navPerformance(ctx: int) -> int { show("performance"); return 0; }
+func navActivity(ctx: int) -> int { show("activity"); return 0; }
+func navHistory(ctx: int) -> int { show("history"); return 0; }
+func navStartup(ctx: int) -> int { show("startup"); return 0; }
+func navUsers(ctx: int) -> int { show("users"); return 0; }
+func navDetails(ctx: int) -> int { show("details"); return 0; }
+func navServices(ctx: int) -> int { show("services"); return 0; }
+
+// ---- Events ----
+
+/// Nearest element (target or an ancestor, up to 12 levels) carrying attr: owned handle or 0
+func closest(start: int, attr: string) -> int {
+    let mut node = start;
+    let mut owned = false;
+    for (let mut depth = 0; depth < 12 && node > 0; depth = depth + 1) {
+        if (domHasAttr(node, attr)) { return node; }
+        let parent = domParent(node);
+        if (owned) { let x = jsRelease(node); }
+        node = parent;
+        owned = true;
+    }
+    if (owned && node > 0) { let x = jsRelease(node); }
+    return 0;
+}
+
+func eventTarget() -> int { return jsGetObj(currentEvent(), "target"); }
+
+/// Attribute of the nearest element carrying it, "" when none
+func attrUp(target: int, attr: string) -> string {
+    let el = closest(target, attr);
+    if (el <= 0) { return ""; }
+    let v = domAttr(el, attr);
+    if (el != target) { let x = jsRelease(el); }
+    return v;
+}
+
+func toggleOpen(key: string) {
+    let item = key + "|";
+    let at = idxOf("|" + g_open, "|" + item, 0);
+    if (at >= 0) {
+        g_open = slice(g_open, 0, at) + slice(g_open, at + len(item), len(g_open));
+    } else {
+        g_open = g_open + item;
+    }
+}
+
+func onMainDown(ctx: int) -> int {
+    let e = currentEvent();
+    if (jsGetInt(e, "button") != 0) { return 0; }
+    let t = eventTarget();
+    let sortKey = attrUp(t, "data-sort");
+    let toggle = attrUp(t, "data-toggle");
+    let selKey = attrUp(t, "data-sel");
+    let res = attrUp(t, "data-res");
+    let view = attrUp(t, "data-view");
+    let filter = attrUp(t, "data-filter");
+    let target = attrUp(t, "data-go");
+    let x = jsRelease(t);
+    if (sortKey != "") {
+        let cur = sortOf(g_page);
+        let colon = idxOf(cur, ":", 0);
+        if (slice(cur, 0, colon) == sortKey) {
+            setSort(g_page, sortKey + ":" + ps(slice(cur, colon + 1, len(cur)) == "1", "0", "1"));
+        } else {
+            setSort(g_page, sortKey + ":" + ps(isText(sortKey), "0", "1"));
+        }
+    } else if (toggle != "") {
+        toggleOpen(toggle);
+    } else if (target != "") {
+        go(target);
+        return 0;
+    } else if (selKey != "") {
+        setSel(g_page, selKey);
+    } else if (res != "") {
+        g_perf = res;
+    } else if (view != "") {
+        g_cv = view;
+    } else if (filter != "") {
+        g_af = filter;
+    } else {
+        return 0;
+    }
+    refresh();
+    return 0;
+}
+
+func hideMenu() { setClass("menu", "menu"); }
+func hideModal() { setClass("modal", "modal-back"); }
+
+func onContext(ctx: int) -> int {
+    let e = currentEvent();
+    let t = eventTarget();
+    let selKey = attrUp(t, "data-sel");
+    let x = jsRelease(t);
+    if (selKey == "" || (g_page != "processes" && g_page != "details")) { return 0; }
+    let p = jsCall(e, "preventDefault");
+    setSel(g_page, selKey);
+    g_menu_sel = selKey;
+    g_menu_page = g_page;
+    g_mx = jsGetInt(e, "clientX");
+    g_my = jsGetInt(e, "clientY");
+    let h = fetchStart("GET", "api/menu?page=" + g_page + "&sel=" + enc(selKey), "", "", onMenu, 0);
+    refresh();
+    return 0;
+}
+
+func onMenu(ctx: int) -> int {
+    let res = currentEvent();
+    let html = fetchBody(res);
+    if (fetchStatus(res) != 200 || html == "") { return 0; }
+    let w = domWindow();
+    let x = clamp(g_mx, 4, jsGetInt(w, "innerWidth") - 228);
+    let y = clamp(g_my, 4, jsGetInt(w, "innerHeight") - 290);
+    setHtml("menu", html);
+    let m = domById("menu");
+    if (m > 0) {
+        let s = domSetAttr(m, "style", "left:" + str(x) + "px;top:" + str(y) + "px");
+        let r = jsRelease(m);
+    }
+    setClass("menu", "menu open");
+    return 0;
+}
+
+func copyText(text: string) {
+    let nav = jsGetObj(domWindow(), "navigator");
+    if (nav <= 0) { return; }
+    let clip = jsGetObj(nav, "clipboard");
+    if (clip > 0) {
+        let r = jsCallStr(clip, "writeText", text);
+        let x = jsRelease(clip);
+    }
+    let y = jsRelease(nav);
+}
+
+func post(url: string) {
+    let h = fetchStart("POST", url, "X-Task-Manager: 1", "", onPosted, 0);
+}
+
+func onPosted(ctx: int) -> int {
+    refresh();
+    return 0;
+}
+
+func askEnd(sel: string) {
+    if (sel == "") { return; }
+    g_menu_sel = sel;
+    let h = fetchStart("GET", "api/confirm?sel=" + enc(sel), "", "", onConfirm, 0);
+}
+
+func onConfirm(ctx: int) -> int {
+    let res = currentEvent();
+    let html = fetchBody(res);
+    if (fetchStatus(res) != 200 || html == "") { return 0; }
+    setHtml("modal", html);
+    setClass("modal", "modal-back open");
+    let b = domById("modal-ok");
+    if (b > 0) { let f = jsCall(b, "focus"); let x = jsRelease(b); }
+    return 0;
+}
+
+func onMenuClick(ctx: int) -> int {
+    let t = eventTarget();
+    let act = attrUp(t, "data-act");
+    let copy = attrUp(t, "data-copy");
+    let url = attrUp(t, "data-url");
+    let target = attrUp(t, "data-go");
+    let x = jsRelease(t);
+    if (act == "") { return 0; }
+    hideMenu();
+    if (act == "end") { askEnd(g_menu_sel); }
+    if (act == "go") { go(target); }
+    if (act == "reveal") { post("api/act?a=reveal&sel=" + enc(g_menu_sel)); }
+    if (act == "search") { let o = jsCallStr(domWindow(), "open", url); }
+    if (act == "copy") { copyText(copy); }
+    return 0;
+}
+
+func onModalClick(ctx: int) -> int {
+    let t = eventTarget();
+    let act = attrUp(t, "data-act");
+    let isBack = domAttr(t, "id") == "modal";
+    let x = jsRelease(t);
+    if (act == "end-ok") {
+        hideModal();
+        post("api/act?a=end&sel=" + enc(g_menu_sel));
+    } else if (act == "cancel" || isBack) {
+        hideModal();
+    }
+    return 0;
+}
+
+func onEndClick(ctx: int) -> int {
+    askEnd(selOf(g_page));
+    return 0;
+}
+
+func onSpeed(ctx: int) -> int {
+    let t = eventTarget();
+    let s = attrUp(t, "data-speed");
+    let x = jsRelease(t);
+    if (s != "") { post("api/speed?s=" + s); }
+    return 0;
+}
+
+func onSearch(ctx: int) -> int {
+    let input = domById("q");
+    if (input > 0) {
+        g_q = jsGetStr(input, "value");
+        let x = jsRelease(input);
+    }
+    refresh();
+    return 0;
+}
+
+func focusSearch() {
+    let input = domById("q");
+    if (input > 0) {
+        let f = jsCall(input, "focus");
+        let s = jsCall(input, "select");
+        let x = jsRelease(input);
+    }
+}
+
+func onKey(ctx: int) -> int {
+    let e = currentEvent();
+    let key = jsGetStr(e, "key");
+    let t = eventTarget();
+    let typing = domAttr(t, "id") == "q";
+    let x = jsRelease(t);
+    if (key == "Escape") {
+        hideMenu();
+        hideModal();
+        if (typing) {
+            let input = domById("q");
+            if (input > 0) { let r = jsSetStr(input, "value", ""); let y = jsRelease(input); }
+            g_q = "";
+            refresh();
+        }
+        return 0;
+    }
+    if ((jsGetBool(e, "ctrlKey") && (key == "f" || key == "F")) || (!typing && key == "/")) {
+        let p = jsCall(e, "preventDefault");
+        focusSearch();
+        return 0;
+    }
+    if (!typing && key == "Delete" && (g_page == "processes" || g_page == "details")) {
+        askEnd(selOf(g_page));
+    }
+    return 0;
+}
+
+func onDocDown(ctx: int) -> int {
+    let t = eventTarget();
+    let inMenu = attrUp(t, "data-menu");
+    let x = jsRelease(t);
+    if (inMenu == "") { hideMenu(); }
+    return 0;
+}
+
+// ---- Cube ----
+
+func deg(tenths: int) -> string {
+    let sign = ps(tenths < 0, "-", "");
+    let a = abs(tenths);
+    return sign + str(a / 10) + "." + str(a % 10);
+}
+
+func onFrame(ctx: int) -> int {
+    if (g_drag == 0) {
+        g_ry = g_ry + g_vx;
+        g_rx = clamp(g_rx + g_vy, -850, 850);
+        g_vx = g_vx * 92 / 100;
+        g_vy = g_vy * 92 / 100;
+        if (g_hover == 0 && abs(g_vx) < 3) { g_ry = g_ry + 4; }
+    }
+    g_ry = g_ry % 3600;
+    let s = domSetAttr(g_cube, "style", "transform: rotateX(" + deg(g_rx) + "deg) rotateY(" + deg(g_ry) + "deg)");
+    return 0;
+}
+
+func onCubeDown(ctx: int) -> int {
+    let e = currentEvent();
+    g_drag = 1;
+    g_moved = 0;
+    g_lx = jsGetInt(e, "clientX");
+    g_ly = jsGetInt(e, "clientY");
+    g_vx = 0;
+    g_vy = 0;
+    setClass("cube-stage", "cube-stage dragging");
+    return 0;
+}
+
+func onMove(ctx: int) -> int {
+    if (g_drag == 0) { return 0; }
+    let e = currentEvent();
+    let x = jsGetInt(e, "clientX");
+    let y = jsGetInt(e, "clientY");
+    let dx = x - g_lx;
+    let dy = y - g_ly;
+    g_lx = x;
+    g_ly = y;
+    g_moved = g_moved + abs(dx) + abs(dy);
+    g_vx = dx * 6;
+    g_vy = 0 - dy * 6;
+    g_ry = g_ry + g_vx;
+    g_rx = clamp(g_rx + g_vy, -850, 850);
+    return 0;
+}
+
+func onUp(ctx: int) -> int {
+    if (g_drag == 1) {
+        g_drag = 0;
+        setClass("cube-stage", "cube-stage");
+    }
+    return 0;
+}
+
+func onCubeClick(ctx: int) -> int {
+    if (g_moved >= 5) { return 0; }
+    let t = eventTarget();
+    let target = attrUp(t, "data-go");
+    let x = jsRelease(t);
+    if (target != "") { go(target); }
+    return 0;
+}
+
+func onCubeEnter(ctx: int) -> int { g_hover = 1; return 0; }
+func onCubeLeave(ctx: int) -> int { g_hover = 0; return 0; }
+
+// ---- Shell ----
+
+func TitleBar(ctx: int) -> int {
+    return <header class="tb">
+        <div class="tb-brand">
+            <svg class="ico logo" viewBox="0 0 16 16"><rect x="1.5" y="1.5" width="13" height="13" rx="2.5"/><path d="M4 10.5l2.2-3 2 2 3.3-4.5"/></svg>
+            <span>"Task Manager"</span>
+        </div>
+        <label class="tb-search">
+            <svg class="ico" viewBox="0 0 16 16"><circle cx="7" cy="7" r="4.5"/><path d="M10.5 10.5l3.5 3.5"/></svg>
+            <input id="q" type="text" spellcheck="false" placeholder="Type a name, publisher, or PID to search" />
+        </label>
+        <div class="tb-right">
+            <span id="live-dot" class="live-dot"></span>
+            <span id="live-text" class="live-text">"Connecting"</span>
+            <div id="speed" class="seg" title="Update speed">
+                <button id="spd-high" data-speed="high" title="Every 0.5 s">"High"</button>
+                <button id="spd-normal" data-speed="normal" class="on" title="Every second">"Normal"</button>
+                <button id="spd-low" data-speed="low" title="Every 4 s">"Low"</button>
+                <button id="spd-paused" data-speed="paused">"Paused"</button>
+            </div>
+        </div>
+    </header>;
+}
+
+func Nav(ctx: int) -> int {
+    return <nav class="nav">
+        <button id="nav-processes" class="nav-item active" on:click={navProcesses}>
+            <svg class="ico" viewBox="0 0 16 16"><path d="M2.5 2.5h4.5v4.5h-4.5zM9 2.5h4.5v4.5h-4.5zM2.5 9h4.5v4.5h-4.5zM9 9h4.5v4.5h-4.5z"/></svg>
+            <span class="nav-label">"Processes"</span>
+            <span id="count-processes" class="nav-count"></span>
+        </button>
+        <button id="nav-performance" class="nav-item" on:click={navPerformance}>
+            <svg class="ico" viewBox="0 0 16 16"><path d="M1 8.5h3l2-5 3.5 9 2-4h3.5"/></svg>
+            <span class="nav-label">"Performance"</span>
+            <span id="count-performance" class="nav-count"></span>
+        </button>
+        <button id="nav-activity" class="nav-item" on:click={navActivity}>
+            <svg class="ico" viewBox="0 0 16 16"><path d="M2 3.5h12M2 8h7M2 12.5h12"/><circle cx="12.5" cy="8" r="1.6"/></svg>
+            <span class="nav-label">"Activity"</span>
+            <span id="count-activity" class="nav-count"></span>
+        </button>
+        <button id="nav-history" class="nav-item" on:click={navHistory}>
+            <svg class="ico" viewBox="0 0 16 16"><circle cx="8" cy="8" r="6"/><path d="M8 4.5v3.5l2.5 1.5"/></svg>
+            <span class="nav-label">"App history"</span>
+        </button>
+        <button id="nav-startup" class="nav-item" on:click={navStartup}>
+            <svg class="ico" viewBox="0 0 16 16"><path d="M8 1.5v6M4.6 3.8a5.5 5.5 0 1 0 6.8 0"/></svg>
+            <span class="nav-label">"Startup apps"</span>
+        </button>
+        <button id="nav-users" class="nav-item" on:click={navUsers}>
+            <svg class="ico" viewBox="0 0 16 16"><circle cx="8" cy="5.5" r="2.8"/><path d="M2.5 14c.4-3 2.6-4.6 5.5-4.6s5.1 1.6 5.5 4.6"/></svg>
+            <span class="nav-label">"Users"</span>
+        </button>
+        <button id="nav-details" class="nav-item" on:click={navDetails}>
+            <svg class="ico" viewBox="0 0 16 16"><path d="M5.5 4h8M5.5 8h8M5.5 12h8M2.5 4h.5M2.5 8h.5M2.5 12h.5"/></svg>
+            <span class="nav-label">"Details"</span>
+        </button>
+        <button id="nav-services" class="nav-item" on:click={navServices}>
+            <svg class="ico" viewBox="0 0 16 16"><circle cx="8" cy="8" r="2.4"/><path d="M8 1.5v2.2M8 12.3v2.2M1.5 8h2.2M12.3 8h2.2M3.4 3.4l1.6 1.6M11 11l1.6 1.6M3.4 12.6l1.6-1.6M11 5l1.6-1.6"/></svg>
+            <span class="nav-label">"Services"</span>
+            <span id="count-services" class="nav-count"></span>
+        </button>
+
+        <div class="nav-spacer"></div>
+
+        <div class="cube-card">
+            <div id="cube-stage" class="cube-stage">
+                <div id="cube" class="cube">
+                    <div class="face f-front" data-go="cpu"><span class="face-k">"CPU"</span><span id="cv-cpu" class="face-v">"--"</span><span id="cs-cpu" class="face-s"></span><div id="cg-cpu" class="face-g"></div></div>
+                    <div class="face f-right" data-go="mem"><span class="face-k">"Memory"</span><span id="cv-mem" class="face-v">"--"</span><span id="cs-mem" class="face-s"></span><div id="cg-mem" class="face-g"></div></div>
+                    <div class="face f-back" data-go="disk"><span class="face-k">"Disk"</span><span id="cv-disk" class="face-v">"--"</span><span id="cs-disk" class="face-s"></span><div id="cg-disk" class="face-g"></div></div>
+                    <div class="face f-left" data-go="net"><span class="face-k">"Network"</span><span id="cv-net" class="face-v">"--"</span><span id="cs-net" class="face-s"></span><div id="cg-net" class="face-g"></div></div>
+                    <div class="face f-top" data-go="gpu"><span class="face-k">"GPU"</span><span id="cv-gpu" class="face-v">"--"</span><span id="cs-gpu" class="face-s"></span><div id="cg-gpu" class="face-g"></div></div>
+                    <div class="face f-bottom" data-go="processes"><span class="face-k">"Processes"</span><span id="cv-procs" class="face-v">"--"</span><span id="cs-procs" class="face-s"></span><div id="cg-procs" class="face-g"></div></div>
+                </div>
+            </div>
+            <div class="cube-hint">"Drag to turn, click a face"</div>
+        </div>
+    </nav>;
+}
+
+func Pages(ctx: int) -> int {
+    return <main id="main" class="main">
+        <section id="page-processes" class="page active">
+            <div class="page-head"><h1>"Processes"</h1><div class="page-tools"><button id="btn-end" class="btn" disabled="true">"End task"</button></div></div>
+            <div id="tbl-processes" class="tbl"></div>
+        </section>
+        <section id="page-performance" class="page">
+            <div class="page-head"><h1>"Performance"</h1><div id="perf-tools" class="page-tools"></div></div>
+            <div class="perf"><div id="perf-list" class="perf-list"></div><div id="perf-detail" class="perf-detail"></div></div>
+        </section>
+        <section id="page-activity" class="page">
+            <div class="page-head"><h1>"Activity"</h1><div class="page-note">"What changed while this page was open, and why"</div><div id="activity-filters" class="seg page-tools"></div></div>
+            <div id="tbl-activity" class="tbl"></div>
+        </section>
+        <section id="page-history" class="page">
+            <div class="page-head"><h1>"App history"</h1><div class="page-note">"CPU time used by each app's processes since they started"</div></div>
+            <div id="tbl-history" class="tbl"></div>
+        </section>
+        <section id="page-startup" class="page">
+            <div class="page-head"><h1>"Startup apps"</h1><div id="startup-note" class="page-note"></div></div>
+            <div id="tbl-startup" class="tbl"></div>
+        </section>
+        <section id="page-users" class="page">
+            <div class="page-head"><h1>"Users"</h1></div>
+            <div id="tbl-users" class="tbl"></div>
+        </section>
+        <section id="page-details" class="page">
+            <div class="page-head"><h1>"Details"</h1><div class="page-tools"><button id="btn-end-details" class="btn" disabled="true">"End task"</button></div></div>
+            <div id="tbl-details" class="tbl"></div>
+        </section>
+        <section id="page-services" class="page">
+            <div class="page-head"><h1>"Services"</h1><div id="services-note" class="page-note"></div></div>
+            <div id="tbl-services" class="tbl"></div>
+        </section>
+    </main>;
+}
+
+func App(ctx: int) -> int {
+    return <div class="app">
+        <TitleBar ctx={0}/>
+        <div class="body">
+            <Nav ctx={0}/>
+            <Pages ctx={0}/>
+        </div>
+        <footer class="sb"><span id="sb-left"></span><span id="sb-right"></span></footer>
+        <div id="menu" class="menu" data-menu="1"></div>
+        <div id="modal" class="modal-back"></div>
+    </div>;
+}
+
+func listen(id: string, kind: string, fn: int) {
+    let el = domById(id);
+    if (el > 0) { let l = addEvent(el, kind, fn, 0); }
+}
+
+pub func main() -> int {
+    mount(domById("app"), component(App, 0));
+    listen("main", "pointerdown", onMainDown);
+    listen("main", "contextmenu", onContext);
+    listen("menu", "click", onMenuClick);
+    listen("modal", "click", onModalClick);
+    listen("btn-end", "click", onEndClick);
+    listen("btn-end-details", "click", onEndClick);
+    listen("speed", "click", onSpeed);
+    listen("q", "input", onSearch);
+    listen("cube-stage", "pointerdown", onCubeDown);
+    listen("cube-stage", "click", onCubeClick);
+    listen("cube-stage", "pointerenter", onCubeEnter);
+    listen("cube-stage", "pointerleave", onCubeLeave);
+    let d = domDocument();
+    let k = addEvent(d, "keydown", onKey, 0);
+    let dd = addEvent(d, "pointerdown", onDocDown, 0);
+    let w = domWindow();
+    let m = addEvent(w, "pointermove", onMove, 0);
+    let u = addEvent(w, "pointerup", onUp, 0);
+    g_cube = domById("cube");
+    let f = timerRepeat(33, onFrame, 0);
+
+    // Deep links: #performance, #cpu, #details, ...
+    let loc = jsGetObj(w, "location");
+    let hash = jsGetStr(loc, "hash");
+    let r = jsRelease(loc);
+    if (len(hash) > 1) { go(slice(hash, 1, len(hash))); } else { refresh(); }
+    return 0;
+}

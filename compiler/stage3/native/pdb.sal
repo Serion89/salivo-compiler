@@ -1,0 +1,594 @@
+module compiler.stage3.native.pdb;
+// SPDX-License-Identifier: FSL-1.1-Apache-2.0
+
+// Kiln's PDB writer (phase 4): the program database WinDbg, Visual Studio and every dbghelp client
+// read for a Kiln executable. link_pe.sal collects the input from the objects' CodeView (.debug$S)
+// and the image; this module lays out the streams in an MSF 7.00 container:
+//   0 old directory (empty)   1 PDB info (GUID, age, /names)   2 TPI   3 DBI   4 IPI
+//   5 /names (file paths)     6 publics (S_PUB32 hash + address map)   7 globals (S_PROCREF hash)
+//   8 symbol records          9 section headers                10.. one stream per module
+// No type records (TPI/IPI are empty): call stacks, function names and line tables only.
+// Formats follow the LLVM PDB documentation (llvm/docs/PDB) and what lld-link writes.
+
+><salivo.std.collections::{Vec, vecNew, push, get, veclen};
+
+><compiler.stage3.native.rawvec::{rvNew, rvLen, rvGet, rvSet, rvPush, rvFree, rvFilled};
+><compiler.stage3.native.sys::{nsAllocZero, nsDealloc, nsRead8, nsWrite8, nsFileOpen, nsFileOk, nsFileWrite, nsFileClose};
+
+const PB_BLOCK: int = 4096;
+const PB_IPHR: int = 4096;          // GSI hash buckets
+
+/// The writer's input (rawvec handles unless noted).
+/// - modName: per module (Vec<string>); modSyms / modC13: per module a byte rawvec holding its
+///   symbol records (without the C13 signature) and its C13 subsections; modFile0 / modNFiles: its
+///   files, a range of files (Vec<string>).
+/// - pub*: publics (name in pubName, Vec<string>), section number and offset.
+/// - proc*: procedures for the globals stream: module, offset of the record in the module stream
+///   (signature included), name (procName), 1 when global.
+/// - con*: section contributions: module, section, offset, size, characteristics.
+/// - secHdrs: the image's section headers (bytes); secChars / secSizes per section.
+pub struct PdbIn {
+    modName: Vec<string>,
+    modSyms: int,
+    modC13: int,
+    modFile0: int,
+    modNFiles: int,
+    files: Vec<string>,
+    pubName: Vec<string>,
+    pubSec: int,
+    pubOff: int,
+    procMod: int,
+    procOff: int,
+    procName: Vec<string>,
+    procGlobal: int,
+    conMod: int,
+    conSec: int,
+    conOff: int,
+    conSize: int,
+    conChars: int,
+    secHdrs: int,
+    secChars: int,
+    secSizes: int,
+}
+
+// ---- bytes ----
+
+func pbU(b: int, v: int, n: int) {
+    let mut x = v;
+    for (let mut i = 0; i < n; i = i + 1) {
+        let lo = ((x % 256) + 256) % 256;
+        rvPush(b, lo);
+        x = (x - lo) / 256;
+    }
+}
+
+func pbStr(b: int, s: string) {
+    for (let mut i = 0; i < len(s); i = i + 1) { rvPush(b, rtcharat(s, i)); }
+    rvPush(b, 0);
+}
+
+func pbPad4(b: int) { while (rvLen(b) % 4 != 0) { rvPush(b, 0); } }
+
+func pbSet32(b: int, at: int, v: int) {
+    rvSet(b, at, v % 256);
+    rvSet(b, at + 1, (v / 256) % 256);
+    rvSet(b, at + 2, (v / 65536) % 256);
+    rvSet(b, at + 3, (v / 16777216) % 256);
+}
+
+func pbSet16(b: int, at: int, v: int) {
+    rvSet(b, at, v % 256);
+    rvSet(b, at + 1, (v / 256) % 256);
+}
+
+func pbAppend(b: int, src: int) {
+    for (let mut i = 0; i < rvLen(src); i = i + 1) { rvPush(b, rvGet(src, i)); }
+}
+
+/// LLVM's hashStringV1 (the PDB string, GSI and named-stream hash).
+pub func pbHash(s: string) -> int {
+    let n = len(s);
+    let mut r = 0;
+    let mut i = 0;
+    while (i + 4 <= n) {
+        r = r ^ (rtcharat(s, i) | (rtcharat(s, i + 1) << 8) | (rtcharat(s, i + 2) << 16) | (rtcharat(s, i + 3) << 24));
+        i = i + 4;
+    }
+    if (n - i >= 2) {
+        r = r ^ (rtcharat(s, i) | (rtcharat(s, i + 1) << 8));
+        i = i + 2;
+    }
+    if (n - i == 1) { r = r ^ rtcharat(s, i); }
+    r = r | 538976288;                          // 0x20202020
+    r = r ^ (r >> 11);
+    return r ^ (r >> 16);
+}
+
+/// Indices 0..n-1 ordered by keys (stable merge sort).
+func pbOrder(keys: int) -> int {
+    let n = rvLen(keys);
+    let mut a = rvNew();
+    for (let mut i = 0; i < n; i = i + 1) { rvPush(a, i); }
+    let mut tmp = rvFilled(n, 0);
+    let mut w = 1;
+    while (w < n) {
+        let mut lo = 0;
+        while (lo < n) {
+            let mid = lo + w;
+            let mut hi = lo + 2 * w;
+            if (hi > n) { hi = n; }
+            let mut i = lo;
+            let mut j = mid;
+            if (j > n) { j = n; }
+            let jEnd = hi;
+            let mut k = lo;
+            let iEnd = j;
+            while (i < iEnd || j < jEnd) {
+                if (j >= jEnd || (i < iEnd && rvGet(keys, rvGet(a, i)) <= rvGet(keys, rvGet(a, j)))) {
+                    rvSet(tmp, k, rvGet(a, i));
+                    i = i + 1;
+                } else {
+                    rvSet(tmp, k, rvGet(a, j));
+                    j = j + 1;
+                }
+                k = k + 1;
+            }
+            lo = hi;
+        }
+        let t = a;
+        a = tmp;
+        tmp = t;
+        w = w * 2;
+    }
+    rvFree(tmp);
+    return a;
+}
+
+// ---- string table (/names, and the DBI's empty EC table) ----
+
+/// A PDB string table holding strs; offs receives each string's offset.
+func pbStringTable(strs: Vec<string>, offs: int) -> int {
+    let b = rvNew();
+    pbU(b, 4026462206, 4);                      // 0xEFFEEFFE
+    pbU(b, 1, 4);                               // hash version 1
+    pbU(b, 0, 4);                               // byte size (set below)
+    let base = rvLen(b);
+    rvPush(b, 0);
+    let n = veclen<string>(strs);
+    for (let mut i = 0; i < n; i = i + 1) {
+        rvPush(offs, rvLen(b) - base);
+        pbStr(b, get<string>(strs, i));
+    }
+    pbSet32(b, 8, rvLen(b) - base);
+    let nb = 2 * n + 1;
+    let buckets = rvFilled(nb, 0);
+    for (let mut i = 0; i < n; i = i + 1) {
+        let mut slot = pbHash(get<string>(strs, i)) % nb;
+        while (rvGet(buckets, slot) != 0) { slot = (slot + 1) % nb; }
+        rvSet(buckets, slot, rvGet(offs, i));
+    }
+    pbU(b, nb, 4);
+    for (let mut i = 0; i < nb; i = i + 1) { pbU(b, rvGet(buckets, i), 4); }
+    pbU(b, n, 4);
+    rvFree(buckets);
+    return b;
+}
+
+// ---- GSI hash (publics and globals) ----
+
+/// The GSI hash over records at recOffs (offsets in the symbol record stream) named names.
+func pbGsiHash(names: Vec<string>, recOffs: int) -> int {
+    let n = veclen<string>(names);
+    let bucketOf = rvNew();
+    let counts = rvFilled(PB_IPHR + 1, 0);
+    for (let mut i = 0; i < n; i = i + 1) {
+        let bk = pbHash(get<string>(names, i)) % PB_IPHR;
+        rvPush(bucketOf, bk);
+        rvSet(counts, bk, rvGet(counts, bk) + 1);
+    }
+    // records grouped by bucket (counting sort, stable)
+    let start = rvFilled(PB_IPHR + 1, 0);
+    for (let mut k = 1; k <= PB_IPHR; k = k + 1) { rvSet(start, k, rvGet(start, k - 1) + rvGet(counts, k - 1)); }
+    let at = rvFilled(PB_IPHR, 0);
+    for (let mut k = 0; k < PB_IPHR; k = k + 1) { rvSet(at, k, rvGet(start, k)); }
+    let order = rvFilled(n, 0);
+    for (let mut i = 0; i < n; i = i + 1) {
+        let bk = rvGet(bucketOf, i);
+        rvSet(order, rvGet(at, bk), i);
+        rvSet(at, bk, rvGet(at, bk) + 1);
+    }
+    let b = rvNew();
+    pbU(b, 4294967295, 4);                      // VerSignature
+    pbU(b, 4046391578, 4);                      // VerHdr: 0xEFFE0000 + 19990810
+    pbU(b, 8 * n, 4);
+    pbU(b, 0, 4);                               // NumBuckets (bytes of bitmap and buckets, below)
+    for (let mut i = 0; i < n; i = i + 1) {
+        pbU(b, rvGet(recOffs, rvGet(order, i)) + 1, 4);
+        pbU(b, 1, 4);
+    }
+    let words = (PB_IPHR + 32) / 32;
+    let bitmap = rvFilled(words, 0);
+    let mut nonEmpty = 0;
+    for (let mut k = 0; k < PB_IPHR; k = k + 1) {
+        if (rvGet(counts, k) > 0) {
+            rvSet(bitmap, k / 32, rvGet(bitmap, k / 32) | (1 << (k % 32)));
+            nonEmpty = nonEmpty + 1;
+        }
+    }
+    for (let mut w = 0; w < words; w = w + 1) { pbU(b, rvGet(bitmap, w), 4); }
+    for (let mut k = 0; k < PB_IPHR; k = k + 1) {
+        if (rvGet(counts, k) > 0) { pbU(b, rvGet(start, k) * 12, 4); }
+    }
+    pbSet32(b, 12, 4 * words + 4 * nonEmpty);
+    rvFree(bucketOf);
+    rvFree(counts);
+    rvFree(start);
+    rvFree(at);
+    rvFree(order);
+    rvFree(bitmap);
+    return b;
+}
+
+// ---- streams ----
+
+func pbInfoStream(guid: int, sig: int) -> int {
+    let b = rvNew();
+    pbU(b, 20000404, 4);                        // VC70
+    pbU(b, sig, 4);
+    pbU(b, 1, 4);                               // age
+    pbAppend(b, guid);
+    // named stream map: "/names" -> stream 5
+    pbU(b, 7, 4);
+    pbStr(b, "/names");
+    let cap = 8;
+    let bucket = (pbHash("/names") % 65536) % cap;
+    pbU(b, 1, 4);                               // size
+    pbU(b, cap, 4);                             // capacity
+    pbU(b, 1, 4);                               // present bit vector: 1 word
+    pbU(b, 1 << bucket, 4);
+    pbU(b, 0, 4);                               // deleted bit vector: no words
+    pbU(b, 0, 4);                               // key: offset of "/names"
+    pbU(b, 5, 4);                               // value: stream 5
+    pbU(b, 20140508, 4);                        // feature VC140 (an IPI stream exists)
+    return b;
+}
+
+func pbTypeStream() -> int {
+    let b = rvNew();
+    pbU(b, 20040203, 4);                        // V80
+    pbU(b, 56, 4);
+    pbU(b, 4096, 4);                            // type index begin 0x1000
+    pbU(b, 4096, 4);                            // end: no records
+    pbU(b, 0, 4);
+    pbU(b, 65535, 2);                           // no hash streams
+    pbU(b, 65535, 2);
+    pbU(b, 4, 4);
+    pbU(b, 262143, 4);                          // 0x3FFFF buckets
+    for (let mut i = 0; i < 6; i = i + 1) { pbU(b, 0, 4); }
+    return b;
+}
+
+func pbContrib(b: int, sec: int, off: int, size: int, chars: int, imod: int) {
+    pbU(b, sec, 2);
+    pbU(b, 0, 2);
+    pbU(b, off, 4);
+    pbU(b, size, 4);
+    pbU(b, chars, 4);
+    pbU(b, imod, 2);
+    pbU(b, 0, 2);
+    pbU(b, 0, 8);                               // data and relocation CRCs
+}
+
+func pbDbiStream(p: PdbIn, modStream0: int) -> int {
+    let nm = veclen<string>(p.modName);
+    // module info
+    let mi = rvNew();
+    for (let mut m = 0; m < nm; m = m + 1) {
+        pbU(mi, 0, 4);
+        // the module's first contribution
+        let mut ci = 0;
+        while (ci < rvLen(p.conMod) && rvGet(p.conMod, ci) != m) { ci = ci + 1; }
+        if (ci < rvLen(p.conMod)) {
+            pbContrib(mi, rvGet(p.conSec, ci), rvGet(p.conOff, ci), rvGet(p.conSize, ci), rvGet(p.conChars, ci), m);
+        } else {
+            pbContrib(mi, 65535, 0, -1, 0, 65535);
+        }
+        pbU(mi, 0, 2);                          // flags
+        pbU(mi, modStream0 + m, 2);
+        pbU(mi, 4 + rvLen(rvGet(p.modSyms, m)), 4);
+        pbU(mi, 0, 4);                          // C11 bytes
+        pbU(mi, rvLen(rvGet(p.modC13, m)), 4);
+        pbU(mi, rvGet(p.modNFiles, m), 2);
+        pbU(mi, 0, 2);
+        pbU(mi, 0, 4);
+        pbU(mi, 0, 4);                          // source file name index
+        pbU(mi, 0, 4);                          // pdb path name index
+        pbStr(mi, get<string>(p.modName, m));
+        pbStr(mi, get<string>(p.modName, m));
+        pbPad4(mi);
+    }
+    // section contributions, sorted by section and offset
+    let sc = rvNew();
+    pbU(sc, 4046371373, 4);                     // 0xEFFE0000 + 19970605
+    let keys = rvNew();
+    for (let mut i = 0; i < rvLen(p.conMod); i = i + 1) { rvPush(keys, rvGet(p.conSec, i) * 4294967296 + rvGet(p.conOff, i)); }
+    let ord = pbOrder(keys);
+    for (let mut k = 0; k < rvLen(ord); k = k + 1) {
+        let i = rvGet(ord, k);
+        pbContrib(sc, rvGet(p.conSec, i), rvGet(p.conOff, i), rvGet(p.conSize, i), rvGet(p.conChars, i), rvGet(p.conMod, i));
+    }
+    rvFree(keys);
+    rvFree(ord);
+    // section map: one entry per section, then the absolute one
+    let ns = rvLen(p.secChars);
+    let sm = rvNew();
+    pbU(sm, ns + 1, 2);
+    pbU(sm, ns + 1, 2);
+    for (let mut i = 0; i < ns; i = i + 1) {
+        let ch = rvGet(p.secChars, i);
+        let mut fl = 264;                       // AddressIs32Bit | IsSelector
+        if ((ch & 1073741824) != 0) { fl = fl | 1; }
+        if ((ch & 2147483648) != 0) { fl = fl | 2; }
+        if ((ch & 536870912) != 0) { fl = fl | 4; }
+        pbU(sm, fl, 2);
+        pbU(sm, 0, 2);
+        pbU(sm, 0, 2);
+        pbU(sm, i + 1, 2);
+        pbU(sm, 65535, 2);
+        pbU(sm, 65535, 2);
+        pbU(sm, 0, 4);
+        pbU(sm, rvGet(p.secSizes, i), 4);
+    }
+    pbU(sm, 520, 2);                            // AddressIs32Bit | IsAbsoluteAddress
+    pbU(sm, 0, 2);
+    pbU(sm, 0, 2);
+    pbU(sm, ns + 1, 2);
+    pbU(sm, 65535, 2);
+    pbU(sm, 65535, 2);
+    pbU(sm, 0, 4);
+    pbU(sm, 4294967295, 4);
+    // file info
+    let fi = rvNew();
+    pbU(fi, nm, 2);
+    pbU(fi, veclen<string>(p.files), 2);
+    for (let mut m = 0; m < nm; m = m + 1) { pbU(fi, rvGet(p.modFile0, m), 2); }
+    for (let mut m = 0; m < nm; m = m + 1) { pbU(fi, rvGet(p.modNFiles, m), 2); }
+    let names = rvNew();
+    for (let mut i = 0; i < veclen<string>(p.files); i = i + 1) {
+        pbU(fi, rvLen(names), 4);
+        pbStr(names, get<string>(p.files, i));
+    }
+    pbAppend(fi, names);
+    pbPad4(fi);
+    rvFree(names);
+    // EC names: an empty string table
+    let ecOffs = rvNew();
+    let ec = pbStringTable(vecNew<string>(), ecOffs);
+    rvFree(ecOffs);
+    // optional debug header: only the section header stream (9)
+    let od = rvNew();
+    for (let mut i = 0; i < 11; i = i + 1) {
+        if (i == 5) { pbU(od, 9, 2); } else { pbU(od, 65535, 2); }
+    }
+    let b = rvNew();
+    pbU(b, 4294967295, 4);                      // version signature -1
+    pbU(b, 19990903, 4);                        // V70
+    pbU(b, 1, 4);                               // age
+    pbU(b, 7, 2);                               // globals stream
+    pbU(b, 36352, 2);                           // build 14.0, new format (0x8E00)
+    pbU(b, 6, 2);                               // publics stream
+    pbU(b, 0, 2);
+    pbU(b, 8, 2);                               // symbol records stream
+    pbU(b, 0, 2);
+    pbU(b, rvLen(mi), 4);
+    pbU(b, rvLen(sc), 4);
+    pbU(b, rvLen(sm), 4);
+    pbU(b, rvLen(fi), 4);
+    pbU(b, 0, 4);                               // type server map
+    pbU(b, 0, 4);
+    pbU(b, rvLen(od), 4);
+    pbU(b, rvLen(ec), 4);
+    pbU(b, 0, 2);                               // flags
+    pbU(b, 34404, 2);                           // x86-64
+    pbU(b, 0, 4);
+    pbAppend(b, mi);
+    pbAppend(b, sc);
+    pbAppend(b, sm);
+    pbAppend(b, fi);
+    pbAppend(b, ec);
+    pbAppend(b, od);
+    rvFree(mi);
+    rvFree(sc);
+    rvFree(sm);
+    rvFree(fi);
+    rvFree(ec);
+    rvFree(od);
+    return b;
+}
+
+/// Appends a symbol record (kind, then body bytes) padded to 4; returns its offset.
+func pbRecord(b: int, kind: int, body: int) -> int {
+    let at = rvLen(b);
+    pbU(b, 0, 2);
+    pbU(b, kind, 2);
+    pbAppend(b, body);
+    pbPad4(b);
+    pbSet16(b, at, rvLen(b) - at - 2);
+    return at;
+}
+
+/// Writes the PDB to path; returns "" or an error.
+pub func pdbWrite(path: string, p: PdbIn, guid: int, sig: int) -> string {
+    let nm = veclen<string>(p.modName);
+    // symbol records: S_PUB32 for every public, S_PROCREF / S_LPROCREF for every procedure
+    let recs = rvNew();
+    let pubOffs = rvNew();
+    for (let mut i = 0; i < veclen<string>(p.pubName); i = i + 1) {
+        let body = rvNew();
+        pbU(body, 2, 4);                        // function
+        pbU(body, rvGet(p.pubOff, i), 4);
+        pbU(body, rvGet(p.pubSec, i), 2);
+        pbStr(body, get<string>(p.pubName, i));
+        rvPush(pubOffs, pbRecord(recs, 4366, body));    // S_PUB32
+        rvFree(body);
+    }
+    let procOffs = rvNew();
+    for (let mut i = 0; i < veclen<string>(p.procName); i = i + 1) {
+        let body = rvNew();
+        pbU(body, 0, 4);
+        pbU(body, rvGet(p.procOff, i), 4);
+        pbU(body, rvGet(p.procMod, i) + 1, 2);
+        pbStr(body, get<string>(p.procName, i));
+        let mut kind = 4391;                    // S_LPROCREF
+        if (rvGet(p.procGlobal, i) != 0) { kind = 4389; }    // S_PROCREF
+        rvPush(procOffs, pbRecord(recs, kind, body));
+        rvFree(body);
+    }
+    // publics: header, hash, address map (sorted by section and offset)
+    let ph = pbGsiHash(p.pubName, pubOffs);
+    let keys = rvNew();
+    for (let mut i = 0; i < rvLen(pubOffs); i = i + 1) { rvPush(keys, rvGet(p.pubSec, i) * 4294967296 + rvGet(p.pubOff, i)); }
+    let ord = pbOrder(keys);
+    let pubs = rvNew();
+    pbU(pubs, rvLen(ph), 4);
+    pbU(pubs, 4 * rvLen(pubOffs), 4);
+    pbU(pubs, 0, 16);
+    pbU(pubs, 0, 4);
+    pbAppend(pubs, ph);
+    for (let mut k = 0; k < rvLen(ord); k = k + 1) { pbU(pubs, rvGet(pubOffs, rvGet(ord, k)), 4); }
+    rvFree(keys);
+    rvFree(ord);
+    rvFree(ph);
+    let globals = pbGsiHash(p.procName, procOffs);
+    // /names: the source files
+    let nameOffs = rvNew();
+    let names = pbStringTable(p.files, nameOffs);
+    let streams = rvNew();
+    rvPush(streams, rvNew());                   // 0 old directory
+    rvPush(streams, pbInfoStream(guid, sig));
+    rvPush(streams, pbTypeStream());
+    rvPush(streams, pbDbiStream(p, 10));
+    rvPush(streams, pbTypeStream());
+    rvPush(streams, names);
+    rvPush(streams, pubs);
+    rvPush(streams, globals);
+    rvPush(streams, recs);
+    let sh = rvNew();
+    pbAppend(sh, p.secHdrs);
+    rvPush(streams, sh);
+    for (let mut m = 0; m < nm; m = m + 1) {
+        let ms = rvNew();
+        pbU(ms, 4, 4);                          // CV_SIGNATURE_C13
+        pbAppend(ms, rvGet(p.modSyms, m));
+        pbAppend(ms, rvGet(p.modC13, m));
+        pbU(ms, 0, 4);                          // global refs
+        rvPush(streams, ms);
+    }
+    let err = pbMsf(path, streams);
+    for (let mut i = 0; i < rvLen(streams); i = i + 1) { rvFree(rvGet(streams, i)); }
+    rvFree(streams);
+    rvFree(pubOffs);
+    rvFree(procOffs);
+    rvFree(nameOffs);
+    return err;
+}
+
+/// True for the free-page-map blocks (1 and 2 of every 4096).
+func pbIsFpm(blk: int) -> bool { return blk % PB_BLOCK == 1 || blk % PB_BLOCK == 2; }
+
+/// Writes streams (byte rawvecs) as an MSF 7.00 file.
+func pbMsf(path: string, streams: int) -> string {
+    let ns = rvLen(streams);
+    // blocks: 0 superblock, FPM blocks skipped, then each stream's blocks, the directory, its map
+    let mut next = 3;
+    let sblocks = rvNew();                      // per stream: rawvec of block indices
+    for (let mut s = 0; s < ns; s = s + 1) {
+        let bl = rvNew();
+        let n = (rvLen(rvGet(streams, s)) + PB_BLOCK - 1) / PB_BLOCK;
+        for (let mut k = 0; k < n; k = k + 1) {
+            while (pbIsFpm(next)) { next = next + 1; }
+            rvPush(bl, next);
+            next = next + 1;
+        }
+        rvPush(sblocks, bl);
+    }
+    let dir = rvNew();
+    pbU(dir, ns, 4);
+    for (let mut s = 0; s < ns; s = s + 1) { pbU(dir, rvLen(rvGet(streams, s)), 4); }
+    for (let mut s = 0; s < ns; s = s + 1) {
+        let bl = rvGet(sblocks, s);
+        for (let mut k = 0; k < rvLen(bl); k = k + 1) { pbU(dir, rvGet(bl, k), 4); }
+    }
+    let dirBlocks = rvNew();
+    let nd = (rvLen(dir) + PB_BLOCK - 1) / PB_BLOCK;
+    for (let mut k = 0; k < nd; k = k + 1) {
+        while (pbIsFpm(next)) { next = next + 1; }
+        rvPush(dirBlocks, next);
+        next = next + 1;
+    }
+    while (pbIsFpm(next)) { next = next + 1; }
+    let mapBlock = next;
+    next = next + 1;
+    let nblocks = next;
+    let size = nblocks * PB_BLOCK;
+    let img = nsAllocZero(size + 16, 16);
+    let magic = "Microsoft C/C++ MSF 7.00";
+    for (let mut i = 0; i < len(magic); i = i + 1) { nsWrite8(img, i, rtcharat(magic, i)); }
+    nsWrite8(img, 24, 13);
+    nsWrite8(img, 25, 10);
+    nsWrite8(img, 26, 26);
+    nsWrite8(img, 27, 68);
+    nsWrite8(img, 28, 83);
+    pbW(img, 32, PB_BLOCK);
+    pbW(img, 36, 1);                            // free block map block
+    pbW(img, 40, nblocks);
+    pbW(img, 44, rvLen(dir));
+    pbW(img, 48, 0);
+    pbW(img, 52, mapBlock);
+    // free block maps: every bit set (free) except the blocks in use
+    for (let mut b = 1; b < nblocks; b = b + 1) {
+        if (pbIsFpm(b)) {
+            for (let mut i = 0; i < PB_BLOCK; i = i + 1) { nsWrite8(img, b * PB_BLOCK + i, 255); }
+        }
+    }
+    for (let mut b = 0; b < nblocks; b = b + 1) {
+        // bit b of the first map: block 1 + 4096 * (b / 32768), byte (b % 32768) / 8
+        let fb = 1 + PB_BLOCK * (b / (PB_BLOCK * 8));
+        if (fb < nblocks) {
+            let at = fb * PB_BLOCK + (b % (PB_BLOCK * 8)) / 8;
+            nsWrite8(img, at, nsRead8(img, at) & (255 - (1 << (b % 8))));
+        }
+    }
+    for (let mut s = 0; s < ns; s = s + 1) {
+        let bl = rvGet(sblocks, s);
+        let data = rvGet(streams, s);
+        for (let mut i = 0; i < rvLen(data); i = i + 1) {
+            nsWrite8(img, rvGet(bl, i / PB_BLOCK) * PB_BLOCK + i % PB_BLOCK, rvGet(data, i));
+        }
+    }
+    for (let mut i = 0; i < rvLen(dir); i = i + 1) {
+        nsWrite8(img, rvGet(dirBlocks, i / PB_BLOCK) * PB_BLOCK + i % PB_BLOCK, rvGet(dir, i));
+    }
+    for (let mut k = 0; k < rvLen(dirBlocks); k = k + 1) { pbW(img, mapBlock * PB_BLOCK + 4 * k, rvGet(dirBlocks, k)); }
+    let f = nsFileOpen(path, "wb");
+    let mut err = "";
+    if (!nsFileOk(f)) {
+        err = "cannot write " + path;
+    } else {
+        nsFileWrite(f, img, size);
+        nsFileClose(f);
+    }
+    nsDealloc(img, size + 16, 16);
+    for (let mut s = 0; s < ns; s = s + 1) { rvFree(rvGet(sblocks, s)); }
+    rvFree(sblocks);
+    rvFree(dir);
+    rvFree(dirBlocks);
+    return err;
+}
+
+func pbW(img: int, at: int, v: int) {
+    nsWrite8(img, at, v % 256);
+    nsWrite8(img, at + 1, (v / 256) % 256);
+    nsWrite8(img, at + 2, (v / 65536) % 256);
+    nsWrite8(img, at + 3, (v / 16777216) % 256);
+}

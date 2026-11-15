@@ -1,0 +1,279 @@
+module main;
+
+// Stage 36.1 timers and channels: ordering, many timers, cancellation, timeouts, bounded-channel
+// backpressure, close/cancel while waiting, MPMC delivery without loss or duplication.
+
+><salivo.std.core::{Result, ok, err, panic};
+><salivo.std.runtime::{
+    AioError, Runtime, Task, Channel,
+    runtimeCreate, runtimeRun, runtimeShutdown, runtimeJoin, runtimeDestroy, runtimeStat,
+    spawn, join, awaitTask, release, cancel, sleep, timeout, nowMicros,
+    channel, send, trySend, recv, tryRecv, closeChannel, channelLen, freeChannel
+};
+
+func must(r: Result<int, AioError>, what: string) -> int {
+    if (!r.is_ok) { panic("FAIL: " + what); }
+    return r.value;
+}
+
+func mustTask(r: Result<Task, AioError>) -> Task {
+    if (!r.is_ok) { panic("FAIL: spawn"); }
+    return r.value;
+}
+
+func mustChan(r: Result<Channel, AioError>) -> Channel {
+    if (!r.is_ok) { panic("FAIL: channel"); }
+    return r.value;
+}
+
+func expectErr(r: Result<int, AioError>, e: AioError, what: string) {
+    if (r.is_ok) { panic("FAIL (expected error): " + what); }
+    if (r.error != e) { panic("FAIL (wrong error): " + what); }
+}
+
+global let g_order = 0;
+global let g_fired = 0;
+
+func countingSleeper(ms: int) -> int {
+    must(sleep(ms), "counting sleep");
+    rtatomicintfetchadd(g_fired, 1);
+    return 0;
+}
+
+// arg = ms * 1000 + id: sleep ms, then report id through the order channel
+func orderedSleeper(arg: int) -> int {
+    let ms = arg / 1000;
+    must(sleep(ms), "ordered sleep");
+    must(send(Channel { handle: g_order }, arg % 1000), "report order");
+    return 0;
+}
+
+func shortSleeper(ms: int) -> int {
+    must(sleep(ms), "short sleep");
+    return 1;
+}
+
+func longSleeper(ms: int) -> int {
+    let r = sleep(ms);
+    if (r.is_ok) { return 1; }
+    return 0;
+}
+
+// arg = channel handle; sends 1000 tagged values
+func producer(arg: int) -> int {
+    let ch = Channel { handle: arg / 100 };
+    let tag = arg % 100;
+    let mut i = 0;
+    while (i < 1000) {
+        must(send(ch, tag * 1000000 + i), "produce");
+        i = i + 1;
+    }
+    return 0;
+}
+
+// Consumes until Closed; returns the sum of received values
+func consumer(chHandle: int) -> int {
+    let ch = Channel { handle: chHandle };
+    let mut total = 0;
+    let mut running = true;
+    while (running) {
+        let r = recv(ch);
+        if (r.is_ok) {
+            total = total + r.value;
+        } else {
+            if (r.error != AioError::Closed) { panic("FAIL: consumer error"); }
+            running = false;
+        }
+    }
+    return total;
+}
+
+func blockedSender(chHandle: int) -> int {
+    let r = send(Channel { handle: chHandle }, 99);
+    if (r.is_ok) { return 1; }
+    if (r.error == AioError::Closed) { return 2; }
+    if (r.error == AioError::Cancelled) { return 3; }
+    return 4;
+}
+
+func blockedReceiver(chHandle: int) -> int {
+    let r = recv(Channel { handle: chHandle });
+    if (r.is_ok) { return 1; }
+    if (r.error == AioError::Closed) { return 2; }
+    if (r.error == AioError::Cancelled) { return 3; }
+    return 4;
+}
+
+func timersRoot(arg: int) -> int {
+    // single timer, measured against the monotonic clock
+    let t0 = nowMicros();
+    must(sleep(30), "sleep 30");
+    let el = nowMicros() - t0;
+    if (el < 29000 || el > 1000000) { panic("FAIL: sleep duration out of range"); }
+    outln("PASS single-timer");
+
+    // ordering: deadlines 40 ms apart complete in deadline order even when armed in reverse
+    let order = mustChan(channel(0));
+    g_order = order.handle;
+    let mut i = 5;
+    while (i >= 1) {
+        must(release(mustTask(spawn(orderedSleeper, (i * 40) * 1000 + i))), "release");
+        i = i - 1;
+    }
+    let mut expect = 1;
+    while (expect <= 5) {
+        if (must(recv(order), "order recv") != expect) { panic("FAIL: timer order"); }
+        expect = expect + 1;
+    }
+    must(freeChannel(order), "free order");
+    outln("PASS timer-ordering");
+
+    // 10000 concurrent timers with near-simultaneous deadlines (20..24 ms); every one must fire
+    let fired = rtatomicintcreate(0);
+    g_fired = fired;
+    let t1 = nowMicros();
+    let mut k = 0;
+    while (k < 10000) {
+        must(release(mustTask(spawn(countingSleeper, 20 + k % 5))), "release timer");
+        k = k + 1;
+    }
+    while (rtatomicintload(fired) < 10000) {
+        must(sleep(5), "wait timers");
+        if (nowMicros() - t1 > 20000000) { panic("FAIL: timers lost"); }
+    }
+    outln("PASS 10000-timers");
+
+    // cancelled timer: the sleeper wakes early with Cancelled
+    let ls = mustTask(spawn(longSleeper, 60000));
+    must(sleep(5), "settle");
+    must(cancel(ls), "cancel sleeper");
+    expectErr(awaitTask(ls), AioError::Cancelled, "cancelled sleeper");
+    must(release(ls), "release sleeper");
+    outln("PASS cancelled-timer");
+
+    // timeout: slow task times out (and is cancelled); fast task completes in time
+    expectErr(timeout(mustTask(spawn(longSleeper, 60000)), 20), AioError::Timeout, "timeout");
+    if (must(timeout(mustTask(spawn(shortSleeper, 1)), 5000), "fast in time") != 1) { panic("FAIL: fast task"); }
+    expectErr(sleep(-1), AioError::InvalidArgument, "negative sleep");
+    outln("PASS timeout");
+    return 0;
+}
+
+func channelsRoot(arg: int) -> int {
+    // SPSC order
+    let q = mustChan(channel(4));
+    let p = mustTask(spawn(producer, q.handle * 100 + 0));
+    let mut i = 0;
+    while (i < 1000) {
+        if (must(recv(q), "spsc recv") != i) { panic("FAIL: SPSC order"); }
+        i = i + 1;
+    }
+    must(join(p), "producer");
+    must(freeChannel(q), "free q");
+    outln("PASS spsc");
+
+    // backpressure: capacity 8 never holds more than 8; the 9th send suspends the producer
+    let bp = mustChan(channel(8));
+    let mut f = 0;
+    while (f < 8) {
+        must(trySend(bp, f), "fill");
+        f = f + 1;
+    }
+    expectErr(trySend(bp, 8), AioError::Full, "try send full");
+    let sender = mustTask(spawn(blockedSender, bp.handle));
+    must(sleep(20), "let sender block");
+    if (channelLen(bp) != 8) { panic("FAIL: bounded channel grew past capacity"); }
+    if (runtimeStat(Runtime { handle: arg }, 6) < 1) { panic("FAIL: sender not waiting"); }
+    must(recv(bp), "make room");
+    if (must(join(sender), "sender") != 1) { panic("FAIL: sender not resumed"); }
+    if (channelLen(bp) != 8) { panic("FAIL: value lost or duplicated"); }
+    outln("PASS backpressure");
+
+    // close while a sender waits: it gets Closed, buffered values still drain
+    let s2 = mustTask(spawn(blockedSender, bp.handle));
+    must(sleep(10), "settle");
+    must(closeChannel(bp), "close");
+    if (must(join(s2), "closed sender") != 2) { panic("FAIL: sender must see Closed"); }
+    let mut drained = 0;
+    while (tryRecv(bp).is_ok) { drained = drained + 1; }
+    if (drained != 8) { panic("FAIL: drain after close"); }
+    expectErr(recv(bp), AioError::Closed, "recv closed");
+    expectErr(send(bp, 1), AioError::Closed, "send closed");
+    expectErr(closeChannel(bp), AioError::Closed, "double close");
+    must(freeChannel(bp), "free bp");
+
+    // close while a receiver waits
+    let e = mustChan(channel(1));
+    expectErr(tryRecv(e), AioError::WouldBlock, "empty try recv");
+    let r = mustTask(spawn(blockedReceiver, e.handle));
+    must(sleep(10), "settle");
+    must(closeChannel(e), "close e");
+    if (must(join(r), "closed receiver") != 2) { panic("FAIL: receiver must see Closed"); }
+    must(freeChannel(e), "free e");
+    outln("PASS close-while-waiting");
+
+    // cancel a waiting receiver and a waiting sender: no value lost
+    let c = mustChan(channel(1));
+    let rc = mustTask(spawn(blockedReceiver, c.handle));
+    must(sleep(10), "settle");
+    must(cancel(rc), "cancel receiver");
+    expectErr(join(rc), AioError::Cancelled, "cancelled receiver finishes Cancelled");
+    must(trySend(c, 5), "fill c");
+    let sc = mustTask(spawn(blockedSender, c.handle));
+    must(sleep(10), "settle");
+    must(cancel(sc), "cancel sender");
+    expectErr(join(sc), AioError::Cancelled, "cancelled sender finishes Cancelled");
+    if (must(recv(c), "value survives") != 5) { panic("FAIL: value lost"); }
+    expectErr(tryRecv(c), AioError::WouldBlock, "cancelled sender value must not arrive");
+    if (runtimeStat(Runtime { handle: arg }, 6) != 0) { panic("FAIL: stale channel waiters"); }
+    must(freeChannel(c), "free c");
+    outln("PASS cancel-while-waiting");
+
+    // MPMC: 8 producers x 1000 values, 4 consumers; exact sum proves no loss / duplication
+    let m = mustChan(channel(16));
+    let c1 = mustTask(spawn(consumer, m.handle));
+    let c2 = mustTask(spawn(consumer, m.handle));
+    let c3 = mustTask(spawn(consumer, m.handle));
+    let c4 = mustTask(spawn(consumer, m.handle));
+    let mut tag = 1;
+    let mut ps = 0;
+    let mut expected = 0;
+    while (tag <= 8) {
+        must(release(mustTask(spawn(producer, m.handle * 100 + tag))), "release producer");
+        expected = expected + tag * 1000000 * 1000 + 499500;
+        tag = tag + 1;
+    }
+    // wait until every value has been consumed, then close
+    must(sleep(1), "yield");
+    let t0 = nowMicros();
+    let mut produced = false;
+    while (!produced) {
+        must(sleep(5), "wait producers");
+        if (runtimeStat(Runtime { handle: arg }, 1) <= 5 && channelLen(m) == 0) { produced = true; }
+        if (nowMicros() - t0 > 20000000) { panic("FAIL: MPMC deadlock"); }
+    }
+    must(closeChannel(m), "close m");
+    let got = must(join(c1), "c1") + must(join(c2), "c2") + must(join(c3), "c3") + must(join(c4), "c4");
+    if (got != expected) { panic("FAIL: MPMC lost or duplicated values"); }
+    must(freeChannel(m), "free m");
+    outln("PASS mpmc");
+    return 0;
+}
+
+pub func main() -> int {
+    let rt = runtimeCreate(0).value;
+    must(runtimeRun(rt, timersRoot, rt.handle), "timers");
+    must(runtimeRun(rt, channelsRoot, rt.handle), "channels");
+    if (runtimeStat(rt, 13) != 0) { panic("FAIL: invariant violations"); }
+
+    // shutdown with timers pending: pending sleepers are cancelled and join completes
+    must(release(mustTask(spawn(longSleeper, 60000))), "pending timer 1");
+    must(release(mustTask(spawn(longSleeper, 60000))), "pending timer 2");
+    must(runtimeShutdown(rt), "shutdown");
+    must(runtimeJoin(rt, 10000), "join with pending timers");
+    if (runtimeStat(rt, 5) != 0) { panic("FAIL: timers left armed"); }
+    must(runtimeDestroy(rt), "destroy");
+    outln("PASS shutdown-with-timers");
+    outln("TIMERS CHANNELS OK");
+    return 0;
+}

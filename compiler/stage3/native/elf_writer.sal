@@ -1,0 +1,756 @@
+module compiler.stage3.native.elf_writer;
+// SPDX-License-Identifier: FSL-1.1-Apache-2.0
+
+// ELF relocatable object writer (AArch64 from isel_a64.sal, x86-64 from isel_x64.sal in System V
+// mode): .text and .data/.rodata/.bss/.tdata from the module's globals, with RELA relocations
+// (AArch64 code: CALL26, ADRP/ADD pairs, TLS local-exec; x86-64 code: PLT32, PC32, TPOFF32; data:
+// ABS64 / R_X86_64_64). As in coff_writer.sal, symbols exist only for definitions and referenced names.
+// Unwind info: .eh_frame with one CIE and an FDE per function (linkers drop the FDEs of functions
+// their section GC removes), exact at every instruction including each epilogue.
+// Debug info (the module has source files, Stage 3 -g): DWARF 4 .debug_abbrev, .debug_info (a
+// compile unit and a subprogram per function), .debug_line and .debug_ranges.
+
+><compiler.stage3.native.rawvec::{rvNew, rvLen, rvGet, rvSet, rvPush, rvFree, rvFilled};
+><compiler.stage3.native.lir::{LirModule, lirNumSyms, lirSymName, lirNumFuncs, lirFunc, lirFuncSym, lirFlags, lirDeclLine, lirLineFile, lirLineNo, lirNumDebugFiles, lirDebugFile, mget, mlen, M_GSYM, M_GKIND, M_GALIGN, M_GOFF, M_GLEN, M_GDATA, M_GFLAGS, M_RGLOB, M_ROFF, M_RSYM, M_RADD, G_DATA, G_RODATA, G_BSS, G_TLS, FN_EXPORT};
+><compiler.stage3.native.sys::{nsAllocZero, nsDealloc, nsWrite8, nsFileOpen, nsFileOk, nsFileWrite, nsFileClose};
+><compiler.stage3.native.isel_a64::{AI_CODE, AI_RPOS, AI_RSYM, AI_RTYPE, AI_FOFF, AI_ABS64, AI_TPREL_HI12, AI_TPREL_LO12, AI_LPOS, AI_LLINE, AI_LFUN, AI_EPI, AI_SAVE};
+><compiler.stage3.native.isel_x64::{XI_FUNW, XI_SAVE};
+
+// Sections: one .text per function (so the linker's section GC keeps exactly the live functions
+// and the capability check sees only what live code calls, as in coff_writer.sal), then .data,
+// .rodata, .bss and .tdata, .eh_frame, and with debug info .debug_abbrev, .debug_info,
+// .debug_line, .debug_ranges. Slot j is section j + 1; ewSlotKind gives its kind (0 text,
+// 1-4 data, 5 .eh_frame, 6-9 debug).
+
+func ewSlotKind(nf: int, j: int) -> int {
+    if (j < nf) { return 0; }
+    if (j < nf + 5) { return j - nf + 1; }
+    return 6 + j - nf - 5;
+}
+
+func ewULeb(b: int, v: int) {
+    let mut x = v;
+    while (x >= 128) {
+        rvPush(b, 128 + x % 128);
+        x = x / 128;
+    }
+    rvPush(b, x);
+}
+
+func ewSLeb(b: int, v: int) {
+    let mut x = v;
+    let mut more = true;
+    while (more) {
+        let low = ((x % 128) + 128) % 128;
+        x = (x - low) / 128;
+        if ((x == 0 && low < 64) || (x == -1 && low >= 64)) {
+            rvPush(b, low);
+            more = false;
+        } else {
+            rvPush(b, low + 128);
+        }
+    }
+}
+
+func ewSet32(b: int, at: int, v: int) {
+    let mut x = v;
+    for (let mut i = 0; i < 4; i = i + 1) {
+        let lo = ((x % 256) + 256) % 256;
+        rvSet(b, at + i, lo);
+        x = (x - lo) / 256;
+    }
+}
+
+/// A DW_CFA_advance_loc by delta code units.
+func ewAdvance(b: int, delta: int) {
+    if (delta <= 0) { return; }
+    if (delta < 64) {
+        rvPush(b, 64 + delta);
+    } else if (delta < 256) {
+        rvPush(b, 2);
+        rvPush(b, delta);
+    } else if (delta < 65536) {
+        rvPush(b, 3);
+        ewU(b, delta, 2);
+    } else {
+        rvPush(b, 4);
+        ewU(b, delta, 4);
+    }
+}
+
+/// The CIE (augmentation "zR", pc-relative sdata4 addresses), at offset 0 of .eh_frame.
+func ewCie(b: int, x64: bool) {
+    ewU(b, 0, 4);
+    ewU(b, 0, 4);                       // CIE id
+    rvPush(b, 1);                       // version
+    rvPush(b, 122);                     // "zR"
+    rvPush(b, 82);
+    rvPush(b, 0);
+    if (x64) { ewULeb(b, 1); } else { ewULeb(b, 4); }
+    ewSLeb(b, -8);
+    if (x64) { rvPush(b, 16); } else { rvPush(b, 30); }
+    ewULeb(b, 1);
+    rvPush(b, 27);                      // DW_EH_PE_pcrel | DW_EH_PE_sdata4
+    if (x64) {
+        rvPush(b, 12); rvPush(b, 7); rvPush(b, 8);      // def_cfa rsp, 8
+        rvPush(b, 144); rvPush(b, 1);                   // offset rip, cfa - 8
+    } else {
+        rvPush(b, 12); rvPush(b, 31); rvPush(b, 0);     // def_cfa sp, 0
+    }
+    while (rvLen(b) % 8 != 0) { rvPush(b, 0); }
+    ewSet32(b, 0, rvLen(b) - 4);
+}
+
+/// Function f's FDE (the CIE is at offset 0).
+/// x86-64: push rbp; mov rbp, rsp, then the CFA is rbp + 16; after each epilogue's pop rbp the
+/// CFA is rsp + 8 until its ret. AArch64: stp x29, x30, [sp, #-16]!; mov x29, sp, then the CFA
+/// is x29 + 16; after each epilogue's ldp it is sp until its ret. The pc_begin field takes a
+/// PC-relative relocation (returned through rpos/rsym/rtype/radd) against the function.
+func ewEhFrame(b: int, x64: bool, s: int, f: int, start: int, size: int, sym: int, rpos: int, rsym: int, rtype: int, radd: int) {
+    let fde = rvLen(b);
+    ewU(b, 0, 4);
+    ewU(b, fde + 4, 4);                 // CIE pointer: back to offset 0
+    rvPush(rpos, rvLen(b));
+    rvPush(rsym, sym);
+    if (x64) { rvPush(rtype, 2); } else { rvPush(rtype, 261); }    // R_X86_64_PC32 / R_AARCH64_PREL32
+    rvPush(radd, 0);
+    ewU(b, 0, 4);                       // pc_begin
+    ewU(b, size, 4);                    // pc_range
+    ewULeb(b, 0);                       // no augmentation data
+    let mut at = 0;
+    if (x64) {
+        let funw = rvGet(s, XI_FUNW);
+        let pushEnd = rvGet(funw, 4 * f);
+        let movEnd = rvGet(funw, 4 * f + 1);
+        ewAdvance(b, pushEnd);
+        rvPush(b, 14); rvPush(b, 16);                   // def_cfa_offset 16
+        rvPush(b, 134); rvPush(b, 2);                   // offset rbp, cfa - 16
+        ewAdvance(b, movEnd - pushEnd);
+        rvPush(b, 13); rvPush(b, 6);                    // def_cfa_register rbp
+        at = movEnd;
+        // the pushed callee-saved registers: offset r, cfa - 24 - 8k (DWARF rbx 3, r12-r15 12-15)
+        let mask = rvGet(rvGet(s, XI_SAVE), f);
+        let mut k = 0;
+        for (let mut r = 0; r < 16; r = r + 1) {
+            if ((mask / (1 << r)) % 2 == 1) {
+                let mut len = 1;
+                if (r >= 8) { len = 2; }
+                ewAdvance(b, len);
+                at = at + len;
+                rvPush(b, 128 + r); rvPush(b, 3 + k);
+                k = k + 1;
+            }
+        }
+    } else {
+        ewAdvance(b, 1);
+        rvPush(b, 14); rvPush(b, 16);
+        rvPush(b, 157); rvPush(b, 2);                   // offset x29, cfa - 16
+        rvPush(b, 158); rvPush(b, 1);                   // offset x30, cfa - 8
+        ewAdvance(b, 1);
+        rvPush(b, 13); rvPush(b, 29);                   // def_cfa_register x29
+        at = 8;
+        // the saved callee-saved registers, k-th at cfa - 16 - 8 (k + 1): x19-x28, then d8-d15
+        // (DWARF 72-79, past DW_CFA_offset's 6 bits: offset_extended)
+        let sv = rvGet(s, AI_SAVE);
+        let gm = rvGet(sv, 3 * f);
+        let fm = rvGet(sv, 3 * f + 1);
+        if (gm != 0 || fm != 0) {
+            ewAdvance(b, rvGet(sv, 3 * f + 2) - at);
+            at = rvGet(sv, 3 * f + 2);
+            let mut k = 0;
+            for (let mut r = 19; r < 29; r = r + 1) {
+                if ((gm / (1 << r)) % 2 == 1) {
+                    rvPush(b, 128 + r); rvPush(b, 3 + k);
+                    k = k + 1;
+                }
+            }
+            for (let mut r = 8; r < 16; r = r + 1) {
+                if ((fm / (1 << r)) % 2 == 1) {
+                    rvPush(b, 5); rvPush(b, 64 + r); rvPush(b, 3 + k);
+                    k = k + 1;
+                }
+            }
+        }
+    }
+    let epi = rvGet(s, AI_EPI);
+    for (let mut k = 0; k < rvLen(epi); k = k + 1) {
+        let e = rvGet(epi, k) - start;
+        if (e > 0 && e <= size) {
+            let mut unit = 1;
+            if (!x64) { unit = 4; }
+            ewAdvance(b, (e - at) / unit);
+            rvPush(b, 10);                              // remember_state
+            if (x64) {
+                rvPush(b, 12); rvPush(b, 7); rvPush(b, 8);  // def_cfa rsp, 8
+                rvPush(b, 198);                         // restore rbp
+                ewAdvance(b, 1);                        // past ret
+                at = e + 1;
+            } else {
+                rvPush(b, 12); rvPush(b, 31); rvPush(b, 0);
+                rvPush(b, 221);                         // restore x29
+                rvPush(b, 222);                         // restore x30
+                ewAdvance(b, 1);
+                at = e + 4;
+            }
+            rvPush(b, 11);                              // restore_state
+        }
+    }
+    while ((rvLen(b) - fde) % 8 != 0) { rvPush(b, 0); }
+    ewSet32(b, fde, rvLen(b) - fde - 4);
+}
+
+/// The DWARF 4 sections: abbreviations, the compile unit with one subprogram per function, the
+/// ranges of every function, and the line program (one sequence per function). Relocations: data
+/// relocations against the functions (absolute) and the debug sections (symbols -1 abbrev,
+/// -2 line, -3 ranges, section-relative offsets).
+func ewDwarf(m: LirModule, s: int, x64: bool, nf: int, bytes: int, db0: int, rpos: int, rsym: int, rtype: int, radd: int) {
+    let mut a64 = 1;
+    let mut a32 = 10;
+    if (!x64) {
+        a64 = 257;
+        a32 = 258;
+    }
+    let ab = rvGet(bytes, db0);
+    ewULeb(ab, 1); rvPush(ab, 17); rvPush(ab, 1);       // compile unit, children
+    rvPush(ab, 37); rvPush(ab, 8);                      // producer: string
+    rvPush(ab, 19); rvPush(ab, 5);                      // language: data2
+    rvPush(ab, 3); rvPush(ab, 8);                       // name: string
+    rvPush(ab, 27); rvPush(ab, 8);                      // comp_dir: string
+    rvPush(ab, 16); rvPush(ab, 23);                     // stmt_list: sec_offset
+    rvPush(ab, 17); rvPush(ab, 1);                      // low_pc: addr
+    rvPush(ab, 85); rvPush(ab, 23);                     // ranges: sec_offset
+    rvPush(ab, 0); rvPush(ab, 0);
+    for (let mut k = 0; k < 2; k = k + 1) {
+        ewULeb(ab, 2 + k); rvPush(ab, 46); rvPush(ab, 0);   // subprogram, no children
+        rvPush(ab, 3); rvPush(ab, 8);                   // name
+        rvPush(ab, 17); rvPush(ab, 1);                  // low_pc
+        rvPush(ab, 18); rvPush(ab, 6);                  // high_pc: data4 (length)
+        rvPush(ab, 58); rvPush(ab, 15);                 // decl_file: udata
+        rvPush(ab, 59); rvPush(ab, 15);                 // decl_line: udata
+        rvPush(ab, 64); rvPush(ab, 24);                 // frame_base: exprloc
+        if (k == 0) { rvPush(ab, 63); rvPush(ab, 25); } // external: flag_present
+        rvPush(ab, 0); rvPush(ab, 0);
+    }
+    rvPush(ab, 0);
+    let info = rvGet(bytes, db0 + 1);
+    let ii = db0 + 1;
+    ewU(info, 0, 4);
+    ewU(info, 4, 2);
+    ewDataReloc(info, rpos, rsym, rtype, radd, ii, -1, a32, 0, 4);
+    rvPush(info, 8);
+    ewULeb(info, 1);
+    ewCStr(info, "Salivo Kiln");
+    ewU(info, 12, 2);                   // DW_LANG_C99
+    ewCStr(info, lirDebugFile(m, 0));
+    ewCStr(info, "/");
+    ewDataReloc(info, rpos, rsym, rtype, radd, ii, -2, a32, 0, 4);
+    ewU(info, 0, 8);
+    ewDataReloc(info, rpos, rsym, rtype, radd, ii, -3, a32, 0, 4);
+    let rg = rvGet(bytes, db0 + 3);
+    let lfun = rvGet(s, AI_LFUN);
+    let lpos = rvGet(s, AI_LPOS);
+    let lline = rvGet(s, AI_LLINE);
+    let ln = rvGet(bytes, db0 + 2);
+    // line program header
+    ewU(ln, 0, 4);
+    ewU(ln, 4, 2);
+    ewU(ln, 0, 4);
+    let hdrStart = rvLen(ln);
+    rvPush(ln, 1);                      // minimum instruction length
+    rvPush(ln, 1);                      // maximum operations per instruction
+    rvPush(ln, 1);                      // default is_stmt
+    rvPush(ln, 251);                    // line_base -5
+    rvPush(ln, 14);                     // line_range
+    rvPush(ln, 13);                     // opcode_base
+    let lens = "0 1 1 1 1 0 0 0 1 0 0 1";
+    for (let mut i = 0; i < len(lens); i = i + 2) { rvPush(ln, rtcharat(lens, i) - 48); }
+    rvPush(ln, 0);                      // no include directories
+    for (let mut k = 0; k < lirNumDebugFiles(m); k = k + 1) {
+        ewCStr(ln, lirDebugFile(m, k));
+        ewULeb(ln, 0);
+        ewULeb(ln, 0);
+        ewULeb(ln, 0);
+    }
+    rvPush(ln, 0);
+    ewSet32(ln, 6, rvLen(ln) - hdrStart);
+    for (let mut f = 0; f < nf; f = f + 1) {
+        let fn = lirFunc(m, f);
+        let sym = lirFuncSym(fn);
+        let size = rvLen(rvGet(bytes, f));
+        let start = rvGet(rvGet(s, AI_FOFF), f);
+        // subprogram
+        if ((lirFlags(fn) & FN_EXPORT) != 0) { ewULeb(info, 2); } else { ewULeb(info, 3); }
+        ewCStr(info, lirSymName(m, sym));
+        ewDataReloc(info, rpos, rsym, rtype, radd, ii, sym, a64, 0, 8);
+        ewU(info, size, 4);
+        let decl = lirDeclLine(fn);
+        ewULeb(info, lirLineFile(decl) + 1);
+        ewULeb(info, lirLineNo(decl));
+        ewULeb(info, 1);
+        rvPush(info, 156);              // DW_OP_call_frame_cfa
+        // range
+        ewDataReloc(rg, rpos, rsym, rtype, radd, db0 + 3, sym, a64, 0, 8);
+        ewDataReloc(rg, rpos, rsym, rtype, radd, db0 + 3, sym, a64, size, 8);
+        // line sequence
+        let first = rvGet(lfun, f);
+        let mut last = rvLen(lpos);
+        if (f + 1 < nf) { last = rvGet(lfun, f + 1); }
+        if (last > first) {
+            rvPush(ln, 0);
+            ewULeb(ln, 9);
+            rvPush(ln, 2);              // DW_LNE_set_address
+            ewDataReloc(ln, rpos, rsym, rtype, radd, db0 + 2, sym, a64, 0, 8);
+            let mut file = 1;
+            let mut line = 1;
+            let mut pc = 0;
+            for (let mut q = first; q < last; q = q + 1) {
+                let rf = lirLineFile(rvGet(lline, q)) + 1;
+                let rl = lirLineNo(rvGet(lline, q));
+                let rp = rvGet(lpos, q) - start;
+                if (rf != file) {
+                    rvPush(ln, 4);
+                    ewULeb(ln, rf);
+                    file = rf;
+                }
+                if (rl != line) {
+                    rvPush(ln, 3);
+                    ewSLeb(ln, rl - line);
+                    line = rl;
+                }
+                if (rp > pc) {
+                    rvPush(ln, 2);
+                    ewULeb(ln, rp - pc);
+                    pc = rp;
+                }
+                rvPush(ln, 1);          // copy
+            }
+            if (size > pc) {
+                rvPush(ln, 2);
+                ewULeb(ln, size - pc);
+            }
+            rvPush(ln, 0);
+            ewULeb(ln, 1);
+            rvPush(ln, 1);              // DW_LNE_end_sequence
+        }
+    }
+    rvPush(info, 0);
+    ewSet32(info, 0, rvLen(info) - 4);
+    ewU(rg, 0, 16);
+    ewSet32(ln, 0, rvLen(ln) - 4);
+}
+
+func ewCStr(b: int, s: string) {
+    for (let mut i = 0; i < len(s); i = i + 1) { rvPush(b, rtcharat(s, i)); }
+    rvPush(b, 0);
+}
+
+/// Appends an n-byte data field relocated against sym (+ addend) into slot j's relocations.
+func ewDataReloc(b: int, rpos: int, rsym: int, rtype: int, radd: int, j: int, sym: int, ty: int, addend: int, n: int) {
+    rvPush(rvGet(rpos, j), rvLen(b));
+    rvPush(rvGet(rsym, j), sym);
+    rvPush(rvGet(rtype, j), ty);
+    rvPush(rvGet(radd, j), addend);
+    ewU(b, 0, n);
+}
+
+func ewU(b: int, v: int, n: int) {
+    let mut x = v;
+    for (let mut i = 0; i < n; i = i + 1) {
+        let lo = ((x % 256) + 256) % 256;
+        rvPush(b, lo);
+        x = (x - lo) / 256;
+    }
+}
+
+func ewPad(b: int, n: int) { while (rvLen(b) < n) { rvPush(b, 0); } }
+
+func ewAlign(v: int, a: int) -> int { return ((v + a - 1) / a) * a; }
+
+func ewSecName(k: int) -> string {
+    if (k == 0) { return ".text"; }
+    if (k == 1) { return ".data"; }
+    if (k == 2) { return ".rodata"; }
+    if (k == 3) { return ".bss"; }
+    if (k == 5) { return ".eh_frame"; }
+    if (k == 6) { return ".debug_abbrev"; }
+    if (k == 7) { return ".debug_info"; }
+    if (k == 8) { return ".debug_line"; }
+    if (k == 9) { return ".debug_ranges"; }
+    return ".tdata";
+}
+
+func ewSecFlags(k: int) -> int {
+    if (k == 0) { return 6; }          // alloc, exec
+    if (k == 2 || k == 5) { return 2; }    // alloc
+    if (k >= 6) { return 0; }
+    if (k == 4) { return 1027; }       // write, alloc, tls
+    return 3;                          // write, alloc
+}
+
+func ewKind(kind: int) -> int {
+    if (kind == G_DATA) { return 1; }
+    if (kind == G_RODATA) { return 2; }
+    if (kind == G_BSS) { return 3; }
+    return 4;
+}
+
+/// Appends name and a NUL to a string table; returns its offset.
+func ewStr(tab: int, name: string) -> int {
+    let off = rvLen(tab);
+    for (let mut i = 0; i < len(name); i = i + 1) { rvPush(tab, rtcharat(name, i)); }
+    rvPush(tab, 0);
+    return off;
+}
+
+func ewSave(path: string, b: int) -> string {
+    let f = nsFileOpen(path, "wb");
+    if (!nsFileOk(f)) { return "cannot write " + path; }
+    let n = rvLen(b);
+    let buf = nsAllocZero(n + 16, 16);
+    for (let mut i = 0; i < n; i = i + 1) { nsWrite8(buf, i, rvGet(b, i)); }
+    nsFileWrite(f, buf, n);
+    nsFileClose(f);
+    nsDealloc(buf, n + 16, 16);
+    return "";
+}
+
+/// Writes m's code and data as an ELF object at path: AArch64 from isel_a64 state s, or x86-64
+/// from isel_x64 state s (System V mode) when x64. Both states keep code, relocations and function
+/// offsets in the same columns. x86-64 REL32 becomes PLT32 for `call rel32` and PC32 otherwise,
+/// with addend -4 (the field is zero).
+pub func elfWrite(m: LirModule, s: int, path: string, x64: bool) -> string {
+    let mut abs64 = AI_ABS64;
+    if (x64) { abs64 = 1; }                 // R_X86_64_64
+    let code = rvGet(s, AI_CODE);
+    let nf = lirNumFuncs(m);
+    let dbg = lirNumDebugFiles(m) > 0;
+    let mut nslot = nf + 5;
+    if (dbg) { nslot = nf + 9; }
+    let eh = nf + 4;
+    let db0 = nf + 5;
+    let foff = rvGet(s, AI_FOFF);
+    let bytes = rvNew();
+    let rpos = rvNew();
+    let rsym = rvNew();
+    let rtype = rvNew();
+    let radd = rvNew();
+    let salign = rvFilled(nslot, 1);
+    rvSet(salign, nf + 4, 8);
+    for (let mut k = 0; k < nslot; k = k + 1) {
+        rvPush(bytes, rvNew());
+        rvPush(rpos, rvNew());
+        rvPush(rsym, rvNew());
+        rvPush(rtype, rvNew());
+        rvPush(radd, rvNew());
+    }
+    for (let mut f = 0; f < nf; f = f + 1) {
+        if (x64) { rvSet(salign, f, 64); } else { rvSet(salign, f, 16); }
+        let mut end = rvLen(code);
+        if (f + 1 < nf) { end = rvGet(foff, f + 1); }
+        let b = rvGet(bytes, f);
+        for (let mut i = rvGet(foff, f); i < end; i = i + 1) { rvPush(b, rvGet(code, i)); }
+    }
+    // code relocations go to the function whose bytes hold them (positions only grow)
+    let mut fcur = 0;
+    for (let mut r = 0; r < rvLen(rvGet(s, AI_RPOS)); r = r + 1) {
+        let pos = rvGet(rvGet(s, AI_RPOS), r);
+        while (fcur + 1 < nf && pos >= rvGet(foff, fcur + 1)) { fcur = fcur + 1; }
+        let mut ty = rvGet(rvGet(s, AI_RTYPE), r);
+        let mut add = 0;
+        if (x64 && ty == 4) {
+            add = -4;
+            if (rvGet(code, pos - 1) != 232) { ty = 2; }
+        }
+        rvPush(rvGet(rpos, fcur), pos - rvGet(foff, fcur));
+        rvPush(rvGet(rsym, fcur), rvGet(rvGet(s, AI_RSYM), r));
+        rvPush(rvGet(rtype, fcur), ty);
+        rvPush(rvGet(radd, fcur), add);
+    }
+    ewCie(rvGet(bytes, eh), x64);
+    for (let mut f = 0; f < nf; f = f + 1) {
+        ewEhFrame(rvGet(bytes, eh), x64, s, f, rvGet(foff, f), rvLen(rvGet(bytes, f)), lirFuncSym(lirFunc(m, f)), rvGet(rpos, eh), rvGet(rsym, eh), rvGet(rtype, eh), rvGet(radd, eh));
+    }
+    if (dbg) { ewDwarf(m, s, x64, nf, bytes, db0, rpos, rsym, rtype, radd); }
+    let mut bssSize = 0;
+    let ng = mlen(m, M_GSYM);
+    let gsec = rvNew();
+    let goff = rvNew();
+    for (let mut g = 0; g < ng; g = g + 1) {
+        let k = ewKind(mget(m, M_GKIND, g));
+        let j = nf + k - 1;
+        let mut al = mget(m, M_GALIGN, g);
+        if (al < 1) { al = 1; }
+        if (al > rvGet(salign, j)) { rvSet(salign, j, al); }
+        let n = mget(m, M_GLEN, g);
+        rvPush(gsec, j);
+        if (k == 3) {
+            let off = ewAlign(bssSize, al);
+            rvPush(goff, off);
+            bssSize = off + n;
+        } else {
+            let b = rvGet(bytes, j);
+            ewPad(b, ewAlign(rvLen(b), al));
+            rvPush(goff, rvLen(b));
+            let src = mget(m, M_GOFF, g);
+            for (let mut i = 0; i < n; i = i + 1) { rvPush(b, mget(m, M_GDATA, src + i)); }
+        }
+    }
+    for (let mut r = 0; r < mlen(m, M_RGLOB); r = r + 1) {
+        let g = mget(m, M_RGLOB, r);
+        let k = rvGet(gsec, g);
+        if (ewSlotKind(nf, k) == 3) { return "pointer relocation in a bss global"; }
+        let pos = rvGet(goff, g) + mget(m, M_ROFF, r);
+        for (let mut i = 0; i < 8; i = i + 1) { rvSet(rvGet(bytes, k), pos + i, 0); }
+        rvPush(rvGet(rpos, k), pos);
+        rvPush(rvGet(rsym, k), mget(m, M_RSYM, r));
+        rvPush(rvGet(rtype, k), abs64);
+        rvPush(rvGet(radd, k), mget(m, M_RADD, r));
+    }
+
+    // symbols: [null, locals..., globals...]; a symbol is defined (section k+1) or undefined
+    let nls = lirNumSyms(m);
+    let defSec = rvFilled(nls, -1);
+    let defVal = rvFilled(nls, 0);
+    let defSize = rvFilled(nls, 0);
+    let isGlobal = rvFilled(nls, 0);
+    let isFunc = rvFilled(nls, 0);
+    let isTls = rvFilled(nls, 0);
+    let used = rvFilled(nls, 0);
+    for (let mut fi = 0; fi < lirNumFuncs(m); fi = fi + 1) {
+        let f = lirFunc(m, fi);
+        let sym = lirFuncSym(f);
+        rvSet(defSec, sym, fi);
+        rvSet(defVal, sym, 0);
+        rvSet(defSize, sym, rvLen(rvGet(bytes, fi)));
+        rvSet(isFunc, sym, 1);
+        rvSet(used, sym, 1);
+        if ((lirFlags(f) & FN_EXPORT) != 0) { rvSet(isGlobal, sym, 1); }
+    }
+    for (let mut g = 0; g < ng; g = g + 1) {
+        let sym = mget(m, M_GSYM, g);
+        rvSet(defSec, sym, rvGet(gsec, g));
+        rvSet(defVal, sym, rvGet(goff, g));
+        rvSet(defSize, sym, mget(m, M_GLEN, g));
+        rvSet(used, sym, 1);
+        if (ewSlotKind(nf, rvGet(gsec, g)) == 4) { rvSet(isTls, sym, 1); }
+        if (mget(m, M_GFLAGS, g) != 0) { rvSet(isGlobal, sym, 1); }
+    }
+    for (let mut k = 0; k < nslot; k = k + 1) {
+        for (let mut r = 0; r < rvLen(rvGet(rsym, k)); r = r + 1) {
+            let sym = rvGet(rvGet(rsym, k), r);
+            if (sym < 0) { continue; }
+            rvSet(used, sym, 1);
+            let ty = rvGet(rvGet(rtype, k), r);
+            if ((!x64 && (ty == AI_TPREL_HI12 || ty == AI_TPREL_LO12)) || (x64 && ty == 23)) { rvSet(isTls, sym, 1); }
+            if (rvGet(defSec, sym) < 0) { rvSet(isGlobal, sym, 1); }
+        }
+    }
+    // section symbols of .debug_abbrev, .debug_line, .debug_ranges (symbols -1..-3) come first
+    let mut nsec = 0;
+    if (dbg) { nsec = 3; }
+    let index = rvFilled(nls, 0);
+    let order = rvNew();
+    for (let mut pass = 0; pass < 2; pass = pass + 1) {
+        for (let mut sym = 0; sym < nls; sym = sym + 1) {
+            if (rvGet(used, sym) != 0 && rvGet(isGlobal, sym) == pass) {
+                rvPush(order, sym);
+                rvSet(index, sym, rvLen(order) + nsec);
+            }
+        }
+    }
+    let mut firstGlobal = 1 + nsec;
+    for (let mut q = 0; q < rvLen(order); q = q + 1) {
+        if (rvGet(isGlobal, rvGet(order, q)) == 0) { firstGlobal = q + 2 + nsec; }
+    }
+
+    let strtab = rvNew();
+    rvPush(strtab, 0);
+    let symtab = rvNew();
+    ewU(symtab, 0, 24);
+    for (let mut k = 0; k < nsec; k = k + 1) {
+        let mut slot = db0;
+        if (k == 1) { slot = db0 + 2; }
+        if (k == 2) { slot = db0 + 3; }
+        ewU(symtab, 0, 4);
+        rvPush(symtab, 3);              // local, STT_SECTION
+        rvPush(symtab, 0);
+        ewU(symtab, slot + 1, 2);
+        ewU(symtab, 0, 16);
+    }
+    for (let mut q = 0; q < rvLen(order); q = q + 1) {
+        let sym = rvGet(order, q);
+        ewU(symtab, ewStr(strtab, lirSymName(m, sym)), 4);
+        let mut ty = 0;
+        if (rvGet(isFunc, sym) != 0) { ty = 2; } else if (rvGet(isTls, sym) != 0) { ty = 6; } else if (rvGet(defSec, sym) >= 0) { ty = 1; }
+        rvPush(symtab, rvGet(isGlobal, sym) * 16 + ty);
+        rvPush(symtab, 0);
+        ewU(symtab, rvGet(defSec, sym) + 1, 2);
+        ewU(symtab, rvGet(defVal, sym), 8);
+        ewU(symtab, rvGet(defSize, sym), 8);
+    }
+
+    // layout: header, section contents, relocations, symtab, strtab, shstrtab, section headers
+    let out = rvNew();
+    ewU(out, 1179403647, 4);            // \x7fELF
+    rvPush(out, 2);                     // 64-bit
+    rvPush(out, 1);                     // little-endian
+    rvPush(out, 1);                     // version
+    ewU(out, 0, 9);
+    ewU(out, 1, 2);                     // ET_REL
+    if (x64) { ewU(out, 62, 2); } else { ewU(out, 183, 2); }      // EM_X86_64 / EM_AARCH64
+    ewU(out, 1, 4);
+    ewU(out, 0, 16);                    // entry, program headers
+    let shoffAt = rvLen(out);
+    ewU(out, 0, 8);
+    ewU(out, 0, 4);                     // flags
+    ewU(out, 64, 2);
+    ewU(out, 0, 4);                     // phentsize, phnum
+    ewU(out, 64, 2);
+    let shnumAt = rvLen(out);
+    ewU(out, 0, 4);                     // shnum, shstrndx (patched)
+    let secOff = rvFilled(nslot, 0);
+    for (let mut k = 0; k < nslot; k = k + 1) {
+        if (ewSlotKind(nf, k) != 3) {
+            ewPad(out, ewAlign(rvLen(out), rvGet(salign, k)));
+            rvSet(secOff, k, rvLen(out));
+            let b = rvGet(bytes, k);
+            for (let mut i = 0; i < rvLen(b); i = i + 1) { rvPush(out, rvGet(b, i)); }
+        } else {
+            rvSet(secOff, k, rvLen(out));
+        }
+    }
+    let relOff = rvFilled(nslot, 0);
+    for (let mut k = 0; k < nslot; k = k + 1) {
+        ewPad(out, ewAlign(rvLen(out), 8));
+        rvSet(relOff, k, rvLen(out));
+        for (let mut r = 0; r < rvLen(rvGet(rpos, k)); r = r + 1) {
+            ewU(out, rvGet(rvGet(rpos, k), r), 8);
+            ewU(out, rvGet(rvGet(rtype, k), r), 4);
+            let rs = rvGet(rvGet(rsym, k), r);
+            if (rs < 0) { ewU(out, -rs, 4); } else { ewU(out, rvGet(index, rs), 4); }
+            ewU(out, rvGet(rvGet(radd, k), r), 8);
+        }
+    }
+    ewPad(out, ewAlign(rvLen(out), 8));
+    let symOff = rvLen(out);
+    for (let mut i = 0; i < rvLen(symtab); i = i + 1) { rvPush(out, rvGet(symtab, i)); }
+    let strOff = rvLen(out);
+    for (let mut i = 0; i < rvLen(strtab); i = i + 1) { rvPush(out, rvGet(strtab, i)); }
+    let shstr = rvNew();
+    rvPush(shstr, 0);
+    let nameOff = rvNew();
+    for (let mut k = 0; k < 10; k = k + 1) { rvPush(nameOff, ewStr(shstr, ewSecName(k))); }
+    let relName = rvNew();
+    for (let mut k = 0; k < 10; k = k + 1) { rvPush(relName, ewStr(shstr, ".rela" + ewSecName(k))); }
+    let symName = ewStr(shstr, ".symtab");
+    let strName = ewStr(shstr, ".strtab");
+    let shName = ewStr(shstr, ".shstrtab");
+    let shstrOff = rvLen(out);
+    for (let mut i = 0; i < rvLen(shstr); i = i + 1) { rvPush(out, rvGet(shstr, i)); }
+
+    // section headers: null, the contents, rela for those with relocations, symtab, strtab, shstrtab
+    ewPad(out, ewAlign(rvLen(out), 8));
+    let shoff = rvLen(out);
+    ewU(out, 0, 64);
+    for (let mut k = 0; k < nslot; k = k + 1) {
+        let kind = ewSlotKind(nf, k);
+        ewU(out, rvGet(nameOff, kind), 4);
+        if (kind == 3) { ewU(out, 8, 4); } else if (kind == 5 && x64) { ewU(out, 1879048193, 4); } else { ewU(out, 1, 4); }    // SHT_X86_64_UNWIND
+        ewU(out, ewSecFlags(kind), 8);
+        ewU(out, 0, 8);
+        ewU(out, rvGet(secOff, k), 8);
+        if (kind == 3) { ewU(out, bssSize, 8); } else { ewU(out, rvLen(rvGet(bytes, k)), 8); }
+        ewU(out, 0, 8);                 // link, info
+        ewU(out, rvGet(salign, k), 8);
+        ewU(out, 0, 8);
+    }
+    let mut nrel = 0;
+    for (let mut k = 0; k < nslot; k = k + 1) {
+        if (rvLen(rvGet(rpos, k)) > 0) { nrel = nrel + 1; }
+    }
+    let symIdx = 1 + nslot + nrel;
+    for (let mut k = 0; k < nslot; k = k + 1) {
+        let n = rvLen(rvGet(rpos, k));
+        if (n > 0) {
+            ewU(out, rvGet(relName, ewSlotKind(nf, k)), 4);
+            ewU(out, 4, 4);             // SHT_RELA
+            ewU(out, 64, 8);            // SHF_INFO_LINK
+            ewU(out, 0, 8);
+            ewU(out, rvGet(relOff, k), 8);
+            ewU(out, 24 * n, 8);
+            ewU(out, symIdx, 4);
+            ewU(out, k + 1, 4);
+            ewU(out, 8, 8);
+            ewU(out, 24, 8);
+        }
+    }
+    ewU(out, symName, 4);
+    ewU(out, 2, 4);                     // SHT_SYMTAB
+    ewU(out, 0, 16);
+    ewU(out, symOff, 8);
+    ewU(out, rvLen(symtab), 8);
+    ewU(out, symIdx + 1, 4);            // link: strtab
+    ewU(out, firstGlobal, 4);
+    ewU(out, 8, 8);
+    ewU(out, 24, 8);
+    ewU(out, strName, 4);
+    ewU(out, 3, 4);
+    ewU(out, 0, 16);
+    ewU(out, strOff, 8);
+    ewU(out, rvLen(strtab), 8);
+    ewU(out, 0, 8);
+    ewU(out, 1, 8);
+    ewU(out, 0, 8);
+    ewU(out, shName, 4);
+    ewU(out, 3, 4);
+    ewU(out, 0, 16);
+    ewU(out, shstrOff, 8);
+    ewU(out, rvLen(shstr), 8);
+    ewU(out, 0, 8);
+    ewU(out, 1, 8);
+    ewU(out, 0, 8);
+    let shnum = symIdx + 3;
+    let mut x = shoff;
+    for (let mut i = 0; i < 8; i = i + 1) {
+        rvSet(out, shoffAt + i, x % 256);
+        x = x / 256;
+    }
+    rvSet(out, shnumAt, shnum % 256);
+    rvSet(out, shnumAt + 1, shnum / 256);
+    rvSet(out, shnumAt + 2, (shnum - 1) % 256);
+    rvSet(out, shnumAt + 3, (shnum - 1) / 256);
+    let err = ewSave(path, out);
+    for (let mut k = 0; k < nslot; k = k + 1) {
+        rvFree(rvGet(bytes, k));
+        rvFree(rvGet(rpos, k));
+        rvFree(rvGet(rsym, k));
+        rvFree(rvGet(rtype, k));
+        rvFree(rvGet(radd, k));
+    }
+    rvFree(bytes);
+    rvFree(rpos);
+    rvFree(rsym);
+    rvFree(rtype);
+    rvFree(radd);
+    rvFree(salign);
+    rvFree(gsec);
+    rvFree(goff);
+    rvFree(defSec);
+    rvFree(defVal);
+    rvFree(defSize);
+    rvFree(isGlobal);
+    rvFree(isFunc);
+    rvFree(isTls);
+    rvFree(used);
+    rvFree(index);
+    rvFree(order);
+    rvFree(strtab);
+    rvFree(symtab);
+    rvFree(out);
+    rvFree(secOff);
+    rvFree(relOff);
+    rvFree(shstr);
+    rvFree(nameOff);
+    rvFree(relName);
+    return err;
+}

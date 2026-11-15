@@ -1,0 +1,1861 @@
+module main;
+
+// Task Manager server: samples Windows through salivo.std.sys, keeps 60 samples of history and
+// an activity log, serves the front end, and renders each view as HTML records the Salivo
+// WebAssembly client (frontend/client.sal) applies to the page.
+//
+// Run from the demo folder: sf run backend/server.sal  (after building frontend/client.sal).
+//
+// Memory: std.web frees each request's strings when the request ends, so state that outlives a
+// request is either an integer in one of the raw tables allocated at startup, a runtime handle
+// (process / service snapshots, counter query), or text in the std.sys text store.
+//
+// View protocol: GET /api/view returns records. A record starts with a line
+//   <<<h id   set innerHTML      <<<t id   set textContent     <<<c id   set className
+//   <<<a id name   set attribute (empty value removes it)       <<<p ms   next refresh
+// followed by its payload up to the next "\n<<<". User text is HTML-escaped, so "<<<" never
+// appears inside a payload.
+
+><salivo.std.core::{Result, panic};
+><salivo.std.runtime::{Runtime, runtimeCreate, runtimeRun, sleep};
+><salivo.std.web::{
+    WebServer, WebCtx, webServer, route, listen, setHeader, sendText, sendStatus, streamStart,
+    streamText, streamBuffer, streamEnd, param, queryParam, reqHeader, reqHost
+};
+><salivo.std.sys::{
+    procSnapshot, procFree, procCount, procPid, procThreads, procHandles, procSession, procMemory,
+    procCpuTime, procCreated, procState, procHasWindow, procName, procTitle, procPath, terminate,
+    counterQuery, counterAdd, counterCollect, counterInstances, counterInstance, counterMilli,
+    counterSumMilli, memTotal, memAvailable, memInstalled, memCommitted, memCommitLimit,
+    memPagedPool, memNonPagedPool, systemHandles, systemThreads, uptimeMs, svcSnapshot, svcFree,
+    svcCount, svcName, svcDisplayName, svcState, svcPid, svcStartType, svcDelayed, regCurrentUser,
+    regLocalMachine, regText, regValueNames, regByte, fileVersionText, iconToPng, shellOpen,
+    revealInExplorer, sysInfo, sysInfoInt, textStore, textLoad
+};
+><salivo.std.mem::{alloczero, alloc, dealloc, readval, writeval};
+><salivo.std.fs::{File, open, close, read, meta, pathExists, mkdir, dirExists, pwd};
+><salivo.std.io::{writeStr};
+><salivo.std.time::{epoch};
+><salivo.std.collections::{Vec, vecNew, push, get, set, veclen};
+
+// ---------------------------------------------------------------------------------------------
+// State
+// ---------------------------------------------------------------------------------------------
+
+global let mut g_root = "";
+global let mut g_port = 9555;
+global let mut g_speed_ms = 1000;      // 500 high, 1000 normal, 4000 low, 0 paused
+global let mut g_last = 0;             // epoch ms of the last sample
+global let mut g_gen = 0;              // sample generation
+global let mut g_snap = 0;             // process snapshot of the last sample (kept for renders)
+global let mut g_svc = 0;              // service snapshot, refreshed every 15 s
+global let mut g_svc_at = 0;
+global let mut g_logical = 1;
+global let mut g_session = 0;
+
+// Counter query and counters
+global let mut g_q = 0;
+global let mut g_c_util = 0;
+global let mut g_c_perf = 0;
+global let mut g_c_cores = 0;
+global let mut g_c_disk = 0;
+global let mut g_c_dread = 0;
+global let mut g_c_dwrite = 0;
+global let mut g_c_dresp = 0;
+global let mut g_c_nsend = 0;
+global let mut g_c_nrecv = 0;
+global let mut g_c_gpu = 0;
+global let mut g_c_gpumem = 0;
+global let mut g_c_modified = 0;
+global let mut g_c_standby1 = 0;
+global let mut g_c_standby2 = 0;
+global let mut g_c_standby3 = 0;
+global let mut g_c_free = 0;
+
+// Latest values (thousandths for percentages, bytes or bytes/s otherwise)
+global let mut g_cpu = 0;
+global let mut g_cpu_mhz = 0;
+global let mut g_mem_used = 0;
+global let mut g_mem_pct = 0;
+global let mut g_disk = 0;
+global let mut g_dread = 0;
+global let mut g_dwrite = 0;
+global let mut g_dresp = 0;
+global let mut g_nsend = 0;
+global let mut g_nrecv = 0;
+global let mut g_gpu = 0;
+global let mut g_gpumem = 0;
+global let mut g_modified = 0;
+global let mut g_standby = 0;
+global let mut g_free = 0;
+global let mut g_ncores = 0;
+
+// History: series x 60 samples, ring position shared by every series
+global let mut g_hist = 0;
+global let mut g_hpos = 0;
+global let mut g_hcount = 0;
+
+// Per-process table indexed by pid / 4
+global let mut g_pids = 0;
+
+// Activity log: ring of 300 (time, kind, pid); text in text store slots 1000..1299
+global let mut g_ev = 0;
+global let mut g_ev_n = 0;
+global let mut g_ev_next = 0;
+global let mut g_cpu_high = 0;
+global let mut g_mem_high = 0;
+global let mut g_leak_at = 0;
+
+// Flash message (text store slot 1) shown in the status bar until g_flash_until
+global let mut g_flash_until = 0;
+
+func HIST_LEN() -> int { return 60; }
+func S_CPU() -> int { return 0; }
+func S_MEM() -> int { return 1; }
+func S_DISK() -> int { return 2; }
+func S_DREAD() -> int { return 3; }
+func S_DWRITE() -> int { return 4; }
+func S_NSEND() -> int { return 5; }
+func S_NRECV() -> int { return 6; }
+func S_GPU() -> int { return 7; }
+func S_PROCS() -> int { return 8; }
+func S_CORE0() -> int { return 9; }
+func MAX_CORES() -> int { return 64; }
+func SERIES() -> int { return 73; }
+
+func PID_SLOTS() -> int { return 65536; }
+func PID_FIELDS() -> int { return 24; }
+func F_CREATED() -> int { return 0; }
+func F_CPU() -> int { return 1; }
+func F_PCT() -> int { return 2; }
+func F_SEEN() -> int { return 3; }
+func F_HUNG() -> int { return 4; }
+func F_LEAKAT() -> int { return 5; }
+func F_MEMN() -> int { return 6; }
+func F_MEM0() -> int { return 7; }  // 10 samples, oldest first
+func EV_CAP() -> int { return 300; }
+
+func iget(base: int, i: int) -> int { return readval<int>(base, i * 8); }
+func iset(base: int, i: int, v: int) { writeval<int>(base, i * 8, v); }
+
+func pidGet(slot: int, f: int) -> int { return iget(g_pids, slot * PID_FIELDS() + f); }
+func pidSet(slot: int, f: int, v: int) { iset(g_pids, slot * PID_FIELDS() + f, v); }
+
+func histPush(series: int, v: int) { iset(g_hist, series * HIST_LEN() + g_hpos, v); }
+/// k-th oldest of the samples held (0 <= k < g_hcount)
+func histAt(series: int, k: int) -> int {
+    let idx = (g_hpos - g_hcount + k + HIST_LEN() * 2) % HIST_LEN();
+    return iget(g_hist, series * HIST_LEN() + idx);
+}
+func histMax(series: int) -> int {
+    let mut m = 0;
+    for (let mut k = 0; k < g_hcount; k = k + 1) {
+        let v = histAt(series, k);
+        if (v > m) { m = v; }
+    }
+    return m;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Text helpers
+// ---------------------------------------------------------------------------------------------
+
+func ps(c: bool, a: string, b: string) -> string { if (c) { return a; } return b; }
+func pi(c: bool, a: int, b: int) -> int { if (c) { return a; } return b; }
+func pb(c: bool, a: bool, b: bool) -> bool { if (c) { return a; } return b; }
+func min(a: int, b: int) -> int { if (a < b) { return a; } return b; }
+func max(a: int, b: int) -> int { if (a > b) { return a; } return b; }
+
+func esc(s: string) -> string {
+    let n = len(s);
+    let mut special = false;
+    for (let mut i = 0; i < n; i = i + 1) {
+        let c = rtcharat(s, i);
+        if (c == 38 || c == 60 || c == 62 || c == 34) { special = true; break; }
+    }
+    if (!special) { return s; }
+    let mut out = "";
+    let mut start = 0;
+    for (let mut i = 0; i < n; i = i + 1) {
+        let c = rtcharat(s, i);
+        let mut rep = "";
+        if (c == 38) { rep = "&amp;"; }
+        if (c == 60) { rep = "&lt;"; }
+        if (c == 62) { rep = "&gt;"; }
+        if (c == 34) { rep = "&quot;"; }
+        if (rep != "") {
+            out = out + slice(s, start, i) + rep;
+            start = i + 1;
+        }
+    }
+    return out + slice(s, start, n);
+}
+
+func lowerAscii(s: string) -> string {
+    let n = len(s);
+    let mut upper = false;
+    for (let mut i = 0; i < n; i = i + 1) {
+        let c = rtcharat(s, i);
+        if (c >= 65 && c <= 90) { upper = true; break; }
+    }
+    if (!upper) { return s; }
+    let letters = "abcdefghijklmnopqrstuvwxyz";
+    let mut out = "";
+    let mut start = 0;
+    for (let mut i = 0; i < n; i = i + 1) {
+        let c = rtcharat(s, i);
+        if (c >= 65 && c <= 90) {
+            out = out + slice(s, start, i) + slice(letters, c - 65, c - 64);
+            start = i + 1;
+        }
+    }
+    return out + slice(s, start, n);
+}
+
+func findAt(hay: string, needle: string, from: int) -> int {
+    let n = len(hay);
+    let m = len(needle);
+    if (m == 0) { return from; }
+    let first = rtcharat(needle, 0);
+    let mut i = from;
+    while (i + m <= n) {
+        if (rtcharat(hay, i) == first) {
+            let mut j = 1;
+            while (j < m && rtcharat(hay, i + j) == rtcharat(needle, j)) { j = j + 1; }
+            if (j == m) { return i; }
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+func contains(hay: string, needle: string) -> bool { return findAt(hay, needle, 0) >= 0; }
+
+func startsWith(s: string, p: string) -> bool {
+    return len(s) >= len(p) && slice(s, 0, len(p)) == p;
+}
+
+func endsWith(s: string, p: string) -> bool {
+    return len(s) >= len(p) && slice(s, len(s) - len(p), len(s)) == p;
+}
+
+/// Case-insensitive "a sorts before b"
+func lessText(a: string, b: string) -> bool {
+    let n = min(len(a), len(b));
+    for (let mut i = 0; i < n; i = i + 1) {
+        let mut x = rtcharat(a, i);
+        let mut y = rtcharat(b, i);
+        if (x >= 65 && x <= 90) { x = x + 32; }
+        if (y >= 65 && y <= 90) { y = y + 32; }
+        if (x != y) { return x < y; }
+    }
+    return len(a) < len(b);
+}
+
+func stripExe(name: string) -> string {
+    if (endsWith(lowerAscii(name), ".exe")) { return slice(name, 0, len(name) - 4); }
+    return name;
+}
+
+func digits(v: int) -> string {
+    if (v < 0) { return "-" + digits(0 - v); }
+    let s = str(v);
+    let n = len(s);
+    if (n <= 3) { return s; }
+    let mut out = "";
+    let mut first = n % 3;
+    if (first == 0) { first = 3; }
+    out = slice(s, 0, first);
+    let mut i = first;
+    while (i < n) {
+        out = out + "," + slice(s, i, i + 3);
+        i = i + 3;
+    }
+    return out;
+}
+
+/// thousandths to "12.3" (one decimal)
+func dec1(milli: int) -> string {
+    let v = (max(milli, 0) + 50) / 100;
+    return str(v / 10) + "." + str(v % 10);
+}
+
+func pct0(milli: int) -> string { return str((max(milli, 0) + 500) / 1000) + "%"; }
+func pct1(milli: int) -> string {
+    if (milli < 50) { return "0%"; }
+    return dec1(milli) + "%";
+}
+
+func gb1(bytes: int) -> string { return dec1(bytes * 1000 / 1073741824) + " GB"; }
+
+func mb(bytes: int) -> string {
+    if (bytes >= 1073741824) { return dec1(bytes * 1000 / 1073741824) + " GB"; }
+    return dec1(bytes / 1048) + " MB";
+}
+
+func bits(bytesPerSec: int) -> string {
+    let b = bytesPerSec * 8;
+    if (b >= 1000000000) { return dec1(b / 1000000) + " Gbps"; }
+    if (b >= 1000000) { return dec1(b / 1000) + " Mbps"; }
+    return str(b / 1000) + " Kbps";
+}
+
+func rate(bytesPerSec: int) -> string {
+    if (bytesPerSec >= 1000000000) { return dec1(bytesPerSec / 1000000) + " GB/s"; }
+    if (bytesPerSec >= 1000000) { return dec1(bytesPerSec / 1000) + " MB/s"; }
+    return str(bytesPerSec / 1000) + " KB/s";
+}
+
+func two(v: int) -> string {
+    if (v < 10) { return "0" + str(v); }
+    return str(v);
+}
+
+/// seconds to h:mm:ss
+func duration(sec: int) -> string { return str(sec / 3600) + ":" + two((sec % 3600) / 60) + ":" + two(sec % 60); }
+
+func uptimeText() -> string {
+    let s = uptimeMs() / 1000;
+    return str(s / 86400) + ":" + two((s % 86400) / 3600) + ":" + two((s % 3600) / 60) + ":" + two(s % 60);
+}
+
+/// Local clock time hh:mm:ss of an epoch-ms value
+func clock(ms: int) -> string {
+    let offset = g_tz_ms;
+    let s = ((ms + offset) / 1000) % 86400;
+    return two(s / 3600) + ":" + two((s % 3600) / 60) + ":" + two(s % 60);
+}
+global let mut g_tz_ms = 0;
+
+/// Smallest 1/2/5 x 10^n >= v (and >= floor)
+func niceMax(v: int, floor: int) -> int {
+    let m = max(v, floor);
+    let mut p = 1;
+    while (p * 10 <= m) { p = p * 10; }
+    if (p >= m) { return p; }
+    if (p * 2 >= m) { return p * 2; }
+    if (p * 5 >= m) { return p * 5; }
+    return p * 10;
+}
+
+func hex8(v: int) -> string {
+    let h = "0123456789abcdef";
+    let mut out = "";
+    for (let mut i = 7; i >= 0; i = i - 1) {
+        let d = (v / pow16(i)) % 16;
+        out = out + slice(h, d, d + 1);
+    }
+    return out;
+}
+
+func pow16(i: int) -> int {
+    let mut p = 1;
+    for (let mut k = 0; k < i; k = k + 1) { p = p * 16; }
+    return p;
+}
+
+/// 16 hex digits identifying an executable path (two 32-bit FNV-1a hashes of the lowered path)
+func iconId(path: string) -> string {
+    let p = lowerAscii(path);
+    let mut a = 2166136261;
+    let mut b = 84696351;
+    for (let mut i = 0; i < len(p); i = i + 1) {
+        let c = rtcharat(p, i);
+        a = ((a ^ c) * 16777619) % 4294967296;
+        b = ((b ^ (c + 7)) * 16777619) % 4294967296;
+    }
+    return hex8(a) + hex8(b);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Output: buffered records over a streamed response
+// ---------------------------------------------------------------------------------------------
+
+func emit(ctx: WebCtx, buf: string, piece: string) -> string {
+    let b = buf + piece;
+    if (len(b) >= 8192) {
+        let w = streamText(ctx, b);
+        return "";
+    }
+    return b;
+}
+
+func rec(ctx: WebCtx, buf: string, kind: string, id: string) -> string {
+    return emit(ctx, buf, "\n<<<" + kind + " " + id + "\n");
+}
+
+func finish(ctx: WebCtx, buf: string) -> int {
+    if (len(buf) > 0) { let w = streamText(ctx, buf); }
+    return streamEnd(ctx);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Sampling
+// ---------------------------------------------------------------------------------------------
+
+func setupCounters() {
+    g_q = counterQuery();
+    g_c_util = counterAdd(g_q, "\\Processor Information(_Total)\\% Processor Utility");
+    g_c_perf = counterAdd(g_q, "\\Processor Information(_Total)\\% Processor Performance");
+    g_c_cores = counterAdd(g_q, "\\Processor(*)\\% Processor Time");
+    g_c_disk = counterAdd(g_q, "\\PhysicalDisk(_Total)\\% Disk Time");
+    g_c_dread = counterAdd(g_q, "\\PhysicalDisk(_Total)\\Disk Read Bytes/sec");
+    g_c_dwrite = counterAdd(g_q, "\\PhysicalDisk(_Total)\\Disk Write Bytes/sec");
+    g_c_dresp = counterAdd(g_q, "\\PhysicalDisk(_Total)\\Avg. Disk sec/Transfer");
+    g_c_nsend = counterAdd(g_q, "\\Network Interface(*)\\Bytes Sent/sec");
+    g_c_nrecv = counterAdd(g_q, "\\Network Interface(*)\\Bytes Received/sec");
+    g_c_gpu = counterAdd(g_q, "\\GPU Engine(*engtype_3D)\\Utilization Percentage");
+    g_c_gpumem = counterAdd(g_q, "\\GPU Adapter Memory(*)\\Dedicated Usage");
+    g_c_modified = counterAdd(g_q, "\\Memory\\Modified Page List Bytes");
+    g_c_standby1 = counterAdd(g_q, "\\Memory\\Standby Cache Core Bytes");
+    g_c_standby2 = counterAdd(g_q, "\\Memory\\Standby Cache Normal Priority Bytes");
+    g_c_standby3 = counterAdd(g_q, "\\Memory\\Standby Cache Reserve Bytes");
+    g_c_free = counterAdd(g_q, "\\Memory\\Free & Zero Page List Bytes");
+    let c = counterCollect(g_q);
+}
+
+/// Network Interface counter instance name of the default adapter: its description with
+/// ( ) # / \ replaced the way Windows names counter instances
+func netInstance() -> string {
+    let d = sysInfo("net_desc");
+    let mut out = "";
+    for (let mut i = 0; i < len(d); i = i + 1) {
+        let c = rtcharat(d, i);
+        let mut ch = slice(d, i, i + 1);
+        if (c == 40) { ch = "["; }
+        if (c == 41) { ch = "]"; }
+        if (c == 35 || c == 47 || c == 92) { ch = "_"; }
+        out = out + ch;
+    }
+    return out;
+}
+
+func counterFor(counter: int, instance: string) -> int {
+    let n = counterInstances(counter);
+    for (let mut i = 0; i < n; i = i + 1) {
+        if (counterInstance(counter, i) == instance) { return counterMilli(counter, i); }
+    }
+    return counterSumMilli(counter);
+}
+
+/// Busiest adapter's 3D utilization: engine instances summed per adapter LUID
+func gpuUtil() -> int {
+    let n = counterInstances(g_c_gpu);
+    let mut keys = vecNew<string>();
+    let mut sums = vecNew<int>();
+    for (let mut i = 0; i < n; i = i + 1) {
+        let name = counterInstance(g_c_gpu, i);
+        let at = findAt(name, "luid_", 0);
+        if (at < 0) { continue; }
+        let end = findAt(name, "_phys", at);
+        let key = slice(name, at, pi(end > at, end, len(name)));
+        let v = counterMilli(g_c_gpu, i);
+        let mut found = -1;
+        for (let mut k = 0; k < veclen<string>(keys); k = k + 1) {
+            if (get<string>(keys, k) == key) { found = k; break; }
+        }
+        if (found < 0) {
+            keys = push<string>(keys, key);
+            sums = push<int>(sums, v);
+        } else {
+            set<int>(sums, found, get<int>(sums, found) + v);
+        }
+    }
+    let mut best = 0;
+    for (let mut k = 0; k < veclen<int>(sums); k = k + 1) { best = max(best, get<int>(sums, k)); }
+    return min(best, 100000);
+}
+
+func addEvent(kind: int, text: string, pid: int) {
+    let slot = g_ev_next;
+    iset(g_ev, slot * 3, epoch());
+    iset(g_ev, slot * 3 + 1, kind);
+    iset(g_ev, slot * 3 + 2, pid);
+    let r = textStore(1000 + slot, text);
+    g_ev_next = (g_ev_next + 1) % EV_CAP();
+    g_ev_n = min(g_ev_n + 1, EV_CAP());
+}
+
+func label(snap: int, i: int) -> string {
+    let path = procPath(procPid(snap, i));
+    if (path != "") {
+        let d = fileVersionText(path, "FileDescription");
+        if (d != "") { return d; }
+    }
+    return stripExe(procName(snap, i));
+}
+
+/// The three processes using the most CPU, as "name 12%, name 8%, ..."
+func topCpu(snap: int) -> string {
+    let n = procCount(snap);
+    let mut picked = vecNew<int>();
+    let mut text = "";
+    for (let round = 0; round < 3; round = round + 1) {
+        let mut best = -1;
+        let mut bestPct = -1;
+        for (let mut i = 0; i < n; i = i + 1) {
+            let pid = procPid(snap, i);
+            if (pid == 0 || pid / 4 >= PID_SLOTS()) { continue; }
+            let mut taken = false;
+            for (let mut k = 0; k < veclen<int>(picked); k = k + 1) { if (get<int>(picked, k) == i) { taken = true; } }
+            if (taken) { continue; }
+            let p = pidGet(pid / 4, F_PCT());
+            if (p > bestPct) { bestPct = p; best = i; }
+        }
+        if (best < 0) { break; }
+        picked = push<int>(picked, best);
+        if (text != "") { text = text + ", "; }
+        text = text + stripExe(procName(snap, best)) + " " + pct0(bestPct);
+    }
+    return text;
+}
+
+func topMem(snap: int) -> string {
+    let n = procCount(snap);
+    let mut picked = vecNew<int>();
+    let mut text = "";
+    for (let round = 0; round < 3; round = round + 1) {
+        let mut best = -1;
+        let mut bestMem = -1;
+        for (let mut i = 0; i < n; i = i + 1) {
+            let mut taken = false;
+            for (let mut k = 0; k < veclen<int>(picked); k = k + 1) { if (get<int>(picked, k) == i) { taken = true; } }
+            if (taken) { continue; }
+            let m = procMemory(snap, i);
+            if (m > bestMem) { bestMem = m; best = i; }
+        }
+        if (best < 0) { break; }
+        picked = push<int>(picked, best);
+        if (text != "") { text = text + ", "; }
+        text = text + stripExe(procName(snap, best)) + " " + mb(bestMem);
+    }
+    return text;
+}
+
+/// Takes a sample when the update interval has passed. Returns the snapshot to render from.
+func sampleIfDue() -> int {
+    let now = epoch();
+    if (g_snap > 0 && (g_speed_ms == 0 || now - g_last < g_speed_ms - 60)) { return g_snap; }
+    let snap = procSnapshot();
+    if (snap <= 0) { return g_snap; }
+    let elapsed = pi(g_last > 0, now - g_last, 0);
+    g_last = now;
+    g_gen = g_gen + 1;
+    let c = counterCollect(g_q);
+
+    g_cpu = min(counterMilli(g_c_util, 0), 100000);
+    g_cpu_mhz = sysInfoInt("cpu_mhz") * counterMilli(g_c_perf, 0) / 100000;
+    let total = memTotal();
+    g_mem_used = total - memAvailable();
+    g_mem_pct = g_mem_used / (total / 100000);
+    g_disk = min(counterMilli(g_c_disk, 0), 100000);
+    g_dread = counterMilli(g_c_dread, 0) / 1000;
+    g_dwrite = counterMilli(g_c_dwrite, 0) / 1000;
+    g_dresp = counterMilli(g_c_dresp, 0);
+    let inst = netInstance();
+    g_nsend = counterFor(g_c_nsend, inst) / 1000;
+    g_nrecv = counterFor(g_c_nrecv, inst) / 1000;
+    g_gpu = gpuUtil();
+    g_gpumem = counterSumMilli(g_c_gpumem) / 1000;
+    g_modified = counterMilli(g_c_modified, 0) / 1000;
+    g_standby = (counterMilli(g_c_standby1, 0) + counterMilli(g_c_standby2, 0) + counterMilli(g_c_standby3, 0)) / 1000;
+    g_free = counterMilli(g_c_free, 0) / 1000;
+
+    histPush(S_CPU(), g_cpu);
+    histPush(S_MEM(), g_mem_pct);
+    histPush(S_DISK(), g_disk);
+    histPush(S_DREAD(), g_dread);
+    histPush(S_DWRITE(), g_dwrite);
+    histPush(S_NSEND(), g_nsend);
+    histPush(S_NRECV(), g_nrecv);
+    histPush(S_GPU(), g_gpu);
+    histPush(S_PROCS(), procCount(snap) - 1);
+    let ni = counterInstances(g_c_cores);
+    let mut cores = 0;
+    for (let mut i = 0; i < ni; i = i + 1) {
+        let name = counterInstance(g_c_cores, i);
+        if (name == "_Total") { continue; }
+        let idx = strint(name);
+        if (idx >= 0 && idx < MAX_CORES()) {
+            histPush(S_CORE0() + idx, min(counterMilli(g_c_cores, i), 100000));
+            cores = max(cores, idx + 1);
+        }
+    }
+    g_ncores = cores;
+    g_hpos = (g_hpos + 1) % HIST_LEN();
+    g_hcount = min(g_hcount + 1, HIST_LEN());
+
+    // Per-process CPU %, starts, hangs
+    let n = procCount(snap);
+    let mut started = 0;
+    let mut startedNames = "";
+    let mut starts = vecNew<int>();
+    for (let mut i = 0; i < n; i = i + 1) {
+        let pid = procPid(snap, i);
+        if (pid == 0 || pid / 4 >= PID_SLOTS()) { continue; }
+        let slot = pid / 4;
+        let created = procCreated(snap, i);
+        let cpu = procCpuTime(snap, i);
+        if (pidGet(slot, F_CREATED()) != created) {
+            for (let mut f = 0; f < PID_FIELDS(); f = f + 1) { pidSet(slot, f, 0); }
+            pidSet(slot, F_CREATED(), created);
+            pidSet(slot, F_CPU(), cpu);
+            if (g_gen > 1) {
+                started = started + 1;
+                starts = push<int>(starts, i);
+            }
+        } else if (elapsed > 0) {
+            // 100 ns units over elapsed ms on every logical processor, in thousandths of a percent
+            let pct = (cpu - pidGet(slot, F_CPU())) * 10 / (elapsed * g_logical);
+            pidSet(slot, F_PCT(), min(max(pct, 0), 100000));
+            pidSet(slot, F_CPU(), cpu);
+        }
+        pidSet(slot, F_SEEN(), g_gen);
+        let state = procState(snap, i);
+        if (state == 2 && pidGet(slot, F_HUNG()) == 0) {
+            pidSet(slot, F_HUNG(), 1);
+            addEvent(4, label(snap, i) + " stopped responding", pid);
+        } else if (state != 2 && pidGet(slot, F_HUNG()) == 1) {
+            pidSet(slot, F_HUNG(), 0);
+            addEvent(4, label(snap, i) + " is responding again", pid);
+        }
+    }
+    if (started > 6) {
+        let mut names = "";
+        for (let mut k = 0; k < min(veclen<int>(starts), 10); k = k + 1) {
+            let nm = stripExe(procName(snap, get<int>(starts, k)));
+            if (contains(", " + names + ",", ", " + nm + ",")) { continue; }
+            if (names != "") { names = names + ", "; }
+            names = names + nm;
+        }
+        addEvent(0, str(started) + " processes started: " + names, 0);
+    } else {
+        for (let mut k = 0; k < veclen<int>(starts); k = k + 1) {
+            let i = get<int>(starts, k);
+            addEvent(0, stripExe(procName(snap, i)) + " started", procPid(snap, i));
+        }
+    }
+
+    // Exits: processes of the previous snapshot not seen in this one
+    if (g_snap > 0) {
+        let pn = procCount(g_snap);
+        let mut exited = 0;
+        let mut exits = vecNew<int>();
+        for (let mut i = 0; i < pn; i = i + 1) {
+            let pid = procPid(g_snap, i);
+            if (pid == 0 || pid / 4 >= PID_SLOTS()) { continue; }
+            let slot = pid / 4;
+            if (pidGet(slot, F_SEEN()) != g_gen || pidGet(slot, F_CREATED()) != procCreated(g_snap, i)) {
+                exited = exited + 1;
+                exits = push<int>(exits, i);
+            }
+        }
+        if (exited > 6) {
+            let mut names = "";
+            for (let mut k = 0; k < min(veclen<int>(exits), 10); k = k + 1) {
+                let nm = stripExe(procName(g_snap, get<int>(exits, k)));
+                if (contains(", " + names + ",", ", " + nm + ",")) { continue; }
+                if (names != "") { names = names + ", "; }
+                names = names + nm;
+            }
+            addEvent(1, str(exited) + " processes exited: " + names, 0);
+        } else {
+            for (let mut k = 0; k < veclen<int>(exits); k = k + 1) {
+                let i = get<int>(exits, k);
+                addEvent(1, stripExe(procName(g_snap, i)) + " exited", procPid(g_snap, i));
+            }
+        }
+        let f = procFree(g_snap);
+    }
+    g_snap = snap;
+
+    // System-wide thresholds, with the processes responsible
+    if (g_cpu_high == 0 && g_cpu >= 70000) {
+        g_cpu_high = 1;
+        addEvent(2, "CPU reached " + pct0(g_cpu) + ". Busiest: " + topCpu(snap), 0);
+    } else if (g_cpu_high == 1 && g_cpu < 50000) {
+        g_cpu_high = 0;
+        addEvent(2, "CPU back to " + pct0(g_cpu), 0);
+    }
+    if (g_mem_high == 0 && g_mem_pct >= 90000) {
+        g_mem_high = 1;
+        addEvent(3, "Memory reached " + pct0(g_mem_pct) + ". Largest: " + topMem(snap), 0);
+    } else if (g_mem_high == 1 && g_mem_pct < 85000) {
+        g_mem_high = 0;
+        addEvent(3, "Memory back to " + pct0(g_mem_pct), 0);
+    }
+
+    // Memory growth: a working set that only rises over 10 samples ~30 s apart, by at least
+    // 100 MB and 25 %, is reported (once per 10 minutes per process)
+    if (now - g_leak_at >= 30000) {
+        g_leak_at = now;
+        for (let mut i = 0; i < n; i = i + 1) {
+            let pid = procPid(snap, i);
+            if (pid == 0 || pid / 4 >= PID_SLOTS()) { continue; }
+            let slot = pid / 4;
+            let memMb = procMemory(snap, i) / 1048576;
+            if (memMb < 50) { continue; }
+            let cnt = pidGet(slot, F_MEMN());
+            if (cnt == 10) {
+                for (let mut k = 0; k < 9; k = k + 1) { pidSet(slot, F_MEM0() + k, pidGet(slot, F_MEM0() + k + 1)); }
+                pidSet(slot, F_MEM0() + 9, memMb);
+            } else {
+                pidSet(slot, F_MEM0() + cnt, memMb);
+                pidSet(slot, F_MEMN(), cnt + 1);
+            }
+            if (pidGet(slot, F_MEMN()) < 10) { continue; }
+            let mut rising = true;
+            for (let mut k = 1; k < 10; k = k + 1) {
+                if (pidGet(slot, F_MEM0() + k) < pidGet(slot, F_MEM0() + k - 1) - 2) { rising = false; break; }
+            }
+            let first = pidGet(slot, F_MEM0());
+            let last = pidGet(slot, F_MEM0() + 9);
+            if (rising && last - first >= 100 && last * 4 >= first * 5 && now - pidGet(slot, F_LEAKAT()) >= 600000) {
+                pidSet(slot, F_LEAKAT(), now);
+                addEvent(5, stripExe(procName(snap, i)) + " grew from " + str(first) + " MB to " + str(last) + " MB in about 5 minutes", pid);
+            }
+        }
+    }
+    return snap;
+}
+
+func services() -> int {
+    let now = epoch();
+    if (g_svc <= 0 || now - g_svc_at > 15000) {
+        let s = svcSnapshot();
+        if (s > 0) {
+            if (g_svc > 0) { let f = svcFree(g_svc); }
+            g_svc = s;
+            g_svc_at = now;
+        }
+    }
+    return g_svc;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Charts
+// ---------------------------------------------------------------------------------------------
+
+/// SVG polyline of a history series scaled to max; newest sample on the right edge
+func chartSeries(series: int, maxv: int, dashed: bool, fill: bool) -> string {
+    if (g_hcount == 0 || maxv <= 0) { return ""; }
+    let w = 600;
+    let h = 200;
+    let step = w * 1000 / (HIST_LEN() - 1);
+    let x0 = w * 1000 - (g_hcount - 1) * step;
+    let mut pts = "";
+    for (let mut k = 0; k < g_hcount; k = k + 1) {
+        let v = min(max(histAt(series, k), 0), maxv);
+        let x = (x0 + k * step) / 1000;
+        let y = h - 1 - v * (h - 3) / maxv;
+        pts = pts + str(x) + "," + str(y) + " ";
+    }
+    let mut svg = "";
+    if (fill) {
+        svg = "<polygon points=\"" + str(x0 / 1000) + "," + str(h) + " " + pts + str(w) + "," + str(h) + "\" fill=\"rgba(255,255,255,0.08)\"/>";
+    }
+    let stroke = ps(dashed, "#9a9a9a\" stroke-dasharray=\"4 3", "#fff");
+    return svg + "<polyline points=\"" + pts + "\" fill=\"none\" stroke=\"" + stroke + "\" stroke-width=\"1.4\" stroke-linejoin=\"round\" vector-effect=\"non-scaling-stroke\"/>";
+}
+
+func svgOpen(grid: bool) -> string {
+    let mut s = "<svg viewBox=\"0 0 600 200\" preserveAspectRatio=\"none\">";
+    if (grid) {
+        for (let mut i = 1; i < 10; i = i + 1) {
+            s = s + "<line x1=\"0\" x2=\"600\" y1=\"" + str(i * 20) + "\" y2=\"" + str(i * 20) + "\" stroke=\"#161616\" vector-effect=\"non-scaling-stroke\"/>";
+        }
+        // The vertical grid scrolls left with the samples, like Task Manager's
+        let shift = (g_gen % 3) * 10;
+        for (let mut i = 0; i < 21; i = i + 1) {
+            let x = i * 30 - shift;
+            if (x <= 0) { continue; }
+            s = s + "<line y1=\"0\" y2=\"200\" x1=\"" + str(x) + "\" x2=\"" + str(x) + "\" stroke=\"#161616\" vector-effect=\"non-scaling-stroke\"/>";
+        }
+    }
+    return s;
+}
+
+func chart(series: int, maxv: int, grid: bool) -> string {
+    return svgOpen(grid) + chartSeries(series, maxv, false, true) + "</svg>";
+}
+
+func chart2(a: int, b: int, maxv: int, grid: bool) -> string {
+    return svgOpen(grid) + chartSeries(a, maxv, false, true) + chartSeries(b, maxv, true, false) + "</svg>";
+}
+
+func netMax() -> int { return niceMax(max(histMax(S_NSEND()), histMax(S_NRECV())) * 8, 100000) / 8; }
+func diskMax() -> int { return niceMax(max(histMax(S_DREAD()), histMax(S_DWRITE())), 1000000); }
+
+// ---------------------------------------------------------------------------------------------
+// Processes, details, app history, users
+// ---------------------------------------------------------------------------------------------
+
+global let mut g_win_names = ",system,registry,smss,csrss,wininit,services,lsass,winlogon,svchost,fontdrvhost,dwm,memory compression,lsaiso,sihost,taskhostw,ctfmon,spoolsv,searchindexer,wudfhost,conhost,dllhost,runtimebroker,audiodg,secure system,msmpeng,nissrv,securityhealthservice,sgrmbroker,wlanext,dashost,smartscreen,startmenuexperiencehost,searchhost,shellexperiencehost,textinputhost,lockapp,useroobebroker,explorer,wmiprvse,unsecapp,msdtc,vmcompute,vmmem,vmmemwsl,system idle process,";
+
+/// Process groups: one per image name. Parallel vectors filled by buildGroups.
+struct Groups {
+    Vec<string> names;
+    Vec<int> first;
+    Vec<int> count;
+    Vec<int> cpu;
+    Vec<int> mem;
+    Vec<int> threads;
+    Vec<int> handles;
+    Vec<int> cpusec;
+    Vec<int> win;
+    Vec<int> state;
+    Vec<int> members;
+    Vec<string> labels;
+}
+
+func pctOf(pid: int) -> int {
+    if (pid == 0 || pid / 4 >= PID_SLOTS()) { return 0; }
+    return pidGet(pid / 4, F_PCT());
+}
+
+func buildGroups(snap: int) -> Groups {
+    let mut g = Groups {
+        names: vecNew<string>(), first: vecNew<int>(), count: vecNew<int>(), cpu: vecNew<int>(),
+        mem: vecNew<int>(), threads: vecNew<int>(), handles: vecNew<int>(), cpusec: vecNew<int>(),
+        win: vecNew<int>(), state: vecNew<int>(), members: vecNew<int>(), labels: vecNew<string>()
+    };
+    let n = procCount(snap);
+    for (let mut i = 0; i < n; i = i + 1) {
+        let pid = procPid(snap, i);
+        if (pid == 0) { continue; }
+        let key = lowerAscii(stripExe(procName(snap, i)));
+        let mut gi = -1;
+        for (let mut k = 0; k < veclen<string>(g.names); k = k + 1) {
+            if (get<string>(g.names, k) == key) { gi = k; break; }
+        }
+        if (gi < 0) {
+            gi = veclen<string>(g.names);
+            g.names = push<string>(g.names, key);
+            g.first = push<int>(g.first, i);
+            g.count = push<int>(g.count, 0);
+            g.cpu = push<int>(g.cpu, 0);
+            g.mem = push<int>(g.mem, 0);
+            g.threads = push<int>(g.threads, 0);
+            g.handles = push<int>(g.handles, 0);
+            g.cpusec = push<int>(g.cpusec, 0);
+            g.win = push<int>(g.win, 0);
+            g.state = push<int>(g.state, -1);
+            g.labels = push<string>(g.labels, label(snap, i));
+        }
+        set<int>(g.count, gi, get<int>(g.count, gi) + 1);
+        set<int>(g.cpu, gi, get<int>(g.cpu, gi) + pctOf(pid));
+        set<int>(g.mem, gi, get<int>(g.mem, gi) + procMemory(snap, i));
+        set<int>(g.threads, gi, get<int>(g.threads, gi) + procThreads(snap, i));
+        set<int>(g.handles, gi, get<int>(g.handles, gi) + procHandles(snap, i));
+        set<int>(g.cpusec, gi, get<int>(g.cpusec, gi) + procCpuTime(snap, i) / 10000000);
+        if (procHasWindow(snap, i) && procTitle(snap, i) != "") { set<int>(g.win, gi, 1); }
+        // Group state: not responding if any member is; suspended only if every member is
+        let st = procState(snap, i);
+        let cur = get<int>(g.state, gi);
+        if (st == 2) { set<int>(g.state, gi, 2); }
+        else if (cur == -1) { set<int>(g.state, gi, st); }
+        else if (cur == 1 && st == 0) { set<int>(g.state, gi, 0); }
+    }
+    return g;
+}
+
+func stateBadge(st: int) -> string {
+    if (st == 2) { return "<span class=\"badge warn\">Not responding</span>"; }
+    if (st == 1) { return "<span class=\"badge\">Suspended</span>"; }
+    return "";
+}
+
+/// Heat shading for a value as a fraction (thousandths) of "a lot"
+func heat(milliFrac: int) -> string {
+    if (milliFrac <= 3) { return ""; }
+    let a = 35 + min(milliFrac, 1000) * 200 / 1000;
+    return " style=\"background-color:rgba(255,255,255,0." + ps(a < 100, "0" + str(a), str(a)) + ")\"";
+}
+
+func iconImg(path: string) -> string {
+    if (path == "") { return "<span class=\"pi none\"></span>"; }
+    let id = iconId(path);
+    let png = g_root + "\\build\\icons\\" + id + ".png";
+    let none = g_root + "\\build\\icons\\" + id + ".none";
+    if (pathExists(none)) { return "<span class=\"pi none\"></span>"; }
+    if (!pathExists(png)) {
+        if (iconToPng(path, png) != 0) {
+            let w = writeStr(none, "");
+            return "<span class=\"pi none\"></span>";
+        }
+    }
+    return "<img class=\"pi\" src=\"icons/" + id + ".png\" alt=\"\">";
+}
+
+func matches(q: string, a: string, b: string, c: string) -> bool {
+    if (q == "") { return true; }
+    return contains(lowerAscii(a), q) || contains(lowerAscii(b), q) || contains(lowerAscii(c), q);
+}
+
+/// Insertion sort of indices by an int key or a text key
+func sortIdx(idx: Vec<int>, ikeys: Vec<int>, tkeys: Vec<string>, useText: bool, desc: bool) -> Vec<int> {
+    let n = veclen<int>(idx);
+    for (let mut i = 1; i < n; i = i + 1) {
+        let cur = get<int>(idx, i);
+        let mut j = i - 1;
+        while (j >= 0) {
+            let other = get<int>(idx, j);
+            let mut before = false;
+            if (useText) {
+                let a = get<string>(tkeys, cur);
+                let b = get<string>(tkeys, other);
+                before = pb(desc, lessText(b, a), lessText(a, b));
+            } else {
+                let a = get<int>(ikeys, cur);
+                let b = get<int>(ikeys, other);
+                before = pb(desc, a > b, a < b);
+            }
+            if (!before) { break; }
+            set<int>(idx, j + 1, other);
+            j = j - 1;
+        }
+        set<int>(idx, j + 1, cur);
+    }
+    return idx;
+}
+
+func th(key: string, labelText: string, cls: string, width: int, total: string, sortKey: string, desc: bool) -> string {
+    let mut c = cls;
+    if (key == sortKey) { c = c + " sorted"; }
+    let mut s = "<th data-sort=\"" + key + "\"";
+    if (c != "") { s = s + " class=\"" + c + "\""; }
+    if (width > 0) { s = s + " style=\"width:" + str(width) + "px\""; }
+    s = s + ">";
+    if (total != "") { s = s + "<span class=\"tot\">" + total + "</span>"; }
+    s = s + labelText;
+    if (key == sortKey) { s = s + "<span class=\"arrow\">" + ps(desc, "&#9662;", "&#9652;") + "</span>"; }
+    return s + "</th>";
+}
+
+func isOpen(open: string, key: string) -> bool { return contains("|" + open + "|", "|" + key + "|"); }
+
+func renderProcesses(ctx: WebCtx, buf0: string, snap: int, q: string, sortKey: string, desc: bool, open: string, sel: string) -> string {
+    let mut buf = rec(ctx, buf0, "h", "tbl-processes");
+    let g = buildGroups(snap);
+    let ng = veclen<string>(g.names);
+    buf = emit(ctx, buf, "<table><thead><tr>" +
+        th("name", "Name", "", 0, "", sortKey, desc) +
+        th("status", "Status", "", 130, "", sortKey, desc) +
+        th("cpu", "CPU", "num", 84, pct0(g_cpu), sortKey, desc) +
+        th("mem", "Memory", "num", 100, pct0(g_mem_pct), sortKey, desc) +
+        th("threads", "Threads", "num", 84, digits(systemThreads()), sortKey, desc) +
+        th("handles", "Handles", "num", 96, digits(systemHandles()), sortKey, desc) +
+        "</tr></thead><tbody>");
+    let mut keys = g.cpu;
+    if (sortKey == "mem") { keys = g.mem; }
+    if (sortKey == "threads") { keys = g.threads; }
+    if (sortKey == "handles") { keys = g.handles; }
+    if (sortKey == "status") { keys = g.state; }
+    let useText = sortKey == "name";
+    let n = procCount(snap);
+    for (let section = 0; section < 3; section = section + 1) {
+        let mut idx = vecNew<int>();
+        for (let mut k = 0; k < ng; k = k + 1) {
+            let isApp = get<int>(g.win, k) == 1;
+            let isWin = contains(g_win_names, "," + get<string>(g.names, k) + ",");
+            let inSection = pb(section == 0, isApp, pb(section == 1, !isApp && !isWin, !isApp && isWin));
+            if (!inSection) { continue; }
+            if (q != "" && !matches(q, get<string>(g.names, k), get<string>(g.labels, k), "")) {
+                // Also match PIDs and window titles of members
+                let mut hit = false;
+                for (let mut i = 0; i < n; i = i + 1) {
+                    if (lowerAscii(stripExe(procName(snap, i))) != get<string>(g.names, k)) { continue; }
+                    if (matches(q, str(procPid(snap, i)), procTitle(snap, i), "")) { hit = true; break; }
+                }
+                if (!hit) { continue; }
+            }
+            idx = push<int>(idx, k);
+        }
+        if (veclen<int>(idx) == 0) { continue; }
+        idx = sortIdx(idx, keys, g.labels, useText, desc);
+        let title = ps(section == 0, "Apps", ps(section == 1, "Background processes", "Windows processes"));
+        buf = emit(ctx, buf, "<tr class=\"sec\"><td colspan=\"6\">" + title + " <span class=\"n\">(" + str(veclen<int>(idx)) + ")</span></td></tr>");
+        for (let mut r = 0; r < veclen<int>(idx); r = r + 1) {
+            let k = get<int>(idx, r);
+            let key = get<string>(g.names, k);
+            let cnt = get<int>(g.count, k);
+            let many = cnt > 1;
+            let firstI = get<int>(g.first, k);
+            let selKey = ps(many, "g:" + key, "p:" + str(procPid(snap, firstI)));
+            let expanded = many && isOpen(open, key);
+            let mut toggle = "<span class=\"chev-pad\"></span>";
+            if (many) {
+                toggle = "<button class=\"chev" + ps(expanded, " open", "") + "\" data-toggle=\"" + esc(key) + "\" aria-label=\"Expand\"><svg viewBox=\"0 0 10 10\"><path d=\"M3.5 2l3 3-3 3\"/></svg></button>";
+            }
+            let rowCls = ps(sel == selKey, "row sel", "row");
+            let text = get<string>(g.labels, k) + ps(many, " (" + str(cnt) + ")", "");
+            buf = emit(ctx, buf, "<tr class=\"" + rowCls + "\" data-sel=\"" + esc(selKey) + "\"><td><div class=\"cell-name\">" + toggle +
+                iconImg(procPath(procPid(snap, firstI))) + "<span class=\"t\">" + esc(text) + "</span></div></td><td>" +
+                stateBadge(get<int>(g.state, k)) + "</td><td class=\"num\"" + heat(get<int>(g.cpu, k) / 25) + ">" + pct1(get<int>(g.cpu, k)) +
+                "</td><td class=\"num\"" + heat(get<int>(g.mem, k) / 2147484) + ">" + mb(get<int>(g.mem, k)) + "</td><td class=\"num\">" +
+                digits(get<int>(g.threads, k)) + "</td><td class=\"num\">" + digits(get<int>(g.handles, k)) + "</td></tr>");
+            if (!expanded) { continue; }
+            for (let mut i = 0; i < n; i = i + 1) {
+                if (lowerAscii(stripExe(procName(snap, i))) != key) { continue; }
+                let pid = procPid(snap, i);
+                let childSel = "p:" + str(pid);
+                let ccls = ps(sel == childSel, "row child sel", "row child");
+                let ctext = ps(procTitle(snap, i) != "", procTitle(snap, i), stripExe(procName(snap, i)));
+                buf = emit(ctx, buf, "<tr class=\"" + ccls + "\" data-sel=\"" + childSel + "\"><td><div class=\"cell-name\"><span class=\"t\">" +
+                    esc(ctext) + "</span><span class=\"pid\">" + str(pid) + "</span></div></td><td>" + stateBadge(procState(snap, i)) +
+                    "</td><td class=\"num\"" + heat(pctOf(pid) / 25) + ">" + pct1(pctOf(pid)) + "</td><td class=\"num\"" +
+                    heat(procMemory(snap, i) / 2147484) + ">" + mb(procMemory(snap, i)) + "</td><td class=\"num\">" +
+                    digits(procThreads(snap, i)) + "</td><td class=\"num\">" + digits(procHandles(snap, i)) + "</td></tr>");
+            }
+        }
+    }
+    return emit(ctx, buf, "</tbody></table>");
+}
+
+func renderDetails(ctx: WebCtx, buf0: string, snap: int, q: string, sortKey: string, desc: bool, sel: string) -> string {
+    let mut buf = rec(ctx, buf0, "h", "tbl-details");
+    buf = emit(ctx, buf, "<table><thead><tr>" +
+        th("name", "Name", "", 0, "", sortKey, desc) + th("pid", "PID", "num", 76, "", sortKey, desc) +
+        th("status", "Status", "", 130, "", sortKey, desc) + th("session", "Session", "num", 72, "", sortKey, desc) +
+        th("cpu", "CPU", "num", 70, "", sortKey, desc) + th("cputime", "CPU time", "num", 96, "", sortKey, desc) +
+        th("mem", "Memory", "num", 96, "", sortKey, desc) + th("threads", "Threads", "num", 76, "", sortKey, desc) +
+        th("handles", "Handles", "num", 80, "", sortKey, desc) + th("desc", "Description", "", 0, "", sortKey, desc) +
+        "</tr></thead><tbody>");
+    let n = procCount(snap);
+    let mut idx = vecNew<int>();
+    let mut ikeys = vecNew<int>();
+    let mut tkeys = vecNew<string>();
+    for (let mut i = 0; i < n; i = i + 1) {
+        let pid = procPid(snap, i);
+        let mut k = 0;
+        if (sortKey == "pid") { k = pid; }
+        if (sortKey == "status") { k = procState(snap, i); }
+        if (sortKey == "session") { k = procSession(snap, i); }
+        if (sortKey == "cpu") { k = pctOf(pid); }
+        if (sortKey == "cputime") { k = procCpuTime(snap, i); }
+        if (sortKey == "mem") { k = procMemory(snap, i); }
+        if (sortKey == "threads") { k = procThreads(snap, i); }
+        if (sortKey == "handles") { k = procHandles(snap, i); }
+        ikeys = push<int>(ikeys, k);
+        let d = ps(sortKey == "desc" || q != "", label(snap, i), "");
+        tkeys = push<string>(tkeys, ps(sortKey == "desc", d, procName(snap, i)));
+        if (pid == 0) { continue; }
+        if (!matches(q, procName(snap, i), str(pid), d + " " + procTitle(snap, i))) { continue; }
+        idx = push<int>(idx, i);
+    }
+    idx = sortIdx(idx, ikeys, tkeys, sortKey == "name" || sortKey == "desc", desc);
+    for (let mut r = 0; r < veclen<int>(idx); r = r + 1) {
+        let i = get<int>(idx, r);
+        let pid = procPid(snap, i);
+        let key = "p:" + str(pid);
+        let st = procState(snap, i);
+        let status = ps(st == 0, "Running", stateBadge(st));
+        buf = emit(ctx, buf, "<tr class=\"" + ps(sel == key, "row sel", "row") + "\" data-sel=\"" + key + "\"><td><div class=\"cell-name\">" +
+            iconImg(procPath(pid)) + "<span class=\"t\">" + esc(procName(snap, i)) + "</span></div></td><td class=\"num\">" + str(pid) +
+            "</td><td>" + status + "</td><td class=\"num\">" + str(procSession(snap, i)) + "</td><td class=\"num\"" + heat(pctOf(pid) / 25) + ">" +
+            pct1(pctOf(pid)) + "</td><td class=\"num\">" + duration(procCpuTime(snap, i) / 10000000) + "</td><td class=\"num\"" +
+            heat(procMemory(snap, i) / 2147484) + ">" + mb(procMemory(snap, i)) + "</td><td class=\"num\">" + digits(procThreads(snap, i)) +
+            "</td><td class=\"num\">" + digits(procHandles(snap, i)) + "</td><td class=\"dim\">" + esc(label(snap, i)) + "</td></tr>");
+    }
+    return emit(ctx, buf, "</tbody></table>");
+}
+
+func renderHistory(ctx: WebCtx, buf0: string, snap: int, q: string, sortKey: string, desc: bool) -> string {
+    let mut buf = rec(ctx, buf0, "h", "tbl-history");
+    let g = buildGroups(snap);
+    let ng = veclen<string>(g.names);
+    let mut idx = vecNew<int>();
+    let mut top = 1;
+    for (let mut k = 0; k < ng; k = k + 1) {
+        top = max(top, get<int>(g.cpusec, k));
+        if (matches(q, get<string>(g.names, k), get<string>(g.labels, k), "")) { idx = push<int>(idx, k); }
+    }
+    let mut keys = g.cpusec;
+    if (sortKey == "count") { keys = g.count; }
+    if (sortKey == "mem") { keys = g.mem; }
+    let mut tkeys = g.labels;
+    if (sortKey == "exe") { tkeys = g.names; }
+    idx = sortIdx(idx, keys, tkeys, sortKey == "name" || sortKey == "exe", desc);
+    buf = emit(ctx, buf, "<table><thead><tr>" + th("name", "Name", "", 0, "", sortKey, desc) + th("exe", "Image", "", 220, "", sortKey, desc) +
+        th("count", "Processes", "num", 100, "", sortKey, desc) + th("cputime", "CPU time", "num", 110, "", sortKey, desc) +
+        th("mem", "Memory", "num", 110, "", sortKey, desc) + "</tr></thead><tbody>");
+    for (let mut r = 0; r < veclen<int>(idx); r = r + 1) {
+        let k = get<int>(idx, r);
+        buf = emit(ctx, buf, "<tr class=\"row\"><td><div class=\"cell-name\">" + iconImg(procPath(procPid(snap, get<int>(g.first, k)))) +
+            "<span class=\"t\">" + esc(get<string>(g.labels, k)) + "</span></div></td><td class=\"dim\">" + esc(get<string>(g.names, k)) +
+            "</td><td class=\"num\">" + str(get<int>(g.count, k)) + "</td><td class=\"num\"" + heat(get<int>(g.cpusec, k) * 1000 / top) + ">" +
+            duration(get<int>(g.cpusec, k)) + "</td><td class=\"num\">" + mb(get<int>(g.mem, k)) + "</td></tr>");
+    }
+    return emit(ctx, buf, "</tbody></table>");
+}
+
+func renderUsers(ctx: WebCtx, buf0: string, snap: int, sortKey: string, desc: bool) -> string {
+    let mut buf = rec(ctx, buf0, "h", "tbl-users");
+    let mut ids = vecNew<int>();
+    let mut cpu = vecNew<int>();
+    let mut memv = vecNew<int>();
+    let mut cnt = vecNew<int>();
+    let mut names = vecNew<string>();
+    let n = procCount(snap);
+    let user = sysInfo("user");
+    for (let mut i = 0; i < n; i = i + 1) {
+        let pid = procPid(snap, i);
+        if (pid == 0) { continue; }
+        let s = procSession(snap, i);
+        let mut k = -1;
+        for (let mut j = 0; j < veclen<int>(ids); j = j + 1) { if (get<int>(ids, j) == s) { k = j; break; } }
+        if (k < 0) {
+            k = veclen<int>(ids);
+            ids = push<int>(ids, s);
+            cpu = push<int>(cpu, 0);
+            memv = push<int>(memv, 0);
+            cnt = push<int>(cnt, 0);
+            names = push<string>(names, ps(s == g_session, user, ps(s == 0, "Services", "Session " + str(s))));
+        }
+        set<int>(cpu, k, get<int>(cpu, k) + pctOf(pid));
+        set<int>(memv, k, get<int>(memv, k) + procMemory(snap, i));
+        set<int>(cnt, k, get<int>(cnt, k) + 1);
+    }
+    let mut idx = vecNew<int>();
+    for (let mut k = 0; k < veclen<int>(ids); k = k + 1) { idx = push<int>(idx, k); }
+    let mut keys = memv;
+    if (sortKey == "cpu") { keys = cpu; }
+    if (sortKey == "count") { keys = cnt; }
+    if (sortKey == "session") { keys = ids; }
+    idx = sortIdx(idx, keys, names, sortKey == "name", desc);
+    buf = emit(ctx, buf, "<table><thead><tr>" + th("name", "User", "", 0, "", sortKey, desc) + th("session", "Session", "num", 90, "", sortKey, desc) +
+        th("status", "Status", "", 110, "", sortKey, desc) + th("cpu", "CPU", "num", 90, pct0(g_cpu), sortKey, desc) +
+        th("mem", "Memory", "num", 110, pct0(g_mem_pct), sortKey, desc) + th("count", "Processes", "num", 110, "", sortKey, desc) +
+        "</tr></thead><tbody>");
+    for (let mut r = 0; r < veclen<int>(idx); r = r + 1) {
+        let k = get<int>(idx, r);
+        let s = get<int>(ids, k);
+        let status = ps(s == g_session, "<span class=\"badge on\">Active</span>", ps(s == 0, "<span class=\"badge\">System</span>", ""));
+        buf = emit(ctx, buf, "<tr class=\"row\"><td>" + esc(get<string>(names, k)) + "</td><td class=\"num\">" + str(s) + "</td><td>" + status +
+            "</td><td class=\"num\"" + heat(get<int>(cpu, k) / 25) + ">" + pct1(get<int>(cpu, k)) + "</td><td class=\"num\"" +
+            heat(get<int>(memv, k) / 8589935) + ">" + mb(get<int>(memv, k)) + "</td><td class=\"num\">" + digits(get<int>(cnt, k)) + "</td></tr>");
+    }
+    return emit(ctx, buf, "</tbody></table>");
+}
+
+// ---------------------------------------------------------------------------------------------
+// Services and startup apps
+// ---------------------------------------------------------------------------------------------
+
+func startText(t: int, delayed: bool) -> string {
+    if (t == 2) { return ps(delayed, "Automatic (delayed)", "Automatic"); }
+    if (t == 3) { return "Manual"; }
+    if (t == 4) { return "Disabled"; }
+    if (t == 0) { return "Boot"; }
+    if (t == 1) { return "System"; }
+    return "";
+}
+
+func stateText(s: int) -> string {
+    if (s == 4) { return "Running"; }
+    if (s == 1) { return "Stopped"; }
+    if (s == 7) { return "Paused"; }
+    if (s == 2) { return "Starting"; }
+    if (s == 3) { return "Stopping"; }
+    return "Pending";
+}
+
+func renderServices(ctx: WebCtx, buf0: string, q: string, sortKey: string, desc: bool) -> string {
+    let mut buf = rec(ctx, buf0, "h", "tbl-services");
+    let s = services();
+    let n = svcCount(s);
+    let mut idx = vecNew<int>();
+    let mut ikeys = vecNew<int>();
+    let mut tkeys = vecNew<string>();
+    let mut running = 0;
+    for (let mut i = 0; i < n; i = i + 1) {
+        let st = svcState(s, i);
+        if (st == 4) { running = running + 1; }
+        ikeys = push<int>(ikeys, pi(sortKey == "pid", svcPid(s, i), 0));
+        let mut t = svcName(s, i);
+        if (sortKey == "display") { t = svcDisplayName(s, i); }
+        if (sortKey == "state") { t = stateText(st); }
+        if (sortKey == "start") { t = startText(svcStartType(s, i), svcDelayed(s, i)); }
+        tkeys = push<string>(tkeys, t);
+        if (matches(q, svcName(s, i), svcDisplayName(s, i), str(svcPid(s, i)))) { idx = push<int>(idx, i); }
+    }
+    idx = sortIdx(idx, ikeys, tkeys, sortKey != "pid", desc);
+    buf = emit(ctx, buf, "<table><thead><tr>" + th("name", "Name", "", 240, "", sortKey, desc) + th("pid", "PID", "num", 80, "", sortKey, desc) +
+        th("display", "Description", "", 0, "", sortKey, desc) + th("state", "Status", "", 110, "", sortKey, desc) +
+        th("start", "Startup type", "", 170, "", sortKey, desc) + "</tr></thead><tbody>");
+    for (let mut r = 0; r < veclen<int>(idx); r = r + 1) {
+        let i = get<int>(idx, r);
+        let st = svcState(s, i);
+        let pid = svcPid(s, i);
+        buf = emit(ctx, buf, "<tr class=\"row\"><td>" + esc(svcName(s, i)) + "</td><td class=\"num\">" + ps(pid > 0, str(pid), "") +
+            "</td><td class=\"dim\">" + esc(svcDisplayName(s, i)) + "</td><td><span class=\"badge" + ps(st == 4, " on", "") + "\">" +
+            stateText(st) + "</span></td><td class=\"dim\">" + startText(svcStartType(s, i), svcDelayed(s, i)) + "</td></tr>");
+    }
+    buf = emit(ctx, buf, "</tbody></table>");
+    buf = rec(ctx, buf, "t", "services-note");
+    return emit(ctx, buf, str(running) + " running, " + str(n - running) + " stopped");
+}
+
+/// Expands %NAME% environment references
+func expandEnv(s: string) -> string {
+    let a = findAt(s, "%", 0);
+    if (a < 0) { return s; }
+    let b = findAt(s, "%", a + 1);
+    if (b < 0) { return s; }
+    let value = env(slice(s, a + 1, b), "");
+    return slice(s, 0, a) + value + expandEnv(slice(s, b + 1, len(s)));
+}
+
+/// Executable named by a command line: the quoted part, or everything up to ".exe"
+func commandExe(cmd: string) -> string {
+    let c = expandEnv(cmd);
+    if (startsWith(c, "\"")) {
+        let end = findAt(c, "\"", 1);
+        if (end > 1) { return slice(c, 1, end); }
+    }
+    let e = findAt(lowerAscii(c), ".exe", 0);
+    if (e > 0) { return slice(c, 0, e + 4); }
+    return c;
+}
+
+struct Startup {
+    Vec<string> names;
+    Vec<string> commands;
+    Vec<string> sources;
+    Vec<int> enabled;
+}
+
+/// Startup state from StartupApproved: first byte even = enabled, odd = disabled
+func approved(root: int, key: string, name: string) -> int {
+    let b = regByte(root, "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\" + key, name, 0);
+    if (b < 0) { return 1; }
+    return pi(b % 2 == 0, 1, 0);
+}
+
+func addRunKey(st: Startup, root: int, path: string, approvedKey: string, source: string) -> Startup {
+    let mut s = st;
+    let names = regValueNames(root, path);
+    let mut start = 0;
+    for (let mut i = 0; i <= len(names); i = i + 1) {
+        if (i == len(names) || rtcharat(names, i) == 10) {
+            if (i > start) {
+                let name = slice(names, start, i);
+                s.names = push<string>(s.names, name);
+                s.commands = push<string>(s.commands, regText(root, path, name));
+                s.sources = push<string>(s.sources, source);
+                s.enabled = push<int>(s.enabled, approved(root, approvedKey, name));
+            }
+            start = i + 1;
+        }
+    }
+    return s;
+}
+
+func addFolder(st: Startup, dir: string, root: int, source: string) -> Startup {
+    let mut s = st;
+    let list = rtcdirliststring(dir);
+    let mut start = 0;
+    for (let mut i = 0; i <= len(list); i = i + 1) {
+        if (i == len(list) || rtcharat(list, i) == 10) {
+            if (i > start) {
+                let file = slice(list, start, i);
+                if (!endsWith(lowerAscii(file), "desktop.ini")) {
+                    let shown = ps(endsWith(lowerAscii(file), ".lnk"), slice(file, 0, len(file) - 4), file);
+                    s.names = push<string>(s.names, shown);
+                    s.commands = push<string>(s.commands, dir + "\\" + file);
+                    s.sources = push<string>(s.sources, source);
+                    s.enabled = push<int>(s.enabled, approved(root, "StartupFolder", file));
+                }
+            }
+            start = i + 1;
+        }
+    }
+    return s;
+}
+
+func startupApps() -> Startup {
+    let mut s = Startup { names: vecNew<string>(), commands: vecNew<string>(), sources: vecNew<string>(), enabled: vecNew<int>() };
+    let run = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+    s = addRunKey(s, regCurrentUser(), run, "Run", "Registry (current user)");
+    s = addRunKey(s, regLocalMachine(), run, "Run", "Registry (all users)");
+    s = addRunKey(s, regLocalMachine(), "Software\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Run", "Run32", "Registry (all users, 32-bit)");
+    s = addFolder(s, env("APPDATA", "") + "\\Microsoft\\Windows\\Start Menu\\Programs\\Startup", regCurrentUser(), "Startup folder");
+    s = addFolder(s, env("ProgramData", "") + "\\Microsoft\\Windows\\Start Menu\\Programs\\StartUp", regLocalMachine(), "Startup folder (all users)");
+    return s;
+}
+
+func renderStartup(ctx: WebCtx, buf0: string, q: string, sortKey: string, desc: bool) -> string {
+    let mut buf = rec(ctx, buf0, "h", "tbl-startup");
+    let s = startupApps();
+    let n = veclen<string>(s.names);
+    let mut pubs = vecNew<string>();
+    let mut exes = vecNew<string>();
+    let mut idx = vecNew<int>();
+    let mut on = 0;
+    let mut tkeys = vecNew<string>();
+    for (let mut i = 0; i < n; i = i + 1) {
+        let exe = commandExe(get<string>(s.commands, i));
+        exes = push<string>(exes, exe);
+        let p = ps(pathExists(exe), fileVersionText(exe, "CompanyName"), "");
+        pubs = push<string>(pubs, p);
+        if (get<int>(s.enabled, i) == 1) { on = on + 1; }
+        let mut t = get<string>(s.names, i);
+        if (sortKey == "publisher") { t = p; }
+        if (sortKey == "status") { t = ps(get<int>(s.enabled, i) == 1, "Enabled", "Disabled"); }
+        if (sortKey == "source") { t = get<string>(s.sources, i); }
+        if (sortKey == "command") { t = get<string>(s.commands, i); }
+        tkeys = push<string>(tkeys, t);
+        if (matches(q, get<string>(s.names, i), p, get<string>(s.commands, i))) { idx = push<int>(idx, i); }
+    }
+    idx = sortIdx(idx, vecNew<int>(), tkeys, true, desc);
+    buf = emit(ctx, buf, "<table><thead><tr>" + th("name", "Name", "", 260, "", sortKey, desc) + th("publisher", "Publisher", "", 200, "", sortKey, desc) +
+        th("status", "Status", "", 100, "", sortKey, desc) + th("source", "Source", "", 210, "", sortKey, desc) +
+        th("command", "Command", "", 0, "", sortKey, desc) + "</tr></thead><tbody>");
+    for (let mut r = 0; r < veclen<int>(idx); r = r + 1) {
+        let i = get<int>(idx, r);
+        let en = get<int>(s.enabled, i) == 1;
+        let exe = get<string>(exes, i);
+        buf = emit(ctx, buf, "<tr class=\"row\"><td><div class=\"cell-name\">" + iconImg(ps(pathExists(exe), exe, "")) + "<span class=\"t\">" +
+            esc(get<string>(s.names, i)) + "</span></div></td><td class=\"dim\">" + ps(get<string>(pubs, i) == "", "&mdash;", esc(get<string>(pubs, i))) +
+            "</td><td><span class=\"badge" + ps(en, " on", "") + "\">" + ps(en, "Enabled", "Disabled") +
+            "</span></td><td class=\"dim\">" + esc(get<string>(s.sources, i)) + "</td><td class=\"dim mono\" title=\"" + esc(get<string>(s.commands, i)) + "\">" +
+            esc(get<string>(s.commands, i)) + "</td></tr>");
+    }
+    if (veclen<int>(idx) == 0) { buf = emit(ctx, buf, "<tr><td colspan=\"5\" class=\"empty\">No startup apps</td></tr>"); }
+    buf = emit(ctx, buf, "</tbody></table>");
+    buf = rec(ctx, buf, "t", "startup-note");
+    return emit(ctx, buf, str(on) + " enabled, " + str(n - on) + " disabled");
+}
+
+// ---------------------------------------------------------------------------------------------
+// Activity
+// ---------------------------------------------------------------------------------------------
+
+func kindName(k: int) -> string {
+    if (k == 0) { return "Started"; }
+    if (k == 1) { return "Exited"; }
+    if (k == 2) { return "CPU"; }
+    if (k == 3) { return "Memory"; }
+    if (k == 4) { return "Responsiveness"; }
+    return "Memory growth";
+}
+
+func kindFilter(k: int) -> string {
+    if (k <= 1) { return "proc"; }
+    if (k == 2) { return "cpu"; }
+    if (k == 4) { return "hang"; }
+    return "mem";
+}
+
+func renderActivity(ctx: WebCtx, buf0: string, q: string, filter: string) -> string {
+    let mut buf = rec(ctx, buf0, "h", "activity-filters");
+    let names = vecNew<string>();
+    let f = ps(filter == "", "all", filter);
+    let chips = "all|All,proc|Processes,cpu|CPU,mem|Memory,hang|Responsiveness";
+    let mut start = 0;
+    for (let mut i = 0; i <= len(chips); i = i + 1) {
+        if (i == len(chips) || rtcharat(chips, i) == 44) {
+            let item = slice(chips, start, i);
+            let bar = findAt(item, "|", 0);
+            let key = slice(item, 0, bar);
+            buf = emit(ctx, buf, "<button data-filter=\"" + key + "\"" + ps(key == f, " class=\"on\"", "") + ">" + slice(item, bar + 1, len(item)) + "</button>");
+            start = i + 1;
+        }
+    }
+    buf = rec(ctx, buf, "h", "tbl-activity");
+    buf = emit(ctx, buf, "<table><thead><tr><th style=\"width:96px\">Time</th><th style=\"width:150px\">Kind</th><th>Event</th><th class=\"num\" style=\"width:90px\">PID</th></tr></thead><tbody>");
+    let mut shown = 0;
+    for (let mut k = 0; k < g_ev_n; k = k + 1) {
+        let slot = (g_ev_next - 1 - k + EV_CAP() * 2) % EV_CAP();
+        let kind = iget(g_ev, slot * 3 + 1);
+        if (f != "all" && kindFilter(kind) != f) { continue; }
+        let text = textLoad(1000 + slot);
+        let pid = iget(g_ev, slot * 3 + 2);
+        if (!matches(q, text, str(pid), kindName(kind))) { continue; }
+        let strong = kind >= 2;
+        let pidCell = ps(pid > 0, "<a class=\"pidlink\" data-go=\"details|p:" + str(pid) + "\">" + str(pid) + "</a>", "");
+        buf = emit(ctx, buf, "<tr class=\"row" + ps(strong, " strong", "") + "\"><td class=\"mono dim\">" + clock(iget(g_ev, slot * 3)) +
+            "</td><td><span class=\"badge" + ps(strong, " on", "") + "\">" + kindName(kind) + "</span></td><td>" + esc(text) +
+            "</td><td class=\"num\">" + pidCell + "</td></tr>");
+        shown = shown + 1;
+    }
+    if (shown == 0) {
+        buf = emit(ctx, buf, "<tr><td colspan=\"4\" class=\"empty\">Nothing yet. Events appear here while this page is open.</td></tr>");
+    }
+    return emit(ctx, buf, "</tbody></table>");
+}
+
+// ---------------------------------------------------------------------------------------------
+// Performance
+// ---------------------------------------------------------------------------------------------
+
+func stat(k: string, v: string) -> string { return "<div class=\"stat\"><div class=\"k\">" + k + "</div><div class=\"v\">" + esc(v) + "</div></div>"; }
+func spec(k: string, v: string) -> string { return "<dt>" + esc(k) + "</dt><dd title=\"" + esc(v) + "\">" + esc(v) + "</dd>"; }
+func axis(l: string, r: string, bottom: bool) -> string {
+    return "<div class=\"pd-axis" + ps(bottom, " bottom", "") + "\"><span>" + esc(l) + "</span><span>" + esc(r) + "</span></div>";
+}
+func head(title: string, sub: string) -> string {
+    return "<div class=\"pd-head\"><h2>" + esc(title) + "</h2><div class=\"pd-sub\" title=\"" + esc(sub) + "\">" + esc(sub) + "</div></div>";
+}
+
+func ghz(mhz: int) -> string {
+    let v = (mhz + 5) / 10;
+    return str(v / 100) + "." + two(v % 100) + " GHz";
+}
+
+func firstLine(s: string) -> string {
+    let nl = findAt(s, "\n", 0);
+    if (nl < 0) { return s; }
+    return slice(s, 0, nl);
+}
+
+func lines(s: string) -> Vec<string> {
+    let mut v = vecNew<string>();
+    let mut start = 0;
+    for (let mut i = 0; i <= len(s); i = i + 1) {
+        if (i == len(s) || rtcharat(s, i) == 10) {
+            if (i > start) { v = push<string>(v, slice(s, start, i)); }
+            start = i + 1;
+        }
+    }
+    return v;
+}
+
+func plItem(res: string, active: string, title: string, val1: string, val2: string, spark: string) -> string {
+    return "<button class=\"pl-item" + ps(res == active, " active", "") + "\" data-res=\"" + res + "\"><div class=\"pl-spark\">" + spark +
+        "</div><div><div class=\"pl-name\">" + esc(title) + "</div><div class=\"pl-val\">" + esc(val1) + "<br>" + esc(val2) + "</div></div></button>";
+}
+
+func renderPerformance(ctx: WebCtx, buf0: string, perf: string, logical: bool) -> string {
+    let total = memTotal();
+    let mut buf = rec(ctx, buf0, "h", "perf-list");
+    buf = emit(ctx, buf, plItem("cpu", perf, "CPU", pct0(g_cpu), ghz(g_cpu_mhz), chart(S_CPU(), 100000, false)));
+    buf = emit(ctx, buf, plItem("mem", perf, "Memory", gb1(g_mem_used) + " / " + gb1(total), pct0(g_mem_pct), chart(S_MEM(), 100000, false)));
+    let diskType = ps(sysInfoInt("disk_ssd") == 1, "SSD", ps(sysInfoInt("disk_ssd") == 0, "HDD", "Disk"));
+    buf = emit(ctx, buf, plItem("disk", perf, "Disk", diskType, pct0(g_disk), chart(S_DISK(), 100000, false)));
+    let nm = netMax();
+    let netName = ps(sysInfo("net_name") != "", sysInfo("net_name"), "Network");
+    buf = emit(ctx, buf, plItem("net", perf, netName, "S: " + bits(g_nsend), "R: " + bits(g_nrecv), chart2(S_NRECV(), S_NSEND(), nm, false)));
+    buf = emit(ctx, buf, plItem("gpu", perf, "GPU", pct0(g_gpu), gb1(g_gpumem) + " / " + dec1(sysInfoInt("gpu_total_mb") * 1000 / 1024) + " GB", chart(S_GPU(), 100000, false)));
+
+    buf = rec(ctx, buf, "h", "perf-tools");
+    if (perf == "cpu") {
+        buf = emit(ctx, buf, "<div class=\"seg\"><button data-view=\"0\"" + ps(!logical, " class=\"on\"", "") + ">Overall</button><button data-view=\"1\"" +
+            ps(logical, " class=\"on\"", "") + ">Logical processors</button></div>");
+    }
+
+    buf = rec(ctx, buf, "h", "perf-detail");
+    if (perf == "cpu") {
+        buf = emit(ctx, buf, head("CPU", sysInfo("cpu_name")) + axis("% Utilization over 60 seconds", "100%", false));
+        if (logical && g_ncores > 0) {
+            let mut cols = 1;
+            while (cols * cols < g_ncores) { cols = cols + 1; }
+            let rows = (g_ncores + cols - 1) / cols;
+            buf = emit(ctx, buf, "<div class=\"cores\" style=\"grid-template-columns:repeat(" + str(cols) + ",1fr);grid-template-rows:repeat(" + str(rows) + ",1fr)\">");
+            for (let mut i = 0; i < g_ncores; i = i + 1) {
+                let cur = pi(g_hcount > 0, histAt(S_CORE0() + i, g_hcount - 1), 0);
+                buf = emit(ctx, buf, "<div class=\"graph\"><span class=\"lbl\">" + str(i) + "  " + pct0(cur) + "</span>" + chart(S_CORE0() + i, 100000, false) + "</div>");
+            }
+            buf = emit(ctx, buf, "</div>");
+        } else {
+            buf = emit(ctx, buf, "<div class=\"graph\">" + chart(S_CPU(), 100000, true) + "</div>");
+        }
+        buf = emit(ctx, buf, axis("60 seconds", "0", true) + "<div class=\"pd-body\"><div class=\"stats\">" +
+            stat("Utilization", pct0(g_cpu)) + stat("Speed", ghz(g_cpu_mhz)) + stat("Processes", digits(procCount(g_snap) - 1)) +
+            stat("Threads", digits(systemThreads())) + stat("Handles", digits(systemHandles())) + stat("Up time", uptimeText()) +
+            "</div><dl class=\"specs\">" + spec("Base speed", ghz(sysInfoInt("cpu_mhz"))) + spec("Sockets", str(sysInfoInt("cpu_sockets"))) +
+            spec("Cores", str(sysInfoInt("cpu_cores"))) + spec("Logical processors", str(sysInfoInt("cpu_logical"))) +
+            spec("Virtualization", ps(sysInfoInt("cpu_virt") == 1, "Enabled", "Disabled")) +
+            spec("L2 cache", dec1(sysInfoInt("cpu_l2_kb") * 1000 / 1024) + " MB") + spec("L3 cache", dec1(sysInfoInt("cpu_l3_kb") * 1000 / 1024) + " MB") +
+            "</dl></div>");
+    } else if (perf == "mem") {
+        let form = sysInfoInt("mem_form");
+        let formText = ps(form == 13, "SODIMM", ps(form == 9, "DIMM", ""));
+        let inUse = max(g_mem_used - g_modified, 0);
+        let sum = max(inUse + g_modified + g_standby + g_free, 1);
+        buf = emit(ctx, buf, head("Memory", gb1(memInstalled()) + " " + formText) + axis("Memory usage", gb1(total), false) +
+            "<div class=\"graph\">" + chart(S_MEM(), 100000, true) + "</div>" + axis("60 seconds", "0", true) +
+            "<div class=\"comp\">" + axis("Memory composition", "", false) + "<div class=\"comp-bar\">" +
+            "<span class=\"s0\" style=\"width:" + dec1(inUse * 100000 / sum) + "%\" title=\"In use " + gb1(inUse) + "\"></span>" +
+            "<span class=\"s1\" style=\"width:" + dec1(g_modified * 100000 / sum) + "%\" title=\"Modified " + gb1(g_modified) + "\"></span>" +
+            "<span class=\"s2\" style=\"width:" + dec1(g_standby * 100000 / sum) + "%\" title=\"Standby " + gb1(g_standby) + "\"></span>" +
+            "<span class=\"s3\" style=\"width:" + dec1(g_free * 100000 / sum) + "%\" title=\"Free " + gb1(g_free) + "\"></span></div>" +
+            "<div class=\"comp-keys\"><span><i class=\"s0\"></i>In use " + gb1(inUse) + "</span><span><i class=\"s1\"></i>Modified " + gb1(g_modified) +
+            "</span><span><i class=\"s2\"></i>Standby " + gb1(g_standby) + "</span><span><i class=\"s3\"></i>Free " + gb1(g_free) + "</span></div></div>" +
+            "<div class=\"pd-body\"><div class=\"stats\">" + stat("In use", gb1(g_mem_used)) + stat("Available", gb1(memAvailable())) +
+            stat("Committed", gb1(memCommitted()) + " / " + gb1(memCommitLimit())) + stat("Cached", gb1(g_standby + g_modified)) +
+            stat("Paged pool", mb(memPagedPool())) + stat("Non-paged pool", mb(memNonPagedPool())) + "</div><dl class=\"specs\">" +
+            spec("Speed", ps(sysInfoInt("mem_speed_mts") > 0, str(sysInfoInt("mem_speed_mts")) + " MT/s", "Unknown")) +
+            spec("Slots used", str(sysInfoInt("mem_slots_used")) + " of " + str(sysInfoInt("mem_slots"))) +
+            spec("Form factor", ps(formText == "", "Unknown", formText)) +
+            spec("Hardware reserved", str(max(memInstalled() - total, 0) / 1048576) + " MB") + "</dl></div>");
+    } else if (perf == "disk") {
+        let dm = diskMax();
+        buf = emit(ctx, buf, head("Disk", sysInfo("disk_model")) + axis("Active time", "100%", false) +
+            "<div class=\"graph\">" + chart(S_DISK(), 100000, true) + "</div>" + axis("60 seconds", "0", true) +
+            axis("Disk transfer rate", rate(dm), false) + "<div class=\"graph short\">" + chart2(S_DREAD(), S_DWRITE(), dm, true) + "</div>" +
+            axis("60 seconds", "0", true) + "<div class=\"legend\"><span><i></i>Read</span><span><i class=\"dash\"></i>Write</span></div>" +
+            "<div class=\"pd-body\"><div class=\"stats\">" + stat("Active time", pct0(g_disk)) + stat("Average response time", dec1(g_dresp) + " ms") +
+            stat("Read speed", rate(g_dread)) + stat("Write speed", rate(g_dwrite)) + "</div><dl class=\"specs\">" +
+            spec("Capacity", digits(sysInfoInt("disk_size_gb")) + " GB") + spec("Type", diskType) + spec("Disks", str(sysInfoInt("disk_count"))) +
+            spec("Model", sysInfo("disk_model")) + "</dl></div>");
+    } else if (perf == "net") {
+        let link = sysInfoInt("net_link_bps");
+        buf = emit(ctx, buf, head(netName, sysInfo("net_desc")) + axis("Throughput", bits(nm), false) +
+            "<div class=\"graph\">" + chart2(S_NRECV(), S_NSEND(), nm, true) + "</div>" + axis("60 seconds", "0", true) +
+            "<div class=\"legend\"><span><i></i>Receive</span><span><i class=\"dash\"></i>Send</span></div>" +
+            "<div class=\"pd-body\"><div class=\"stats\">" + stat("Send", bits(g_nsend)) + stat("Receive", bits(g_nrecv)) + "</div><dl class=\"specs\">" +
+            spec("Adapter name", netName) + spec("Link speed", ps(link > 0, bits(link / 8), "Unknown")) +
+            spec("IPv4 address", sysInfo("net_ipv4")) + spec("IPv6 address", sysInfo("net_ipv6")) + "</dl></div>");
+    } else {
+        let names = lines(sysInfo("gpu_names"));
+        let drivers = lines(sysInfo("gpu_drivers"));
+        let mut joined = "";
+        let mut specs = "";
+        for (let mut i = 0; i < veclen<string>(names); i = i + 1) {
+            if (joined != "") { joined = joined + " + "; }
+            joined = joined + get<string>(names, i);
+            specs = specs + spec("GPU " + str(i), get<string>(names, i));
+            if (i < veclen<string>(drivers)) { specs = specs + spec("Driver version", get<string>(drivers, i)); }
+        }
+        buf = emit(ctx, buf, head("GPU", joined) + axis("3D utilization (busiest adapter)", "100%", false) +
+            "<div class=\"graph\">" + chart(S_GPU(), 100000, true) + "</div>" + axis("60 seconds", "0", true) +
+            "<div class=\"pd-body\"><div class=\"stats\">" + stat("Utilization", pct0(g_gpu)) +
+            stat("Dedicated GPU memory", gb1(g_gpumem) + " / " + dec1(sysInfoInt("gpu_total_mb") * 1000 / 1024) + " GB") +
+            "</div><dl class=\"specs\">" + specs + "</dl></div>");
+    }
+    return buf;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Chrome: nav counts, cube, status bar, speed
+// ---------------------------------------------------------------------------------------------
+
+func face(ctx: WebCtx, buf0: string, id: string, value: string, sub: string, svg: string) -> string {
+    let mut buf = rec(ctx, buf0, "t", "cv-" + id);
+    buf = emit(ctx, buf, value);
+    buf = rec(ctx, buf, "t", "cs-" + id);
+    buf = emit(ctx, buf, sub);
+    buf = rec(ctx, buf, "h", "cg-" + id);
+    return emit(ctx, buf, svg);
+}
+
+func renderChrome(ctx: WebCtx, buf0: string, snap: int, sel: string, page: string) -> string {
+    let procs = procCount(snap) - 1;
+    let mut buf = rec(ctx, buf0, "t", "count-processes");
+    buf = emit(ctx, buf, digits(procs));
+    buf = rec(ctx, buf, "t", "count-performance");
+    buf = emit(ctx, buf, pct0(g_cpu));
+    buf = rec(ctx, buf, "t", "count-activity");
+    buf = emit(ctx, buf, str(g_ev_n));
+    buf = rec(ctx, buf, "t", "count-services");
+    buf = emit(ctx, buf, ps(g_svc > 0, str(svcCount(g_svc)), ""));
+
+    buf = face(ctx, buf, "cpu", pct0(g_cpu), ghz(g_cpu_mhz), chart(S_CPU(), 100000, false));
+    buf = face(ctx, buf, "mem", pct0(g_mem_pct), gb1(g_mem_used) + " / " + gb1(memTotal()), chart(S_MEM(), 100000, false));
+    buf = face(ctx, buf, "disk", pct0(g_disk), rate(g_dread + g_dwrite), chart(S_DISK(), 100000, false));
+    buf = face(ctx, buf, "net", bits(g_nrecv), "Send " + bits(g_nsend), chart2(S_NRECV(), S_NSEND(), netMax(), false));
+    buf = face(ctx, buf, "gpu", pct0(g_gpu), gb1(g_gpumem) + " VRAM", chart(S_GPU(), 100000, false));
+    buf = face(ctx, buf, "procs", digits(procs), digits(systemThreads()) + " threads", chart(S_PROCS(), niceMax(histMax(S_PROCS()), 10), false));
+
+    let now = epoch();
+    buf = rec(ctx, buf, "h", "sb-left");
+    if (now < g_flash_until) {
+        buf = emit(ctx, buf, "<span class=\"msg\">" + esc(textLoad(1)) + "</span>");
+    } else {
+        buf = emit(ctx, buf, "Processes <b>" + digits(procs) + "</b> &middot; CPU <b>" + pct0(g_cpu) + "</b> &middot; Memory <b>" + pct0(g_mem_pct) +
+            "</b> &middot; Up time <b>" + uptimeText() + "</b>");
+    }
+    buf = rec(ctx, buf, "h", "sb-right");
+    buf = emit(ctx, buf, esc(sysInfo("computer")) + " &middot; " + esc(sysInfo("user")) + " &middot; Updated <b>" + clock(g_last) + "</b>");
+
+    let speed = ps(g_speed_ms == 500, "high", ps(g_speed_ms == 4000, "low", ps(g_speed_ms == 0, "paused", "normal")));
+    let names = "high,normal,low,paused";
+    let mut start = 0;
+    for (let mut i = 0; i <= len(names); i = i + 1) {
+        if (i == len(names) || rtcharat(names, i) == 44) {
+            let s = slice(names, start, i);
+            buf = rec(ctx, buf, "c", "spd-" + s);
+            buf = emit(ctx, buf, ps(s == speed, "on", ""));
+            start = i + 1;
+        }
+    }
+    buf = rec(ctx, buf, "c", "live-dot");
+    buf = emit(ctx, buf, ps(g_speed_ms == 0, "live-dot", "live-dot on"));
+    buf = rec(ctx, buf, "t", "live-text");
+    buf = emit(ctx, buf, ps(g_speed_ms == 0, "Paused", "Live"));
+
+    // End task is available for a selection that still exists
+    let valid = selectionPids(snap, sel) != "";
+    buf = rec(ctx, buf, "a", "btn-end disabled");
+    buf = emit(ctx, buf, ps(valid && page == "processes", "", "true"));
+    buf = rec(ctx, buf, "a", "btn-end-details disabled");
+    buf = emit(ctx, buf, ps(valid && page == "details", "", "true"));
+    return buf;
+}
+
+/// Comma-separated PIDs named by a selection ("g:<name>" for a group, "p:<pid>"), or ""
+func selectionPids(snap: int, sel: string) -> string {
+    if (snap <= 0 || len(sel) < 3) { return ""; }
+    let n = procCount(snap);
+    let mut pids = "";
+    if (startsWith(sel, "g:")) {
+        let key = slice(sel, 2, len(sel));
+        for (let mut i = 0; i < n; i = i + 1) {
+            if (procPid(snap, i) != 0 && lowerAscii(stripExe(procName(snap, i))) == key) {
+                if (pids != "") { pids = pids + ","; }
+                pids = pids + str(procPid(snap, i));
+            }
+        }
+        return pids;
+    }
+    let pid = strint(slice(sel, 2, len(sel)));
+    for (let mut i = 0; i < n; i = i + 1) {
+        if (procPid(snap, i) == pid && pid != 0) { return str(pid); }
+    }
+    return "";
+}
+
+func selectionIndex(snap: int, sel: string) -> int {
+    let pids = selectionPids(snap, sel);
+    if (pids == "") { return -1; }
+    let comma = findAt(pids, ",", 0);
+    let pid = strint(ps(comma > 0, slice(pids, 0, comma), pids));
+    let n = procCount(snap);
+    for (let mut i = 0; i < n; i = i + 1) { if (procPid(snap, i) == pid) { return i; } }
+    return -1;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Handlers
+// ---------------------------------------------------------------------------------------------
+
+func hView(ctx: WebCtx) -> int {
+    let snap = sampleIfDue();
+    let page = queryParam(ctx, "page");
+    let q = lowerAscii(queryParam(ctx, "q"));
+    let sortKey = queryParam(ctx, "sort");
+    let desc = queryParam(ctx, "desc") == "1";
+    let sel = queryParam(ctx, "sel");
+    let s = streamStart(ctx, 200, "text/plain; charset=utf-8");
+    if (s < 0) { return s; }
+    let mut buf = rec(ctx, "", "p", str(pi(g_speed_ms == 0, 3000, g_speed_ms)));
+    buf = renderChrome(ctx, buf, snap, sel, page);
+    if (page == "processes") { buf = renderProcesses(ctx, buf, snap, q, sortKey, desc, queryParam(ctx, "open"), sel); }
+    if (page == "performance") { buf = renderPerformance(ctx, buf, queryParam(ctx, "perf"), queryParam(ctx, "cv") == "1"); }
+    if (page == "history") { buf = renderHistory(ctx, buf, snap, q, sortKey, desc); }
+    if (page == "startup") { buf = renderStartup(ctx, buf, q, sortKey, desc); }
+    if (page == "users") { buf = renderUsers(ctx, buf, snap, sortKey, desc); }
+    if (page == "details") { buf = renderDetails(ctx, buf, snap, q, sortKey, desc, sel); }
+    if (page == "services") { buf = renderServices(ctx, buf, q, sortKey, desc); }
+    if (page == "activity") { buf = renderActivity(ctx, buf, q, queryParam(ctx, "af")); }
+    return finish(ctx, buf);
+}
+
+func menuItem(act: string, text: string, extra: string, enabled: bool) -> string {
+    return "<button class=\"mi\" data-act=\"" + act + "\"" + extra + ps(enabled, "", " disabled") + ">" + text + "</button>";
+}
+
+/// Context menu for a selected row
+func hMenu(ctx: WebCtx) -> int {
+    let snap = sampleIfDue();
+    let page = queryParam(ctx, "page");
+    let sel = queryParam(ctx, "sel");
+    let i = selectionIndex(snap, sel);
+    if (i < 0) { return sendText(ctx, 200, ""); }
+    let pid = procPid(snap, i);
+    let image = procName(snap, i);
+    let path = procPath(pid);
+    let single = startsWith(sel, "p:");
+    let mut html = menuItem("end", "End task", "", true);
+    if (page == "processes") {
+        html = html + menuItem("go", "Go to details", " data-go=\"details|p:" + str(pid) + "\"", true);
+    } else {
+        html = html + menuItem("go", "Show in Processes", " data-go=\"processes|p:" + str(pid) + "\"", true);
+    }
+    html = html + "<div class=\"msep\"></div>" + menuItem("reveal", "Open file location", "", path != "") +
+        menuItem("search", "Search online", " data-url=\"https://www.bing.com/search?q=" + esc(image) + "\"", true) +
+        "<div class=\"msep\"></div>" + menuItem("copy", "Copy name", " data-copy=\"" + esc(image) + "\"", true) +
+        menuItem("copy", "Copy PID", " data-copy=\"" + str(pid) + "\"", single) +
+        menuItem("copy", "Copy path", " data-copy=\"" + esc(path) + "\"", path != "");
+    return sendText(ctx, 200, html);
+}
+
+/// Confirmation dialog for End task
+func hConfirm(ctx: WebCtx) -> int {
+    let snap = sampleIfDue();
+    let sel = queryParam(ctx, "sel");
+    let i = selectionIndex(snap, sel);
+    if (i < 0) { return sendText(ctx, 200, ""); }
+    let pids = selectionPids(snap, sel);
+    let mut count = 1;
+    for (let mut k = 0; k < len(pids); k = k + 1) { if (rtcharat(pids, k) == 44) { count = count + 1; } }
+    let what = ps(count > 1, "This ends all " + str(count) + " of its processes.", "This ends process " + pids + ".");
+    let html = "<div class=\"modal\" role=\"dialog\" aria-modal=\"true\"><h3>End " + esc(label(snap, i)) + "?</h3><p>" + what +
+        " Unsaved work in it will be lost.</p><div class=\"row-btns\"><button class=\"btn\" data-act=\"cancel\">Cancel</button>" +
+        "<button id=\"modal-ok\" class=\"btn primary\" data-act=\"end-ok\">End task</button></div></div>";
+    return sendText(ctx, 200, html);
+}
+
+/// Actions must come from this page: other sites cannot add the custom header without a CORS
+/// preflight (never approved here), and the Host check blocks DNS rebinding.
+func trusted(ctx: WebCtx) -> bool {
+    let host = reqHost(ctx);
+    return reqHeader(ctx, "x-task-manager") == "1" && (host == "127.0.0.1:" + str(g_port) || host == "localhost:" + str(g_port));
+}
+
+func flash(text: string) {
+    let r = textStore(1, text);
+    g_flash_until = epoch() + 6000;
+}
+
+func hAct(ctx: WebCtx) -> int {
+    if (!trusted(ctx)) { return sendStatus(ctx, 403); }
+    let snap = sampleIfDue();
+    let act = queryParam(ctx, "a");
+    let sel = queryParam(ctx, "sel");
+    let i = selectionIndex(snap, sel);
+    if (i < 0) { return sendText(ctx, 200, "gone"); }
+    let name = label(snap, i);
+    if (act == "end") {
+        let pids = selectionPids(snap, sel);
+        let mut ok = 0;
+        let mut failed = 0;
+        let mut code = 0;
+        let mut start = 0;
+        for (let mut k = 0; k <= len(pids); k = k + 1) {
+            if (k == len(pids) || rtcharat(pids, k) == 44) {
+                let r = terminate(strint(slice(pids, start, k)));
+                if (r == 0) { ok = ok + 1; } else { failed = failed + 1; code = r; }
+                start = k + 1;
+            }
+        }
+        if (failed == 0) { flash("Ended " + name); }
+        else if (code == -5) { flash("Could not end " + name + ": access denied (it runs as another user or as administrator)"); }
+        else { flash("Could not end " + name + " (error " + str(0 - code) + ")"); }
+        g_last = 0;
+        return sendText(ctx, 200, "ok");
+    }
+    if (act == "reveal") {
+        let path = procPath(procPid(snap, i));
+        if (path == "" || revealInExplorer(path) != 0) { flash("Windows does not expose the file location of " + name); }
+        return sendText(ctx, 200, "ok");
+    }
+    return sendStatus(ctx, 400);
+}
+
+func hSpeed(ctx: WebCtx) -> int {
+    if (!trusted(ctx)) { return sendStatus(ctx, 403); }
+    let s = queryParam(ctx, "s");
+    if (s == "high") { g_speed_ms = 500; }
+    else if (s == "normal") { g_speed_ms = 1000; }
+    else if (s == "low") { g_speed_ms = 4000; }
+    else if (s == "paused") { g_speed_ms = 0; }
+    else { return sendStatus(ctx, 400); }
+    g_last = 0;
+    return sendText(ctx, 200, "ok");
+}
+
+// ---- Static files ----
+
+func contentType(path: string) -> string {
+    if (endsWith(path, ".html")) { return "text/html; charset=utf-8"; }
+    if (endsWith(path, ".css")) { return "text/css; charset=utf-8"; }
+    if (endsWith(path, ".mjs") || endsWith(path, ".js")) { return "text/javascript; charset=utf-8"; }
+    if (endsWith(path, ".wasm")) { return "application/wasm"; }
+    if (endsWith(path, ".png")) { return "image/png"; }
+    return "application/octet-stream";
+}
+
+func sendFile(ctx: WebCtx, path: string, cache: string) -> int {
+    if (!pathExists(path)) { return sendStatus(ctx, 404); }
+    let f = open(path, "rb");
+    if (f.id <= 0) { return sendStatus(ctx, 404); }
+    let size = meta(f).size;
+    let buf = alloc(max(size, 1), 16);
+    let n = read(f, buf, size);
+    close(f);
+    let h = setHeader(ctx, "cache-control", cache);
+    let s = streamStart(ctx, 200, contentType(path));
+    if (s >= 0 && n > 0) { let w = streamBuffer(ctx, buf, n); }
+    dealloc(buf, max(size, 1), 16);
+    return streamEnd(ctx);
+}
+
+func hIndex(ctx: WebCtx) -> int { return sendFile(ctx, g_root + "\\frontend\\index.html", "no-store"); }
+
+func hFile(ctx: WebCtx) -> int {
+    let p = param(ctx, "path");
+    if (p == "index.html" || p == "style.css" || p == "salivo_browser.mjs") {
+        return sendFile(ctx, g_root + "\\frontend\\" + p, "no-store");
+    }
+    if (p == "client.wasm") { return sendFile(ctx, g_root + "\\build\\client.wasm", "no-store"); }
+    if (startsWith(p, "icons/") && endsWith(p, ".png") && len(p) == 26) {
+        let id = slice(p, 6, 22);
+        for (let mut i = 0; i < 16; i = i + 1) {
+            let c = rtcharat(id, i);
+            if (!((c >= 48 && c <= 57) || (c >= 97 && c <= 102))) { return sendStatus(ctx, 404); }
+        }
+        return sendFile(ctx, g_root + "\\build\\icons\\" + id + ".png", "max-age=86400");
+    }
+    return sendStatus(ctx, 404);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Startup
+// ---------------------------------------------------------------------------------------------
+
+func serve(arg: int) -> int {
+    let srv = webServer();
+    let r1 = route(srv, "GET", "/", hIndex);
+    let r2 = route(srv, "GET", "/api/view", hView);
+    let r3 = route(srv, "GET", "/api/menu", hMenu);
+    let r4 = route(srv, "GET", "/api/confirm", hConfirm);
+    let r5 = route(srv, "POST", "/api/act", hAct);
+    let r6 = route(srv, "POST", "/api/speed", hSpeed);
+    let r7 = route(srv, "GET", "/*path", hFile);
+    let port = listen(srv, "127.0.0.1", g_port);
+    if (!port.is_ok) {
+        outln("Could not listen on 127.0.0.1:" + str(g_port) + " (is another copy running?)");
+        return 1;
+    }
+    outln("Task Manager on http://127.0.0.1:" + str(g_port) + "  (Ctrl+C to stop)");
+    if (env("TM_NO_BROWSER", "") == "") { let o = shellOpen("http://127.0.0.1:" + str(g_port)); }
+    // Serve until the process is stopped
+    while (true) {
+        let z = sleep(3600000);
+    }
+    return 0;
+}
+
+pub func main() -> int {
+    g_root = pwd();
+    if (!pathExists(g_root + "\\frontend\\index.html")) {
+        outln("Run this from the demo folder (the one with frontend\\ and backend\\).");
+        return 1;
+    }
+    if (!pathExists(g_root + "\\build\\client.wasm")) {
+        outln("Build the client first: sf build frontend\\client.sal --target wasm32 -O 2");
+        return 1;
+    }
+    if (!dirExists(g_root + "\\build\\icons")) { let d = mkdir(g_root + "\\build\\icons"); }
+    let p = strint(env("TM_PORT", "9555"));
+    if (p > 0) { g_port = p; }
+
+    g_hist = alloczero(SERIES() * HIST_LEN() * 8, 8);
+    g_pids = alloczero(PID_SLOTS() * PID_FIELDS() * 8, 8);
+    g_ev = alloczero(EV_CAP() * 3 * 8, 8);
+    g_logical = max(sysInfoInt("cpu_logical"), 1);
+    g_session = sysInfoInt("session");
+    g_tz_ms = strint(env("TM_TZ_MINUTES", "330")) * 60000;
+    setupCounters();
+    let warm = sampleIfDue();
+
+    let rt = runtimeCreate(1);
+    if (!rt.is_ok) {
+        outln("Could not start the async runtime");
+        return 1;
+    }
+    let r = runtimeRun(rt.value, serve, 0);
+    return 0;
+}

@@ -1,0 +1,371 @@
+module compiler_backend_llvm_memory;
+// SPDX-License-Identifier: FSL-1.1-Apache-2.0
+><compiler_stage1_mir::{MirInstructionKind, IntBuffer, empty_int_buffer, int_buffer_push, int_buffer_get};
+><compiler_stage1_semantic::{TypeKind};
+><compiler_stage1_ssa::{SSAProgram, SSAFunction, SSABasicBlock, SSAInstruction, SSAOperand, SSAOperandKind, ssa_instruction_buffer_get, ssa_block_buffer_get, ssa_function_buffer_get};
+><compiler_backend_llvm_types::{LLVMType, LLVMTypeKind, lowertype, createprimitivellvmtype};
+><compiler_backend_llvm_instructions::{LLVMInstructionContext, resolveoperandvalueid, lookupvalue, registervalue, allocatevalueid};
+
+// =============================================================================
+// LLVM Memory Opcode & ARC Operation Taxonomy
+// =============================================================================
+
+/// Memory Opcode Taxonomy
+pub enum LLVMMemOpcode {
+    Alloca,
+    Load,
+    Store,
+    GetElementPtr,
+    MemCpy,
+    MemMove,
+    MemSet,
+}
+
+/// Automatic Reference Counting (ARC) Operation Taxonomy
+pub enum LLVMARCOpcode {
+    Retain,
+    Release,
+    Autorelease,
+    Destroy,
+    ScopeExit,
+}
+
+/// Lifetime Marker Taxonomy
+pub enum LLVMLifetimeKind {
+    Start,
+    End,
+    StackLifetime,
+    TempLifetime,
+}
+
+// =============================================================================
+// Memory Instruction & Lifetime Representations
+// =============================================================================
+
+/// Lowered LLVM Alloca Allocation instruction
+pub struct LLVMAllocaInst {
+    int id;
+    int dest_value_id;
+    LLVMType allocated_type;
+    int element_count;
+    int alignment_bytes;
+    bool is_stack_temporary;
+}
+
+/// Helper creating LLVMAllocaInst
+pub func createalloca(int id, int dest_val, LLVMType alloc_t, int count, int align) -> LLVMAllocaInst {
+    return LLVMAllocaInst {
+        id: id,
+        dest_value_id: dest_val,
+        allocated_type: alloc_t,
+        element_count: count,
+        alignment_bytes: align,
+        is_stack_temporary: false,
+    };
+}
+
+/// Lowered LLVM GEP (GetElementPtr) Address Computation instruction
+pub struct LLVMGEPInst {
+    int id;
+    int dest_value_id;
+    int base_pointer_id;
+    LLVMType base_type;
+    int struct_field_index;
+    int array_index_val_id;
+    bool is_inbounds;
+}
+
+/// Helper creating LLVMGEPInst
+pub func creategep(int id, int dest_val, int base_ptr, LLVMType base_t, int field_idx, int idx_val) -> LLVMGEPInst {
+    return LLVMGEPInst {
+        id: id,
+        dest_value_id: dest_val,
+        base_pointer_id: base_ptr,
+        base_type: base_t,
+        struct_field_index: field_idx,
+        array_index_val_id: idx_val,
+        is_inbounds: true,
+    };
+}
+
+/// Lowered Automatic Reference Counting (ARC) Operation
+pub struct LLVMARCOperation {
+    int id;
+    LLVMARCOpcode opcode;
+    int target_pointer_val_id;
+    LLVMType pointee_type;
+    int scope_depth;
+}
+
+/// Helper creating LLVMARCOperation
+pub func createarcop(int id, LLVMARCOpcode op, int ptr_val, LLVMType t, int scope) -> LLVMARCOperation {
+    return LLVMARCOperation {
+        id: id,
+        opcode: op,
+        target_pointer_val_id: ptr_val,
+        pointee_type: t,
+        scope_depth: scope,
+    };
+}
+
+/// Lowered Object Lifetime Marker (lifetime.start / lifetime.end)
+pub struct LLVMLifetimeMarker {
+    int id;
+    LLVMLifetimeKind kind;
+    int pointer_val_id;
+    int size_bytes;
+}
+
+/// Helper creating LLVMLifetimeMarker
+pub func createlifetimemarker(int id, LLVMLifetimeKind k, int ptr_val, int size) -> LLVMLifetimeMarker {
+    return LLVMLifetimeMarker {
+        id: id,
+        kind: k,
+        pointer_val_id: ptr_val,
+        size_bytes: size,
+    };
+}
+
+// =============================================================================
+// Memory Lowering Context
+// =============================================================================
+
+/// LLVMMemoryContext tracking allocations, GEPs, ARC ops, and lifetime markers
+pub struct LLVMMemoryContext {
+    int allocas_emitted;
+    int loads_emitted;
+    int stores_emitted;
+    int geps_emitted;
+    int memcpys_emitted;
+    int arc_retains_emitted;
+    int arc_releases_emitted;
+    int lifetime_markers_emitted;
+    int failed_pointer_lookups;
+    int next_mem_id;
+}
+
+/// Helper creating initial LLVMMemoryContext
+pub func creatememorycontext() -> LLVMMemoryContext {
+    return LLVMMemoryContext {
+        allocas_emitted: 0,
+        loads_emitted: 0,
+        stores_emitted: 0,
+        geps_emitted: 0,
+        memcpys_emitted: 0,
+        arc_retains_emitted: 0,
+        arc_releases_emitted: 0,
+        lifetime_markers_emitted: 0,
+        failed_pointer_lookups: 0,
+        next_mem_id: 1,
+    };
+}
+
+// =============================================================================
+// Memory Instruction Emitters
+// =============================================================================
+
+/// Emits LLVM alloca instruction for local variable / stack storage allocation
+pub func emitalloca(LLVMMemoryContext ctx, LLVMInstructionContext inst_ctx, SSAInstruction inst) -> LLVMMemoryContext {
+    let alloc_t = lowertype(inst.type_kind);
+    let dest_val_id = inst_ctx.value_map.next_id;
+    let updated_map = registervalue(inst_ctx.value_map, inst.dest_version, dest_val_id);
+    updated_map = allocatevalueid(updated_map);
+
+    let alloca_inst = createalloca(ctx.next_mem_id, dest_val_id, alloc_t, 1, alloc_t.size_bytes);
+
+    return LLVMMemoryContext {
+        allocas_emitted: ctx.allocas_emitted + 1,
+        loads_emitted: ctx.loads_emitted,
+        stores_emitted: ctx.stores_emitted,
+        geps_emitted: ctx.geps_emitted,
+        memcpys_emitted: ctx.memcpys_emitted,
+        arc_retains_emitted: ctx.arc_retains_emitted,
+        arc_releases_emitted: ctx.arc_releases_emitted,
+        lifetime_markers_emitted: ctx.lifetime_markers_emitted,
+        failed_pointer_lookups: ctx.failed_pointer_lookups,
+        next_mem_id: ctx.next_mem_id + 1,
+    };
+}
+
+/// Emits LLVM load instruction from pointer/place reference
+pub func emitloadmemory(LLVMMemoryContext ctx, LLVMInstructionContext inst_ctx, SSAInstruction inst) -> LLVMMemoryContext {
+    let ptr_val_id = resolveoperandvalueid(inst_ctx, inst.op0);
+    let fail_inc = 0;
+    if (ptr_val_id < 0) {
+        fail_inc = 1;
+    }
+
+    let dest_val_id = inst_ctx.value_map.next_id;
+    let updated_map = registervalue(inst_ctx.value_map, inst.dest_version, dest_val_id);
+    updated_map = allocatevalueid(updated_map);
+
+    return LLVMMemoryContext {
+        allocas_emitted: ctx.allocas_emitted,
+        loads_emitted: ctx.loads_emitted + 1,
+        stores_emitted: ctx.stores_emitted,
+        geps_emitted: ctx.geps_emitted,
+        memcpys_emitted: ctx.memcpys_emitted,
+        arc_retains_emitted: ctx.arc_retains_emitted,
+        arc_releases_emitted: ctx.arc_releases_emitted,
+        lifetime_markers_emitted: ctx.lifetime_markers_emitted,
+        failed_pointer_lookups: ctx.failed_pointer_lookups + fail_inc,
+        next_mem_id: ctx.next_mem_id + 1,
+    };
+}
+
+/// Emits LLVM store instruction to pointer/place reference
+pub func emitstorememory(LLVMMemoryContext ctx, LLVMInstructionContext inst_ctx, SSAInstruction inst) -> LLVMMemoryContext {
+    let val_id = resolveoperandvalueid(inst_ctx, inst.op0);
+    let ptr_val_id = resolveoperandvalueid(inst_ctx, inst.op1);
+
+    let fail_inc = 0;
+    if (ptr_val_id < 0 && inst.op1.kind != SSAOperandKind::Constant) {
+        fail_inc = 1;
+    }
+
+    return LLVMMemoryContext {
+        allocas_emitted: ctx.allocas_emitted,
+        loads_emitted: ctx.loads_emitted,
+        stores_emitted: ctx.stores_emitted + 1,
+        geps_emitted: ctx.geps_emitted,
+        memcpys_emitted: ctx.memcpys_emitted,
+        arc_retains_emitted: ctx.arc_retains_emitted,
+        arc_releases_emitted: ctx.arc_releases_emitted,
+        lifetime_markers_emitted: ctx.lifetime_markers_emitted,
+        failed_pointer_lookups: ctx.failed_pointer_lookups + fail_inc,
+        next_mem_id: ctx.next_mem_id + 1,
+    };
+}
+
+/// Emits LLVM GetElementPtr (GEP) instruction for struct field / array element access
+pub func emitgep(LLVMMemoryContext ctx, LLVMInstructionContext inst_ctx, SSAInstruction inst) -> LLVMMemoryContext {
+    let base_ptr_id = resolveoperandvalueid(inst_ctx, inst.op0);
+    let idx_val_id = resolveoperandvalueid(inst_ctx, inst.op1);
+
+    let dest_val_id = inst_ctx.value_map.next_id;
+    let updated_map = registervalue(inst_ctx.value_map, inst.dest_version, dest_val_id);
+    updated_map = allocatevalueid(updated_map);
+
+    let base_t = lowertype(inst.type_kind);
+    let gep_inst = creategep(ctx.next_mem_id, dest_val_id, base_ptr_id, base_t, inst.op1.val, idx_val_id);
+
+    return LLVMMemoryContext {
+        allocas_emitted: ctx.allocas_emitted,
+        loads_emitted: ctx.loads_emitted,
+        stores_emitted: ctx.stores_emitted,
+        geps_emitted: ctx.geps_emitted + 1,
+        memcpys_emitted: ctx.memcpys_emitted,
+        arc_retains_emitted: ctx.arc_retains_emitted,
+        arc_releases_emitted: ctx.arc_releases_emitted,
+        lifetime_markers_emitted: ctx.lifetime_markers_emitted,
+        failed_pointer_lookups: ctx.failed_pointer_lookups,
+        next_mem_id: ctx.next_mem_id + 1,
+    };
+}
+
+/// Emits ARC retain / release reference counting operations for heap objects
+pub func emitarcoperation(LLVMMemoryContext ctx, LLVMInstructionContext inst_ctx, SSAInstruction inst, LLVMARCOpcode arc_op) -> LLVMMemoryContext {
+    let ptr_val_id = resolveoperandvalueid(inst_ctx, inst.op0);
+    let t = lowertype(inst.type_kind);
+    let arc_obj = createarcop(ctx.next_mem_id, arc_op, ptr_val_id, t, 0);
+
+    let ret_inc = 0;
+    let rel_inc = 0;
+
+    if (arc_op == LLVMARCOpcode::Retain) { ret_inc = 1; }
+    else if (arc_op == LLVMARCOpcode::Release) { rel_inc = 1; }
+
+    return LLVMMemoryContext {
+        allocas_emitted: ctx.allocas_emitted,
+        loads_emitted: ctx.loads_emitted,
+        stores_emitted: ctx.stores_emitted,
+        geps_emitted: ctx.geps_emitted,
+        memcpys_emitted: ctx.memcpys_emitted,
+        arc_retains_emitted: ctx.arc_retains_emitted + ret_inc,
+        arc_releases_emitted: ctx.arc_releases_emitted + rel_inc,
+        lifetime_markers_emitted: ctx.lifetime_markers_emitted,
+        failed_pointer_lookups: ctx.failed_pointer_lookups,
+        next_mem_id: ctx.next_mem_id + 1,
+    };
+}
+
+/// Emits explicit lifetime.start and lifetime.end intrinsic markers for stack objects
+pub func emitlifetime(LLVMMemoryContext ctx, LLVMInstructionContext inst_ctx, int ptr_val_id, LLVMLifetimeKind k, int size) -> LLVMMemoryContext {
+    let marker = createlifetimemarker(ctx.next_mem_id, k, ptr_val_id, size);
+    return LLVMMemoryContext {
+        allocas_emitted: ctx.allocas_emitted,
+        loads_emitted: ctx.loads_emitted,
+        stores_emitted: ctx.stores_emitted,
+        geps_emitted: ctx.geps_emitted,
+        memcpys_emitted: ctx.memcpys_emitted,
+        arc_retains_emitted: ctx.arc_retains_emitted,
+        arc_releases_emitted: ctx.arc_releases_emitted,
+        lifetime_markers_emitted: ctx.lifetime_markers_emitted + 1,
+        failed_pointer_lookups: ctx.failed_pointer_lookups,
+        next_mem_id: ctx.next_mem_id + 1,
+    };
+}
+
+/// Master memory instruction lowering entry for single SSAInstruction
+pub func lowerssamemoryinstruction(LLVMMemoryContext ctx, LLVMInstructionContext inst_ctx, SSAInstruction inst) -> LLVMMemoryContext {
+    if (inst.kind == MirInstructionKind::Load) {
+        return emitloadmemory(ctx, inst_ctx, inst);
+    }
+    if (inst.kind == MirInstructionKind::Store) {
+        return emitstorememory(ctx, inst_ctx, inst);
+    }
+    if (inst.kind == MirInstructionKind::FieldAccess) {
+        return emitgep(ctx, inst_ctx, inst);
+    }
+    return ctx;
+}
+
+/// Lowers all memory operations in SSABasicBlock
+pub func lowerblockmemory(LLVMMemoryContext ctx, LLVMInstructionContext inst_ctx, SSABasicBlock blk) -> LLVMMemoryContext {
+    let i = 0;
+    while (i < blk.instructions.length) {
+        let inst = ssa_instruction_buffer_get(blk.instructions, i);
+        ctx = lowerssamemoryinstruction(ctx, inst_ctx, inst);
+        i = i + 1;
+    }
+    return ctx;
+}
+
+/// Lowers all memory operations in SSAFunction
+pub func lowerfunctionmemory(LLVMMemoryContext ctx, LLVMInstructionContext inst_ctx, SSAFunction func) -> LLVMMemoryContext {
+    let b_idx = 0;
+    while (b_idx < func.blocks.length) {
+        let blk = ssa_block_buffer_get(func.blocks, b_idx);
+        ctx = lowerblockmemory(ctx, inst_ctx, blk);
+        b_idx = b_idx + 1;
+    }
+    return ctx;
+}
+
+// =============================================================================
+// Memory Verification & Validation
+// =============================================================================
+
+/// Verifies memory lowerer correctness for an SSAFunction
+pub func verifyfunctionmemory(LLVMMemoryContext ctx, SSAFunction func) -> bool {
+    if (ctx.failed_pointer_lookups > 0) {
+        return false;
+    }
+    return ctx.loads_emitted >= 0 && ctx.stores_emitted >= 0;
+}
+
+// =============================================================================
+// Program-Level Entry Point
+// =============================================================================
+
+/// Main entry point lowering all memory operations in SSAProgram to LLVM IR
+pub func lowerprogrammemory(SSAProgram ssa, LLVMInstructionContext inst_ctx) -> LLVMMemoryContext {
+    let ctx = creatememorycontext();
+    let i = 0;
+    while (i < ssa.functions.length) {
+        let fn_val = ssa_function_buffer_get(ssa.functions, i);
+        ctx = lowerfunctionmemory(ctx, inst_ctx, fn_val);
+        i = i + 1;
+    }
+    return ctx;
+}

@@ -1,0 +1,337 @@
+module main;
+
+// Stage 36.2 concurrency stress: 1000 HTTP/1.1 requests from 100 concurrent clients, 500 HTTP/2
+// streams on one connection, stream cancellation races, connection close during active
+// requests, request-timeout races, and a runtime shutdown in the middle of HTTP traffic.
+// Race outcomes may differ run to run; the invariants may not: no crash, no leak, no scheduler
+// violation, every task finishes.
+
+><salivo.std.core::{Result, ok, err, panic};
+><salivo.std.runtime::{
+    AioError, Runtime, Task, TcpListener, TcpStream, Buffer, Channel,
+    runtimeCreate, runtimeStart, runtimeRun, runtimeShutdown, runtimeJoin, runtimeDestroy, runtimeStat,
+    spawn, spawnOn, spawnOwning, join, release, sleep, channel, send, recv, freeChannel,
+    tcpListen, listenerPort, tcpAccept, listenerClose, tcpConnect, tcpClose, bufferNew, bufferFree
+};
+><salivo.std.http::{
+    HttpError, HttpConn, HttpStream, httpServer, httpClient, nextRequest, request, addHeader,
+    respond, sendRequest, writeBody, finish, respondText, awaitResponse, readBody, readAll, path,
+    freeStream, httpClose, httpStat, protoAuto, protoHttp1, protoHttp2, openStreams, setLimit,
+    timeoutStream, resetStream
+};
+
+func must(r: Result<int, AioError>, what: string) -> int {
+    if (!r.is_ok) { panic("FAIL: " + what); }
+    return r.value;
+}
+
+func check(c: bool, what: string) {
+    if (!c) { panic("FAIL: " + what); }
+}
+
+global let g_port = 0;
+global let g_done = 0;
+global let g_conn = 0;
+global let g_mode = 0;
+
+func signal(v: int) {
+    let r = send(Channel { handle: g_done }, v);
+}
+
+// ---- tolerant server: every error ends the exchange cleanly ---------------------------------
+func streamTask(h: int) -> int {
+    let s = HttpStream { handle: h };
+    let p = path(s);
+    if (p == "/big") {
+        let b = bufferNew(65536).value;
+        let hr = respond(s, 200, 262144);
+        let mut sent = 0;
+        let mut ok2 = hr.is_ok;
+        while (ok2 && sent < 262144) {
+            ok2 = writeBody(s, b, 65536).is_ok;
+            sent = sent + 65536;
+        }
+        if (ok2) { let f = finish(s); }
+        let bf = bufferFree(b);
+    } else if (p == "/slow") {
+        let z = sleep(200);
+        let x = respondText(s, 200, "slow");
+    } else if (len(p) > 7 && slice(p, 0, 7) == "/jitter") {
+        let z = sleep(len(p) % 10);
+        let x = respondText(s, 200, "j");
+    } else {
+        let x = respondText(s, 200, "ok");
+    }
+    let y = freeStream(s);
+    return 0;
+}
+
+func serveConn(h: int) -> int {
+    let cr = httpServer(TcpStream { handle: h }, protoAuto());
+    if (!cr.is_ok) {
+        let x = tcpClose(TcpStream { handle: h });
+        return 0;
+    }
+    let c = cr.value;
+    let mut open = true;
+    while (open) {
+        let r = nextRequest(c);
+        if (r.is_ok) {
+            let t = spawnOwning(streamTask, r.value.handle);
+            if (t.is_ok) { let rl = release(t.value); } else { let f = freeStream(r.value); }
+            // HTTP/1.1 answers one exchange at a time: wait for the handler
+            let mut w = 0;
+            while (openStreams(c) > 0 && w < 400 && protoOf(c) == 1) {
+                let z = sleep(1);
+                w = w + 1;
+            }
+        } else {
+            open = false;
+        }
+    }
+    let mut waited = 0;
+    while (openStreams(c) > 0 && waited < 3000) {
+        let z = sleep(5);
+        if (!z.is_ok) { waited = 3000; }
+        waited = waited + 5;
+    }
+    let q = httpClose(c);
+    return 0;
+}
+
+func protoOf(c: HttpConn) -> int { return rtaiohttpinfo(c.handle, 0); }
+
+func acceptLoop(lh: int) -> int {
+    let l = TcpListener { handle: lh };
+    let mut running = true;
+    while (running) {
+        let r = tcpAccept(l);
+        if (r.is_ok) {
+            let t = spawnOwning(serveConn, r.value.handle);
+            if (t.is_ok) { let rl = release(t.value); } else { let x = tcpClose(r.value); }
+        } else {
+            running = false;
+        }
+    }
+    return 0;
+}
+
+// ---- tolerant client ------------------------------------------------------------------------
+// One exchange; returns the status, or a negative error code.
+func fetch(c: HttpConn, t: string) -> int {
+    let sr = request(c, "GET", t);
+    if (!sr.is_ok) { return -1; }
+    let s = sr.value;
+    let a = addHeader(s, "host", "localhost");
+    let mut st = -2;
+    if (sendRequest(s, 0).is_ok) {
+        let r = awaitResponse(s);
+        if (r.is_ok) {
+            st = r.value;
+            let b = bufferNew(300000).value;
+            if (!readAll(s, b).is_ok) { st = -3; }
+            let bf = bufferFree(b);
+        } else {
+            st = -4;
+        }
+    }
+    let f = freeStream(s);
+    return st;
+}
+
+func connectTo(proto: int) -> Result<HttpConn, HttpError> {
+    let s = tcpConnect("127.0.0.1", g_port);
+    if (!s.is_ok) { return err<HttpConn, HttpError>(HttpError::Closed); }
+    let c = httpClient(s.value, proto);
+    if (!c.is_ok) { let x = tcpClose(s.value); }
+    return c;
+}
+
+func h1Client(n: int) -> int {
+    let cr = connectTo(protoHttp1());
+    let mut good = 0;
+    if (cr.is_ok) {
+        let mut i = 0;
+        while (i < n) {
+            if (fetch(cr.value, "/") == 200) { good = good + 1; }
+            i = i + 1;
+        }
+        let x = httpClose(cr.value);
+    }
+    signal(good);
+    return 0;
+}
+
+func h2Stream(i: int) -> int {
+    let c = HttpConn { handle: g_conn };
+    let mut v = 0;
+    if (g_mode == 0) {
+        if (fetch(c, "/") == 200) { v = 1; }
+    } else if (g_mode == 1) {
+        // cancellation race: reset after 0..3 ms while the server is writing
+        let sr = request(c, "GET", "/big");
+        if (sr.is_ok) {
+            let a = addHeader(sr.value, "host", "localhost");
+            let x = sendRequest(sr.value, 0);
+            let z = sleep(i % 4);
+            let r = resetStream(sr.value, 8);
+            let f = freeStream(sr.value);
+            v = 1;
+        }
+    } else if (g_mode == 2) {
+        let st = fetch(c, "/slow");
+        if (st < 0) { v = 1; }
+    } else {
+        // a 5 ms stream timeout may fire on the slot, the head or the body: any clean outcome
+        let st = fetch(c, $"/jitter{i}");
+        if (st == 200 || st < 0) { v = 1; }
+    }
+    signal(v);
+    return 0;
+}
+
+func streams(n: int, mode: int) -> int {
+    g_mode = mode;
+    let mut i = 0;
+    while (i < n) {
+        let t = spawn(h2Stream, i);
+        if (t.is_ok) { let rl = release(t.value); }
+        i = i + 1;
+    }
+    let mut good = 0;
+    let mut k = 0;
+    while (k < n) {
+        good = good + must(recv(Channel { handle: g_done }), "stream done");
+        k = k + 1;
+    }
+    return good;
+}
+
+func rootTask(arg: int) -> int {
+    let l = tcpListen("127.0.0.1", 0, 1024).value;
+    g_port = listenerPort(l);
+    let accTask = spawn(acceptLoop, l.handle).value;
+    let done = channel(0).value;
+    g_done = done.handle;
+
+    // 1000 HTTP/1.1 requests from 100 concurrent clients
+    let mut i = 0;
+    while (i < 100) {
+        must(release(spawn(h1Client, 10).value), "client");
+        i = i + 1;
+    }
+    let mut good = 0;
+    let mut k = 0;
+    while (k < 100) {
+        good = good + must(recv(done), "client done");
+        k = k + 1;
+    }
+    check(good == 1000, $"1000 HTTP/1.1 requests ({good})");
+    outln("1000 HTTP/1.1 requests / 100 clients ok");
+
+    // 500 HTTP/2 streams on one connection (the server allows 100 at a time)
+    let c = connectTo(protoHttp2()).value;
+    g_conn = c.handle;
+    check(streams(500, 0) == 500, "500 HTTP/2 streams");
+    outln("500 HTTP/2 streams ok");
+
+    // cancellation races against responses in flight
+    check(streams(200, 1) == 200, "cancellation races");
+    must(sleep(100), "settle");
+    check(openStreams(c) == 0, "no stream left after cancellation races");
+    check(fetch(c, "/") == 200, "connection still healthy after the races");
+    outln("stream cancellation races ok");
+
+    // request-timeout races: 5 ms stream timeout against 0..9 ms server delays
+    let tc = connectTo(protoHttp2()).value;
+    let st = setLimit(tc, timeoutStream(), 5);
+    g_conn = tc.handle;
+    check(streams(100, 3) == 100, "timeout races");
+    let tx = httpClose(tc);
+    outln("request timeout races ok");
+
+    // connection closed while 50 requests are active
+    let cc = connectTo(protoHttp2()).value;
+    g_conn = cc.handle;
+    g_mode = 2;
+    let mut j = 0;
+    while (j < 50) {
+        must(release(spawn(h2Stream, j).value), "active stream");
+        j = j + 1;
+    }
+    must(sleep(50), "requests in flight");
+    let cx = httpClose(cc);
+    let mut failed = 0;
+    let mut q = 0;
+    while (q < 50) {
+        failed = failed + must(recv(done), "active done");
+        q = q + 1;
+    }
+    check(failed == 50, "every active request failed promptly");
+    outln("connection shutdown during active requests ok");
+
+    let x = httpClose(c);
+    must(listenerClose(l), "listener close");
+    must(join(accTask), "accept loop");
+    must(sleep(1500), "wind down");
+    must(freeChannel(done), "free");
+    check(httpStat(10) == 0 && httpStat(11) == 0 && httpStat(3) == 0, "no HTTP leaks");
+    return 42;
+}
+
+// Runtime shutdown in the middle of traffic: every task is cancelled mid-HTTP and must still
+// release its connection, streams and buffers.
+func trafficRoot(arg: int) -> int {
+    let l = tcpListen("127.0.0.1", 0, 1024).value;
+    g_port = listenerPort(l);
+    let accTask = spawn(acceptLoop, l.handle).value;
+    let mut i = 0;
+    while (i < 20) {
+        let t = spawn(h1Client, 1000000);
+        if (t.is_ok) { let rl = release(t.value); }
+        i = i + 1;
+    }
+    let cr = connectTo(protoHttp2());
+    if (cr.is_ok) {
+        g_conn = cr.value.handle;
+        g_mode = 0;
+        let mut k = 0;
+        while (k < 50) {
+            let t = spawn(h2Stream, k);
+            if (t.is_ok) { let rl = release(t.value); }
+            k = k + 1;
+        }
+    }
+    let z = sleep(60000); // cancelled by the shutdown
+    let lc = listenerClose(l);
+    let aj = join(accTask);
+    if (cr.is_ok) { let x = httpClose(cr.value); }
+    return 0;
+}
+
+pub func main() -> int {
+    let rt = runtimeCreate(4).value;
+    check(must(runtimeRun(rt, rootTask, 0), "run") == 42, "root");
+    must(runtimeShutdown(rt), "shutdown");
+    must(runtimeJoin(rt, 10000), "join");
+    check(runtimeStat(rt, 13) == 0, "scheduler violations");
+    must(runtimeDestroy(rt), "destroy");
+
+    let rt2 = runtimeCreate(4).value;
+    must(runtimeStart(rt2), "start");
+    must(release(spawnOn(rt2, trafficRoot, 0).value), "detach traffic");
+    must(sleep(300), "traffic runs");
+    let served = httpStat(14);
+    must(runtimeShutdown(rt2), "shutdown during traffic");
+    must(runtimeJoin(rt2, 20000), "join after shutdown");
+    check(runtimeStat(rt2, 13) == 0, "scheduler violations");
+    check(runtimeStat(rt2, 17) == 0, "no runtime thread survives");
+    let d = runtimeDestroy(rt2);
+    // Handles are handed to tasks with spawnOwning, so a task cancelled before its first run
+    // still releases its stream: nothing may be left for runtimeDestroy to reclaim.
+    check(runtimeStat(rt2, 23) == 0, "no handle leaked across the shutdown");
+    outln($"shutdown during traffic: requests before shutdown={served}, leaked handles={runtimeStat(rt2, 23)}");
+    check(httpStat(10) == 0 && httpStat(11) == 0 && httpStat(3) == 0, "no HTTP leaks after shutdown");
+    outln("STRESS OK");
+    return 0;
+}

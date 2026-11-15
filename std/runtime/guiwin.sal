@@ -1,0 +1,335 @@
+module runtime.guiwin;
+// SPDX-License-Identifier: Apache-2.0
+
+// Runtime module (phase 8, U1): the Windows part of the small GUI runtime (salivo_gui_*, the C in the "Native GUI
+// Runtime" section of salivo_task_runtime.c) and two window / process helpers that salivo_sys_runtime.c kept for
+// the system-information module (salivo_sys_x_collect_windows, salivo_sys_x_nt_qsi). Non-Windows targets keep
+// the C (a headless fallback).
+//
+// State (the C statics) is one zeroed block allocated on first use and published with atomicCas:
+//   0     windows 1..63, 24 bytes each {is_active, is_open, hwnd}   (slot 0 is never used)
+//   1536  next window id (starts at 1)        1544  window class registered
+//   total 1552
+
+extern "c" func salivo_rt_smalloc(n: int) -> int;
+
+extern "c" func salivo_guiw_x_calloc(count: int, size: int) -> int = "calloc";
+extern "c" func salivo_guiw_x_realloc(p: int, size: int) -> int = "realloc";
+extern "c" func salivo_guiw_x_free(p: int) = "free";
+
+extern "kernel32" func salivo_guiw_x_GetModuleHandleA(name: int) -> int = "GetModuleHandleA";
+extern "kernel32" func salivo_guiw_x_GetProcAddress(m: int, name: int) -> int = "GetProcAddress";
+extern "kernel32" func salivo_guiw_x_GlobalAlloc(flags: int, size: int) -> int = "GlobalAlloc";
+extern "kernel32" func salivo_guiw_x_GlobalLock(h: int) -> int = "GlobalLock";
+extern "kernel32" func salivo_guiw_x_GlobalUnlock(h: int) -> i32 = "GlobalUnlock";
+
+extern "user32" func salivo_guiw_x_DefWindowProcA(hwnd: int, msg: int, wp: int, lp: int) -> int = "DefWindowProcA";
+extern "user32" func salivo_guiw_x_DestroyWindow(hwnd: int) -> i32 = "DestroyWindow";
+extern "user32" func salivo_guiw_x_RegisterClassA(wc: int) -> i32 = "RegisterClassA";
+extern "user32" func salivo_guiw_x_LoadCursorA(inst: int, name: int) -> int = "LoadCursorA";
+extern "user32" func salivo_guiw_x_CreateWindowExA(ex: int, cls: int, name: int, style: int, x: int, y: int, w: int, h: int, parent: int, menu: int, inst: int, param: int) -> int = "CreateWindowExA";
+extern "user32" func salivo_guiw_x_ShowWindow(hwnd: int, cmd: int) -> i32 = "ShowWindow";
+extern "user32" func salivo_guiw_x_UpdateWindow(hwnd: int) -> i32 = "UpdateWindow";
+extern "user32" func salivo_guiw_x_PeekMessageA(msg: int, hwnd: int, lo: int, hi: int, remove: int) -> i32 = "PeekMessageA";
+extern "user32" func salivo_guiw_x_TranslateMessage(msg: int) -> i32 = "TranslateMessage";
+extern "user32" func salivo_guiw_x_DispatchMessageA(msg: int) -> int = "DispatchMessageA";
+extern "user32" func salivo_guiw_x_IsWindow(hwnd: int) -> i32 = "IsWindow";
+extern "user32" func salivo_guiw_x_SetWindowTextA(hwnd: int, text: int) -> i32 = "SetWindowTextA";
+extern "user32" func salivo_guiw_x_OpenClipboard(hwnd: int) -> i32 = "OpenClipboard";
+extern "user32" func salivo_guiw_x_EmptyClipboard() -> i32 = "EmptyClipboard";
+extern "user32" func salivo_guiw_x_CloseClipboard() -> i32 = "CloseClipboard";
+extern "user32" func salivo_guiw_x_SetClipboardData(format: int, h: int) -> int = "SetClipboardData";
+extern "user32" func salivo_guiw_x_GetClipboardData(format: int) -> int = "GetClipboardData";
+extern "user32" func salivo_guiw_x_MessageBoxA(hwnd: int, text: int, caption: int, flags: int) -> i32 = "MessageBoxA";
+extern "user32" func salivo_guiw_x_EnumWindows(cb: int, lp: int) -> i32 = "EnumWindows";
+extern "user32" func salivo_guiw_x_IsWindowVisible(hwnd: int) -> i32 = "IsWindowVisible";
+extern "user32" func salivo_guiw_x_GetWindow(hwnd: int, cmd: int) -> int = "GetWindow";
+extern "user32" func salivo_guiw_x_GetWindowThreadProcessId(hwnd: int, pid: int) -> u32 = "GetWindowThreadProcessId";
+
+/// Length of a NUL-terminated C string.
+func salivo_guiw_len(s: int) -> int {
+    let mut n = 0;
+    while (rtmemreadbyte(s, n) != 0) { n = n + 1; }
+    return n;
+}
+
+shared let mut salivo_guiw_cell: [int; 1];
+shared let mut salivo_guiw_qsi_cell: [int; 1];
+// 0..47: the MSG of the message loops; 48..55: a process id out parameter
+threadlocal let mut salivo_guiw_tls: [int; 8];
+
+func salivo_guiw_st() -> int {
+    let cell = salivo_guiw_cell;
+    let cur = atomicLoad(cell);
+    if (cur != 0) { return cur; }
+    let fresh = salivo_guiw_x_calloc(1, 1552);
+    if (fresh == 0) { return 0; }
+    rtmemwritei64(fresh, 1536, 1);
+    let prev = atomicCas(cell, 0, fresh);
+    if (prev != 0) {
+        salivo_guiw_x_free(fresh);
+        return prev;
+    }
+    return fresh;
+}
+
+/// The window procedure of salivo_gui windows: a close destroys the window.
+func salivo_guiw_wndproc(hwnd: int, msg0: int, wp: int, lp: int) -> int {
+    let msg = msg0 & 4294967295;
+    if (msg == 16) { // WM_CLOSE
+        salivo_guiw_x_DestroyWindow(hwnd);
+        return 0;
+    }
+    if (msg == 2) { return 0; } // WM_DESTROY
+    return salivo_guiw_x_DefWindowProcA(hwnd, msg, wp, lp);
+}
+
+func salivo_guiw_register_class(st: int) {
+    if (rtmemreadi64(st, 1544) != 0) { return; }
+    let wc = salivo_guiw_x_calloc(1, 72); // WNDCLASSA
+    if (wc != 0) {
+        rtmemwritei64(wc, 8, fnaddr_salivo_guiw_wndproc());
+        rtmemwritei64(wc, 24, salivo_guiw_x_GetModuleHandleA(0));
+        rtmemwritei64(wc, 40, salivo_guiw_x_LoadCursorA(0, 32512)); // IDC_ARROW
+        rtmemwritei64(wc, 48, 6); // COLOR_WINDOW + 1
+        rtmemwritei64(wc, 64, rtstrtoptr("SalivoWindowClass"));
+        salivo_guiw_x_RegisterClassA(wc);
+        salivo_guiw_x_free(wc);
+    }
+    rtmemwritei64(st, 1544, 1);
+}
+
+pub func salivo_gui_create_window(title: string, width: int, height: int) -> int {
+    let st = salivo_guiw_st();
+    if (st == 0) { return -1; }
+    let id = rtmemreadi64(st, 1536);
+    if (id >= 64) { return -1; }
+    rtmemwritei64(st, 1536, id + 1);
+    let win = id * 24;
+    rtmemwritei64(st, win, 1);
+    rtmemwritei64(st, win + 8, 1);
+    salivo_guiw_register_class(st);
+    let mut name = rtstrtoptr(title);
+    if (name == 0) { name = rtstrtoptr("Salivo"); }
+    let hwnd = salivo_guiw_x_CreateWindowExA(0, rtstrtoptr("SalivoWindowClass"), name, 13565952, -2147483648, -2147483648, width, height, 0, 0, salivo_guiw_x_GetModuleHandleA(0), 0);
+    rtmemwritei64(st, win + 16, hwnd);
+    if (hwnd == 0) {
+        rtmemwritei64(st, win, 0);
+        return -1;
+    }
+    return id;
+}
+
+pub func salivo_gui_show_window(win_id: int) -> int {
+    let st = salivo_guiw_st();
+    if (st == 0) { return -1; }
+    if (win_id < 1 || win_id >= 64) { return -1; }
+    let win = win_id * 24;
+    if (rtmemreadi64(st, win) == 0) { return -1; }
+    salivo_guiw_x_ShowWindow(rtmemreadi64(st, win + 16), 5);
+    salivo_guiw_x_UpdateWindow(rtmemreadi64(st, win + 16));
+    return 0;
+}
+
+pub func salivo_gui_close_window(win_id: int) -> int {
+    let st = salivo_guiw_st();
+    if (st == 0) { return -1; }
+    if (win_id < 1 || win_id >= 64) { return -1; }
+    let win = win_id * 24;
+    if (rtmemreadi64(st, win) == 0) { return -1; }
+    rtmemwritei64(st, win + 8, 0);
+    let hwnd = rtmemreadi64(st, win + 16);
+    if (hwnd != 0) {
+        salivo_guiw_x_DestroyWindow(hwnd);
+        rtmemwritei64(st, win + 16, 0);
+    }
+    rtmemwritei64(st, win, 0);
+    return 0;
+}
+
+pub func salivo_gui_poll_events(win_id: int) -> int {
+    let st = salivo_guiw_st();
+    if (st == 0) { return -1; }
+    if (win_id < 1 || win_id >= 64) { return -1; }
+    let win = win_id * 24;
+    if (rtmemreadi64(st, win) == 0 || rtmemreadi64(st, win + 8) == 0) { return -1; }
+    let hwnd = rtmemreadi64(st, win + 16);
+    let msg = salivo_guiw_tls;
+    while (salivo_guiw_x_PeekMessageA(msg, hwnd, 0, 0, 1) != 0) {
+        salivo_guiw_x_TranslateMessage(msg);
+        salivo_guiw_x_DispatchMessageA(msg);
+        let m = rtmemreadu32(msg, 8);
+        if (m == 18 || m == 16) { // WM_QUIT, WM_CLOSE
+            rtmemwritei64(st, win + 8, 0);
+            return -1;
+        }
+    }
+    if (salivo_guiw_x_IsWindow(hwnd) == 0) {
+        rtmemwritei64(st, win + 8, 0);
+        return -1;
+    }
+    return 0; // 0 = OK, events processed
+}
+
+pub func salivo_gui_is_window_open(win_id: int) -> int {
+    let st = salivo_guiw_st();
+    if (st == 0) { return 0; }
+    if (win_id < 1 || win_id >= 64) { return 0; }
+    if (rtmemreadi64(st, win_id * 24 + 8) != 0) { return 1; }
+    return 0;
+}
+
+pub func salivo_gui_set_window_title(win_id: int, title: string) -> int {
+    let st = salivo_guiw_st();
+    if (st == 0) { return -1; }
+    if (win_id < 1 || win_id >= 64) { return -1; }
+    let win = win_id * 24;
+    if (rtmemreadi64(st, win) == 0) { return -1; }
+    let hwnd = rtmemreadi64(st, win + 16);
+    if (hwnd != 0) {
+        let mut text = rtstrtoptr(title);
+        if (text == 0) { text = rtstrtoptr(""); }
+        salivo_guiw_x_SetWindowTextA(hwnd, text);
+    }
+    return 0;
+}
+
+// Clipboard
+pub func salivo_gui_set_clipboard(text: string) -> int {
+    if (salivo_guiw_x_OpenClipboard(0) == 0) { return -1; }
+    salivo_guiw_x_EmptyClipboard();
+    let tp = rtstrtoptr(text);
+    if (tp != 0) {
+        let n = salivo_guiw_len(tp);
+        let hg = salivo_guiw_x_GlobalAlloc(2, n + 1); // GMEM_MOVEABLE
+        if (hg != 0) {
+            let p = salivo_guiw_x_GlobalLock(hg);
+            if (p != 0) { rtmemcopy(tp, p, n + 1); }
+            salivo_guiw_x_GlobalUnlock(hg);
+            salivo_guiw_x_SetClipboardData(1, hg); // CF_TEXT
+        }
+    }
+    salivo_guiw_x_CloseClipboard();
+    return 0;
+}
+
+pub func salivo_gui_get_clipboard() -> string {
+    if (salivo_guiw_x_OpenClipboard(0) == 0) { return ""; }
+    let h = salivo_guiw_x_GetClipboardData(1);
+    let mut p = 0;
+    if (h != 0) { p = salivo_guiw_x_GlobalLock(h); }
+    let mut result = "";
+    if (p != 0) {
+        let n = salivo_guiw_len(p);
+        let r = salivo_rt_smalloc(n + 1);
+        if (r != 0) {
+            if (n > 0) { rtmemcopy(p, r, n); }
+            rtmemwritebyte(r, n, 0);
+            result = rtptrtostr(r);
+        }
+        salivo_guiw_x_GlobalUnlock(h);
+    }
+    salivo_guiw_x_CloseClipboard();
+    return result;
+}
+
+// Native dialog
+pub func salivo_gui_message_box(title: string, message: string) -> int {
+    let mut m = rtstrtoptr(message);
+    if (m == 0) { m = rtstrtoptr(""); }
+    let mut t = rtstrtoptr(title);
+    if (t == 0) { t = rtstrtoptr("Salivo"); }
+    salivo_guiw_x_MessageBoxA(0, m, t, 0);
+    return 0;
+}
+
+// Input polling - returns last key code from window message queue
+pub func salivo_gui_poll_input(win_id: int) -> int {
+    let st = salivo_guiw_st();
+    if (st == 0) { return -1; }
+    if (win_id < 1 || win_id >= 64) { return -1; }
+    let win = win_id * 24;
+    if (rtmemreadi64(st, win) == 0 || rtmemreadi64(st, win + 8) == 0) { return -1; }
+    let hwnd = rtmemreadi64(st, win + 16);
+    let msg = salivo_guiw_tls;
+    if (salivo_guiw_x_PeekMessageA(msg, hwnd, 256, 256, 1) != 0) { return rtmemreadi64(msg, 16); } // WM_KEYDOWN: virtual key code
+    if (salivo_guiw_x_PeekMessageA(msg, hwnd, 513, 513, 1) != 0) { return 1000; } // left mouse button
+    if (salivo_guiw_x_PeekMessageA(msg, hwnd, 516, 516, 1) != 0) { return 1001; } // right mouse button
+    return 0; // no event
+}
+
+// ---------------------------------------------------------------------------------------------
+// helpers of salivo_sys_runtime.c used by the system-information module (std/runtime/sysinfowin.sal)
+// ---------------------------------------------------------------------------------------------
+
+/// EnumWindows callback: the first visible, unowned top-level window of each process, into the list at lp
+/// {pids 0, hwnds 8, n 16, cap 24}. Returns TRUE to go on.
+func salivo_guiw_collect(hwnd: int, lp: int) -> int {
+    if (salivo_guiw_x_IsWindowVisible(hwnd) == 0 || salivo_guiw_x_GetWindow(hwnd, 4) != 0) { return 1; }
+    let scratch = salivo_guiw_tls + 48;
+    rtmemwritei32(scratch, 0, 0);
+    salivo_guiw_x_GetWindowThreadProcessId(hwnd, scratch);
+    let pid = rtmemreadu32(scratch, 0);
+    let pids = rtmemreadi64(lp, 0);
+    let n = rtmemreadi64(lp, 16);
+    for (let mut i = 0; i < n; i = i + 1) {
+        if (rtmemreadu32(pids, i * 4) == pid) { return 1; }
+    }
+    if (n == rtmemreadi64(lp, 24)) {
+        let mut cap = 128;
+        if (n != 0) { cap = n * 2; }
+        let hwnds = rtmemreadi64(lp, 8);
+        let p = salivo_guiw_x_realloc(pids, 4 * cap);
+        let h = salivo_guiw_x_realloc(hwnds, 8 * cap);
+        if (p == 0 || h == 0) {
+            if (p != 0) { salivo_guiw_x_free(p); } else { salivo_guiw_x_free(pids); }
+            if (h != 0) { salivo_guiw_x_free(h); } else { salivo_guiw_x_free(hwnds); }
+            rtmemwritei64(lp, 0, 0);
+            rtmemwritei64(lp, 8, 0);
+            rtmemwritei64(lp, 16, 0);
+            rtmemwritei64(lp, 24, 0);
+            return 0;
+        }
+        rtmemwritei64(lp, 0, p);
+        rtmemwritei64(lp, 8, h);
+        rtmemwritei64(lp, 24, cap);
+    }
+    rtmemwritei32(rtmemreadi64(lp, 0), n * 4, pid);
+    rtmemwritei64(rtmemreadi64(lp, 8), n * 8, hwnd);
+    rtmemwritei64(lp, 16, n + 1);
+    return 1;
+}
+
+/// Main window per process, chosen like .NET's Process.MainWindowHandle. Fills pids (u32) and hwnds (i64) with at
+/// most max_count entries and returns how many.
+pub func salivo_sys_x_collect_windows(pids: int, hwnds: int, max_count: int) -> int {
+    let wl = salivo_guiw_x_calloc(1, 32);
+    if (wl == 0) { return 0; }
+    salivo_guiw_x_EnumWindows(fnaddr_salivo_guiw_collect(), wl);
+    let have = rtmemreadi64(wl, 16);
+    let mut n = max_count;
+    if (have < max_count) { n = have; }
+    if (n > 0) {
+        rtmemcopy(rtmemreadi64(wl, 0), pids, n * 4);
+        rtmemcopy(rtmemreadi64(wl, 8), hwnds, n * 8);
+    }
+    salivo_guiw_x_free(rtmemreadi64(wl, 0));
+    salivo_guiw_x_free(rtmemreadi64(wl, 8));
+    salivo_guiw_x_free(wl);
+    return n;
+}
+
+/// NtQuerySystemInformation, looked up on first use; -12 when ntdll does not export it. The NTSTATUS is the
+/// sign-extended 32-bit result.
+pub func salivo_sys_x_nt_qsi(c: int, buf: int, len: int, need: int) -> int {
+    let cell = salivo_guiw_qsi_cell;
+    let mut f = atomicLoad(cell);
+    if (f == 0) {
+        f = salivo_guiw_x_GetProcAddress(salivo_guiw_x_GetModuleHandleA(rtstrtoptr("ntdll.dll")), rtstrtoptr("NtQuerySystemInformation"));
+        atomicStore(cell, f);
+    }
+    if (f == 0) { return -12; }
+    let r = rtcallptr4(f, c, buf, len, need) & 4294967295;
+    if (r >= 2147483648) { return r - 4294967296; }
+    return r;
+}

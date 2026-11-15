@@ -1,0 +1,551 @@
+module compiler.custom_backend_test.lir_llvm;
+// SPDX-License-Identifier: FSL-1.1-Apache-2.0
+
+// LIR -> LLVM IR text. Used as the phase 2 oracle: Stage 3's LLVM IR is lowered to LIR and
+// printed back through here, and the result must behave the same when clang builds it.
+// Block parameters become phis, slots become allocas at the top of the entry block, and every
+// address computation is an i8 getelementptr (LIR offsets are in bytes).
+
+><salivo.std.collections::{Vec, vecNew, push, get, veclen};
+><salivo.std.text::{join};
+><compiler.stage3.native.rawvec::{rvNew, rvLen, rvGet, rvPush, rvFree};
+><compiler.stage3.native.lir::{LirModule, LirFunc, lirSymName, lirNumFuncs, lirFunc, lirFuncName, lirFlags, lirRetTy, lirNumParams, lirParamTy, lirNumBlocks, lirNumSlots, lirNumLaid, lirLaid, lirEntry, lirFirst, lirLast, lirNext, lirOp, lirTy, lirDst, lirNArgs, lirImm, lirImm2, lirSymOf, lirArg, lirVregType, lirBlockParam, lirBlockParamCount, lirBits, lirIsFloat, lirFindFuncSym, lirFindExtern, fget, mget, mlen, F_SSIZE, F_SALIGN, F_POOL, F_IA, M_GSYM, M_GKIND, M_GALIGN, M_GOFF, M_GLEN, M_GDATA, M_GFLAGS, M_RGLOB, M_ROFF, M_RSYM, M_RADD, M_ESYM, M_ERET, M_EPOFF, M_EPCNT, M_EPOOL, M_EVAR, T_VOID, T_I1, T_I8, T_I16, T_I32, T_I64, T_F32, T_F64, T_PTR, OP_ICONST, OP_FCONST, OP_ADD, OP_SUB, OP_MUL, OP_SDIV, OP_UDIV, OP_SREM, OP_UREM, OP_AND, OP_OR, OP_XOR, OP_SHL, OP_LSHR, OP_ASHR, OP_NEG, OP_NOT, OP_CLZ, OP_BSWAP, OP_FADD, OP_FSUB, OP_FMUL, OP_FDIV, OP_FNEG, OP_FSQRT, OP_ICMP, OP_FCMP, OP_SELECT, OP_CHK, OP_SEXT, OP_ZEXT, OP_TRUNC, OP_SITOFP, OP_UITOFP, OP_FPTOSI, OP_FPTOUI, OP_FPEXT, OP_FPTRUNC, OP_BITCAST, OP_LOAD, OP_STORE, OP_ADDRSLOT, OP_ADDRSYM, OP_GEP, OP_MEMCPY, OP_MEMSET, OP_MEMMOVE, OP_ATOMIC, OP_FENCE, OP_TLSADDR, OP_CALL, OP_CALLIND, OP_BR, OP_CBR, OP_SWITCH, OP_RET, OP_UNREACHABLE, OP_TRAP, A_LOAD, A_STORE, A_ADD, A_XCHG, A_AND, A_OR, A_CAS, G_RODATA, G_TLS, FN_EXPORT, lirIcmpName, lirFcmpName, T_V128, T_V256, T_V512, OP_VSPLAT, OP_VOP, OP_VCVT, OP_VLOAD, OP_VSTORE, OP_VZU, LV_MULHU, VC_ZEXTLO, VC_PACKUS};
+
+func lgTy(t: int) -> string {
+    if (t == T_VOID) { return "void"; }
+    if (t == T_I1) { return "i1"; }
+    if (t == T_I8) { return "i8"; }
+    if (t == T_I16) { return "i16"; }
+    if (t == T_I32) { return "i32"; }
+    if (t == T_I64) { return "i64"; }
+    if (t == T_F32) { return "float"; }
+    if (t == T_F64) { return "double"; }
+    if (t == T_V128) { return "<2 x i64>"; }
+    if (t == T_V256) { return "<4 x i64>"; }
+    if (t == T_V512) { return "<8 x i64>"; }
+    return "ptr";
+}
+
+func lgV(v: int) -> string { return "%v" + intstr(v); }
+
+func lgVT(f: LirFunc, v: int) -> string { return lgTy(lirVregType(f, v)) + " " + lgV(v); }
+
+func lgB(b: int) -> string { return "%b" + intstr(b); }
+
+func lgSym(m: LirModule, s: int) -> string { return "@\"" + lirSymName(m, s) + "\""; }
+
+func lgHexByte(b: int) -> string {
+    let digits = "0123456789ABCDEF";
+    return "\\" + digits:slice(b / 16, b / 16 + 1) + digits:slice(b % 16, b % 16 + 1);
+}
+
+func lgA(f: LirFunc, i: int, k: int) -> int { return lirArg(f, i, k); }
+
+/// Address operand ptr + off as text, emitting a getelementptr into lines when off != 0.
+func lgAddr(lines: Vec<string>, base: string, off: int, tmp: string) -> Vec<string> {
+    if (off == 0) { return lines; }
+    return push<string>(lines, "  " + tmp + " = getelementptr i8, ptr " + base + ", i64 " + intstr(off));
+}
+
+func lgAddrName(base: string, off: int, tmp: string) -> string {
+    if (off == 0) { return base; }
+    return tmp;
+}
+
+func lgBin(op: int) -> string {
+    if (op == OP_ADD) { return "add"; }
+    if (op == OP_SUB) { return "sub"; }
+    if (op == OP_MUL) { return "mul"; }
+    if (op == OP_SDIV) { return "sdiv"; }
+    if (op == OP_UDIV) { return "udiv"; }
+    if (op == OP_SREM) { return "srem"; }
+    if (op == OP_UREM) { return "urem"; }
+    if (op == OP_AND) { return "and"; }
+    if (op == OP_OR) { return "or"; }
+    if (op == OP_XOR) { return "xor"; }
+    if (op == OP_SHL) { return "shl"; }
+    if (op == OP_LSHR) { return "lshr"; }
+    if (op == OP_ASHR) { return "ashr"; }
+    if (op == OP_FADD) { return "fadd"; }
+    if (op == OP_FSUB) { return "fsub"; }
+    if (op == OP_FMUL) { return "fmul"; }
+    return "fdiv";
+}
+
+func lgConv(op: int, src: int, dst: int) -> string {
+    if (op == OP_SEXT) { return "sext"; }
+    if (op == OP_ZEXT) { return "zext"; }
+    if (op == OP_TRUNC) { return "trunc"; }
+    if (op == OP_SITOFP) { return "sitofp"; }
+    if (op == OP_UITOFP) { return "uitofp"; }
+    if (op == OP_FPTOSI) { return "fptosi"; }
+    if (op == OP_FPTOUI) { return "fptoui"; }
+    if (op == OP_FPEXT) { return "fpext"; }
+    if (op == OP_FPTRUNC) { return "fptrunc"; }
+    if (src == T_PTR) { return "ptrtoint"; }
+    if (dst == T_PTR) { return "inttoptr"; }
+    return "bitcast";
+}
+
+/// The args of call instruction i from operand k on, typed ("i64 %v1, ptr %v2").
+func lgArgs(f: LirFunc, i: int, k: int) -> string {
+    let mut s = "";
+    for (let mut q = k; q < lirNArgs(f, i); q = q + 1) {
+        if (q > k) { s = s + ", "; }
+        s = s + lgVT(f, lgA(f, i, q));
+    }
+    return s;
+}
+
+/// Function type text "(T, T, ...)" for a variadic extern call, else "".
+func lgCallSig(m: LirModule, sym: int) -> string {
+    let e = lirFindExtern(m, sym);
+    if (e < 0 || mget(m, M_EVAR, e) == 0) { return ""; }
+    let mut s = lgTy(mget(m, M_ERET, e)) + " (";
+    let off = mget(m, M_EPOFF, e);
+    for (let mut k = 0; k < mget(m, M_EPCNT, e); k = k + 1) { s = s + lgTy(mget(m, M_EPOOL, off + k)) + ", "; }
+    return s + "...)";
+}
+
+func lgIntrinsicSuffix(t: int) -> string {
+    if (t == T_F32) { return "f32"; }
+    if (t == T_F64) { return "f64"; }
+    return "i" + intstr(lirBits(t));
+}
+
+// ---- 128- and 256-bit vectors: a v128 value is a <2 x i64>, a v256 a <4 x i64>; each op bitcasts to
+// <N x lane> and back ----
+
+/// The storage type of a vector type: <2 x i64> or <4 x i64>.
+func lgStoreTy(vt: int) -> string { return "<" + intstr(lirBits(vt) / 64) + " x i64>"; }
+
+/// "<N x lane>" for the lane type l filling the vector type vt.
+func lgVecTy(vt: int, l: int) -> string { return "<" + intstr(lirBits(vt) / lirBits(l)) + " x " + lgTy(l) + ">"; }
+
+/// "<ty v, ty v, ...>" with n equal elements.
+func lgConstVec(n: int, ty: string, v: string) -> string {
+    let mut s = "<";
+    for (let mut k = 0; k < n; k = k + 1) {
+        if (k > 0) { s = s + ", "; }
+        s = s + ty + " " + v;
+    }
+    return s + ">";
+}
+
+/// "<i32 0, i32 1, ...>" shuffle mask of n consecutive lanes.
+func lgMask(n: int) -> string {
+    let mut s = "<";
+    for (let mut k = 0; k < n; k = k + 1) {
+        if (k > 0) { s = s + ", "; }
+        s = s + "i32 " + intstr(k);
+    }
+    return s + ">";
+}
+
+/// 2^bits - 1 as text.
+func lgMaxOf(bits: int) -> string {
+    let mut v = 1;
+    for (let mut k = 0; k < bits; k = k + 1) { v = v * 2; }
+    return intstr(v - 1);
+}
+
+/// The scalar x of lane type l splatted across all lanes of vt into name (a <N x lane> value).
+func lgSplatTo(lines: Vec<string>, name: string, vt: int, l: int, x: string) -> Vec<string> {
+    let vts = lgVecTy(vt, l);
+    let n = lirBits(vt) / lirBits(l);
+    let out = push<string>(lines, "  " + name + ".i = insertelement " + vts + " undef, " + lgTy(l) + " " + x + ", i32 0");
+    return push<string>(out, "  " + name + " = shufflevector " + vts + " " + name + ".i, " + vts + " undef, <" + intstr(n) + " x i32> zeroinitializer");
+}
+
+func lgVec(f: LirFunc, i: int, lines: Vec<string>) -> Vec<string> {
+    let op = lirOp(f, i);
+    let d = lirDst(f, i);
+    let dS = lgV(d);
+    let l = lirImm(f, i);
+    let k = lirImm2(f, i);
+    let rt = lirTy(f, i);
+    let st = lgStoreTy(rt);
+    let mut out = lines;
+    if (op == OP_VLOAD || op == OP_VSTORE) {
+        let mut base = lgA(f, i, 0);
+        let mut val = "";
+        let tmp = "%vm" + intstr(i);
+        if (op == OP_VSTORE) {
+            base = lgA(f, i, 1);
+            val = lgV(lgA(f, i, 0));
+        }
+        out = lgAddr(out, lgV(base), l, tmp);
+        let addr = lgAddrName(lgV(base), l, tmp);
+        let full = k * 8 == lirBits(rt);
+        if (op == OP_VLOAD) {
+            if (full) { return push<string>(out, "  " + dS + " = load " + st + ", ptr " + addr + ", align 1"); }
+            if (k == 16) {
+                out = push<string>(out, "  " + dS + ".q = load <2 x i64>, ptr " + addr + ", align 1");
+                return push<string>(out, "  " + dS + " = shufflevector <2 x i64> " + dS + ".q, <2 x i64> zeroinitializer, <4 x i32> " + lgMask(4));
+            }
+            out = push<string>(out, "  " + dS + ".q = load i64, ptr " + addr + ", align 1");
+            return push<string>(out, "  " + dS + " = insertelement " + st + " zeroinitializer, i64 " + dS + ".q, i32 0");
+        }
+        if (full) { return push<string>(out, "  store " + st + " " + val + ", ptr " + addr + ", align 1"); }
+        if (k == 16) {
+            out = push<string>(out, "  " + tmp + ".q = shufflevector <4 x i64> " + val + ", <4 x i64> undef, <2 x i32> " + lgMask(2));
+            return push<string>(out, "  store <2 x i64> " + tmp + ".q, ptr " + addr + ", align 1");
+        }
+        out = push<string>(out, "  " + tmp + ".q = extractelement " + st + " " + val + ", i32 0");
+        return push<string>(out, "  store i64 " + tmp + ".q, ptr " + addr + ", align 1");
+    }
+    let vt = lgVecTy(rt, l);
+    let lt = lgTy(l);
+    let n = lirBits(rt) / lirBits(l);
+    if (op == OP_VSPLAT) {
+        out = lgSplatTo(out, dS + ".s", rt, l, lgV(lgA(f, i, 0)));
+        return push<string>(out, "  " + dS + " = bitcast " + vt + " " + dS + ".s to " + st);
+    }
+    if (op == OP_VCVT) {
+        // the lane type l is the source's; the result type sets the lane count
+        let sty = lirVregType(f, lgA(f, i, 0));
+        let svt = lgVecTy(sty, l);
+        out = push<string>(out, "  " + dS + ".a = bitcast " + lgStoreTy(sty) + " " + lgV(lgA(f, i, 0)) + " to " + svt);
+        if (k == VC_ZEXTLO) {
+            let h = lirBits(rt) / (lirBits(l) * 2);
+            let wt = "<" + intstr(h) + " x i" + intstr(lirBits(l) * 2) + ">";
+            out = push<string>(out, "  " + dS + ".l = shufflevector " + svt + " " + dS + ".a, " + svt + " undef, <" + intstr(h) + " x i32> " + lgMask(h));
+            out = push<string>(out, "  " + dS + ".z = zext <" + intstr(h) + " x " + lt + "> " + dS + ".l to " + wt);
+            return push<string>(out, "  " + dS + " = bitcast " + wt + " " + dS + ".z to " + st);
+        }
+        // packus: the lanes of a then b (signed), saturated to [0, 2^half - 1], as dn half-width lanes
+        let dn = lirBits(rt) / (lirBits(l) / 2);
+        let hl = "i" + intstr(lirBits(l) / 2);
+        let dvt = "<" + intstr(dn) + " x " + lt + ">";
+        let mx = lgConstVec(dn, lt, lgMaxOf(lirBits(l) / 2));
+        out = push<string>(out, "  " + dS + ".b = bitcast " + lgStoreTy(sty) + " " + lgV(lgA(f, i, 1)) + " to " + svt);
+        out = push<string>(out, "  " + dS + ".c = shufflevector " + svt + " " + dS + ".a, " + svt + " " + dS + ".b, <" + intstr(dn) + " x i32> " + lgMask(dn));
+        out = push<string>(out, "  " + dS + ".lo = icmp slt " + dvt + " " + dS + ".c, zeroinitializer");
+        out = push<string>(out, "  " + dS + ".hi = icmp sgt " + dvt + " " + dS + ".c, " + mx);
+        out = push<string>(out, "  " + dS + ".m = select <" + intstr(dn) + " x i1> " + dS + ".lo, " + dvt + " zeroinitializer, " + dvt + " " + dS + ".c");
+        out = push<string>(out, "  " + dS + ".n = select <" + intstr(dn) + " x i1> " + dS + ".hi, " + dvt + " " + mx + ", " + dvt + " " + dS + ".m");
+        out = push<string>(out, "  " + dS + ".t = trunc " + dvt + " " + dS + ".n to <" + intstr(dn) + " x " + hl + ">");
+        return push<string>(out, "  " + dS + " = bitcast <" + intstr(dn) + " x " + hl + "> " + dS + ".t to " + st);
+    }
+    out = push<string>(out, "  " + dS + ".a = bitcast " + st + " " + lgV(lgA(f, i, 0)) + " to " + vt);
+    // OP_VOP
+    if (k == OP_LSHR || k == OP_SHL) {
+        let mut cnt = lgV(lgA(f, i, 1));
+        if (l != T_I64) {
+            out = push<string>(out, "  " + dS + ".k = trunc i64 " + cnt + " to " + lt);
+            cnt = dS + ".k";
+        }
+        out = lgSplatTo(out, dS + ".c", rt, l, cnt);
+        out = push<string>(out, "  " + dS + ".r = " + lgBin(k) + " " + vt + " " + dS + ".a, " + dS + ".c");
+        return push<string>(out, "  " + dS + " = bitcast " + vt + " " + dS + ".r to " + st);
+    }
+    out = push<string>(out, "  " + dS + ".b = bitcast " + st + " " + lgV(lgA(f, i, 1)) + " to " + vt);
+    if (k == LV_MULHU) {
+        let wl = "i" + intstr(lirBits(l) * 2);
+        let wt = "<" + intstr(n) + " x " + wl + ">";
+        out = push<string>(out, "  " + dS + ".x = zext " + vt + " " + dS + ".a to " + wt);
+        out = push<string>(out, "  " + dS + ".y = zext " + vt + " " + dS + ".b to " + wt);
+        out = push<string>(out, "  " + dS + ".p = mul " + wt + " " + dS + ".x, " + dS + ".y");
+        out = push<string>(out, "  " + dS + ".h = lshr " + wt + " " + dS + ".p, " + lgConstVec(n, wl, intstr(lirBits(l))));
+        out = push<string>(out, "  " + dS + ".r = trunc " + wt + " " + dS + ".h to " + vt);
+    } else {
+        out = push<string>(out, "  " + dS + ".r = " + lgBin(k) + " " + vt + " " + dS + ".a, " + dS + ".b");
+    }
+    return push<string>(out, "  " + dS + " = bitcast " + vt + " " + dS + ".r to " + st);
+}
+
+func lgInst(m: LirModule, f: LirFunc, i: int, lines: Vec<string>) -> Vec<string> {
+    let op = lirOp(f, i);
+    let ty = lirTy(f, i);
+    let d = lirDst(f, i);
+    let tyS = lgTy(ty);
+    let dS = lgV(d);
+    let mut out = lines;
+    if (op == OP_VZU) { return out; }
+    if (op == OP_VSPLAT || op == OP_VOP || op == OP_VCVT || op == OP_VLOAD || op == OP_VSTORE) { return lgVec(f, i, out); }
+    if (op == OP_ICONST) {
+        if (ty == T_PTR) { return push<string>(out, "  " + dS + " = inttoptr i64 " + intstr(lirImm(f, i)) + " to ptr"); }
+        if (ty == T_I1) { return push<string>(out, "  " + dS + " = add i1 0, " + intstr(lirImm(f, i) & 1)); }
+        return push<string>(out, "  " + dS + " = add " + tyS + " 0, " + intstr(lirImm(f, i)));
+    }
+    if (op == OP_FCONST) {
+        let mut it = "i64";
+        let mut bits = lirImm(f, i);
+        if (ty == T_F32) {
+            it = "i32";
+            bits = bits & 4294967295;
+            if (bits >= 2147483648) { bits = bits - 4294967296; }
+        }
+        return push<string>(out, "  " + dS + " = bitcast " + it + " " + intstr(bits) + " to " + tyS);
+    }
+    if ((op >= OP_ADD && op <= OP_ASHR) || (op >= OP_FADD && op <= OP_FDIV)) {
+        if (ty == T_PTR) {
+            out = push<string>(out, "  " + dS + ".x = ptrtoint ptr " + lgV(lgA(f, i, 0)) + " to i64");
+            out = push<string>(out, "  " + dS + ".y = ptrtoint ptr " + lgV(lgA(f, i, 1)) + " to i64");
+            out = push<string>(out, "  " + dS + ".z = " + lgBin(op) + " i64 " + dS + ".x, " + dS + ".y");
+            return push<string>(out, "  " + dS + " = inttoptr i64 " + dS + ".z to ptr");
+        }
+        return push<string>(out, "  " + dS + " = " + lgBin(op) + " " + tyS + " " + lgV(lgA(f, i, 0)) + ", " + lgV(lgA(f, i, 1)));
+    }
+    if (op == OP_NEG) { return push<string>(out, "  " + dS + " = sub " + tyS + " 0, " + lgV(lgA(f, i, 0))); }
+    if (op == OP_NOT) { return push<string>(out, "  " + dS + " = xor " + tyS + " " + lgV(lgA(f, i, 0)) + ", -1"); }
+    if (op == OP_CLZ) { return push<string>(out, "  " + dS + " = call " + tyS + " @llvm.ctlz." + lgIntrinsicSuffix(ty) + "(" + tyS + " " + lgV(lgA(f, i, 0)) + ", i1 false)"); }
+    if (op == OP_BSWAP) { return push<string>(out, "  " + dS + " = call " + tyS + " @llvm.bswap." + lgIntrinsicSuffix(ty) + "(" + tyS + " " + lgV(lgA(f, i, 0)) + ")"); }
+    if (op == OP_FNEG) { return push<string>(out, "  " + dS + " = fneg " + tyS + " " + lgV(lgA(f, i, 0))); }
+    if (op == OP_FSQRT) { return push<string>(out, "  " + dS + " = call " + tyS + " @llvm.sqrt." + lgIntrinsicSuffix(ty) + "(" + tyS + " " + lgV(lgA(f, i, 0)) + ")"); }
+    if (op == OP_ICMP) { return push<string>(out, "  " + dS + " = icmp " + lirIcmpName(lirImm(f, i)) + " " + tyS + " " + lgV(lgA(f, i, 0)) + ", " + lgV(lgA(f, i, 1))); }
+    if (op == OP_FCMP) { return push<string>(out, "  " + dS + " = fcmp " + lirFcmpName(lirImm(f, i)) + " " + tyS + " " + lgV(lgA(f, i, 0)) + ", " + lgV(lgA(f, i, 1))); }
+    if (op == OP_SELECT) { return push<string>(out, "  " + dS + " = select i1 " + lgV(lgA(f, i, 0)) + ", " + tyS + " " + lgV(lgA(f, i, 1)) + ", " + tyS + " " + lgV(lgA(f, i, 2))); }
+    if (op == OP_CHK) {
+        let mut kind = "sadd";
+        if (lirImm(f, i) == 1) { kind = "ssub"; }
+        if (lirImm(f, i) == 2) { kind = "smul"; }
+        let pair = "{" + tyS + ", i1}";
+        out = push<string>(out, "  " + dS + ".t = call " + pair + " @llvm." + kind + ".with.overflow." + lgIntrinsicSuffix(ty) + "(" + tyS + " " + lgV(lgA(f, i, 0)) + ", " + tyS + " " + lgV(lgA(f, i, 1)) + ")");
+        return push<string>(out, "  " + dS + " = extractvalue " + pair + " " + dS + ".t, 1");
+    }
+    if (op >= OP_SEXT && op <= OP_BITCAST) {
+        let src = lirVregType(f, lgA(f, i, 0));
+        return push<string>(out, "  " + dS + " = " + lgConv(op, src, ty) + " " + lgTy(src) + " " + lgV(lgA(f, i, 0)) + " to " + tyS);
+    }
+    if (op == OP_LOAD) {
+        out = lgAddr(out, lgV(lgA(f, i, 0)), lirImm(f, i), dS + ".a");
+        return push<string>(out, "  " + dS + " = load " + tyS + ", ptr " + lgAddrName(lgV(lgA(f, i, 0)), lirImm(f, i), dS + ".a") + ", align 1");
+    }
+    if (op == OP_STORE) {
+        let tmp = "%st" + intstr(i);
+        out = lgAddr(out, lgV(lgA(f, i, 1)), lirImm(f, i), tmp);
+        return push<string>(out, "  store " + tyS + " " + lgV(lgA(f, i, 0)) + ", ptr " + lgAddrName(lgV(lgA(f, i, 1)), lirImm(f, i), tmp) + ", align 1");
+    }
+    if (op == OP_ADDRSLOT) { return push<string>(out, "  " + dS + " = getelementptr i8, ptr %s" + intstr(lirImm(f, i)) + ", i64 0"); }
+    if (op == OP_ADDRSYM) { return push<string>(out, "  " + dS + " = getelementptr i8, ptr " + lgSym(m, lirSymOf(f, i)) + ", i64 0"); }
+    if (op == OP_TLSADDR) { return push<string>(out, "  " + dS + " = call ptr @llvm.threadlocal.address.p0(ptr " + lgSym(m, lirSymOf(f, i)) + ")"); }
+    if (op == OP_GEP) {
+        out = push<string>(out, "  " + dS + ".s = mul i64 " + lgV(lgA(f, i, 1)) + ", " + intstr(lirImm2(f, i)));
+        out = push<string>(out, "  " + dS + ".p = getelementptr i8, ptr " + lgV(lgA(f, i, 0)) + ", i64 " + dS + ".s");
+        return push<string>(out, "  " + dS + " = getelementptr i8, ptr " + dS + ".p, i64 " + intstr(lirImm(f, i)));
+    }
+    if (op == OP_MEMCPY || op == OP_MEMMOVE) {
+        let mut name = "memcpy";
+        if (op == OP_MEMMOVE) { name = "memmove"; }
+        return push<string>(out, "  call void @llvm." + name + ".p0.p0.i64(ptr " + lgV(lgA(f, i, 0)) + ", ptr " + lgV(lgA(f, i, 1)) + ", i64 " + lgV(lgA(f, i, 2)) + ", i1 false)");
+    }
+    if (op == OP_MEMSET) { return push<string>(out, "  call void @llvm.memset.p0.i64(ptr " + lgV(lgA(f, i, 0)) + ", i8 " + lgV(lgA(f, i, 1)) + ", i64 " + lgV(lgA(f, i, 2)) + ", i1 false)"); }
+    if (op == OP_ATOMIC) {
+        let kind = lirImm(f, i);
+        let al = ", align " + intstr(lirBits(ty) / 8);
+        if (kind == A_LOAD) { return push<string>(out, "  " + dS + " = load atomic " + tyS + ", ptr " + lgV(lgA(f, i, 0)) + " seq_cst" + al); }
+        if (kind == A_STORE) { return push<string>(out, "  store atomic " + tyS + " " + lgV(lgA(f, i, 0)) + ", ptr " + lgV(lgA(f, i, 1)) + " seq_cst" + al); }
+        if (kind == A_CAS) {
+            out = push<string>(out, "  " + dS + ".t = cmpxchg ptr " + lgV(lgA(f, i, 0)) + ", " + tyS + " " + lgV(lgA(f, i, 1)) + ", " + tyS + " " + lgV(lgA(f, i, 2)) + " seq_cst seq_cst");
+            return push<string>(out, "  " + dS + " = extractvalue {" + tyS + ", i1} " + dS + ".t, 0");
+        }
+        let mut rmw = "add";
+        if (kind == A_XCHG) { rmw = "xchg"; }
+        if (kind == A_AND) { rmw = "and"; }
+        if (kind == A_OR) { rmw = "or"; }
+        return push<string>(out, "  " + dS + " = atomicrmw " + rmw + " ptr " + lgV(lgA(f, i, 0)) + ", " + tyS + " " + lgV(lgA(f, i, 1)) + " seq_cst");
+    }
+    if (op == OP_FENCE) { return push<string>(out, "  fence seq_cst"); }
+    if (op == OP_CALL || op == OP_CALLIND) {
+        let mut lhs = "  ";
+        if (d >= 0) { lhs = "  " + dS + " = "; }
+        if (op == OP_CALL) {
+            let sig = lgCallSig(m, lirSymOf(f, i));
+            let mut callTy = tyS;
+            if (sig != "") { callTy = sig; }
+            return push<string>(out, lhs + "call " + callTy + " " + lgSym(m, lirSymOf(f, i)) + "(" + lgArgs(f, i, 0) + ")");
+        }
+        return push<string>(out, lhs + "call " + tyS + " " + lgV(lgA(f, i, 0)) + "(" + lgArgs(f, i, 1) + ")");
+    }
+    if (op == OP_BR) { return push<string>(out, "  br label " + lgB(lgA(f, i, 0))); }
+    if (op == OP_CBR) {
+        let fo = 3 + lgA(f, i, 2);
+        return push<string>(out, "  br i1 " + lgV(lgA(f, i, 0)) + ", label " + lgB(lgA(f, i, 1)) + ", label " + lgB(lgA(f, i, fo)));
+    }
+    if (op == OP_SWITCH) {
+        let mut s = "  switch " + tyS + " " + lgV(lgA(f, i, 0)) + ", label " + lgB(lgA(f, i, 1)) + " [";
+        for (let mut k = 0; k < lgA(f, i, 2); k = k + 1) { s = s + " " + tyS + " " + intstr(lgA(f, i, 3 + k * 2)) + ", label " + lgB(lgA(f, i, 4 + k * 2)); }
+        return push<string>(out, s + " ]");
+    }
+    if (op == OP_RET) {
+        if (lirNArgs(f, i) == 0) { return push<string>(out, "  ret void"); }
+        return push<string>(out, "  ret " + lgVT(f, lgA(f, i, 0)));
+    }
+    if (op == OP_UNREACHABLE) { return push<string>(out, "  unreachable"); }
+    out = push<string>(out, "  call void @llvm.trap()");
+    return push<string>(out, "  unreachable");
+}
+
+/// Phi incoming lists: for each branch edge with arguments, (target, pred, pool offset of args).
+func lgEdges(f: LirFunc, et: int, ep: int, eo: int) {
+    for (let mut k = 0; k < lirNumLaid(f); k = k + 1) {
+        let b = lirLaid(f, k);
+        let i = lirLast(f, b);
+        let op = lirOp(f, i);
+        let off = fget(f, F_IA, i);
+        if (op == OP_BR) {
+            rvPush(et, lgA(f, i, 0));
+            rvPush(ep, b);
+            rvPush(eo, off + 2);
+        }
+        if (op == OP_CBR) {
+            rvPush(et, lgA(f, i, 1));
+            rvPush(ep, b);
+            rvPush(eo, off + 3);
+            let fo = 3 + lgA(f, i, 2);
+            rvPush(et, lgA(f, i, fo));
+            rvPush(ep, b);
+            rvPush(eo, off + fo + 2);
+        }
+    }
+}
+
+func lgFunc(m: LirModule, f: LirFunc, lines: Vec<string>) -> Vec<string> {
+    let mut out = lines;
+    let mut head = "define ";
+    if ((lirFlags(f) & FN_EXPORT) == 0) { head = head + "internal "; }
+    let entry = lirEntry(f);
+    head = head + lgTy(lirRetTy(f)) + " @\"" + lirFuncName(m, f) + "\"(";
+    for (let mut k = 0; k < lirNumParams(f); k = k + 1) {
+        if (k > 0) { head = head + ", "; }
+        head = head + lgTy(lirParamTy(f, k)) + " " + lgV(lirBlockParam(f, entry, k));
+    }
+    out = push<string>(out, head + ") {");
+    let et = rvNew();
+    let ep = rvNew();
+    let eo = rvNew();
+    lgEdges(f, et, ep, eo);
+    for (let mut k = 0; k < lirNumLaid(f); k = k + 1) {
+        let b = lirLaid(f, k);
+        out = push<string>(out, "b" + intstr(b) + ":");
+        if (b == entry) {
+            for (let mut s = 0; s < lirNumSlots(f); s = s + 1) {
+                out = push<string>(out, "  %s" + intstr(s) + " = alloca [" + intstr(fget(f, F_SSIZE, s)) + " x i8], align " + intstr(fget(f, F_SALIGN, s)));
+            }
+        } else {
+            for (let mut p = 0; p < lirBlockParamCount(f, b); p = p + 1) {
+                let v = lirBlockParam(f, b, p);
+                let mut inc = "";
+                for (let mut e = 0; e < rvLen(et); e = e + 1) {
+                    if (rvGet(et, e) == b) {
+                        if (inc != "") { inc = inc + ", "; }
+                        inc = inc + "[ " + lgV(fget(f, F_POOL, rvGet(eo, e) + p)) + ", " + lgB(rvGet(ep, e)) + " ]";
+                    }
+                }
+                if (inc == "") {
+                    out = push<string>(out, "  " + lgV(v) + " = freeze " + lgTy(lirVregType(f, v)) + " undef");
+                } else {
+                    out = push<string>(out, "  " + lgV(v) + " = phi " + lgTy(lirVregType(f, v)) + " " + inc);
+                }
+            }
+        }
+        let mut i = lirFirst(f, b);
+        while (i >= 0) {
+            out = lgInst(m, f, i, out);
+            i = lirNext(f, i);
+        }
+    }
+    rvFree(et);
+    rvFree(ep);
+    rvFree(eo);
+    return push<string>(out, "}");
+}
+
+func lgGlobal(m: LirModule, g: int) -> string {
+    let mut s = lgSym(m, mget(m, M_GSYM, g)) + " = ";
+    if (mget(m, M_GFLAGS, g) == 0) { s = s + "internal "; }
+    let kind = mget(m, M_GKIND, g);
+    if (kind == G_TLS) { s = s + "thread_local "; }
+    if (kind == G_RODATA) { s = s + "constant "; } else { s = s + "global "; }
+    let off = mget(m, M_GOFF, g);
+    let n = mget(m, M_GLEN, g);
+    // fields: byte runs and pointer relocations, as a packed struct
+    let mut types = "";
+    let mut vals = "";
+    let mut p = 0;
+    let mut run = "";
+    let mut runLen = 0;
+    while (p < n) {
+        let r = lgRelocAt(m, g, p);
+        if (r >= 0) {
+            if (runLen > 0) {
+                types = lgJoin(types, "[" + intstr(runLen) + " x i8]");
+                vals = lgJoin(vals, "[" + intstr(runLen) + " x i8] c\"" + run + "\"");
+                run = "";
+                runLen = 0;
+            }
+            let add = mget(m, M_RADD, r);
+            let target = lgSym(m, mget(m, M_RSYM, r));
+            types = lgJoin(types, "ptr");
+            if (add == 0) { vals = lgJoin(vals, "ptr " + target); } else { vals = lgJoin(vals, "ptr getelementptr (i8, ptr " + target + ", i64 " + intstr(add) + ")"); }
+            p = p + 8;
+        } else {
+            run = run + lgHexByte(mget(m, M_GDATA, off + p));
+            runLen = runLen + 1;
+            p = p + 1;
+        }
+    }
+    if (runLen > 0 || n == 0) {
+        types = lgJoin(types, "[" + intstr(runLen) + " x i8]");
+        vals = lgJoin(vals, "[" + intstr(runLen) + " x i8] c\"" + run + "\"");
+    }
+    return s + "<{ " + types + " }> <{ " + vals + " }>, align " + intstr(mget(m, M_GALIGN, g));
+}
+
+func lgJoin(a: string, b: string) -> string {
+    if (a == "") { return b; }
+    return a + ", " + b;
+}
+
+func lgRelocAt(m: LirModule, g: int, off: int) -> int {
+    for (let mut r = 0; r < mlen(m, M_RGLOB); r = r + 1) {
+        if (mget(m, M_RGLOB, r) == g && mget(m, M_ROFF, r) == off) { return r; }
+    }
+    return -1;
+}
+
+func lgExtern(m: LirModule, e: int) -> string {
+    let mut s = "declare " + lgTy(mget(m, M_ERET, e)) + " " + lgSym(m, mget(m, M_ESYM, e)) + "(";
+    let off = mget(m, M_EPOFF, e);
+    for (let mut k = 0; k < mget(m, M_EPCNT, e); k = k + 1) {
+        if (k > 0) { s = s + ", "; }
+        s = s + lgTy(mget(m, M_EPOOL, off + k));
+    }
+    if (mget(m, M_EVAR, e) != 0) {
+        if (mget(m, M_EPCNT, e) > 0) { s = s + ", "; }
+        s = s + "...";
+    }
+    return s + ")";
+}
+
+/// Whole module as LLVM IR text.
+pub func lirToLlvm(m: LirModule) -> string {
+    let mut lines = vecNew<string>();
+    lines = push<string>(lines, "; LLVM IR printed from LIR (native backend oracle)");
+    for (let mut g = 0; g < mlen(m, M_GSYM); g = g + 1) { lines = push<string>(lines, lgGlobal(m, g)); }
+    for (let mut e = 0; e < mlen(m, M_ESYM); e = e + 1) {
+        // a symbol both declared and defined is printed only as the definition
+        if (lirFindFuncSym(m, mget(m, M_ESYM, e)) < 0) { lines = push<string>(lines, lgExtern(m, e)); }
+    }
+    lines = push<string>(lines, "declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)");
+    lines = push<string>(lines, "declare void @llvm.memmove.p0.p0.i64(ptr, ptr, i64, i1)");
+    lines = push<string>(lines, "declare void @llvm.memset.p0.i64(ptr, i8, i64, i1)");
+    lines = push<string>(lines, "declare void @llvm.trap()");
+    lines = push<string>(lines, "declare ptr @llvm.threadlocal.address.p0(ptr)");
+    lines = push<string>(lines, "declare double @llvm.sqrt.f64(double)");
+    lines = push<string>(lines, "declare float @llvm.sqrt.f32(float)");
+    for (let mut b = 8; b <= 64; b = b * 2) {
+        let it = "i" + intstr(b);
+        lines = push<string>(lines, "declare " + it + " @llvm.ctlz." + it + "(" + it + ", i1)");
+        if (b >= 32) { lines = push<string>(lines, "declare " + it + " @llvm.bswap." + it + "(" + it + ")"); }
+        lines = push<string>(lines, "declare {" + it + ", i1} @llvm.sadd.with.overflow." + it + "(" + it + ", " + it + ")");
+        lines = push<string>(lines, "declare {" + it + ", i1} @llvm.ssub.with.overflow." + it + "(" + it + ", " + it + ")");
+        lines = push<string>(lines, "declare {" + it + ", i1} @llvm.smul.with.overflow." + it + "(" + it + ", " + it + ")");
+    }
+    for (let mut fi = 0; fi < lirNumFuncs(m); fi = fi + 1) {
+        lines = push<string>(lines, "");
+        lines = lgFunc(m, lirFunc(m, fi), lines);
+    }
+    return join(lines, "\n") + "\n";
+}

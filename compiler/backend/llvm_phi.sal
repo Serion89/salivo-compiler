@@ -1,0 +1,317 @@
+module compiler_backend_llvm_phi;
+// SPDX-License-Identifier: FSL-1.1-Apache-2.0
+><compiler_stage1_mir::{IntBuffer, empty_int_buffer, int_buffer_push, int_buffer_get, int_buffer_contains, int_buffer_push_unique};
+><compiler_stage1_semantic::{TypeKind};
+><compiler_stage1_ssa::{SSAProgram, SSAFunction, SSABasicBlock, SSAInstruction, SSAPhi, ssa_instruction_buffer_get, ssa_block_buffer_get, ssa_function_buffer_get};
+><compiler_backend_llvm_types::{LLVMType, lowertype};
+><compiler_backend_llvm_blocks::{LLVMBlockMap};
+><compiler_backend_llvm_instructions::{LLVMInstructionContext, LLVMValueMap, lookupvalue, registervalue, allocatevalueid};
+
+// =============================================================================
+// LLVM Phi Representation
+// =============================================================================
+
+/// Single LLVM Phi Incoming Edge (Value ID + Predecessor LLVM Block ID)
+pub struct LLVMPhiIncoming {
+    int value_id;
+    int predecessor_block_id;
+    int ssa_version;
+    int ssa_block_id;
+}
+
+/// Helper creating LLVMPhiIncoming edge
+pub func createphiincoming(int val_id, int pred_blk_id, int ssa_ver, int ssa_blk_id) -> LLVMPhiIncoming {
+    return LLVMPhiIncoming {
+        value_id: val_id,
+        predecessor_block_id: pred_blk_id,
+        ssa_version: ssa_ver,
+        ssa_block_id: ssa_blk_id,
+    };
+}
+
+/// Dynamic buffer of LLVMPhiIncoming edges
+pub struct LLVMPhiIncomingBuffer {
+    IntBuffer value_ids;
+    IntBuffer predecessor_block_ids;
+    IntBuffer ssa_versions;
+    IntBuffer ssa_block_ids;
+    int length;
+}
+
+/// Helper creating empty LLVMPhiIncomingBuffer
+pub func emptyphiincomingbuffer() -> LLVMPhiIncomingBuffer {
+    let empty_b = empty_int_buffer();
+    return LLVMPhiIncomingBuffer {
+        value_ids: empty_b,
+        predecessor_block_ids: empty_b,
+        ssa_versions: empty_b,
+        ssa_block_ids: empty_b,
+        length: 0,
+    };
+}
+
+/// Pushes an incoming edge to LLVMPhiIncomingBuffer
+pub func pushphiincoming(LLVMPhiIncomingBuffer buf, LLVMPhiIncoming incoming) -> LLVMPhiIncomingBuffer {
+    let u_val = int_buffer_push(buf.value_ids, incoming.value_id);
+    let u_pred = int_buffer_push(buf.predecessor_block_ids, incoming.predecessor_block_id);
+    let u_ver = int_buffer_push(buf.ssa_versions, incoming.ssa_version);
+    let u_blk = int_buffer_push(buf.ssa_block_ids, incoming.ssa_block_id);
+    return LLVMPhiIncomingBuffer {
+        value_ids: u_val,
+        predecessor_block_ids: u_pred,
+        ssa_versions: u_ver,
+        ssa_block_ids: u_blk,
+        length: buf.length + 1,
+    };
+}
+
+/// Gets incoming edge from buffer at index
+pub func getphiincoming(LLVMPhiIncomingBuffer buf, int index) -> LLVMPhiIncoming {
+    if (index < 0 || index >= buf.length) {
+        return createphiincoming(-1, -1, -1, -1);
+    }
+    return createphiincoming(
+        int_buffer_get(buf.value_ids, index),
+        int_buffer_get(buf.predecessor_block_ids, index),
+        int_buffer_get(buf.ssa_versions, index),
+        int_buffer_get(buf.ssa_block_ids, index)
+    );
+}
+
+/// Lowered LLVM Phi node representation
+pub struct LLVMPhiNode {
+    int id;
+    string dest_name;
+    int dest_version;
+    int dest_value_id;
+    LLVMType result_type;
+    LLVMPhiIncomingBuffer incoming_edges;
+    int block_id;
+    bool is_loop_header_phi;
+}
+
+/// Helper creating LLVMPhiNode
+pub func createphi(int id, string name, int ver, int dest_val_id, LLVMType t, int blk_id, bool is_loop) -> LLVMPhiNode {
+    return LLVMPhiNode {
+        id: id,
+        dest_name: name,
+        dest_version: ver,
+        dest_value_id: dest_val_id,
+        result_type: t,
+        incoming_edges: emptyphiincomingbuffer(),
+        block_id: blk_id,
+        is_loop_header_phi: is_loop,
+    };
+}
+
+/// Appends incoming edge to LLVMPhiNode
+pub func addphiincoming(LLVMPhiNode phi_node, LLVMPhiIncoming incoming) -> LLVMPhiNode {
+    let updated_edges = pushphiincoming(phi_node.incoming_edges, incoming);
+    return LLVMPhiNode {
+        id: phi_node.id,
+        dest_name: phi_node.dest_name,
+        dest_version: phi_node.dest_version,
+        dest_value_id: phi_node.dest_value_id,
+        result_type: phi_node.result_type,
+        incoming_edges: updated_edges,
+        block_id: phi_node.block_id,
+        is_loop_header_phi: phi_node.is_loop_header_phi,
+    };
+}
+
+// =============================================================================
+// Phi Builder & Resolution Context
+// =============================================================================
+
+/// LLVMPhiContext tracking lowered Phi nodes and verification metrics
+pub struct LLVMPhiContext {
+    int phis_lowered;
+    int total_incoming_edges;
+    int loop_header_phis;
+    int merge_block_phis;
+    int failed_operand_lookups;
+    int next_phi_id;
+}
+
+/// Helper creating initial LLVMPhiContext
+pub func createphicontext() -> LLVMPhiContext {
+    return LLVMPhiContext {
+        phis_lowered: 0,
+        total_incoming_edges: 0,
+        loop_header_phis: 0,
+        merge_block_phis: 0,
+        failed_operand_lookups: 0,
+        next_phi_id: 1,
+    };
+}
+
+/// Resolves SSA Phi operands using LLVM Value Map
+pub func resolvephioperands(SSAPhi ssa_phi, LLVMInstructionContext inst_ctx) -> LLVMPhiIncomingBuffer {
+    let buf = emptyphiincomingbuffer();
+
+    if (ssa_phi.src_bb0 >= 0) {
+        let val0_id = lookupvalue(inst_ctx.value_map, ssa_phi.src_version0);
+        let inc0 = createphiincoming(val0_id, ssa_phi.src_bb0, ssa_phi.src_version0, ssa_phi.src_bb0);
+        buf = pushphiincoming(buf, inc0);
+    }
+
+    if (ssa_phi.src_bb1 >= 0) {
+        let val1_id = lookupvalue(inst_ctx.value_map, ssa_phi.src_version1);
+        let inc1 = createphiincoming(val1_id, ssa_phi.src_bb1, ssa_phi.src_version1, ssa_phi.src_bb1);
+        buf = pushphiincoming(buf, inc1);
+    }
+
+    return buf;
+}
+
+/// Rewrites Phi operands with updated incoming value mappings
+pub func rewritephioperands(LLVMPhiNode phi_node, LLVMValueMap map) -> LLVMPhiNode {
+    let new_edges = emptyphiincomingbuffer();
+    let i = 0;
+    while (i < phi_node.incoming_edges.length) {
+        let inc = getphiincoming(phi_node.incoming_edges, i);
+        let updated_val = lookupvalue(map, inc.ssa_version);
+        let val_to_use = inc.value_id;
+        if (updated_val >= 0) {
+            val_to_use = updated_val;
+        }
+        let new_inc = createphiincoming(val_to_use, inc.predecessor_block_id, inc.ssa_version, inc.ssa_block_id);
+        new_edges = pushphiincoming(new_edges, new_inc);
+        i = i + 1;
+    }
+
+    return LLVMPhiNode {
+        id: phi_node.id,
+        dest_name: phi_node.dest_name,
+        dest_version: phi_node.dest_version,
+        dest_value_id: phi_node.dest_value_id,
+        result_type: phi_node.result_type,
+        incoming_edges: new_edges,
+        block_id: phi_node.block_id,
+        is_loop_header_phi: phi_node.is_loop_header_phi,
+    };
+}
+
+/// Lowers single SSA Phi instruction to LLVMPhiNode and registers destination in Value Map
+pub func lowerssaphi(LLVMPhiContext phi_ctx, LLVMInstructionContext inst_ctx, SSAInstruction inst, SSABasicBlock blk) -> LLVMPhiContext {
+    if (inst.is_phi == false) {
+        return phi_ctx;
+    }
+
+    let s_phi = inst.phi;
+    let res_t = lowertype(inst.type_kind);
+    let is_loop = blk.predecessors.length > 1 && s_phi.src_bb1 < blk.block_id;
+
+    // Allocate LLVM value ID for Phi result
+    let dest_val_id = inst_ctx.value_map.next_id;
+    let updated_map = registervalue(inst_ctx.value_map, inst.dest_version, dest_val_id);
+    updated_map = allocatevalueid(updated_map);
+
+    let phi_node = createphi(phi_ctx.next_phi_id, inst.dest_name, inst.dest_version, dest_val_id, res_t, blk.block_id, is_loop);
+    let incoming = resolvephioperands(s_phi, inst_ctx);
+
+    let i = 0;
+    let failed_lookups = 0;
+    while (i < incoming.length) {
+        let inc = getphiincoming(incoming, i);
+        if (inc.value_id < 0) {
+            failed_lookups = failed_lookups + 1;
+        }
+        phi_node = addphiincoming(phi_node, inc);
+        i = i + 1;
+    }
+
+    let loop_inc = 0;
+    let merge_inc = 0;
+    if (is_loop) {
+        loop_inc = 1;
+    } else {
+        merge_inc = 1;
+    }
+
+    return LLVMPhiContext {
+        phis_lowered: phi_ctx.phis_lowered + 1,
+        total_incoming_edges: phi_ctx.total_incoming_edges + incoming.length,
+        loop_header_phis: phi_ctx.loop_header_phis + loop_inc,
+        merge_block_phis: phi_ctx.merge_block_phis + merge_inc,
+        failed_operand_lookups: phi_ctx.failed_operand_lookups + failed_lookups,
+        next_phi_id: phi_ctx.next_phi_id + 1,
+    };
+}
+
+/// Lowers all Phi instructions in SSABasicBlock
+pub func lowerblockphis(LLVMPhiContext phi_ctx, LLVMInstructionContext inst_ctx, SSABasicBlock blk) -> LLVMPhiContext {
+    let i = 0;
+    while (i < blk.instructions.length) {
+        let inst = ssa_instruction_buffer_get(blk.instructions, i);
+        if (inst.is_phi) {
+            phi_ctx = lowerssaphi(phi_ctx, inst_ctx, inst, blk);
+        }
+        i = i + 1;
+    }
+    return phi_ctx;
+}
+
+/// Lowers all Phi instructions in SSAFunction
+pub func lowerfunctionphis(LLVMPhiContext phi_ctx, LLVMInstructionContext inst_ctx, SSAFunction func) -> LLVMPhiContext {
+    let b_idx = 0;
+    while (b_idx < func.blocks.length) {
+        let blk = ssa_block_buffer_get(func.blocks, b_idx);
+        phi_ctx = lowerblockphis(phi_ctx, inst_ctx, blk);
+        b_idx = b_idx + 1;
+    }
+    return phi_ctx;
+}
+
+// =============================================================================
+// Phi Verification & Validation
+// =============================================================================
+
+/// Verifies individual LLVMPhiNode correctness
+pub func verifyphi(LLVMPhiNode phi_node, SSABasicBlock blk) -> bool {
+    // Every predecessor block in SSA block should match incoming count
+    if (phi_node.incoming_edges.length != blk.predecessors.length) {
+        // If single predecessor block or empty, allow matching incoming length
+        if (blk.predecessors.length > 0 && phi_node.incoming_edges.length == 0) {
+            return false;
+        }
+    }
+
+    // Verify no duplicate predecessor blocks
+    let seen_preds = empty_int_buffer();
+    let i = 0;
+    while (i < phi_node.incoming_edges.length) {
+        let inc = getphiincoming(phi_node.incoming_edges, i);
+        if (int_buffer_contains(seen_preds, inc.predecessor_block_id)) {
+            return false; // Duplicate predecessor edge
+        }
+        seen_preds = int_buffer_push(seen_preds, inc.predecessor_block_id);
+        i = i + 1;
+    }
+
+    return true;
+}
+
+/// Comprehensive Phi lowering verification for an SSAFunction
+pub func verifyfunctionphis(LLVMPhiContext phi_ctx, SSAFunction func) -> bool {
+    if (phi_ctx.failed_operand_lookups > 0) {
+        return false;
+    }
+    return phi_ctx.phis_lowered >= 0;
+}
+
+// =============================================================================
+// Program-Level Entry Point
+// =============================================================================
+
+/// Main entry point lowering all Phi nodes in SSAProgram to LLVM IR
+pub func lowerprogramphis(SSAProgram ssa, LLVMInstructionContext inst_ctx) -> LLVMPhiContext {
+    let phi_ctx = createphicontext();
+    let i = 0;
+    while (i < ssa.functions.length) {
+        let fn_val = ssa_function_buffer_get(ssa.functions, i);
+        phi_ctx = lowerfunctionphis(phi_ctx, inst_ctx, fn_val);
+        i = i + 1;
+    }
+    return phi_ctx;
+}

@@ -1,0 +1,1324 @@
+// SPDX-License-Identifier: FSL-1.1-Apache-2.0
+use crate::diagnostics::CompilerError;
+use crate::pipeline::CompilationPipeline;
+use crate::project::{load_workspace, Package};
+use crate::stage3_driver::{CompilerChoice, Stage3Outcome, Stage3Toolchain};
+use inkwell::context::Context;
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Mutex;
+
+static STD_FILE_CACHE: Mutex<Option<HashMap<PathBuf, String>>> = Mutex::new(None);
+
+pub(crate) fn read_std_file_cached(path: &Path) -> Result<String, CompilerError> {
+    let mut cache_guard = STD_FILE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    let cache = cache_guard.get_or_insert_with(HashMap::new);
+    if let Some(content) = cache.get(path) {
+        return Ok(content.clone());
+    }
+    let content = fs::read_to_string(path).map_err(CompilerError::from)?;
+    cache.insert(path.to_path_buf(), content.clone());
+    Ok(content)
+}
+
+pub(crate) fn find_std_dir() -> PathBuf {
+    if let Ok(env_std) = std::env::var("SALIVO_STD_PATH") {
+        let p = PathBuf::from(env_std);
+        if p.is_dir() {
+            return p;
+        }
+    }
+
+    if let Ok(exe_path) = std::env::current_exe() {
+        if let Some(exe_dir) = exe_path.parent() {
+            let candidate_paths = [
+                exe_dir.join("..").join("lib").join("salivo").join("std"),
+                exe_dir.join("std"),
+                exe_dir.join("..").join("std"),
+            ];
+            for cand in &candidate_paths {
+                if cand.is_dir() {
+                    return cand.clone();
+                }
+            }
+        }
+        let mut climb = exe_path;
+        while climb.pop() {
+            let std_path = climb.join("std");
+            if std_path.is_dir() {
+                return std_path;
+            }
+            let lib_std = climb.join("lib").join("salivo").join("std");
+            if lib_std.is_dir() {
+                return lib_std;
+            }
+        }
+    }
+
+    let mut current = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    loop {
+        let std_path = current.join("std");
+        if std_path.is_dir() {
+            return std_path;
+        }
+        if !current.pop() {
+            break;
+        }
+    }
+
+    let home = std::env::var("USERPROFILE")
+        .or_else(|_| std::env::var("HOME"))
+        .unwrap_or_else(|_| ".".to_string());
+    let user_std = Path::new(&home)
+        .join(".salivo")
+        .join("lib")
+        .join("salivo")
+        .join("std");
+    if user_std.is_dir() {
+        return user_std;
+    }
+    let user_std_direct = Path::new(&home).join(".salivo").join("std");
+    if user_std_direct.is_dir() {
+        return user_std_direct;
+    }
+
+    PathBuf::from("std")
+}
+
+fn discover_project_files(dir: &Path) -> Result<Vec<PathBuf>, std::io::Error> {
+    let mut files = Vec::new();
+    if dir.is_dir() {
+        let mut entries: Vec<_> = fs::read_dir(dir)?.collect::<Result<_, _>>()?;
+        entries.sort_by_key(|entry| entry.file_name());
+        for entry in entries {
+            let path = entry.path();
+            if path.is_dir() {
+                let name = entry.file_name().to_string_lossy().to_string();
+                if name == "packages" || name == "target" || name.starts_with('.') {
+                    continue;
+                }
+                files.extend(discover_project_files(&path)?);
+            } else if path.extension().and_then(|s| s.to_str()) == Some("sal") {
+                files.push(path);
+            }
+        }
+    }
+    Ok(files)
+}
+
+fn extract_header_imports(source: &str) -> Vec<String> {
+    let mut headers = Vec::new();
+    let mut in_block_comment = false;
+    let mut cleaned = String::new();
+
+    for line in source.lines() {
+        let mut line_str = line;
+
+        // Handle block comments across multiple lines
+        if in_block_comment {
+            if let Some(end_idx) = line_str.find("*/") {
+                line_str = &line_str[end_idx + 2..];
+                in_block_comment = false;
+            } else {
+                cleaned.push('\n');
+                continue;
+            }
+        }
+
+        // Strip single-line block comments /* ... */
+        let mut cleaned_line = String::new();
+        let mut remainder = line_str;
+        while let Some(start_idx) = remainder.find("/*") {
+            cleaned_line.push_str(&remainder[..start_idx]);
+            if let Some(end_idx) = remainder[start_idx + 2..].find("*/") {
+                let actual_end = start_idx + 2 + end_idx + 2;
+                remainder = &remainder[actual_end..];
+            } else {
+                in_block_comment = true;
+                remainder = "";
+                break;
+            }
+        }
+        cleaned_line.push_str(remainder);
+
+        // Strip single-line comments //
+        let code_part = if let Some(comment_idx) = cleaned_line.find("//") {
+            &cleaned_line[..comment_idx]
+        } else {
+            &cleaned_line
+        };
+
+        cleaned.push_str(code_part);
+        cleaned.push('\n');
+    }
+
+    // Extract all >< header imports across the entire source (supports multi-line)
+    let mut code_remainder = cleaned.as_str();
+    while let Some(start_pos) = code_remainder.find("><") {
+        let after_prefix = &code_remainder[start_pos + 2..];
+        if let Some(semi_pos) = after_prefix.find(';') {
+            let decl = after_prefix[..semi_pos].trim();
+            if let Some(idx) = decl.find("::{") {
+                let prefix = decl[..idx].trim();
+                if !prefix.is_empty() {
+                    headers.push(prefix.to_string());
+                }
+            } else if let Some(idx) = decl.find(".{") {
+                let prefix = decl[..idx].trim();
+                if !prefix.is_empty() {
+                    headers.push(prefix.to_string());
+                }
+            } else {
+                let mod_name = decl.split_whitespace().next().unwrap_or("").trim();
+                if !mod_name.is_empty() {
+                    headers.push(mod_name.to_string());
+                }
+            }
+            code_remainder = &after_prefix[semi_pos + 1..];
+        } else {
+            break;
+        }
+    }
+    headers
+}
+
+fn has_module_declaration(content: &str) -> bool {
+    let mut in_block_comment = false;
+    for line in content.lines() {
+        let mut line_str = line;
+
+        if in_block_comment {
+            if let Some(end_idx) = line_str.find("*/") {
+                line_str = &line_str[end_idx + 2..];
+                in_block_comment = false;
+            } else {
+                continue;
+            }
+        }
+
+        let mut cleaned_line = String::new();
+        let mut remainder = line_str;
+        while let Some(start_idx) = remainder.find("/*") {
+            cleaned_line.push_str(&remainder[..start_idx]);
+            if let Some(end_idx) = remainder[start_idx + 2..].find("*/") {
+                let actual_end = start_idx + 2 + end_idx + 2;
+                remainder = &remainder[actual_end..];
+            } else {
+                in_block_comment = true;
+                remainder = "";
+                break;
+            }
+        }
+        cleaned_line.push_str(remainder);
+
+        let code_part = if let Some(comment_idx) = cleaned_line.find("//") {
+            &cleaned_line[..comment_idx]
+        } else {
+            &cleaned_line
+        };
+
+        // a leading UTF-8 byte order mark (U+FEFF) is not whitespace to `trim`
+        let trimmed = code_part.trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
+        if trimmed.starts_with("module ") {
+            return true;
+        }
+    }
+    false
+}
+
+fn resolve_on_demand_headers(
+    headers: &[String],
+    std_dir: &Path,
+    workspace_dir: Option<&Path>,
+    loaded: &mut HashSet<String>,
+    output: &mut String,
+) -> Result<(), CompilerError> {
+    for header in headers {
+        // Strictly reject any legacy std_ headers
+        if header.starts_with("std_") || header.starts_with("std.") || header == "std" {
+            let suggested = header
+                .strip_prefix("std_")
+                .or_else(|| header.strip_prefix("std."))
+                .unwrap_or(header);
+            return Err(CompilerError::SemanticError(vec![format!(
+                "Banned legacy header import '><{}'. Standard library headers must strictly use the canonical '><salivo.std.{}' format.",
+                header,
+                suggested
+            )]));
+        }
+
+        // 1. Resolve standard library modules (canonical salivo.std.<mod> ONLY)
+        let mod_stem_opt = if let Some(suffix) = header.strip_prefix("salivo.std.") {
+            Some(suffix.split('.').next().unwrap_or(suffix))
+        } else {
+            None
+        };
+
+        if let Some(mod_stem) = mod_stem_opt {
+            let std_file = std_dir.join(format!("{}.sal", mod_stem));
+            if std_file.exists() && std_file.is_file() {
+                let mod_key = format!("salivo.std.{}", mod_stem);
+                if loaded.insert(mod_key) {
+                    let content = read_std_file_cached(&std_file)?;
+                    let nested_headers = extract_header_imports(&content);
+                    resolve_on_demand_headers(
+                        &nested_headers,
+                        std_dir,
+                        workspace_dir,
+                        loaded,
+                        output,
+                    )?;
+                    if !has_module_declaration(&content) {
+                        output.push_str(&format!("module salivo.std.{};\n", mod_stem));
+                    }
+                    output.push_str(&content);
+                    output.push_str("\n\n");
+                }
+                continue;
+            }
+        }
+
+        // 2. Check if it's an official package header
+        let pkg_stem = if let Some(suffix) = header.strip_prefix("salivo_") {
+            suffix
+        } else if let Some(suffix) = header.strip_prefix("@salivo/") {
+            suffix
+        } else if let Some(suffix) = header.strip_prefix("@salivostd/") {
+            suffix
+        } else if let Some(suffix) = header.strip_prefix("salivostd_") {
+            suffix
+        } else if let Some(suffix) = header.strip_prefix("salivo.") {
+            suffix
+        } else if let Some(suffix) = header.strip_prefix("salivo") {
+            if suffix.is_empty() {
+                header.as_str()
+            } else {
+                suffix
+            }
+        } else {
+            header.as_str()
+        };
+
+        let pkg_stem_hyphen = pkg_stem.replace('_', "-");
+
+        let mut roots = Vec::new();
+        if let Some(base_dir) = workspace_dir {
+            roots.push(base_dir.join("packages"));
+        }
+        if let Ok(cache_env) = std::env::var("SALIVO_CACHE_DIR") {
+            roots.push(PathBuf::from(cache_env).join("packages"));
+        } else {
+            let home = std::env::var("USERPROFILE")
+                .or_else(|_| std::env::var("HOME"))
+                .unwrap_or_else(|_| ".".to_string());
+            roots.push(
+                Path::new(&home)
+                    .join(".salivo")
+                    .join("cache")
+                    .join("packages"),
+            );
+        }
+
+        for pkgs_root in roots {
+            if !pkgs_root.is_dir() {
+                continue;
+            }
+
+            let mut pkg_dirs = vec![
+                pkgs_root.join("@salivostd").join(pkg_stem),
+                pkgs_root.join("@salivostd").join(&pkg_stem_hyphen),
+                pkgs_root.join("@salivo").join(pkg_stem),
+                pkgs_root.join("@salivo").join(&pkg_stem_hyphen),
+                pkgs_root.join(pkg_stem),
+                pkgs_root.join(&pkg_stem_hyphen),
+                pkgs_root.join(format!("{}-framework", pkg_stem)),
+                pkgs_root.join(format!("{}-framework", pkg_stem_hyphen)),
+                pkgs_root.join(format!("salivo_{}", pkg_stem)),
+                pkgs_root.join(format!("salivo-{}", pkg_stem)),
+                pkgs_root.join(format!("salivo-{}", pkg_stem_hyphen)),
+            ];
+
+            if pkg_stem == "cliframework" {
+                pkg_dirs.push(pkgs_root.join("cli-framework"));
+                pkg_dirs.push(pkgs_root.join("cli-framework-framework"));
+                pkg_dirs.push(pkgs_root.join("@salivo").join("cli-framework"));
+            }
+
+            if let Ok(entries) = fs::read_dir(&pkgs_root) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if path.is_dir() {
+                        let dirname = entry.file_name().to_string_lossy().to_string();
+                        if dirname.starts_with('@') {
+                            // Scoped directory e.g. @salivostd/math
+                            pkg_dirs.push(path.join(pkg_stem));
+                            pkg_dirs.push(path.join(&pkg_stem_hyphen));
+                            if pkg_stem == "cliframework" {
+                                pkg_dirs.push(path.join("cli-framework"));
+                            }
+                        }
+                        let norm_dir = dirname.replace('-', "_").replace("_framework", "");
+                        let norm_stem = pkg_stem
+                            .replace('-', "_")
+                            .replace("_framework", "")
+                            .replace("framework", "");
+                        if norm_dir == norm_stem
+                            || norm_dir == format!("{}_framework", norm_stem)
+                            || norm_dir == format!("salivo_{}", norm_stem)
+                            || norm_dir == format!("salivo_{}_framework", norm_stem)
+                        {
+                            pkg_dirs.push(path);
+                        }
+                    }
+                }
+            }
+
+            let mut found = false;
+            for p in &pkg_dirs {
+                if !p.exists() || !p.is_dir() {
+                    continue;
+                }
+
+                let pkg_key = format!("pkg_{}", pkg_stem);
+                if loaded.insert(pkg_key) {
+                    let mut src_dir = if p.join("src").exists() {
+                        p.join("src")
+                    } else {
+                        p.clone()
+                    };
+
+                    // If version subdirectories exist (e.g. packages/@org/pkg/1.0.0/src)
+                    if !src_dir.join("lib.sal").exists() && !src_dir.join("main.sal").exists() {
+                        if let Ok(sub_entries) = fs::read_dir(p) {
+                            for sub in sub_entries.flatten() {
+                                let sub_p = sub.path();
+                                if sub_p.is_dir() && sub_p.join("src").exists() {
+                                    src_dir = sub_p.join("src");
+                                    break;
+                                }
+                            }
+                        }
+                    }
+
+                    if let Ok(pkg_files) = discover_project_files(&src_dir) {
+                        for pf in pkg_files {
+                            if pf.file_name().and_then(|n| n.to_str()) == Some("main.sal") {
+                                continue;
+                            }
+                            let content = fs::read_to_string(&pf).map_err(CompilerError::from)?;
+                            let nested = extract_header_imports(&content);
+                            resolve_on_demand_headers(
+                                &nested,
+                                std_dir,
+                                workspace_dir,
+                                loaded,
+                                output,
+                            )?;
+                            let stem = pf.file_stem().unwrap().to_str().unwrap();
+                            if !has_module_declaration(&content) {
+                                let mod_name = if stem == "lib" {
+                                    header.clone()
+                                } else {
+                                    format!("{}_{}", header, stem)
+                                };
+                                output.push_str(&format!("module {};\n", mod_name));
+                            }
+                            output.push_str(&content);
+                            output.push_str("\n\n");
+                        }
+                    }
+                }
+                found = true;
+                break;
+            }
+            if found {
+                break;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Reads a project source file with async syntax desugared (salivo_frontend::desugar), so the
+/// imports it adds are resolved like the file's own.
+fn read_desugared(file: &Path) -> Result<String, CompilerError> {
+    let content = fs::read_to_string(file).map_err(CompilerError::from)?;
+    salivo_frontend::desugar::desugar_async(&content)
+        .map_err(|e| CompilerError::ParseError(vec![format!("{}: {}", file.display(), e)]))
+}
+
+fn get_package_source(pkg: &Package) -> Result<String, CompilerError> {
+    package_source(pkg, true)
+}
+
+/// A package's modules in one source; `desugar` rewrites async syntax for the Rust pipeline
+/// (Stage 3 reads it natively)
+fn package_source(pkg: &Package, desugar: bool) -> Result<String, CompilerError> {
+    let mut combined = String::new();
+    let project_files = discover_project_files(&pkg.path).unwrap_or_default();
+
+    for file in project_files {
+        let content = if desugar {
+            read_desugared(&file)?
+        } else {
+            fs::read_to_string(&file).map_err(CompilerError::from)?
+        };
+        let stem = file.file_stem().unwrap().to_str().unwrap();
+        if !has_module_declaration(&content) {
+            let mod_name = if stem == "main" { "main" } else { stem };
+            combined.push_str(&format!("module {};\n", mod_name));
+        }
+        combined.push_str(&content);
+        combined.push_str("\n\n");
+    }
+    Ok(combined)
+}
+
+fn get_legacy_source(file_path: &str) -> Result<(String, usize), CompilerError> {
+    let std_dir = find_std_dir();
+    let prelude_path = std_dir.join("prelude.sal");
+    let mut combined = String::new();
+    let mut loaded_modules = HashSet::new();
+    if prelude_path.exists() {
+        let content = fs::read_to_string(&prelude_path).map_err(CompilerError::from)?;
+        combined.push_str(&content);
+        combined.push_str("\n\n");
+        loaded_modules.insert("salivo.std.prelude".to_string());
+    }
+    let core_path = std_dir.join("core.sal");
+    if core_path.exists() {
+        let content = fs::read_to_string(&core_path).map_err(CompilerError::from)?;
+        if !has_module_declaration(&content) {
+            combined.push_str("module salivo.std.core;\n");
+        }
+        combined.push_str(&content);
+        combined.push_str("\n\n");
+        loaded_modules.insert("salivo.std.core".to_string());
+    }
+
+    let entry_path = if Path::new(file_path).is_absolute() {
+        Path::new(file_path).to_path_buf()
+    } else {
+        std::env::current_dir().unwrap().join(file_path)
+    };
+
+    let project_files = if entry_path.is_dir() {
+        discover_project_files(&entry_path)?
+    } else {
+        vec![entry_path.to_path_buf()]
+    };
+
+    let mut current_dir_opt = if entry_path.is_dir() {
+        Some(entry_path.to_path_buf())
+    } else {
+        entry_path.parent().map(|p| p.to_path_buf())
+    };
+
+    let mut workspace_dir = None;
+    while let Some(mut current) = current_dir_opt.clone() {
+        if current.join("salivo.toml").exists() || current.join("packages").exists() {
+            workspace_dir = Some(current);
+            break;
+        }
+        if !current.pop() {
+            break;
+        }
+        current_dir_opt = Some(current);
+    }
+
+    // 2. Scan entry files for all header imports and resolve on-demand!
+    let mut all_headers = Vec::new();
+    let mut project_file_contents = Vec::new();
+    for file in &project_files {
+        let content = read_desugared(file)?;
+        all_headers.extend(extract_header_imports(&content));
+        project_file_contents.push((file.clone(), content));
+    }
+
+    resolve_on_demand_headers(
+        &all_headers,
+        &std_dir,
+        workspace_dir.as_deref(),
+        &mut loaded_modules,
+        &mut combined,
+    )?;
+
+    // 3. Append project files
+    let header_lines = combined.lines().count();
+    let mut line_offset = header_lines;
+    let single_file_entry = project_file_contents.len() == 1;
+    for (file, content) in project_file_contents {
+        let stem = file.file_stem().unwrap().to_str().unwrap();
+        if !has_module_declaration(&content) {
+            let contains_main_func = content.contains("func main(")
+                || content.contains("func main (")
+                || content.contains("func main<")
+                || content.contains("func main <");
+            let mod_name = if stem == "main" || single_file_entry || contains_main_func {
+                "main"
+            } else {
+                stem
+            };
+            combined.push_str(&format!("module {};\n", mod_name));
+            line_offset += 1;
+        }
+        combined.push_str(&content);
+        combined.push_str("\n\n");
+    }
+
+    Ok((combined, line_offset))
+}
+
+fn compile_source(
+    source: &str,
+    out_path: &Path,
+    keep_temp: bool,
+    verbose: bool,
+    is_bin: bool,
+    opt_level: salivo_backend::target::SalivoOptLevel,
+    native_cpu: bool,
+    line_offset: usize,
+) -> Result<(), CompilerError> {
+    let mut pipeline = CompilationPipeline::new(source, verbose);
+    pipeline.opt_level = opt_level;
+    pipeline.native_cpu = native_cpu;
+    pipeline.line_offset = line_offset;
+    let meta = pipeline.compile("main", out_path, keep_temp, is_bin)?;
+    if verbose && meta.is_some() {
+        println!(
+            "Compilation Successful. Executable at {}",
+            out_path.display()
+        );
+    }
+    Ok(())
+}
+
+fn get_out_path(file_path: &Path) -> PathBuf {
+    let stem = file_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("out");
+    let bin_name = if cfg!(target_os = "windows") {
+        format!("{}.exe", stem)
+    } else {
+        stem.to_string()
+    };
+    let build_dir = Path::new("build");
+    let _ = fs::create_dir_all(build_dir);
+    build_dir.join(bin_name)
+}
+
+/// Stage 37.1: cross-compiles one source file for a non-native target. Only `wasm32` exists; it
+/// needs the Stage 3 compiler and never falls back to a native build.
+pub fn build_target(
+    file: &str,
+    target: &str,
+    verbose: bool,
+    opt_level: salivo_backend::target::SalivoOptLevel,
+    compiler: Option<&str>,
+) -> Result<(), CompilerError> {
+    let fail = |msg: String| {
+        Err(CompilerError::IoError(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            msg,
+        )))
+    };
+    if target != "wasm32" {
+        return fail(format!(
+            "unknown target '{}' (supported: native, wasm32)",
+            target
+        ));
+    }
+    if CompilerChoice::resolve(compiler)? != CompilerChoice::Stage3 {
+        return fail("the wasm32 target is implemented by the Stage 3 compiler only".into());
+    }
+    let p = Path::new(file);
+    let is_package = p.is_dir() && p.join("salivo.toml").exists();
+    if !p.is_file() && !is_package {
+        return fail(format!(
+            "{} is neither a source file nor a package directory (salivo.toml)",
+            file
+        ));
+    }
+    let tools = Stage3Toolchain::locate().ok_or_else(|| {
+        CompilerError::IoError(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "Stage 3 compiler not found",
+        ))
+    })?;
+    check(file, verbose)?;
+    // A binary package compiles as one source (its modules after its dependencies' modules), like
+    // a native package build, into <package>/build/<name>.wasm
+    let (src_path, out_path, joined) = if is_package {
+        let workspace = load_workspace(p)?;
+        let here = fs::canonicalize(p).map_err(CompilerError::IoError)?;
+        let bins: Vec<&Package> = workspace
+            .packages
+            .values()
+            .filter(|k| k.package_type == crate::manifest::PackageType::Bin)
+            .collect();
+        let pkg = bins
+            .iter()
+            .find(|k| fs::canonicalize(&k.path).ok().as_deref() == Some(here.as_path()))
+            .or(if bins.len() == 1 { bins.first() } else { None })
+            .copied();
+        let Some(pkg) = pkg else {
+            return fail(format!(
+                "{}: the wasm32 target builds one binary package (type = \"bin\")",
+                file
+            ));
+        };
+        let mut src = String::new();
+        for dep_name in &pkg.dependencies {
+            if let Some(dep_pkg) = workspace.packages.get(dep_name) {
+                src.push_str(&package_source(dep_pkg, false)?);
+            }
+        }
+        src.push_str(&package_source(pkg, false)?);
+        let build_dir = pkg.path.join("build");
+        fs::create_dir_all(&build_dir).map_err(CompilerError::IoError)?;
+        let joined = build_dir.join(format!("{}.stage3.sal", pkg.name));
+        fs::write(&joined, &src).map_err(CompilerError::IoError)?;
+        let out = build_dir.join(format!("{}.wasm", pkg.name));
+        (joined.clone(), out, Some(joined))
+    } else {
+        (
+            p.to_path_buf(),
+            get_out_path(p).with_extension("wasm"),
+            None,
+        )
+    };
+    let _ = fs::remove_file(&out_path);
+    std::env::set_var("SALIVO_TARGET_TRIPLE", "wasm32-unknown-unknown");
+    let outcome = crate::stage3_driver::compile(
+        &tools,
+        &src_path,
+        &out_path,
+        &find_std_dir(),
+        opt_level,
+        false,
+        false,
+        verbose,
+    );
+    if let Some(j) = joined {
+        let _ = fs::remove_file(j);
+    }
+    let outcome = outcome?;
+    match outcome {
+        Stage3Outcome::Built => {
+            println!("wasm32 module: {}", out_path.display());
+            Ok(())
+        }
+        Stage3Outcome::Unsupported(reason) => match reason.split("undefined symbol: ").nth(1) {
+            Some(sym) => fail(format!(
+                "{} uses '{}', a runtime API not available on wasm32",
+                file,
+                sym.trim()
+            )),
+            None => fail(format!("wasm32 compilation of {} failed: {}", file, reason)),
+        },
+    }
+}
+
+pub fn build(
+    file: &str,
+    keep_temp: bool,
+    verbose: bool,
+    opt_level: salivo_backend::target::SalivoOptLevel,
+    native_cpu: bool,
+    compiler: CompilerChoice,
+) -> Result<(), CompilerError> {
+    let p = Path::new(file);
+    let is_dir = p.is_dir();
+
+    let entry_src = if p.is_file() {
+        fs::read_to_string(p).ok()
+    } else {
+        None
+    };
+
+    // Stage 37.2/37.3: the browser bridge exists only in wasm32 modules; never build a native
+    // binary that would link (or fake) it
+    if let Some(api) = entry_src.as_deref().and_then(browser_api_use) {
+        return Err(CompilerError::IoError(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            format!(
+                "{} uses {}, which is only available in the browser: build it with --target wasm32",
+                file, api
+            ),
+        )));
+    }
+
+    // A capability policy is enforced only by Kiln's linker (Stage 3: single files and binary
+    // packages): refuse every route that would build without it instead of silently skipping the check
+    let policy = crate::stage3_driver::capability_policy();
+    let is_package = is_dir && p.join("salivo.toml").exists();
+    if policy
+        && (compiler != CompilerChoice::Stage3
+            || !(p.is_file() || is_package)
+            || Stage3Toolchain::locate().is_none())
+    {
+        return Err(CompilerError::LinkerError(
+            "--deny/--caps/--budget/--certify/--sla need the Stage 3 compiler with the Kiln backend and a source file or package".to_string(),
+        ));
+    }
+
+    // The Rust pipeline frees almost nothing (no ownership analysis), so it is never used unless asked
+    // for (`--compiler rust` / SALIVO_COMPILER=rust, Salivo developers): Stage 3 builds files and
+    // packages, and a program it cannot compile is an error naming the gap, not a silent Rust build.
+    let rust_hint = "pass --compiler rust to build with the Rust pipeline (Salivo developers only: it frees almost no memory)";
+    if compiler == CompilerChoice::Stage3 && Stage3Toolchain::locate().is_none() {
+        return Err(CompilerError::BackendError(format!(
+            "the Stage 3 compiler (salivoc) was not found next to sf or through SALIVO_STAGE3_COMPILER / SALIVO_STAGE3_DIR; reinstall the SDK, or {}",
+            rust_hint
+        )));
+    }
+    if compiler == CompilerChoice::Stage3 && is_dir && !is_package {
+        return Err(CompilerError::BackendError(format!(
+            "{} has no salivo.toml: create a package with `spm new`, or {}",
+            file, rust_hint
+        )));
+    }
+
+    // Single files go to the self-hosted Stage 3 compiler (packages: see the salivo.toml branch below)
+    if compiler == CompilerChoice::Stage3 && p.is_file() {
+        if let Some(tools) = Stage3Toolchain::locate() {
+            // Same acceptance rules and diagnostics as the Rust compiler
+            check(file, verbose)?;
+            let out_path = get_out_path(p);
+            match crate::stage3_driver::compile(
+                &tools,
+                p,
+                &out_path,
+                &find_std_dir(),
+                opt_level,
+                native_cpu,
+                keep_temp,
+                verbose,
+            )? {
+                Stage3Outcome::Built => return Ok(()),
+                Stage3Outcome::Unsupported(reason) => {
+                    return Err(CompilerError::BackendError(format!(
+                        "Stage 3 cannot compile {} yet: {}
+{}",
+                        file, reason, rust_hint
+                    )))
+                }
+            }
+        }
+    }
+
+    if is_package {
+        let workspace = load_workspace(p)?;
+        if verbose {
+            println!(
+                "Found workspace/package. Build order: {:?}",
+                workspace.build_order
+            );
+        }
+        let (dep_graph, _lock) = crate::resolver::resolve_workspace_dependencies(p)?;
+        let build_plan = crate::build_plan::BuildPlan::create(&dep_graph, p, false)?;
+        if verbose {
+            println!(
+                "Incremental Build Plan created with {} step(s).",
+                build_plan.steps.len()
+            );
+        }
+        let std_dir = find_std_dir();
+        let base_prelude = get_base_prelude(&std_dir)?;
+        // Binary packages go to Stage 3 too: their modules and dependencies in one source, with
+        // the std imports left for Stage 3 to resolve. Same diagnostics as the Rust compiler first.
+        let stage3 = if compiler == CompilerChoice::Stage3 {
+            Stage3Toolchain::locate()
+        } else {
+            None
+        };
+        if stage3.is_some() {
+            check(file, verbose)?;
+        }
+
+        // With a policy, every binary is relinked (an up-to-date one never went through the check),
+        // and with several binaries each gets its own manifest: <caps>.<package>
+        let manifest = std::env::var("SALIVO_CAP_MANIFEST").unwrap_or_default();
+        let bins = workspace
+            .packages
+            .values()
+            .filter(|pkg| pkg.package_type == crate::manifest::PackageType::Bin)
+            .count();
+        for step in &build_plan.steps {
+            if !policy && !step.needs_rebuild && step.output_binary.exists() {
+                if verbose {
+                    println!("Skipping package {} (up to date)", step.package_name);
+                }
+                continue;
+            }
+            if let Some(pkg) = workspace.packages.get(&step.package_name) {
+                // A library has no code of its own to emit: the check above covered it, and its
+                // source is compiled into every binary that depends on it
+                if stage3.is_some() && pkg.package_type != crate::manifest::PackageType::Bin {
+                    continue;
+                }
+                if let (Some(tools), crate::manifest::PackageType::Bin) =
+                    (&stage3, &pkg.package_type)
+                {
+                    let mut src = String::new();
+                    for dep_name in &pkg.dependencies {
+                        if let Some(dep_pkg) = workspace.packages.get(dep_name) {
+                            src.push_str(&package_source(dep_pkg, false)?);
+                        }
+                    }
+                    src.push_str(&package_source(pkg, false)?);
+                    let joined = step
+                        .output_binary
+                        .with_file_name(format!("{}.stage3.sal", step.package_name));
+                    if let Some(parent) = joined.parent() {
+                        fs::create_dir_all(parent).map_err(CompilerError::IoError)?;
+                    }
+                    fs::write(&joined, &src).map_err(CompilerError::IoError)?;
+                    if !manifest.is_empty() && bins > 1 {
+                        std::env::set_var("SALIVO_CAP_MANIFEST", format!("{}.{}", manifest, pkg.name));
+                    }
+                    let outcome = crate::stage3_driver::compile(
+                        tools,
+                        &joined,
+                        &step.output_binary,
+                        &std_dir,
+                        opt_level,
+                        native_cpu,
+                        keep_temp,
+                        verbose,
+                    );
+                    if !keep_temp {
+                        let _ = fs::remove_file(&joined);
+                    }
+                    match outcome? {
+                        Stage3Outcome::Built => continue,
+                        Stage3Outcome::Unsupported(reason) => {
+                            return Err(CompilerError::BackendError(format!(
+                                "Stage 3 cannot compile package {} yet: {}
+{}",
+                                pkg.name, reason, rust_hint
+                            )))
+                        }
+                    }
+                }
+                let mut combined = base_prelude.clone();
+                let mut loaded_modules = HashSet::from([
+                    "salivo.std.prelude".to_string(),
+                    "salivo.std.core".to_string(),
+                    "std_prelude".to_string(),
+                    "std_core".to_string(),
+                ]);
+                let mut all_headers = Vec::new();
+
+                for dep_name in &pkg.dependencies {
+                    if let Some(dep_pkg) = workspace.packages.get(dep_name) {
+                        let dep_src = get_package_source(dep_pkg)?;
+                        all_headers.extend(extract_header_imports(&dep_src));
+                        combined.push_str(&dep_src);
+                    }
+                }
+                let pkg_src = get_package_source(pkg)?;
+                all_headers.extend(extract_header_imports(&pkg_src));
+
+                let mut on_demand_headers_src = String::new();
+                resolve_on_demand_headers(
+                    &all_headers,
+                    &std_dir,
+                    Some(p),
+                    &mut loaded_modules,
+                    &mut on_demand_headers_src,
+                )?;
+
+                combined.insert_str(base_prelude.len(), &on_demand_headers_src);
+                combined.push_str(&pkg_src);
+
+                let is_bin = pkg.package_type == crate::manifest::PackageType::Bin;
+                let out_path = &step.output_binary;
+                if verbose {
+                    println!("Compiling package {}...", pkg.name);
+                }
+                let line_offset =
+                    base_prelude.lines().count() + on_demand_headers_src.lines().count();
+                compile_source(
+                    &combined,
+                    out_path,
+                    keep_temp,
+                    verbose,
+                    is_bin,
+                    opt_level,
+                    native_cpu,
+                    line_offset,
+                )?;
+            }
+        }
+    } else {
+        // Legacy
+        let (source, line_offset) = get_legacy_source(file)?;
+        let out_path = get_out_path(p);
+        compile_source(
+            &source,
+            &out_path,
+            keep_temp,
+            verbose,
+            true,
+            opt_level,
+            native_cpu,
+            line_offset,
+        )?;
+    }
+
+    Ok(())
+}
+
+fn get_base_prelude(std_dir: &Path) -> Result<String, CompilerError> {
+    let mut base = String::new();
+    let prelude_path = std_dir.join("prelude.sal");
+    if prelude_path.exists() {
+        base.push_str(&read_std_file_cached(&prelude_path)?);
+        base.push_str("\n\n");
+    }
+    let core_path = std_dir.join("core.sal");
+    if core_path.exists() {
+        let core_c = read_std_file_cached(&core_path)?;
+        if !core_c.contains("module ") {
+            base.push_str("module salivo.std.core;\n");
+        }
+        base.push_str(&core_c);
+        base.push_str("\n\n");
+    }
+    Ok(base)
+}
+
+pub fn run(
+    file: &str,
+    verbose: bool,
+    opt_level: salivo_backend::target::SalivoOptLevel,
+    native_cpu: bool,
+    compiler: CompilerChoice,
+    program_args: &[String],
+) -> Result<(), CompilerError> {
+    let started = std::time::Instant::now();
+    let p = Path::new(file);
+
+    let source = if p.is_dir() && p.join("salivo.toml").exists() {
+        let workspace = load_workspace(p)?;
+        let std_dir = find_std_dir();
+        let mut combined = get_base_prelude(&std_dir)?;
+        let mut loaded_modules = HashSet::from([
+            "salivo.std.prelude".to_string(),
+            "salivo.std.core".to_string(),
+            "std_prelude".to_string(),
+            "std_core".to_string(),
+        ]);
+        let mut all_headers = Vec::new();
+        let mut pkg_sources = String::new();
+
+        for pkg_name in &workspace.build_order {
+            if let Some(pkg) = workspace.packages.get(pkg_name) {
+                let pkg_src = get_package_source(pkg)?;
+                all_headers.extend(extract_header_imports(&pkg_src));
+                pkg_sources.push_str(&pkg_src);
+            }
+        }
+
+        resolve_on_demand_headers(
+            &all_headers,
+            &std_dir,
+            Some(p),
+            &mut loaded_modules,
+            &mut combined,
+        )?;
+        combined.push_str(&pkg_sources);
+        combined
+    } else {
+        get_legacy_source(file).map(|(s, _)| s).unwrap_or_default()
+    };
+
+    // Binaries from the two compilers are cached apart, and a new Stage 3 binary invalidates its entries
+    let cache_source = match (compiler, p.is_file()) {
+        (CompilerChoice::Stage3, true) => match Stage3Toolchain::locate() {
+            Some(tools) => format!("{}\0stage3:{}", source, tools.fingerprint()),
+            None => source.clone(),
+        },
+        _ => source.clone(),
+    };
+    // The backend and the capability policy decide what binary (or build failure) a source gives, so
+    // they are part of the key; a manifest request must reach the linker, so it skips the cache
+    let cache_source = format!(
+        "{} backend:{} deny:{} certify:{} sla:{} strip:{} optimize:{}",
+        cache_source,
+        std::env::var("SALIVO_BACKEND").unwrap_or_default(),
+        std::env::var("SALIVO_DENY").unwrap_or_default(),
+        std::env::var("SALIVO_CERTIFY").unwrap_or_default(),
+        std::env::var("SALIVO_SLA_INSNS").unwrap_or_default(),
+        std::env::var("SALIVO_STRIP").unwrap_or_default(),
+        std::env::var("SALIVO_OPTIMIZE").unwrap_or_default()
+    );
+    // a debug build's PDB stays next to the build output, so -g runs are never served from the cache
+    let use_cache = ["SALIVO_CAP_MANIFEST", "SALIVO_BUDGET", "SALIVO_DEBUG"]
+        .iter()
+        .all(|k| std::env::var(k).map(|v| v.is_empty()).unwrap_or(true));
+
+    // 1. Check Executable Cache
+    let cache_key = crate::exec_cache::ExecCache::compute_cache_key(&cache_source, p, opt_level);
+    if let Some(cached_exe) = crate::exec_cache::ExecCache::cached_executable(&cache_key).filter(|_| use_cache) {
+        if verbose {
+            println!(
+                "Cache hit! Executing cached binary {}...",
+                cached_exe.display()
+            );
+        }
+        let compile = started.elapsed();
+        let ran = std::time::Instant::now();
+        let status = Command::new(&cached_exe)
+            .args(program_args)
+            .stdin(std::process::Stdio::inherit())
+            .status()
+            .map_err(CompilerError::IoError)?;
+        report_run_time(compile, true, ran.elapsed(), status.code());
+        std::process::exit(status.code().unwrap_or(1));
+    }
+
+    // 2. Cache Miss — Build and link binary to output directory
+    build(file, false, verbose, opt_level, native_cpu, compiler)?;
+
+    let out_path = if p.is_dir() && p.join("salivo.toml").exists() {
+        let workspace = load_workspace(p)?;
+        let mut last_bin = None;
+        for pkg_name in workspace.build_order {
+            if let Some(pkg) = workspace.packages.get(&pkg_name) {
+                if pkg.package_type == crate::manifest::PackageType::Bin {
+                    last_bin = Some(pkg_name);
+                }
+            }
+        }
+        if let Some(name) = last_bin {
+            let target_dir = p.join("target").join("debug");
+            let bin_name = if cfg!(windows) {
+                format!("{}.exe", name)
+            } else {
+                name
+            };
+            target_dir.join(bin_name)
+        } else {
+            return Err(CompilerError::IoError(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "No executable package found in workspace to run",
+            )));
+        }
+    } else {
+        get_out_path(p)
+    };
+
+    // Store compiled executable in cache for future instant runs
+    if use_cache {
+        let _ = crate::exec_cache::ExecCache::store_built(&cache_key, &out_path);
+    }
+
+    if verbose {
+        println!("Executing {}...", out_path.display());
+    }
+
+    let compile = started.elapsed();
+    let ran = std::time::Instant::now();
+    let status = Command::new(&out_path)
+        .args(program_args)
+        .stdin(std::process::Stdio::inherit())
+        .status()
+        .map_err(CompilerError::IoError)?;
+    report_run_time(compile, false, ran.elapsed(), status.code());
+
+    std::process::exit(status.code().unwrap_or(1));
+}
+
+/// After `sf run`, one line on stderr with the compile and run times, when stderr is a terminal
+/// (scripts and tests that capture output get exactly the program's own output)
+fn report_run_time(
+    compile: std::time::Duration,
+    cached: bool,
+    run: std::time::Duration,
+    code: Option<i32>,
+) {
+    use std::io::IsTerminal;
+    if !std::io::stderr().is_terminal() {
+        return;
+    }
+    let fmt = |d: std::time::Duration| {
+        if d.as_secs_f64() >= 1.0 {
+            format!("{:.2}s", d.as_secs_f64())
+        } else {
+            format!("{}ms", d.as_millis())
+        }
+    };
+    let compiled = if cached {
+        format!("compiled {} (cached)", fmt(compile))
+    } else {
+        format!("compiled in {}", fmt(compile))
+    };
+    let exit = match code {
+        Some(0) => String::new(),
+        Some(c) => format!(", exit code {}", c),
+        None => ", terminated".to_string(),
+    };
+    eprintln!(
+        "
+[sf] {}, ran in {}{}",
+        compiled,
+        fmt(run),
+        exit
+    );
+}
+
+pub fn check(file: &str, verbose: bool) -> Result<(), CompilerError> {
+    let p = Path::new(file);
+    if p.is_dir() && p.join("salivo.toml").exists() {
+        let workspace = load_workspace(p)?;
+        let std_dir = find_std_dir();
+        let base_prelude = get_base_prelude(&std_dir)?;
+
+        for pkg_name in workspace.build_order {
+            // registry dependencies appear in the build order but are not workspace packages:
+            // they are checked as part of the packages that import them (like the build loops)
+            let Some(pkg) = workspace.packages.get(&pkg_name) else {
+                continue;
+            };
+            let mut combined = base_prelude.clone();
+            let mut loaded_modules = HashSet::from([
+                "salivo.std.prelude".to_string(),
+                "salivo.std.core".to_string(),
+                "std_prelude".to_string(),
+                "std_core".to_string(),
+            ]);
+            let mut all_headers = Vec::new();
+
+            for dep_name in &pkg.dependencies {
+                if let Some(dep_pkg) = workspace.packages.get(dep_name) {
+                    let dep_src = get_package_source(dep_pkg)?;
+                    all_headers.extend(extract_header_imports(&dep_src));
+                    combined.push_str(&dep_src);
+                }
+            }
+            let pkg_src = get_package_source(pkg)?;
+            all_headers.extend(extract_header_imports(&pkg_src));
+
+            let mut on_demand_headers_src = String::new();
+            resolve_on_demand_headers(
+                &all_headers,
+                &std_dir,
+                Some(p),
+                &mut loaded_modules,
+                &mut on_demand_headers_src,
+            )?;
+
+            combined.insert_str(base_prelude.len(), &on_demand_headers_src);
+            combined.push_str(&pkg_src);
+
+            let line_offset = base_prelude.lines().count() + on_demand_headers_src.lines().count();
+            let mut pipeline = CompilationPipeline::new(&combined, verbose);
+            pipeline.line_offset = line_offset;
+            let ast = pipeline.run_frontend()?;
+            let _ = pipeline.run_semantic(&ast)?;
+        }
+    } else {
+        let (source, line_offset) = get_legacy_source(file)?;
+        let mut pipeline = CompilationPipeline::new(&source, verbose);
+        pipeline.line_offset = line_offset;
+        let ast = pipeline.run_frontend()?;
+        let _ = pipeline.run_semantic(&ast)?;
+    }
+
+    if verbose {
+        println!("Check Successful.");
+    }
+    Ok(())
+}
+
+// Stubs for the rest (can be improved later, but they're mostly for debugging so legacy mode is fine)
+pub fn tokens(file: &str, _verbose: bool) -> Result<(), CompilerError> {
+    let (source, line_offset) = get_legacy_source(file)?;
+    let lexer = salivo_frontend::lexer::Lexer::new(&source);
+    match lexer.lex() {
+        Ok(tokens) => {
+            for t in tokens {
+                println!("{:?}", t);
+            }
+            Ok(())
+        }
+        Err(e) => Err(CompilerError::LexError(vec![
+            crate::diagnostics::format_lex_error(&source, &e, line_offset),
+        ])),
+    }
+}
+pub fn ast(file: &str, verbose: bool) -> Result<(), CompilerError> {
+    let (source, line_offset) = get_legacy_source(file)?;
+    let mut pipeline = CompilationPipeline::new(&source, verbose);
+    pipeline.line_offset = line_offset;
+    let ast = pipeline.run_frontend()?;
+    println!("{:#?}", ast);
+    Ok(())
+}
+pub fn hir(file: &str, verbose: bool) -> Result<(), CompilerError> {
+    let (source, line_offset) = get_legacy_source(file)?;
+    let mut pipeline = CompilationPipeline::new(&source, verbose);
+    pipeline.line_offset = line_offset;
+    let ast = pipeline.run_frontend()?;
+    let sm = pipeline.run_semantic(&ast)?;
+    println!("{:#?}", pipeline.run_hir(&ast, &sm)?);
+    Ok(())
+}
+pub fn mir(file: &str, verbose: bool) -> Result<(), CompilerError> {
+    let (source, line_offset) = get_legacy_source(file)?;
+    let mut pipeline = CompilationPipeline::new(&source, verbose);
+    pipeline.line_offset = line_offset;
+    let ast = pipeline.run_frontend()?;
+    let sm = pipeline.run_semantic(&ast)?;
+    let hir = pipeline.run_hir(&ast, &sm)?;
+    println!("{:#?}", pipeline.run_mir(&hir)?);
+    Ok(())
+}
+pub fn ssa(file: &str, verbose: bool) -> Result<(), CompilerError> {
+    let (source, line_offset) = get_legacy_source(file)?;
+    let mut pipeline = CompilationPipeline::new(&source, verbose);
+    pipeline.line_offset = line_offset;
+    let ast = pipeline.run_frontend()?;
+    let sm = pipeline.run_semantic(&ast)?;
+    let hir = pipeline.run_hir(&ast, &sm)?;
+    let mir = pipeline.run_mir(&hir)?;
+    println!("{:#?}", pipeline.run_ssa_and_optimize(&mir)?);
+    Ok(())
+}
+pub fn ir(file: &str, verbose: bool) -> Result<(), CompilerError> {
+    let (source, line_offset) = get_legacy_source(file)?;
+    let mut pipeline = CompilationPipeline::new(&source, verbose);
+    pipeline.line_offset = line_offset;
+    let ast = pipeline.run_frontend()?;
+    let sm = pipeline.run_semantic(&ast)?;
+    let hir = pipeline.run_hir(&ast, &sm)?;
+    let mir = pipeline.run_mir(&hir)?;
+    let opt_ssa = pipeline.run_ssa_and_optimize(&mir)?;
+    let ctx = Context::create();
+    pipeline
+        .generate_llvm(&ctx, &opt_ssa, &sm, "main")?
+        .print_to_stderr();
+    Ok(())
+}
+
+/// The browser-only API a source file uses (salivo.std.browser, salivo.std.ui or an `rtbr*`
+/// intrinsic), if any
+fn browser_api_use(src: &str) -> Option<&'static str> {
+    if src.contains("><salivo.std.browser") {
+        Some("salivo.std.browser")
+    } else if src.contains("><salivo.std.ui") {
+        Some("salivo.std.ui")
+    } else if src
+        .match_indices("rtbr")
+        .any(|(i, _)| i == 0 || !src.as_bytes()[i - 1].is_ascii_alphanumeric())
+    {
+        Some("a browser intrinsic (rtbr*)")
+    } else {
+        None
+    }
+}

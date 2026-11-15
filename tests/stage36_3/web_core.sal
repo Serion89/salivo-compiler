@@ -1,0 +1,376 @@
+module main;
+
+// Stage 36.3 core framework tests over real sockets: routing, request/response, middleware,
+// errors, request IDs, request limits and security headers, on HTTP/1.1 and HTTP/2.
+
+><salivo.std.core::{Result, panic};
+><salivo.std.runtime::{runtimeCreate, runtimeRun, runtimeShutdown, runtimeJoin, runtimeDestroy, spawn, join, sleep};
+><salivo.std.http::{protoHttp1, protoHttp2, httpConnect, request, addHeader, sendRequest, awaitResponse, readAll, freeStream, httpClose};
+><salivo.std.web::{
+    WebServer, WebCtx, WebResponse, WebError, webServer, route, listen, shutdown, useMiddleware, next, onError,
+    setLimits, setParseLimits, sendText, sendJson, sendStatus, sendError, setHeader, streamStart, streamText,
+    streamEnd, param, queryParam, reqMethod, reqPath, reqHeader, reqProtocol, requestId, readText, readJson,
+    statusFor, keepText, errorStatus, errorMessage, securityHeaders, securityPolicy, hsts, requestLogger, webRequest,
+    respHeader, respHeaderCount, metric, metricRequests, metric2xx, metric4xx, metric5xx, metricActive,
+    metricsText, jsonValid, validHeaderValue
+};
+
+global let g_port = 0;
+// Per-request strings are freed when the request ends, so the order trace is an integer.
+global let g_trace = 0;
+global let g_handled = 0;
+global let g_kept = "";
+
+func check(cond: bool, what: string) {
+    if (!cond) { panic("FAILED: " + what); }
+}
+
+func get(proto: int, target: string, headers: string) -> WebResponse {
+    return webRequest("127.0.0.1", g_port, proto, "GET", target, headers, "", 1048576);
+}
+
+func call(proto: int, method: string, target: string, headers: string, body: string) -> WebResponse {
+    return webRequest("127.0.0.1", g_port, proto, method, target, headers, body, 1048576);
+}
+
+// ---- handlers ------------------------------------------------------------------------------
+
+func hUsersList(ctx: WebCtx) -> int { return sendText(ctx, 200, "users"); }
+func hUsersMe(ctx: WebCtx) -> int { return sendText(ctx, 200, "me"); }
+func hUserId(ctx: WebCtx) -> int { return sendText(ctx, 200, "user=" + param(ctx, "id")); }
+func hUserRest(ctx: WebCtx) -> int { return sendText(ctx, 200, "rest=" + param(ctx, "rest")); }
+func hPost(ctx: WebCtx) -> int {
+    return sendText(ctx, 200, "user=" + param(ctx, "id") + " post=" + param(ctx, "post"));
+}
+func hFiles(ctx: WebCtx) -> int { return sendText(ctx, 200, "file=" + param(ctx, "path")); }
+func hCreate(ctx: WebCtx) -> int {
+    let body = readText(ctx);
+    if (!body.is_ok) { return statusFor(body.error); }
+    return sendText(ctx, 201, "created:" + body.value);
+}
+func hJsonEcho(ctx: WebCtx) -> int {
+    let body = readJson(ctx);
+    if (!body.is_ok) { return statusFor(body.error); }
+    return sendJson(ctx, 200, body.value);
+}
+func hMethod(ctx: WebCtx) -> int { return sendText(ctx, 200, "method=" + reqMethod(ctx)); }
+func hQuery(ctx: WebCtx) -> int { return sendText(ctx, 200, "q=" + queryParam(ctx, "q") + " n=" + queryParam(ctx, "n")); }
+func hNoContent(ctx: WebCtx) -> int { return sendText(ctx, 204, "this body must not be sent"); }
+func hNotModified(ctx: WebCtx) -> int { return sendStatus(ctx, 304); }
+func hBadJson(ctx: WebCtx) -> int { return sendJson(ctx, 200, "{\"a\":"); }
+func hJson(ctx: WebCtx) -> int { return sendJson(ctx, 200, "{\"ok\":true,\"list\":[1,2,3]}"); }
+func hConflict(ctx: WebCtx) -> int { return 409; }
+func hSilent(ctx: WebCtx) -> int { return 0; }
+func hStream(ctx: WebCtx) -> int {
+    let s = streamStart(ctx, 200, "text/plain");
+    if (s < 0) { return s; }
+    for (let mut i = 0; i < 50; i = i + 1) {
+        let w = streamText(ctx, $"line {i}\n");
+        if (w < 0) { return w; }
+    }
+    return streamEnd(ctx);
+}
+func hInject(ctx: WebCtx) -> int {
+    let a = setHeader(ctx, "x-evil", "a\r\nset-cookie: pwned=1");
+    let b = setHeader(ctx, "bad name", "v");
+    let c2 = setHeader(ctx, "content-length", "1");
+    if (a.is_ok || b.is_ok || c2.is_ok) { return sendText(ctx, 200, "accepted"); }
+    return sendText(ctx, 200, "rejected");
+}
+func hKeep(ctx: WebCtx) -> int {
+    g_kept = keepText(ctx, "kept:" + param(ctx, "v"));
+    return sendText(ctx, 200, "stored");
+}
+func hKept(ctx: WebCtx) -> int { return sendText(ctx, 200, g_kept); }
+func hRid(ctx: WebCtx) -> int { return sendText(ctx, 200, requestId(ctx)); }
+func hTrace(ctx: WebCtx) -> int {
+    g_trace = g_trace * 10 + 3;
+    g_handled = g_handled + 1;
+    return sendText(ctx, 200, "traced");
+}
+func hHidden(ctx: WebCtx) -> int {
+    g_handled = g_handled + 1;
+    return sendText(ctx, 200, "should never run");
+}
+func hTwice(ctx: WebCtx) -> int {
+    let a = sendText(ctx, 200, "first");
+    let b = sendText(ctx, 500, "second");
+    if (b >= 0) { panic("second response accepted"); }
+    return a;
+}
+
+// ---- middleware ----------------------------------------------------------------------------
+
+func mwA(ctx: WebCtx) -> int {
+    if (reqPath(ctx) == "/trace") { g_trace = g_trace * 10 + 1; }
+    let r = next(ctx);
+    if (reqPath(ctx) == "/trace") { g_trace = g_trace * 10 + 5; }
+    return r;
+}
+
+func mwB(ctx: WebCtx) -> int {
+    if (reqPath(ctx) == "/blocked") { return 403; }
+    if (reqPath(ctx) == "/trace") { g_trace = g_trace * 10 + 2; }
+    let r = next(ctx);
+    if (reqPath(ctx) == "/trace") { g_trace = g_trace * 10 + 4; }
+    return r;
+}
+
+func customError(ctx: WebCtx) -> int {
+    if (errorStatus(ctx) == 418) { return sendText(ctx, 418, "custom teapot: " + errorMessage(ctx)); }
+    return 0;
+}
+func hTeapot(ctx: WebCtx) -> int { return 418; }
+
+func build() -> WebServer {
+    let srv = webServer();
+    let l = setLimits(srv, 4096, 40, 8192, 512);
+    check(l.is_ok, "setLimits");
+    let p = setParseLimits(srv, 4, 8, 1000);
+    check(p.is_ok, "setParseLimits");
+    let sp = securityPolicy(srv, "DENY", "no-referrer", "default-src 'none'");
+    check(sp.is_ok, "securityPolicy");
+    let h = hsts(srv, 31536000, true, false);
+    check(h.is_ok, "hsts");
+    check(useMiddleware(srv, securityHeaders).is_ok, "use securityHeaders");
+    check(useMiddleware(srv, mwA).is_ok, "use mwA");
+    check(useMiddleware(srv, mwB).is_ok, "use mwB");
+    onError(srv, customError);
+    check(route(srv, "GET", "/users", hUsersList).is_ok, "route /users");
+    check(route(srv, "GET", "/users/me", hUsersMe).is_ok, "route /users/me");
+    check(route(srv, "GET", "/users/:id", hUserId).is_ok, "route /users/:id");
+    check(route(srv, "GET", "/users/*rest", hUserRest).is_ok, "route /users/*rest");
+    check(route(srv, "GET", "/users/:id/posts/:post", hPost).is_ok, "route posts");
+    check(route(srv, "GET", "/files/*path", hFiles).is_ok, "route files");
+    check(route(srv, "POST", "/users", hCreate).is_ok, "route POST /users");
+    check(route(srv, "POST", "/json", hJsonEcho).is_ok, "route POST /json");
+    check(route(srv, "PUT", "/m", hMethod).is_ok, "PUT");
+    check(route(srv, "PATCH", "/m", hMethod).is_ok, "PATCH");
+    check(route(srv, "DELETE", "/m", hMethod).is_ok, "DELETE");
+    check(route(srv, "OPTIONS", "/m", hMethod).is_ok, "OPTIONS");
+    check(route(srv, "HEAD", "/m", hMethod).is_ok, "HEAD");
+    check(route(srv, "GET", "/q", hQuery).is_ok, "q");
+    check(route(srv, "GET", "/nocontent", hNoContent).is_ok, "204");
+    check(route(srv, "GET", "/notmodified", hNotModified).is_ok, "304");
+    check(route(srv, "GET", "/badjson", hBadJson).is_ok, "badjson");
+    check(route(srv, "GET", "/json", hJson).is_ok, "json");
+    check(route(srv, "GET", "/conflict", hConflict).is_ok, "conflict");
+    check(route(srv, "GET", "/silent", hSilent).is_ok, "silent");
+    check(route(srv, "GET", "/stream", hStream).is_ok, "stream");
+    check(route(srv, "GET", "/inject", hInject).is_ok, "inject");
+    check(route(srv, "GET", "/rid", hRid).is_ok, "rid");
+    check(route(srv, "GET", "/keep/:v", hKeep).is_ok, "keep");
+    check(route(srv, "GET", "/kept", hKept).is_ok, "kept");
+    check(route(srv, "GET", "/trace", hTrace).is_ok, "trace");
+    check(route(srv, "GET", "/blocked", hHidden).is_ok, "blocked");
+    check(route(srv, "GET", "/teapot", hTeapot).is_ok, "teapot");
+    check(route(srv, "GET", "/twice", hTwice).is_ok, "twice");
+    return srv;
+}
+
+func testRouteRegistration(srv: WebServer) {
+    let d = route(srv, "GET", "/users/:other", hUserId);
+    check(!d.is_ok && d.error == WebError::DuplicateRoute, "duplicate parameter route rejected");
+    check(route(srv, "GET", "/users", hUsersList).error == WebError::DuplicateRoute, "duplicate static route rejected");
+    check(route(srv, "GET", "/users/*x", hUsersList).error == WebError::DuplicateRoute, "duplicate wildcard route rejected");
+    check(route(srv, "GET", "/a/*w/b", hUsersList).error == WebError::InvalidRoute, "wildcard must be last");
+    check(route(srv, "GET", "/a/:x/:x", hUsersList).error == WebError::InvalidRoute, "repeated parameter name");
+    check(route(srv, "GET", "no-slash", hUsersList).error == WebError::InvalidRoute, "pattern must start with /");
+    check(route(srv, "GET", "/a/../b", hUsersList).error == WebError::InvalidRoute, "dot segment pattern");
+    check(route(srv, "GET", "/p/:a/:b/:c/:d/:e", hUsersList).error == WebError::InvalidRoute, "route parameter limit");
+    check(route(srv, "TRACE", "/t", hUsersList).error == WebError::InvalidArgument, "unsupported method");
+    check(route(srv, "GET", "/x", 0).error == WebError::InvalidArgument, "null handler");
+    outln("route registration ok");
+}
+
+func testRouting(proto: int) {
+    check(get(proto, "/users", "").body == "users", "static route");
+    check(get(proto, "/users/me", "").body == "me", "static beats parameter");
+    check(get(proto, "/users/42", "").body == "user=42", "parameter route");
+    check(get(proto, "/users/a%20b", "").body == "user=a b", "decoded parameter");
+    check(get(proto, "/users/42/posts/7", "").body == "user=42 post=7", "two parameters");
+    check(get(proto, "/users/42/x/y", "").body == "rest=42/x/y", "wildcard after static/parameter");
+    check(get(proto, "/files/a/b/c.txt", "").body == "file=a/b/c.txt", "wildcard capture");
+    let nf = get(proto, "/missing", "");
+    check(nf.status == 404, "404");
+    check(find(nf.body, "\"status\":404") >= 0, "structured 404 body");
+    check(respHeader(nf, "content-type") == "application/json", "error content type");
+    let na = call(proto, "DELETE", "/users", "", "");
+    check(na.status == 405, "405");
+    check(find(respHeader(na, "allow"), "GET") >= 0 && find(respHeader(na, "allow"), "POST") >= 0, "Allow header lists methods");
+    let hd = call(proto, "HEAD", "/users", "", "");
+    check(hd.status == 200 && hd.body == "", "HEAD served by GET route without body");
+    check(call(proto, "PUT", "/m", "", "").body == "method=PUT", "PUT");
+    check(call(proto, "PATCH", "/m", "", "").body == "method=PATCH", "PATCH");
+    check(call(proto, "DELETE", "/m", "", "").body == "method=DELETE", "DELETE");
+    check(call(proto, "OPTIONS", "/m", "", "").body == "method=OPTIONS", "OPTIONS");
+    check(call(proto, "HEAD", "/m", "", "").status == 200, "explicit HEAD route");
+    check(get(proto, "/q?q=a+b%21&n=1", "").body == "q=a b! n=1", "query decoding");
+    check(get(proto, "/users/bad%zz", "").status == 400, "malformed percent escape");
+    check(get(proto, "/users/nul%00", "").status == 400, "percent-encoded NUL");
+    check(get(proto, "/files/../secret", "").status == 400, "dot-dot traversal");
+    check(get(proto, "/files/%2e%2e/secret", "").status == 400, "encoded traversal");
+    check(get(proto, "/files/%2E%2E/secret", "").status == 400, "upper-case encoded traversal");
+    check(get(proto, "/files/a/%2e/b", "").status == 400, "encoded dot segment");
+    check(get(proto, "/files/%252e%252e/secret", "").body == "file=%2e%2e/secret", "double encoding decoded once");
+    check(get(proto, "/files/a%5c..%5cb", "").status == 400, "backslash traversal");
+}
+
+func testResponses(proto: int) {
+    let p = call(proto, "POST", "/users", "content-type: text/plain", "alice");
+    check(p.status == 201 && p.body == "created:alice", "POST body");
+    let j = call(proto, "POST", "/json", "content-type: application/json", "{\"a\":[1,{\"b\":null}]}");
+    check(j.status == 200 && j.body == "{\"a\":[1,{\"b\":null}]}" && respHeader(j, "content-type") == "application/json", "JSON echo");
+    check(call(proto, "POST", "/json", "content-type: text/plain", "{}").status == 415, "415 wrong media type");
+    check(call(proto, "POST", "/json", "content-type: application/json", "{\"a\":").status == 400, "400 malformed JSON");
+    check(call(proto, "POST", "/json", "content-type: application/json", "[[[[[[[[[[1]]]]]]]]]]").status == 400, "JSON depth limit");
+    let js = get(proto, "/json", "");
+    check(js.status == 200 && respHeader(js, "content-type") == "application/json", "sendJson");
+    check(get(proto, "/badjson", "").status == 500, "invalid JSON never sent");
+    let nc = get(proto, "/nocontent", "");
+    check(nc.status == 204 && nc.body == "", "204 without body");
+    let nm = get(proto, "/notmodified", "");
+    check(nm.status == 304 && nm.body == "", "304 without body");
+    let st = get(proto, "/stream", "");
+    check(st.status == 200 && find(st.body, "line 0\n") == 0 && find(st.body, "line 49\n") > 0, "streamed response");
+    check(get(proto, "/inject", "").body == "rejected", "header injection refused");
+    let cf = get(proto, "/conflict", "");
+    check(cf.status == 409 && find(cf.body, "\"status\":409") >= 0, "handler-returned error status");
+    let sl = get(proto, "/silent", "");
+    check(sl.status == 500, "handler that never answers gets 500");
+    check(find(sl.body, "salivo") < 0 && find(sl.body, "\\") < 0, "no internals in error body");
+    check(get(proto, "/twice", "").body == "first", "second response refused");
+    let tp = get(proto, "/teapot", "");
+    check(tp.status == 418 && tp.body == "custom teapot: Client Error", "custom error handler");
+    let sec = get(proto, "/users", "");
+    check(respHeader(sec, "x-content-type-options") == "nosniff", "nosniff");
+    check(respHeader(sec, "x-frame-options") == "DENY", "frame options");
+    check(respHeader(sec, "referrer-policy") == "no-referrer", "referrer policy");
+    check(respHeader(sec, "content-security-policy") == "default-src 'none'", "CSP");
+    check(respHeader(sec, "strict-transport-security") == "max-age=31536000; includeSubDomains", "HSTS");
+    check(respHeaderCount(sec, "x-frame-options") == 1, "no duplicate security headers");
+}
+
+func testMiddleware(proto: int) {
+    g_trace = 0;
+    let t = get(proto, "/trace", "");
+    check(t.body == "traced", "traced request");
+    check(g_trace == 12345, $"middleware order A>B>H<B<A: {g_trace}");
+    let before = g_handled;
+    let b = get(proto, "/blocked", "");
+    check(b.status == 403 && g_handled == before, "short-circuit stops the chain before the handler");
+    check(find(b.body, "\"status\":403") >= 0, "short-circuit error is structured");
+}
+
+func testRequestIds(proto: int) {
+    let a = get(proto, "/rid", "");
+    check(len(a.body) > 13 && respHeader(a, "x-request-id") == a.body, "generated request id");
+    let b = get(proto, "/rid", "x-request-id: client-abc.123_Z");
+    check(b.body == "client-abc.123_Z" && respHeader(b, "x-request-id") == "client-abc.123_Z", "propagated request id");
+    let c = get(proto, "/rid", "x-request-id: bad id with spaces");
+    check(c.body != "bad id with spaces" && len(c.body) > 13, "malformed request id replaced");
+    let longId = "x-request-id: " + "a1234567890123456789012345678901234567890123456789012345678901234567890";
+    check(get(proto, "/rid", longId).body != "a1234567890123456789012345678901234567890123456789012345678901234567890", "oversized request id replaced");
+}
+
+func testLimits(proto: int) {
+    let big = "0123456789012345678901234567890123456789012345678901234567890123";
+    let mut body = "";
+    for (let mut i = 0; i < 80; i = i + 1) { body = body + big; }
+    check(call(proto, "POST", "/users", "content-type: text/plain", body).status == 413, "oversized body 413");
+    let mut uri = "/users/";
+    for (let mut i = 0; i < 12; i = i + 1) { uri = uri + big; }
+    let u = get(proto, uri, "");
+    check(u.status == 414 || u.status == 431 || u.status == 400, $"oversized URI rejected ({u.status})");
+    let mut many = "";
+    for (let mut i = 0; i < 60; i = i + 1) { many = many + $"x-h{i}: v\n"; }
+    let m = get(proto, "/users", many);
+    check(m.status == 431 || m.status < 0, $"too many headers rejected ({m.status})");
+    let mut huge = "x-big: ";
+    for (let mut i = 0; i < 160; i = i + 1) { huge = huge + big; }
+    let h = get(proto, "/users", huge);
+    check(h.status == 431 || h.status < 0, $"oversized headers rejected ({h.status})");
+    check(get(proto, "/users", "").status == 200, "server healthy after limit violations");
+}
+
+func concurrentWorker(i: int) -> int {
+    let r = get(protoHttp2(), $"/users/{i}", "");
+    if (r.body != $"user={i}") { return 0 - 1; }
+    return 1;
+}
+
+// HTTP/2 multiplexing: several streams on one connection, served concurrently.
+func testMultiplex() {
+    let c = httpConnect("127.0.0.1", g_port, protoHttp2()).value;
+    let mut streams = 0;
+    for (let mut round = 0; round < 4; round = round + 1) {
+        let s1 = request(c, "GET", "/users/1").value;
+        let s2 = request(c, "GET", "/users/2").value;
+        let s3 = request(c, "GET", "/stream").value;
+        let a = sendRequest(s1, 0);
+        let b = sendRequest(s2, 0);
+        let d = sendRequest(s3, 0);
+        check(awaitResponse(s1).value == 200 && awaitResponse(s2).value == 200 && awaitResponse(s3).value == 200, "multiplexed statuses");
+        let f1 = freeStream(s1);
+        let f2 = freeStream(s2);
+        let f3 = freeStream(s3);
+        streams = streams + 3;
+    }
+    let q = httpClose(c);
+    let mut tasks = 0;
+    let mut okc = 0;
+    for (let mut i = 0; i < 20; i = i + 1) {
+        let t = spawn(concurrentWorker, i).value;
+        if (join(t).value == 1) { okc = okc + 1; }
+        tasks = tasks + 1;
+    }
+    check(okc == tasks, "concurrent HTTP/2 clients");
+    outln($"HTTP/2 multiplexing ok ({streams} streams on one connection)");
+}
+
+func rootTask(arg: int) -> int {
+    let srv = build();
+    testRouteRegistration(srv);
+    let lp = listen(srv, "127.0.0.1", 0);
+    check(lp.is_ok, "listen");
+    g_port = lp.value;
+    testRouting(protoHttp1());
+    testRouting(protoHttp2());
+    outln("routing ok (HTTP/1.1 + HTTP/2)");
+    testResponses(protoHttp1());
+    testResponses(protoHttp2());
+    outln("responses ok (HTTP/1.1 + HTTP/2)");
+    testMiddleware(protoHttp1());
+    testMiddleware(protoHttp2());
+    outln("middleware ok");
+    testRequestIds(protoHttp1());
+    testRequestIds(protoHttp2());
+    outln("request ids ok");
+    check(get(protoHttp1(), "/keep/abc", "").body == "stored", "keep request");
+    for (let mut i = 0; i < 50; i = i + 1) { let x = get(protoHttp2(), $"/users/{i}", ""); }
+    check(get(protoHttp1(), "/kept", "").body == "kept:abc", "keepText survives later requests");
+    outln("request heap ok");
+    testLimits(protoHttp1());
+    outln("request limits ok");
+    testMultiplex();
+    check(metric(srv, metricRequests()) > 100, "request metric");
+    check(metric(srv, metric2xx()) > 50 && metric(srv, metric4xx()) > 10 && metric(srv, metric5xx()) > 0, "status metrics");
+    check(find(metricsText(srv), "web_requests_total ") == 0, "metrics text");
+    let s = shutdown(srv);
+    check(s.is_ok && metric(srv, metricActive()) == 0, "clean shutdown");
+    outln("WEB CORE OK");
+    return 0;
+}
+
+pub func main() -> int {
+    let rt = runtimeCreate(4).value;
+    let r = runtimeRun(rt, rootTask, 0);
+    let s = runtimeShutdown(rt);
+    let j = runtimeJoin(rt, 10000);
+    let d = runtimeDestroy(rt);
+    if (!r.is_ok || r.value != 0) { return 1; }
+    // runtimeDestroy fails if any task, socket, HTTP connection or stream was leaked
+    if (!d.is_ok) { outln("FAILED: runtime objects leaked"); return 1; }
+    outln("runtime objects released");
+    return 0;
+}

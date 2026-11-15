@@ -1,0 +1,165 @@
+module compiler.stage3.optimizer.optimizer_pipeline;
+// SPDX-License-Identifier: FSL-1.1-Apache-2.0
+
+><salivo.std.collections::{Vec, vecNew, veccap, push, get, veclen};
+><compiler.stage3.ssa::{SsaProgram, SsaFunction, SsaInstruction};
+><compiler.stage3.optimizer.constant_folding::{foldConstants, reduceStrength, markNoWrap};
+><compiler.stage3.optimizer.cse::{eliminateCommonSubexpressions};
+><compiler.stage3.optimizer.copy_propagation::{propagateCopies};
+><compiler.stage3.optimizer.dce::{eliminateDeadCode};
+><compiler.stage3.optimizer.sccp::{propagateConditionalConstants, forwardSingleStores};
+><compiler.stage3.optimizer.gvn::{globalValueNumbering};
+><compiler.stage3.optimizer.licm::{hoistLoopInvariants};
+><salivo.std.core::{outln};
+><compiler.stage3.tokens::{intToStr};
+><compiler.stage3.backend::{findTextIndex};
+
+/// Per-function SSA optimization before LLVM emission: constant folding, conditional constant
+/// propagation (SCCP), global value numbering, block-local CSE, copy propagation, loop-invariant code
+/// motion and dead-code elimination. SALIVO_OPT_STATS=1 prints what each pass changed.
+pub func runOptimizerPipeline(ssa: SsaProgram) -> SsaProgram {
+    let fn_len = veclen<SsaFunction>(ssa.functions);
+    let mut functions = veccap<SsaFunction>(fn_len + 8);
+    let mut all_insts = vecNew<SsaInstruction>();
+    let mut removed = 0;
+    let mut total = 0;
+    let stats = env("SALIVO_OPT_STATS", "") != "";
+    // SALIVO_OPT_PASSES selects the global passes (default all): any of sccp, gvn, licm, bsr, nsw, or none
+    let passes = env("SALIVO_OPT_PASSES", "sccp,gvn,licm,bsr,nsw");
+    let use_bsr = findTextIndex(passes, "bsr") >= 0;
+    let use_sccp = findTextIndex(passes, "sccp") >= 0;
+    let use_gvn = findTextIndex(passes, "gvn") >= 0;
+    let use_licm = findTextIndex(passes, "licm") >= 0;
+    let use_nsw = findTextIndex(passes, "nsw") >= 0;
+    let mut n_sccp = 0;
+    let mut n_gvn = 0;
+    let mut n_licm = 0;
+    let mut n_bsr = 0;
+    let mut n_nsw = 0;
+    let dump_fn = env("SALIVO_DUMP_SSA", "");
+    let mut i = 0;
+    while (i < fn_len) {
+        let f = get<SsaFunction>(ssa.functions, i);
+        if (dump_fn == f.name) { dumpSsa(f.instructions); }
+        let mut folded = foldConstants(f.instructions);
+        if (use_sccp || use_gvn || use_licm) {
+            folded = foldConstants(propagateCopies(forwardSingleStores(folded)));
+        }
+        let mut branched = folded;
+        if (use_sccp) { branched = propagateConditionalConstants(folded); }
+        let mut numbered = branched;
+        if (use_gvn) { numbered = globalValueNumbering(branched); }
+        let deduped = eliminateCommonSubexpressions(numbered);
+        let propagated = propagateCopies(deduped);
+        let mut hoisted = propagated;
+        if (use_licm) { hoisted = hoistLoopInvariants(propagated); }
+        let mut reduced = hoisted;
+        if (use_bsr) { reduced = reduceStrength(hoisted); }
+        let mut flagged = reduced;
+        if (use_nsw) { flagged = markNoWrap(reduced); }
+        let pruned = eliminateDeadCode(flagged);
+        if (dump_fn == f.name) {
+            outln("== folded+forwarded"); dumpSsa(folded);
+            outln("== sccp"); dumpSsa(branched);
+            outln("== gvn"); dumpSsa(numbered);
+            outln("== cse"); dumpSsa(deduped);
+            outln("== copies"); dumpSsa(propagated);
+            outln("== licm"); dumpSsa(hoisted);
+            outln("== dce"); dumpSsa(pruned);
+        }
+        if (stats) {
+            n_sccp = n_sccp + countOpcode(folded, "cond_br") - countOpcode(branched, "cond_br");
+            n_gvn = n_gvn + countOpcode(numbered, "var") - countOpcode(branched, "var");
+            n_licm = n_licm + countMoved(propagated, hoisted);
+            n_bsr = n_bsr + countOpcode(reduced, "band") + countOpcode(reduced, "ashr") - countOpcode(hoisted, "band") - countOpcode(hoisted, "ashr");
+            n_nsw = n_nsw + countNoWrap(flagged);
+        }
+        let pruned_len = veclen<SsaInstruction>(pruned);
+        removed = removed + veclen<SsaInstruction>(f.instructions) - pruned_len;
+        total = total + pruned_len;
+        functions = push<SsaFunction>(functions, SsaFunction {
+            id: f.id,
+            name: f.name,
+            return_type: f.return_type,
+            param_count: f.param_count,
+            param_names: f.param_names,
+            param_types: f.param_types,
+            instructions: pruned,
+        });
+        i = i + 1;
+    }
+    let dump_name = env("SALIVO_DUMP_SSA", "");
+    if (dump_name != "") {
+        let mut di = 0;
+        while (di < veclen<SsaFunction>(functions)) {
+            if (get<SsaFunction>(functions, di).name == dump_name) {
+                outln("== final");
+                dumpSsa(get<SsaFunction>(functions, di).instructions);
+            }
+            di = di + 1;
+        }
+    }
+    if (stats) {
+        outln("[opt] sccp branches folded=" + intToStr(n_sccp) + " gvn values reused=" + intToStr(n_gvn) + " licm hoisted=" + intToStr(n_licm) + " bsr rewritten=" + intToStr(n_bsr) + " nsw flagged=" + intToStr(n_nsw) + " removed=" + intToStr(removed));
+    }
+    return SsaProgram {
+        functions: functions,
+        instructions: all_insts,
+        phi_nodes: ssa.phi_nodes,
+        instruction_count: total,
+        phi_node_count: ssa.phi_node_count,
+        optimized_dce_count: ssa.optimized_dce_count + removed,
+    };
+}
+
+func countOpcode(insts: Vec<SsaInstruction>, op: string) -> int {
+    let mut c = 0;
+    let mut i = 0;
+    while (i < veclen<SsaInstruction>(insts)) {
+        if (get<SsaInstruction>(insts, i).opcode == op) { c = c + 1; }
+        i = i + 1;
+    }
+    return c;
+}
+
+/// Instructions whose block label changed (moved by loop-invariant code motion)
+func countMoved(before: Vec<SsaInstruction>, after: Vec<SsaInstruction>) -> int {
+    let n = veclen<SsaInstruction>(before);
+    if (n != veclen<SsaInstruction>(after)) { return 0; }
+    let mut c = 0;
+    let mut i = 0;
+    while (i < n) {
+        let a = get<SsaInstruction>(after, i);
+        let mut j = 0;
+        while (j < n) {
+            let b = get<SsaInstruction>(before, j);
+            if (b.id == a.id) {
+                if (b.label != a.label && a.opcode != "label" && a.opcode != "br" && a.opcode != "cond_br") { c = c + 1; }
+                j = n;
+            }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    return c;
+}
+
+/// SALIVO_DUMP_SSA=<function>: prints that function's SSA before optimization (debugging aid)
+func dumpSsa(insts: Vec<SsaInstruction>) {
+    let mut i = 0;
+    while (i < veclen<SsaInstruction>(insts)) {
+        let x = get<SsaInstruction>(insts, i);
+        outln(intToStr(x.id) + " " + x.opcode + " d=" + intToStr(x.dest_var) + " " + intToStr(x.op1) + "," + intToStr(x.op2) + "," + intToStr(x.op3) + " callee=" + x.callee + " str=" + x.str_val + " label=" + x.label + " ty=" + x.type_name);
+        i = i + 1;
+    }
+}
+
+func countNoWrap(insts: Vec<SsaInstruction>) -> int {
+    let mut c = 0;
+    let mut i = 0;
+    while (i < veclen<SsaInstruction>(insts)) {
+        if (get<SsaInstruction>(insts, i).callee == "+nsw") { c = c + 1; }
+        i = i + 1;
+    }
+    return c;
+}

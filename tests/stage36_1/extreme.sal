@@ -1,0 +1,266 @@
+module main;
+
+// Stage 36.1 extreme stress. Every phase checks exact results (no lost or duplicated work) and
+// the program ends with runtimeDestroy, which fails on any leaked runtime object.
+//   1. 100,000 short tasks (spawn/detach) + 20,000 concurrent timers
+//   2. 1,000 concurrent TCP clients x 20 round trips against one echo server
+//   3. async/await fan-out: 5,000 async calls awaited together
+//   4. channel storm: 32 producers / 32 consumers on a capacity-8 channel while a chaos task
+//      cancels random producers mid-send; delivered + undelivered counts must balance exactly
+//   5. 10 back-to-back runtime lifecycles, two runtimes alive at a time
+
+><salivo.std.core::{Result, panic};
+><salivo.std.runtime::{
+    expectListener, expectStream,
+    AioError, Runtime, Task, Channel, TcpListener, TcpStream, Buffer,
+    runtimeCreate, runtimeStart, runtimeRun, runtimeShutdown, runtimeJoin, runtimeDestroy, runtimeStat,
+    spawn, spawnOn, join, release, cancel, sleep, yieldNow, nowMicros,
+    channel, send, recv, closeChannel, freeChannel,
+    tcpListen, listenerPort, tcpAccept, listenerClose, tcpConnect, tcpRead, tcpReadExact, tcpWrite, tcpClose,
+    bufferNew, bufferFree, bufferPutText, bufferText
+};
+
+func must(r: Result<int, AioError>, what: string) -> int {
+    if (!r.is_ok) { panic("FAIL: " + what); }
+    return r.value;
+}
+
+global let g_count = 0;
+global let g_port = 0;
+global let g_chan = 0;
+global let g_sent = 0;
+global let g_recv = 0;
+global let g_recv_sum = 0;
+global let g_sent_sum = 0;
+
+func bump(x: int) -> int {
+    rtatomicintfetchadd(g_count, 1);
+    return x;
+}
+
+func napper(ms: int) -> int {
+    must(sleep(ms), "nap");
+    rtatomicintfetchadd(g_count, 1);
+    return 0;
+}
+
+func waitCount(target: int, what: string) {
+    let t0 = nowMicros();
+    while (rtatomicintload(g_count) < target) {
+        must(sleep(2), "wait");
+        if (nowMicros() - t0 > 120000000) { panic("FAIL: deadlock in " + what); }
+    }
+}
+
+func echoConn(h: int) -> int {
+    let s = TcpStream { handle: h };
+    let b = bufferNew(2048).value;
+    let mut open = true;
+    while (open) {
+        let r = tcpRead(s, b, 2048);
+        if (r.is_ok) {
+            if (!tcpWrite(s, b, r.value).is_ok) { open = false; }
+        } else {
+            open = false;
+        }
+    }
+    let c = tcpClose(s);
+    must(bufferFree(b), "free");
+    return 0;
+}
+
+func acceptLoop(lh: int) -> int {
+    let l = TcpListener { handle: lh };
+    let mut running = true;
+    while (running) {
+        let r = tcpAccept(l);
+        if (r.is_ok) {
+            must(release(spawn(echoConn, r.value.handle).value), "conn");
+        } else {
+            running = false;
+        }
+    }
+    return 0;
+}
+
+func client(id: int) -> int {
+    let c = expectStream(tcpConnect("127.0.0.1", g_port), "connect");
+    let b = bufferNew(64).value;
+    let mut i = 0;
+    while (i < 20) {
+        let n = bufferPutText(b, $"c{id}r{i}");
+        must(tcpWrite(c, b, n), "client write");
+        must(tcpReadExact(c, b, n), "client read");
+        if (bufferText(b, n) != $"c{id}r{i}") { panic("FAIL: echo corrupted"); }
+        i = i + 1;
+    }
+    must(tcpClose(c), "client close");
+    must(bufferFree(b), "free");
+    rtatomicintfetchadd(g_count, 1);
+    return 0;
+}
+
+async func square(n: int) -> int {
+    let y = yieldNow();
+    return n * n;
+}
+
+func producer(id: int) -> int {
+    let ch = Channel { handle: g_chan };
+    let mut i = 0;
+    while (i < 2000) {
+        let v = id * 10000 + i;
+        let r = send(ch, v);
+        if (r.is_ok) {
+            rtatomicintfetchadd(g_sent, 1);
+            rtatomicintfetchadd(g_sent_sum, v);
+        } else {
+            return i; // cancelled mid-send: this value was never delivered
+        }
+        i = i + 1;
+    }
+    return i;
+}
+
+func consumer(x: int) -> int {
+    let ch = Channel { handle: g_chan };
+    let mut open = true;
+    while (open) {
+        let r = recv(ch);
+        if (r.is_ok) {
+            rtatomicintfetchadd(g_recv, 1);
+            rtatomicintfetchadd(g_recv_sum, r.value);
+        } else {
+            open = false;
+        }
+    }
+    return 0;
+}
+
+func tiny(x: int) -> int {
+    return x + 1;
+}
+
+func extremeRoot(rtHandle: int) -> int {
+    let rt = Runtime { handle: rtHandle };
+    // 1. 100k tasks + 20k timers
+    g_count = rtatomicintcreate(0);
+    let t0 = nowMicros();
+    let mut i = 0;
+    while (i < 100000) {
+        must(release(spawn(bump, i).value), "spawn");
+        i = i + 1;
+    }
+    let mut k = 0;
+    while (k < 20000) {
+        must(release(spawn(napper, 1 + k % 50).value), "timer");
+        k = k + 1;
+    }
+    waitCount(120000, "tasks+timers");
+    let ms1 = (nowMicros() - t0) / 1000;
+    outln($"PASS extreme-100k-tasks-20k-timers ({ms1} ms)");
+
+    // 2. 1000 concurrent TCP clients
+    let l = expectListener(tcpListen("127.0.0.1", 0, 4096), "listen");
+    g_port = listenerPort(l);
+    must(release(spawn(acceptLoop, l.handle).value), "server");
+    g_count = rtatomicintcreate(0);
+    let t1 = nowMicros();
+    let mut c = 0;
+    while (c < 1000) {
+        must(release(spawn(client, c).value), "client");
+        c = c + 1;
+    }
+    waitCount(1000, "tcp clients");
+    let ms2 = (nowMicros() - t1) / 1000;
+    must(listenerClose(l), "close listener");
+    outln($"PASS extreme-1000-tcp-clients-20000-round-trips ({ms2} ms)");
+
+    // 3. async fan-out
+    let mut sum = 0;
+    let mut a = 0;
+    while (a < 5000) {
+        sum = sum + must(await square(a % 100), "await");
+        a = a + 1;
+    }
+    if (sum != 50 * 328350) { panic("FAIL: async fan-out sum"); }
+    outln("PASS extreme-async-5000");
+
+    // 4. channel storm with cancellation
+    let ch = channel(8).value;
+    g_chan = ch.handle;
+    g_sent = rtatomicintcreate(0);
+    g_recv = rtatomicintcreate(0);
+    g_sent_sum = rtatomicintcreate(0);
+    g_recv_sum = rtatomicintcreate(0);
+    let mut consumers = 0;
+    while (consumers < 32) {
+        must(release(spawn(consumer, 0).value), "consumer");
+        consumers = consumers + 1;
+    }
+    let p0 = spawn(producer, 0).value;
+    let p1 = spawn(producer, 1).value;
+    let p2 = spawn(producer, 2).value;
+    let p3 = spawn(producer, 3).value;
+    let mut pi = 4;
+    while (pi < 32) {
+        must(release(spawn(producer, pi).value), "producer");
+        pi = pi + 1;
+    }
+    must(sleep(2), "let the storm start");
+    let x0 = cancel(p0);
+    let x1 = cancel(p1);
+    let x2 = cancel(p2);
+    let x3 = cancel(p3);
+    let j0 = join(p0);
+    let j1 = join(p1);
+    let j2 = join(p2);
+    let j3 = join(p3);
+    // wait until all remaining producers finished and the channel drained
+    let t4 = nowMicros();
+    while (runtimeStat(rt, 1) > 33 || rtatomicintload(g_recv) < rtatomicintload(g_sent)) {
+        must(sleep(2), "storm drain");
+        if (nowMicros() - t4 > 120000000) { panic("FAIL: channel storm deadlock"); }
+    }
+    must(closeChannel(ch), "close storm");
+    while (runtimeStat(rt, 1) > 1) {
+        must(sleep(2), "consumers exit");
+    }
+    if (rtatomicintload(g_sent) != rtatomicintload(g_recv)) { panic("FAIL: values lost or duplicated in storm"); }
+    if (rtatomicintload(g_sent_sum) != rtatomicintload(g_recv_sum)) { panic("FAIL: value checksum mismatch in storm"); }
+    must(freeChannel(ch), "free storm");
+    let delivered = rtatomicintload(g_recv);
+    outln($"PASS extreme-channel-storm ({delivered} values, exact)");
+    return 0;
+}
+
+pub func main() -> int {
+    let rt = runtimeCreate(0).value;
+    must(runtimeRun(rt, extremeRoot, rt.handle), "extreme");
+    if (runtimeStat(rt, 13) != 0) { panic("FAIL: scheduler invariant violations"); }
+    must(runtimeShutdown(rt), "shutdown");
+    must(runtimeJoin(rt, 60000), "join");
+    must(runtimeDestroy(rt), "destroy");
+
+    // 5. lifecycle churn with two runtimes alive
+    let mut cycle = 0;
+    while (cycle < 10) {
+        let a = runtimeCreate(2).value;
+        let b = runtimeCreate(3).value;
+        must(runtimeStart(a), "start a");
+        must(runtimeStart(b), "start b");
+        let ta = spawnOn(a, tiny, cycle).value;
+        let tb = spawnOn(b, tiny, cycle).value;
+        if (must(join(ta), "ta") + must(join(tb), "tb") != 2 * cycle + 2) { panic("FAIL: churn result"); }
+        must(runtimeShutdown(a), "sa");
+        must(runtimeShutdown(b), "sb");
+        must(runtimeJoin(a, 10000), "ja");
+        must(runtimeJoin(b, 10000), "jb");
+        must(runtimeDestroy(a), "da");
+        must(runtimeDestroy(b), "db");
+        cycle = cycle + 1;
+    }
+    outln("PASS extreme-lifecycle-churn");
+    outln("EXTREME OK");
+    return 0;
+}

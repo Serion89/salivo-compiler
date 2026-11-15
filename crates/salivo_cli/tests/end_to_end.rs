@@ -1,0 +1,1204 @@
+// SPDX-License-Identifier: FSL-1.1-Apache-2.0
+use std::fs;
+use std::path::PathBuf;
+use std::process::Command;
+
+fn llvm_path() -> String {
+    let mut paths = Vec::<PathBuf>::new();
+
+    if cfg!(target_os = "windows") {
+        if let Ok(prefix) = std::env::var("LLVM_SYS_160_PREFIX") {
+            paths.push(PathBuf::from(prefix).join("bin"));
+        } else {
+            paths.push(PathBuf::from(r"C:\Program Files\LLVM\bin"));
+        }
+    }
+
+    if let Some(existing) = std::env::var_os("PATH") {
+        paths.extend(std::env::split_paths(&existing));
+    }
+
+    std::env::join_paths(paths)
+        .expect("failed to construct PATH")
+        .to_string_lossy()
+        .into_owned()
+}
+
+/// Programs that use a language feature the Stage 3 compiler does not support yet. sf no longer falls
+/// back to the Rust pipeline (D8.5), so these run on it explicitly until Stage 3 closes each gap;
+/// remove a name when its gap is closed.
+const STAGE3_GAPS: &[&str] = &[
+    "traits",
+    "trait_defaults",
+    "associated_types",
+    "multiple_associated_types",
+    "nested_associated_types",
+];
+
+fn run_test(test_name: &str, source: &str, expected_stdout: &str, expected_exit_code: i32) {
+    let test_dir = std::env::temp_dir().join(format!(
+        "salivo_test_dir_{}_{}",
+        std::process::id(),
+        test_name
+    ));
+    fs::create_dir_all(&test_dir).unwrap();
+    let test_file = test_dir.join(format!("{}.sal", test_name));
+    fs::write(&test_file, source).unwrap();
+    let llvm_path = llvm_path();
+    // Test basic diagnostic commands
+    let commands = ["tokens", "ast", "hir", "mir", "ssa", "ir"];
+    for cmd_str in &commands {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_sf"));
+        let output = cmd
+            .env("PATH", &llvm_path)
+            .arg(cmd_str)
+            .arg(&test_file)
+            .output()
+            .unwrap();
+        if !output.status.success() {
+            panic!(
+                "{} failed on {}\nSTDOUT: {}\nSTDERR: {}",
+                cmd_str,
+                test_name,
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+    }
+
+    // Test check command
+    let output = Command::new(env!("CARGO_BIN_EXE_sf"))
+        .env("PATH", &llvm_path)
+        .arg("check")
+        .arg(&test_file)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "check failed on {}", test_name);
+
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_sf"));
+    let output = cmd
+        .env("PATH", &llvm_path)
+        .arg("ir")
+        .arg(&test_file)
+        .output()
+        .unwrap();
+    println!("IR:\n{}", String::from_utf8_lossy(&output.stdout));
+    println!("ERR:\n{}", String::from_utf8_lossy(&output.stderr));
+
+    // Test run command
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_sf"));
+    cmd.env("PATH", &llvm_path)
+        .env(
+            "SALIVO_COMPILER",
+            if STAGE3_GAPS.contains(&test_name) { "rust" } else { "stage3" },
+        )
+        .arg("run")
+        .arg(&test_file);
+
+    let output = cmd.output().expect("Failed to execute sf run");
+
+    // Normalize Windows CRLF so expected output compares identically on every OS
+    let stdout = String::from_utf8_lossy(&output.stdout).replace("\r\n", "\n");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+
+    // Cleanup
+    let _ = fs::remove_dir_all(&test_dir);
+
+    // Compare
+    let exit_code = output.status.code().unwrap_or(-1);
+
+    if exit_code != expected_exit_code || stdout.trim() != expected_stdout.trim() {
+        println!("Test: {}", test_name);
+        println!("STDOUT:\n{}", stdout);
+        println!("STDERR:\n{}", stderr);
+        assert_eq!(stdout.trim(), expected_stdout.trim(), "Stdout mismatch");
+        assert_eq!(exit_code, expected_exit_code, "Exit code mismatch");
+    }
+}
+
+fn assert_compile_error(test_name: &str, source: &str) {
+    let test_dir = std::env::temp_dir().join(format!(
+        "salivo_test_dir_{}_{}",
+        std::process::id(),
+        test_name
+    ));
+    fs::create_dir_all(&test_dir).unwrap();
+    let test_file = test_dir.join(format!("{}.sal", test_name));
+    fs::write(&test_file, source).unwrap();
+
+    let llvm_path = llvm_path();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_sf"));
+    let output = cmd
+        .env("PATH", &llvm_path)
+        .arg("check")
+        .arg(&test_file)
+        .output()
+        .unwrap();
+
+    let _ = fs::remove_dir_all(&test_dir);
+
+    assert!(
+        !output.status.success(),
+        "check should have failed on {}",
+        test_name
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("Error"),
+        "Missing 'Error' in output: {}",
+        stderr
+    );
+    assert!(
+        stderr
+            .to_lowercase()
+            .contains(&test_file.display().to_string().to_lowercase())
+            || stderr.to_lowercase().contains("line"),
+        "Missing source location in diagnostic"
+    );
+}
+
+fn run_test_with_error(test_name: &str, src: &str, expected_error: &str) {
+    let test_dir = std::env::temp_dir().join(format!(
+        "salivo_test_dir_{}_{}",
+        std::process::id(),
+        test_name
+    ));
+    fs::create_dir_all(&test_dir).unwrap();
+    let test_file = test_dir.join(format!("{}.sal", test_name));
+    fs::write(&test_file, src).unwrap();
+
+    let llvm_path = llvm_path();
+
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_sf"));
+    let output = cmd
+        .env("PATH", &llvm_path)
+        .arg("check")
+        .arg(&test_file)
+        .output()
+        .unwrap();
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+
+    let _ = fs::remove_file(&test_file);
+
+    assert!(
+        !output.status.success(),
+        "Test {} succeeded but was expected to fail",
+        test_name
+    );
+    assert!(
+        stderr.contains(expected_error),
+        "Test {} did not contain expected error: {}. Found: {}",
+        test_name,
+        expected_error,
+        stderr
+    );
+}
+
+#[test]
+fn test_01_empty_program() {
+    let src = "><salivo.std.math;
+func main() -> int { return 0; }";
+    run_test("empty", src, "", 0); // Exits 0 by default when main has void return or ends
+}
+
+#[test]
+fn test_02_hello_world() {
+    let src = r#"
+><salivo.std.io
+
+><salivo.std.math;
+func main() -> int {
+    outln("Hello, World!");
+    return 0;
+}
+"#;
+    run_test("hello_world", src, "Hello, World!", 0);
+}
+
+#[test]
+fn test_03_variables() {
+    let src = r#"
+><salivo.std.io
+
+><salivo.std.math;
+func main() -> int {
+    int i = 42;
+    float f = 3.14;
+    bool b = true;
+    string s = "test";
+    
+    if b {
+        return i;
+    }
+    return 0;
+}
+"#;
+    run_test("variables", src, "", 42);
+}
+
+#[test]
+fn test_04_arithmetic() {
+    let src = r#"
+><salivo.std.math;
+func main() -> int {
+    int a = 10;
+    int b = 3;
+    int sum = a + b; // 13
+    int diff = a - b; // 7
+    int prod = a * b; // 30
+    int q = a / b; // 3
+    int rem = a % b; // 1
+    
+    return sum + diff + prod + q + rem; // 13 + 7 + 30 + 3 + 1 = 54
+}
+"#;
+    run_test("arithmetic", src, "", 54);
+}
+
+#[test]
+fn test_04_div_by_zero_runtime_panic() {
+    let src = r#"
+><salivo.std.math;
+func get_zero(x: int) -> int {
+    return x - 1;
+}
+
+func main() -> int {
+    int a = 77;
+    int b = get_zero(1);
+    int c = a / b;
+    return c;
+}
+"#;
+    run_test(
+        "div_by_zero",
+        src,
+        "panic: runtime panic: integer division by zero",
+        1,
+    );
+}
+
+#[test]
+fn test_04_strength_reduction_keeps_signed_semantics() {
+    // Stage 3 rewrites `% 2^k` / `/ 2^k` into a mask / shift only for values proven non-negative:
+    // ring() and masked() are rewritten, mixed() and down() (negative values) must not be
+    let src = r#"
+func pick(x: int) -> int { return x - 50; }
+func ring(n: int) -> int {
+    let mut idx = 0;
+    let mut sum = 0;
+    let mut i = 0;
+    while (i < n) {
+        idx = (idx + 7) % 1024;
+        sum = sum + idx;
+        i = i + 1;
+    }
+    return sum;
+}
+func mixed(n: int) -> int {
+    let mut acc = 0;
+    let mut i = 0;
+    while (i < n) {
+        let v = pick(i);
+        acc = acc + v % 8 + v / 4;
+        i = i + 1;
+    }
+    return acc;
+}
+func down(n: int) -> int {
+    let mut x = 100;
+    let mut t = 0;
+    let mut i = 0;
+    while (i < n) {
+        x = x - 3;
+        t = t + x % 16 + x / 8;
+        i = i + 1;
+    }
+    return t;
+}
+func masked(n: int) -> int {
+    let mut t = 0;
+    let mut i = 0;
+    while (i < n) {
+        let m = pick(i) & 255;
+        t = t + m % 32 + m / 2;
+        i = i + 1;
+    }
+    return t;
+}
+func main() -> int {
+    let r = ring(1000);
+    let m = mixed(100);
+    let d = down(80);
+    let k = masked(300);
+    outln($"{r} {m} {d} {k}");
+    return 0;
+}
+"#;
+    run_test("strength_reduction", src, "502156 -14 -313 25948", 0);
+}
+
+#[test]
+fn test_04_no_wrap_flags_keep_wrapping_semantics() {
+    // Stage 3 marks `i + 1` under `i < n` and `i - 1` under `i > 0` as non-wrapping (nsw); edge(),
+    // wrapLe() and step() increment past i64::MAX or carry no usable bound and must still wrap
+    let src = r#"
+func up(n: int) -> int {
+    let mut s = 0;
+    for (let mut i = 0; i < n; i = i + 1) {
+        s = s + i;
+    }
+    return s;
+}
+func edge(start: int) -> int {
+    let mut j = start;
+    let mut c = 0;
+    while (j >= start) {
+        c = c + 1;
+        j = j + 1;
+        if (c > 3) { break; }
+    }
+    return c;
+}
+func wrapLe(start: int) -> int {
+    let mut j = start;
+    let mut c = 0;
+    while (j <= 9223372036854775807) {
+        j = j + 1;
+        c = c + 1;
+        if (c > 5) { break; }
+    }
+    return j;
+}
+func downTo(n: int) -> int {
+    let mut i = n;
+    let mut t = 0;
+    while (i > 0) {
+        i = i - 1;
+        t = t + i;
+    }
+    return t;
+}
+func step(n: int) -> int {
+    let mut i = 0;
+    let mut c = 0;
+    while (i < n) {
+        i = i + 3;
+        c = c + 1;
+    }
+    return c;
+}
+func main() -> int {
+    let big = 9223372036854775806;
+    let a = up(1000);
+    let b = edge(big);
+    let c = wrapLe(big - 1);
+    let d = downTo(10);
+    let e = step(10);
+    let w = big + 1 + 1;
+    outln($"{a} {b} {c} {d} {e} {w}");
+    return 0;
+}
+"#;
+    run_test(
+        "no_wrap_flags",
+        src,
+        "499500 2 -9223372036854775805 45 4 -9223372036854775808",
+        0,
+    );
+}
+
+#[test]
+fn test_04_mod_by_zero_runtime_panic() {
+    let src = r#"
+><salivo.std.math;
+func get_zero(x: int) -> int {
+    return x - 1;
+}
+
+func main() -> int {
+    int a = 53;
+    int b = get_zero(1);
+    int c = a % b;
+    return c;
+}
+"#;
+    run_test(
+        "mod_by_zero",
+        src,
+        "panic: runtime panic: integer modulo by zero",
+        1,
+    );
+}
+
+#[test]
+fn test_05_comparisons() {
+    let src = r#"
+><salivo.std.math;
+func main() -> int {
+    int a = 5;
+    int b = 10;
+    int score = 0;
+    
+    if a == 5 { score = score + 1; }
+    if a != b { score = score + 1; }
+    if a < b { score = score + 1; }
+    if a <= 5 { score = score + 1; }
+    if b > a { score = score + 1; }
+    if b >= 10 { score = score + 1; }
+    
+    return score; // Should be 6
+}
+"#;
+    run_test("comparisons", src, "", 6);
+}
+
+#[test]
+fn test_06_if_else() {
+    let src = r#"
+><salivo.std.math;
+func main() -> int {
+    int result = 0;
+    if false {
+        result = 1;
+    } else if false {
+        result = 2;
+    } else {
+        result = 3;
+    }
+    return result;
+}
+"#;
+    run_test("if_else", src, "", 3);
+}
+
+#[test]
+fn test_07_while_loops() {
+    let src = r#"
+><salivo.std.math;
+func main() -> int {
+    int sum = 0;
+    int i = 0;
+    while i < 5 {
+        sum = sum + i;
+        i = i + 1;
+    }
+    return sum; // 0 + 1 + 2 + 3 + 4 = 10
+}
+"#;
+    run_test("while_loops", src, "", 10);
+}
+
+#[test]
+fn test_08_functions() {
+    let src = r#"
+func add(int x, int y) -> int {
+    return x + y;
+}
+
+func nested_call() -> int {
+    return add(add(1, 2), add(3, 4));
+}
+
+><salivo.std.math;
+func main() -> int {
+    return nested_call(); // 1+2 + 3+4 = 10
+}
+"#;
+    run_test("functions", src, "", 10);
+}
+
+#[test]
+fn test_09_recursion() {
+    let src = r#"
+func factorial(int n) -> int {
+    if n <= 1 {
+        return 1;
+    }
+    return n * factorial(n - 1);
+}
+
+><salivo.std.math;
+func main() -> int {
+    return factorial(5); // 120
+}
+"#;
+    run_test("recursion", src, "", 120);
+}
+
+#[test]
+#[ignore = "Arrays are not fully supported yet"]
+fn test_10_arrays() {
+    let src = r#"
+><salivo.std.math;
+func main() -> int {
+    int[] arr = [1, 2, 3, 4, 5];
+    int sum = 0;
+    int i = 0;
+
+    while i < 5 {
+        sum = sum + arr[i];
+        i = i + 1;
+    }
+    return sum; // 15
+}
+"#;
+    run_test("arrays", src, "", 15);
+}
+#[test]
+fn test_21_async_await() {
+    // async func + await compile to runtime tasks (Stage 36.1); await yields Result<int, AioError>
+    let src = r#"
+><salivo.std.runtime::{runtimeCreate, runtimeRun, runtimeShutdown, runtimeJoin, runtimeDestroy};
+
+async func compute(x: int) -> int {
+    return x * 2;
+}
+
+func root(arg: int) -> int {
+    let r = await compute(21);
+    if (!r.is_ok) { return 1; }
+    outln($"value {r.value}");
+    return r.value;
+}
+
+pub func main() -> int {
+    let rt = runtimeCreate(2).value;
+    let v = runtimeRun(rt, root, 0);
+    let s = runtimeShutdown(rt);
+    let j = runtimeJoin(rt, 5000);
+    let d = runtimeDestroy(rt);
+    return v.value;
+}
+"#;
+    run_test("async_await", src, "value 42", 42);
+}
+
+#[test]
+fn test_22_async_runtime() {
+    // nested awaits, several parameters and a string argument
+    let src = r#"
+><salivo.std.runtime::{runtimeCreate, runtimeRun, runtimeShutdown, runtimeJoin, runtimeDestroy};
+
+async func doubleVal(x: int) -> int {
+    return x * 2;
+}
+
+async func complexCompute(label: string, bump: int) -> int {
+    let a = await doubleVal(10);
+    let b = await doubleVal(a.value);
+    return b.value + bump + len(label);
+}
+
+func root(arg: int) -> int {
+    let res = await complexCompute("ab", 2);
+    return res.value;
+}
+
+pub func main() -> int {
+    let rt = runtimeCreate(2).value;
+    let v = runtimeRun(rt, root, 0);
+    let s = runtimeShutdown(rt);
+    let j = runtimeJoin(rt, 5000);
+    let d = runtimeDestroy(rt);
+    outln($"result {v.value}");
+    return v.value;
+}
+"#;
+    run_test("async_runtime", src, "result 44", 44);
+}
+
+#[test]
+fn test_21b_async_rejects_unsupported_parameter() {
+    let src = r#"
+async func bad(v: float) -> int {
+    return 0;
+}
+
+pub func main() -> int {
+    return 0;
+}
+"#;
+    run_test_with_error(
+        "async_bad_param",
+        src,
+        "async parameters must be int, bool or string",
+    );
+}
+
+#[test]
+fn test_11_diagnostics() {
+    let src = r#"
+func main() {
+    int x = "not an int";
+}
+"#;
+    assert_compile_error("diagnostics", src);
+}
+
+#[test]
+fn test_12_std_math() {
+    let src = r#"
+module main;
+><salivo.std.math;
+func main() -> int {
+    outln("Testing Math Module...");
+    
+    int val = math.abs(-5);
+    if val != 5 {
+        return 1;
+    }
+    
+    int min_v = math.min(10, 20);
+    if min_v != 10 {
+        return 1;
+    }
+    
+    int max_v = math.max(10, 20);
+    if max_v != 20 {
+        return 1;
+    }
+    
+    int clamp_v = math.clamp(50, 0, 100);
+    if clamp_v != 50 {
+        return 1;
+    }
+    
+    int clamp_over = math.clamp(150, 0, 100);
+    if clamp_over != 100 {
+        return 1;
+    }
+    
+    return 0;
+}
+"#;
+    run_test("std_math", src, "Testing Math Module...\n", 0);
+}
+
+#[test]
+#[ignore = "Structs are not fully supported yet"]
+fn test_13_std_option() {
+    let src = r#"
+><salivo.std.math;
+func main() -> int {
+    outln("Testing Option Module...");
+    
+    int some_v = option_int_some(42);
+    if !option_int_is_some(some_v) {
+        return 1;
+    }
+    if option_int_is_none(some_v) {
+        return 1;
+    }
+    
+    int val = option_int_unwrap(some_v);
+    if val != 42 {
+        return 1;
+    }
+    
+    int none_v = option_int_none();
+    if !option_int_is_none(none_v) {
+        return 1;
+    }
+    if option_int_is_some(none_v) {
+        return 1;
+    }
+    
+    int default_val = option_int_unwrap_or(none_v, 100);
+    if default_val != 100 {
+        return 1;
+    }
+    
+    return 0;
+}
+"#;
+    run_test("std_option", src, "Testing Option Module...\n", 0);
+}
+
+#[test]
+#[ignore = "Structs are not fully supported yet"]
+fn test_14_std_result() {
+    let src = r#"
+><salivo.std.math;
+func main() -> int {
+    outln("Testing Result Module...");
+    
+    int ok_v = result_int_ok(200);
+    if !result_int_is_ok(ok_v) {
+        return 1;
+    }
+    if result_int_is_err(ok_v) {
+        return 1;
+    }
+    
+    int val = result_int_unwrap(ok_v);
+    if val != 200 {
+        return 1;
+    }
+    
+    int err_v = result_int_err("Network failure");
+    if !result_int_is_err(err_v) {
+        return 1;
+    }
+    if result_int_is_ok(err_v) {
+        return 1;
+    }
+    
+    return 0;
+}
+"#;
+    run_test("std_result", src, "Testing Result Module...\n", 0);
+}
+
+#[test]
+fn test_15_traits() {
+    let src = r#"
+trait Math {
+    func square(self) -> int;
+    func twice(self) -> int;
+}
+
+impl Math for int {
+    func square(self) -> int {
+        return self * self;
+    }
+    func twice(self) -> int {
+        return self + self;
+    }
+}
+
+func check_math<T: Math>(T val) -> int {
+    if val.square() != 25 { return 1; }
+    if val.twice() != 10 { return 2; }
+    return 0;
+}
+
+><salivo.std.math;
+func main() -> int {
+    outln("Testing Traits...");
+    
+    int v = 5;
+    
+    return check_math(v);
+}
+"#;
+    run_test("traits", src, "Testing Traits...\n", 0);
+}
+
+#[test]
+fn test_16_trait_defaults() {
+    let src = r#"
+trait Math {
+    func square(self) -> int;
+    func twice(self) -> int {
+        return self + self;
+    }
+}
+
+// Implements square, inherits twice
+impl Math for int {
+    func square(self) -> int {
+        return self * self;
+    }
+}
+
+trait Formatter {
+    func format(self) -> int {
+        return 100;
+    }
+}
+
+// Implements format (overrides default)
+impl Formatter for int {
+    func format(self) -> int {
+        return 200;
+    }
+}
+func check_math<T: Math>(T val) -> int {
+    if val.square() != 25 { return 1; }
+    if val.twice() != 10 { return 2; }
+    return 0;
+}
+
+func check_formatter<T: Formatter>(T val) -> int {
+    if val.format() != 200 { return 3; }
+    return 0;
+}
+
+><salivo.std.math;
+func main() -> int {
+    outln("Testing Default Traits...");
+    
+    int v = 5;
+    
+    int math_res = check_math(v);
+    if math_res != 0 { return math_res; }
+    
+    int format_res = check_formatter(v);
+    if format_res != 0 { return format_res; }
+    
+    return 0;
+}
+"#;
+    run_test("trait_defaults", src, "Testing Default Traits...\n", 0);
+}
+
+#[test]
+fn test_17_associated_types() {
+    let src = r#"
+trait Iterator {
+    type Item;
+    func next(self) -> Self::Item;
+}
+
+impl Iterator for int {
+    type Item = int;
+    
+    func next(self) -> int {
+        return 42;
+    }
+}
+
+func get_next<T: Iterator>(T iter) -> T::Item {
+    return iter.next();
+}
+
+><salivo.std.math;
+func main() -> int {
+    outln("Testing Associated Types...");
+    
+    int iter = 0;
+    
+    int val1 = iter.next();
+    if val1 != 42 { return 1; }
+    
+    int val2 = get_next(iter);
+    if val2 != 42 { return 2; }
+    
+    return 0;
+}
+"#;
+    run_test("associated_types", src, "Testing Associated Types...\n", 0);
+}
+
+#[test]
+fn test_18_recursive_associated_types() {
+    let src = r#"
+trait Recursive {
+    type Item;
+}
+
+impl Recursive for int {
+    type Item = Self::Item;
+}
+
+><salivo.std.math;
+func main() -> int {
+    return 0;
+}
+"#;
+    run_test_with_error(
+        "recursive_associated_types",
+        src,
+        "Cycle detected resolving",
+    );
+}
+
+#[test]
+fn test_19_multiple_associated_types() {
+    let src = r#"
+trait Map {
+    type Key;
+    type Value;
+    func get(self, Self::Key k) -> Self::Value;
+}
+
+impl Map for int {
+    type Key = string;
+    type Value = int;
+    
+    func get(self, string k) -> int {
+        return self + 10;
+    }
+}
+
+func get_value<T: Map>(T map, T::Key key) -> T::Value {
+    return map.get(key);
+}
+
+><salivo.std.math;
+func main() -> int {
+    int m = 32;
+    int val = get_value(m, "hello");
+    if val != 42 { return 1; }
+    
+    return 0;
+}
+"#;
+    run_test("multiple_associated_types", src, "", 0);
+}
+
+#[test]
+fn test_20_nested_associated_types() {
+    let src = r#"
+trait Iterator {
+    type Item;
+    func next(self) -> Self::Item;
+}
+
+impl Iterator for int {
+    type Item = int;
+    
+    func next(self) -> int {
+        return self + 5;
+    }
+}
+
+func identity<T>(T x) -> T {
+    return x;
+}
+
+func get_and_wrap<T: Iterator>(T iter) -> T::Item {
+    int result = identity(iter.next());
+    return result;
+}
+
+><salivo.std.math;
+func main() -> int {
+    int iter = 37;
+    int result = get_and_wrap(iter);
+    
+    if result != 42 { return 1; }
+    return 0;
+}
+"#;
+    run_test("nested_associated_types", src, "", 0);
+}
+
+#[test]
+fn test_pattern_matching() {
+    let src = r#"
+func match_number(int x) -> int {
+    int res = match x {
+        1 => 10,
+        2 => 20,
+        _ => x * 100, // tests wildcard and fallback
+    };
+    return res;
+}
+
+><salivo.std.math;
+func main() -> int {
+    if match_number(1) != 10 { return 1; }
+    if match_number(2) != 20 { return 2; }
+    if match_number(5) != 500 { return 3; }
+    
+    bool flag = true;
+    int code = match flag {
+        true => 100,
+        _ => 200,
+    };
+    if code != 100 { return 4; }
+    
+    return 0;
+}
+"#;
+    run_test("pattern_matching", src, "", 0);
+}
+#[test]
+fn test_range_patterns() {
+    let src = r#"
+func matchrange(int x) -> int {
+    return match x {
+        0..9 => 1,
+        10..=20 => 2,
+        _ => 3,
+    };
+}
+
+func matchcharrange(char c) -> int {
+    return match c {
+        'a'..='z' => 1,
+        'A'..='Z' => 2,
+        '0'..='9' => 3,
+        _ => 4,
+    };
+}
+
+><salivo.std.math;
+func main() -> int {
+    if matchrange(5) != 1 { return 1; }
+    if matchrange(15) != 2 { return 2; }
+    if matchrange(20) != 2 { return 3; }
+    if matchrange(21) != 3 { return 4; }
+    
+    if matchcharrange('g') != 1 { return 5; }
+    if matchcharrange('G') != 2 { return 6; }
+    if matchcharrange('5') != 3 { return 7; }
+    if matchcharrange('!') != 4 { return 8; }
+    
+    return 0;
+}
+"#;
+    run_test("range_patterns", src, "", 0);
+}
+
+#[test]
+fn test_module_cycles() {
+    let src = r#"
+module a;
+><b;
+
+module b;
+><c;
+
+module c;
+><a;
+
+func main() -> int { return 0; }
+"#;
+    run_test_with_error(
+        "module_cycles",
+        src,
+        "Circular module dependency detected: ",
+    );
+}
+
+#[test]
+fn test_duplicate_modules() {
+    let src = r#"
+module data;
+module data;
+
+func main() -> int { return 0; }
+"#;
+    run_test_with_error(
+        "duplicate_modules",
+        src,
+        "Duplicate module declaration 'data'",
+    );
+}
+
+#[test]
+fn test_duplicate_imports() {
+    let src = r#"
+module main;
+><math as m;
+><io as m;
+
+func main() -> int { return 0; }
+"#;
+    run_test_with_error(
+        "duplicate_imports",
+        src,
+        "Ambiguous or duplicate import alias 'm'",
+    );
+}
+
+#[test]
+fn test_private_access() {
+    let src = r#"
+module secret;
+func hidden() -> int { return 42; }
+
+module main;
+><secret;
+func main() -> int { return secret.hidden(); }
+"#;
+    run_test_with_error(
+        "private_access",
+        src,
+        "Cannot access private symbol 'hidden' from module 'secret'",
+    );
+}
+
+#[test]
+fn test_29_real_strings() {
+    let source = r#"
+module main;
+
+func main() -> int {
+    let s = "  hello world  ";
+    let trimmed = trim(s);
+    let l = len(trimmed);
+    let sub = slice(trimmed, 0, 5);
+    outln(sub);
+    return l;
+}
+"#;
+    run_test("real_strings", source, "hello\n", 11);
+}
+
+#[test]
+fn test_30_real_math_advanced() {
+    let source = r#"
+module main;
+><salivo.std.math;
+
+func main() -> int {
+    let a = math.abs(-42);
+    let p = math.pow(2, 5);
+    let m1 = math.min(100, 200);
+    let m2 = math.max(100, 200);
+    let c = math.clamp(150, 0, 50);
+    outln("math_ok");
+    // Unix exit codes are 8-bit (424 % 256 = 168): print the result and exit 0 instead
+    let result = a + p + m1 + m2 + c; // 42 + 32 + 100 + 200 + 50 = 424
+    outln(result);
+    return 0;
+}
+"#;
+    run_test("real_math_advanced", source, "math_ok\n424\n", 0);
+}
+
+#[test]
+fn test_31_real_time_clock() {
+    let source = r#"
+module main;
+><salivo.std.time;
+
+func main() -> int {
+    let t1 = time.now();
+    let d1 = time.fromms(1000);
+    let d2 = time.fromms(500);
+    let sum = time.addduration(d1, d2);
+    outln("time_ok");
+    return sum.seconds; // 1 + 0.5 = 1.5 -> 1 sec
+}
+"#;
+    run_test("real_time_clock", source, "time_ok\n", 1);
+}
+
+#[test]
+fn test_32_real_process_cwd() {
+    let source = r#"
+module main;
+><salivo.std.process;
+
+func main() -> int {
+    let cwd = process.cwd();
+    if (cwd != "") {
+        outln("cwd_ok");
+        return 0;
+    }
+    return 1;
+}
+"#;
+    run_test("real_process_cwd", source, "cwd_ok\n", 0);
+}
+
+#[test]
+fn test_33_real_net_dns() {
+    let source = r#"
+module main;
+><salivo.std.net;
+
+func main() -> int {
+    let ip = net.parseip("127.0.0.1");
+    outln("dns_ok");
+    return ip.octet1 + ip.octet4; // 127 + 1 = 128
+}
+"#;
+    run_test("real_net_dns", source, "dns_ok\n", 128);
+}

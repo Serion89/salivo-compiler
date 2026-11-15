@@ -1,0 +1,963 @@
+module compiler.stage3.native.isel_a64;
+// SPDX-License-Identifier: FSL-1.1-Apache-2.0
+
+// LIR -> AArch64 machine code, AAPCS64 (Linux; variadic arguments go in registers like named ones).
+// Same value model as isel_x64.sal (D3.2): every vreg canonical, in a register lir_ra.sal chose
+// (callee-saved x19-x28 and d8-d15; caller-saved x14-x15 and v18-v31 for intervals without calls)
+// or in an 8-byte slot at [sp + out + 8 * k] above the outgoing argument area. Scratch registers
+// x9-x13, x16 (addresses), v16-v17; the frame record (x29, x30) sits at the top of the frame, the
+// saved callee-saved registers right below it ([x29 - 8 (k + 1)]). SALIVO_KILN_RA=0: all in slots.
+// Output: code bytes, ELF relocations (type, LIR symbol) and per-function offsets, for elf_writer.sal.
+// Limit: atomics on i8/i16 are not supported (Stage 3 emits only i32/i64).
+
+><salivo.std.collections::{Vec, vecNew, push, get, veclen};
+><compiler.stage3.native.rawvec::{rvNew, rvLen, rvGet, rvSet, rvPush, rvTruncate, rvFree, rvFilled};
+><compiler.stage3.native.lir_ra::{raAlloc};
+><compiler.stage3.native.lir::{LirModule, LirFunc, lirSym, lirNumFuncs, lirFunc, lirFuncName, lirNumParams, lirParamTy, lirNumBlocks, lirNumSlots, lirNumLaid, lirLaid, lirEntry, lirFirst, lirNext, lirOp, lirTy, lirDst, lirNArgs, lirImm, lirImm2, lirSymOf, lirArg, lirVregType, lirNumVregs, lirBlockParam, lirBlockParamCount, lirBits, lirBytes, lirIsFloat, fget, F_SSIZE, F_SALIGN, F_POOL, F_IA, T_I1, T_I8, T_I16, T_I32, T_I64, T_F32, T_F64, T_PTR, OP_ICONST, OP_FCONST, OP_ADD, OP_SUB, OP_MUL, OP_SDIV, OP_UDIV, OP_SREM, OP_UREM, OP_AND, OP_OR, OP_XOR, OP_SHL, OP_LSHR, OP_ASHR, OP_NEG, OP_NOT, OP_CLZ, OP_BSWAP, OP_FADD, OP_FSUB, OP_FMUL, OP_FDIV, OP_FNEG, OP_FSQRT, OP_ICMP, OP_FCMP, OP_SELECT, OP_CHK, OP_SEXT, OP_ZEXT, OP_TRUNC, OP_SITOFP, OP_UITOFP, OP_FPTOSI, OP_FPTOUI, OP_FPEXT, OP_FPTRUNC, OP_BITCAST, OP_LOAD, OP_STORE, OP_ADDRSLOT, OP_ADDRSYM, OP_GEP, OP_MEMCPY, OP_MEMSET, OP_MEMMOVE, OP_ATOMIC, OP_FENCE, OP_TLSADDR, OP_CALL, OP_CALLIND, OP_BR, OP_CBR, OP_SWITCH, OP_RET, OP_UNREACHABLE, OP_TRAP, P_EQ, P_NE, P_SLT, P_SLE, P_SGT, P_SGE, P_ULT, P_ULE, P_UGT, P_UGE, F_OEQ, F_ONE, F_OLT, F_OLE, F_OGT, F_OGE, F_UNO, F_UNE, A_LOAD, A_STORE, A_ADD, A_XCHG, A_AND, A_OR, A_CAS, lirLine, lirDeclLine};
+><compiler.stage3.native.enc_a64::{a64Word, a64AddSubImm, a64AddSubReg, a64AddSubExt, a64LogicReg, a64LogicImm, a64MovImm, a64MulAdd, a64MulHigh, a64Div, a64ShiftReg, a64Extend, a64CondSel, a64Cset, a64LoadStore, a64Pair, a64Adrp, a64B, a64Bl, a64BCond, a64Cbz, a64Blr, a64Ret, a64Brk, a64DmbIsh, a64FArith, a64FUnary, a64Fcmp, a64Fcvt, a64IntToF, a64FToInt, a64FMovGpr, a64Ldaxr, a64Stlxr, a64Ldar, a64Stlr, A64_ZR, A64_SP, A64_EQ, A64_NE, A64_HS, A64_LO, A64_MI, A64_VS, A64_HI, A64_LS, A64_GE, A64_LT, A64_GT, A64_LE, A64_LSL, A64_LSR, A64_ASR, A64_UXTX, A64_ADD, A64_ADDS, A64_SUB, A64_SUBS, A64_AND, A64_ORR, A64_EOR, A64_ORN, A64_S, A64_D};
+
+// state columns, as in isel_x64.sal
+pub const AI_CODE: int = 0;
+pub const AI_RPOS: int = 1;
+pub const AI_RSYM: int = 2;
+pub const AI_RTYPE: int = 3;
+pub const AI_FOFF: int = 4;
+const AI_FIXP: int = 5;
+const AI_FIXB: int = 6;
+const AI_BOFF: int = 7;
+const AI_SOFF: int = 8;
+const AI_META: int = 9;        // [vreg base, unused, memcpy, memset, memmove, register allocation on,
+                               //  frame body size]
+pub const AI_FUNW: int = 10;   // per function: stack bytes (frame body plus the x29/x30 record)
+pub const AI_LPOS: int = 11;   // line rows (debug info), as XI_LPOS / XI_LLINE / XI_LFUN in isel_x64
+pub const AI_LLINE: int = 12;
+pub const AI_LFUN: int = 13;
+pub const AI_EPI: int = 14;    // epilogues: code offset after the frame is popped (unwind info)
+pub const AI_SAVE: int = 15;   // per function: [mask of saved x19-x28, mask of saved d8-d15, code
+                               // offset (from the function start) after the saves]
+const AI_LOC: int = 16;        // per function: vreg -> x register (0-31), 32 + v register, or -1 - slot
+const AI_NCOLS: int = 17;
+
+// ELF AArch64 relocation types
+pub const AI_ABS64: int = 257;
+pub const AI_PG_HI21: int = 275;
+pub const AI_ADD_LO12: int = 277;
+pub const AI_CALL26: int = 283;
+pub const AI_TPREL_HI12: int = 549;
+pub const AI_TPREL_LO12: int = 551;
+
+const AI_X9: int = 9;
+const AI_X10: int = 10;
+const AI_X11: int = 11;
+const AI_X12: int = 12;
+const AI_X13: int = 13;
+const AI_X16: int = 16;
+const AI_V16: int = 16;
+const AI_V17: int = 17;
+
+pub struct AiOut { s: int, err: string }
+
+func aiC(s: int, c: int) -> int { return rvGet(s, c); }
+func aiLen(s: int) -> int { return rvLen(rvGet(s, AI_CODE)); }
+func aiNew() -> Vec<int> { return vecNew<int>(); }
+func aiMeta(s: int, k: int) -> int { return rvGet(aiC(s, AI_META), k); }
+
+func ae(s: int, b: Vec<int>) {
+    let code = rvGet(s, AI_CODE);
+    let n = veclen<int>(b);
+    for (let mut i = 0; i < n; i = i + 1) { rvPush(code, get<int>(b, i)); }
+}
+
+/// Relocation of type ty at the instruction just emitted.
+func aiReloc(s: int, sym: int, ty: int) {
+    rvPush(aiC(s, AI_RPOS), aiLen(s) - 4);
+    rvPush(aiC(s, AI_RSYM), sym);
+    rvPush(aiC(s, AI_RTYPE), ty);
+}
+
+func aiWordAt(s: int, pos: int) -> int {
+    let code = rvGet(s, AI_CODE);
+    return rvGet(code, pos) | (rvGet(code, pos + 1) << 8) | (rvGet(code, pos + 2) << 16) | (rvGet(code, pos + 3) << 24);
+}
+
+func aiSetWord(s: int, pos: int, w: int) {
+    let code = rvGet(s, AI_CODE);
+    rvSet(code, pos, w & 255);
+    rvSet(code, pos + 1, (w >> 8) & 255);
+    rvSet(code, pos + 2, (w >> 16) & 255);
+    rvSet(code, pos + 3, (w >> 24) & 255);
+}
+
+/// Patches the `b` at pos to jump to target (both code offsets).
+func aiPatchB(s: int, pos: int, target: int) {
+    let w = aiWordAt(s, pos) & 4227858432;
+    aiSetWord(s, pos, w | (((target - pos) >> 2) & 67108863));
+}
+
+/// Emits `b` with a block fixup.
+func aiBBlock(s: int, b: int) {
+    rvPush(aiC(s, AI_FIXP), aiLen(s));
+    rvPush(aiC(s, AI_FIXB), b);
+    ae(s, a64B(aiNew(), 0));
+}
+
+/// rd = sp + off (or any base + off), through x16 when off does not fit 24 bits of immediates.
+func aiAddOff(s: int, rd: int, base: int, off: int) {
+    if (off >= 0 && off < 4096) {
+        ae(s, a64AddSubImm(aiNew(), A64_ADD, true, rd, base, off, false));
+        return;
+    }
+    if (off >= 0 && off < 16777216) {
+        ae(s, a64AddSubImm(aiNew(), A64_ADD, true, rd, base, off >> 12, true));
+        if ((off & 4095) != 0) { ae(s, a64AddSubImm(aiNew(), A64_ADD, true, rd, rd, off & 4095, false)); }
+        return;
+    }
+    ae(s, a64MovImm(aiNew(), true, AI_X16, off));
+    ae(s, a64AddSubExt(aiNew(), A64_ADD, true, rd, base, AI_X16, A64_UXTX, 0));
+}
+
+/// Load/store of `size` (0-3) at sp + off.
+func aiSpAccess(s: int, size: int, fp: bool, opc: int, r: int, off: int) {
+    if (off >= 0 && off / 8 < 4096) {
+        ae(s, a64LoadStore(aiNew(), size, fp, opc, r, A64_SP, off));
+        return;
+    }
+    aiAddOff(s, AI_X16, A64_SP, off);
+    ae(s, a64LoadStore(aiNew(), size, fp, opc, r, AI_X16, 0));
+}
+
+func aiLoc(s: int, v: int) -> int { return rvGet(aiC(s, AI_LOC), v); }
+func aiSlot(s: int, v: int) -> int { return aiMeta(s, 0) - 8 - 8 * aiLoc(s, v); }
+
+func aiMovX(s: int, d: int, r: int) {
+    if (d != r) { ae(s, a64LogicReg(aiNew(), A64_ORR, true, d, A64_ZR, r, 0, 0)); }
+}
+
+/// x register r = vreg v.
+func aiLd(s: int, r: int, v: int) {
+    let l = aiLoc(s, v);
+    if (l >= 32) {
+        ae(s, a64FMovGpr(aiNew(), false, true, r, l - 32));
+    } else if (l >= 0) {
+        aiMovX(s, r, l);
+    } else {
+        aiSpAccess(s, 3, false, 1, r, aiSlot(s, v));
+    }
+}
+
+/// vreg v = x register r.
+func aiSt(s: int, v: int, r: int) {
+    let l = aiLoc(s, v);
+    if (l >= 32) {
+        ae(s, a64FMovGpr(aiNew(), true, true, l - 32, r));
+    } else if (l >= 0) {
+        aiMovX(s, l, r);
+    } else {
+        aiSpAccess(s, 3, false, 0, r, aiSlot(s, v));
+    }
+}
+
+/// d register r = vreg v (8 bytes; f32 uses the low 4).
+func aiLdV(s: int, r: int, v: int) {
+    let l = aiLoc(s, v);
+    if (l >= 32) {
+        if (l - 32 != r) { ae(s, a64FUnary(aiNew(), 0, A64_D, r, l - 32)); }
+    } else if (l >= 0) {
+        ae(s, a64FMovGpr(aiNew(), true, true, r, l));
+    } else {
+        aiSpAccess(s, 3, true, 1, r, aiSlot(s, v));
+    }
+}
+
+/// vreg d = fp register r as a float of type ty (an s-register write zeroes the upper bits).
+func aiStV(s: int, d: int, r: int, ty: int) {
+    let l = aiLoc(s, d);
+    if (l >= 32) {
+        ae(s, a64FUnary(aiNew(), 0, aiPrec(ty), l - 32, r));
+        return;
+    }
+    ae(s, a64FMovGpr(aiNew(), false, ty != T_F32, AI_X9, r));
+    aiSt(s, d, AI_X9);
+}
+
+/// Where vreg v lives, as one number: its slot (v) or its register (negative).
+func aiKey(s: int, v: int) -> int {
+    let l = aiLoc(s, v);
+    if (l >= 0) { return -1 - l; }
+    return v;
+}
+
+func aiSrcKey(s: int, v: int) -> int {
+    if (v < 0) { return -1000000; }
+    return aiKey(s, v);
+}
+
+/// vreg d = vreg v.
+func aiMove(s: int, d: int, v: int) {
+    let l = aiLoc(s, d);
+    if (l >= 32) {
+        aiLdV(s, l - 32, v);
+    } else if (l >= 0) {
+        aiLd(s, l, v);
+    } else {
+        aiLd(s, AI_X9, v);
+        aiSt(s, d, AI_X9);
+    }
+}
+
+func aiBit(mask: int, r: int) -> bool { return (mask / (1 << r)) % 2 == 1; }
+
+func aiCanon(s: int, r: int, ty: int) {
+    if (ty == T_I1) { ae(s, a64LogicImm(aiNew(), A64_AND, true, r, r, 1)); }
+    if (ty == T_I8) { ae(s, a64Extend(aiNew(), true, true, r, r, 8)); }
+    if (ty == T_I16) { ae(s, a64Extend(aiNew(), true, true, r, r, 16)); }
+    if (ty == T_I32) { ae(s, a64Extend(aiNew(), true, true, r, r, 32)); }
+    if (ty == T_F32) { ae(s, a64LogicReg(aiNew(), A64_ORR, false, r, A64_ZR, r, 0, 0)); }
+}
+
+func aiZext(s: int, r: int, ty: int) {
+    if (ty == T_I8) { ae(s, a64Extend(aiNew(), false, false, r, r, 8)); }
+    if (ty == T_I16) { ae(s, a64Extend(aiNew(), false, false, r, r, 16)); }
+    if (ty == T_I32 || ty == T_F32) { ae(s, a64LogicReg(aiNew(), A64_ORR, false, r, A64_ZR, r, 0, 0)); }
+}
+
+/// Load of type ty from [base] into r, canonical.
+func aiLoadTy(s: int, r: int, base: int, ty: int) {
+    if (ty == T_I1) { ae(s, a64LoadStore(aiNew(), 0, false, 1, r, base, 0)); return; }
+    if (ty == T_I8) { ae(s, a64LoadStore(aiNew(), 0, false, 2, r, base, 0)); return; }
+    if (ty == T_I16) { ae(s, a64LoadStore(aiNew(), 1, false, 2, r, base, 0)); return; }
+    if (ty == T_I32) { ae(s, a64LoadStore(aiNew(), 2, false, 2, r, base, 0)); return; }
+    if (ty == T_F32) { ae(s, a64LoadStore(aiNew(), 2, false, 1, r, base, 0)); return; }
+    ae(s, a64LoadStore(aiNew(), 3, false, 1, r, base, 0));
+}
+
+func aiSizeLog(ty: int) -> int {
+    let b = lirBytes(ty);
+    if (b == 1) { return 0; }
+    if (b == 2) { return 1; }
+    if (b == 4) { return 2; }
+    return 3;
+}
+
+func aiPrec(ty: int) -> int {
+    if (ty == T_F32) { return A64_S; }
+    return A64_D;
+}
+
+func aiIcmpCond(p: int) -> int {
+    if (p == P_EQ) { return A64_EQ; }
+    if (p == P_NE) { return A64_NE; }
+    if (p == P_SLT) { return A64_LT; }
+    if (p == P_SLE) { return A64_LE; }
+    if (p == P_SGT) { return A64_GT; }
+    if (p == P_SGE) { return A64_GE; }
+    if (p == P_ULT) { return A64_LO; }
+    if (p == P_ULE) { return A64_LS; }
+    if (p == P_UGT) { return A64_HI; }
+    return A64_HS;
+}
+
+/// Address of base + off in a register (base itself, or x16).
+func aiAddr(s: int, base: int, off: int) -> int {
+    if (off == 0) { return base; }
+    if (off > 0 && off < 16777216) {
+        aiAddOff(s, AI_X16, base, off);
+        return AI_X16;
+    }
+    ae(s, a64MovImm(aiNew(), true, AI_X16, off));
+    ae(s, a64AddSubReg(aiNew(), A64_ADD, true, AI_X16, base, AI_X16, 0, 0));
+    return AI_X16;
+}
+
+func aiCopies(f: LirFunc, s: int, b: int, off: int, n: int) {
+    // a parallel copy, as xiCopies in isel_x64.sal (cycle temp x11; aiMove only uses x9)
+    let src = rvNew();
+    let dst = rvNew();
+    for (let mut k = 0; k < n; k = k + 1) {
+        let a = fget(f, F_POOL, off + k);
+        let p = lirBlockParam(f, b, k);
+        if (aiKey(s, a) != aiKey(s, p)) {
+            rvPush(src, a);
+            rvPush(dst, p);
+        }
+    }
+    let m = rvLen(dst);
+    let done = rvFilled(m, 0);
+    for (let mut left = m; left > 0; left = left - 1) {
+        let mut pick = -1;
+        for (let mut k = 0; k < m && pick < 0; k = k + 1) {
+            if (rvGet(done, k) == 0) {
+                let mut blocked = false;
+                for (let mut j = 0; j < m; j = j + 1) {
+                    if (j != k && rvGet(done, j) == 0 && aiSrcKey(s, rvGet(src, j)) == aiKey(s, rvGet(dst, k))) { blocked = true; }
+                }
+                if (!blocked) { pick = k; }
+            }
+        }
+        if (pick < 0) {
+            for (let mut k = 0; k < m && pick < 0; k = k + 1) {
+                if (rvGet(done, k) == 0) { pick = k; }
+            }
+            let key = aiKey(s, rvGet(dst, pick));
+            aiLd(s, AI_X11, rvGet(dst, pick));
+            for (let mut j = 0; j < m; j = j + 1) {
+                if (rvGet(done, j) == 0 && aiSrcKey(s, rvGet(src, j)) == key) { rvSet(src, j, -1); }
+            }
+        }
+        if (rvGet(src, pick) < 0) { aiSt(s, rvGet(dst, pick), AI_X11); } else { aiMove(s, rvGet(dst, pick), rvGet(src, pick)); }
+        rvSet(done, pick, 1);
+    }
+    rvFree(src);
+    rvFree(dst);
+    rvFree(done);
+}
+
+/// Number of 8-byte stack slots the arguments of call i need (beyond x0-x7 / v0-v7).
+func aiStackArgs(f: LirFunc, i: int, first: int) -> int {
+    let mut ni = 0;
+    let mut nf = 0;
+    let mut st = 0;
+    for (let mut k = first; k < lirNArgs(f, i); k = k + 1) {
+        if (lirIsFloat(lirVregType(f, lirArg(f, i, k)))) {
+            if (nf < 8) { nf = nf + 1; } else { st = st + 1; }
+        } else {
+            if (ni < 8) { ni = ni + 1; } else { st = st + 1; }
+        }
+    }
+    return st;
+}
+
+func aiCall(f: LirFunc, s: int, i: int, ind: bool) {
+    let mut first = 0;
+    if (ind) { first = 1; }
+    let mut ni = 0;
+    let mut nf = 0;
+    let mut st = 0;
+    for (let mut k = first; k < lirNArgs(f, i); k = k + 1) {
+        let a = lirArg(f, i, k);
+        if (lirIsFloat(lirVregType(f, a))) {
+            if (nf < 8) {
+                aiLdV(s, nf, a);
+                nf = nf + 1;
+            } else {
+                aiLd(s, AI_X9, a);
+                aiSpAccess(s, 3, false, 0, AI_X9, 8 * st);
+                st = st + 1;
+            }
+        } else {
+            if (ni < 8) {
+                aiLd(s, ni, a);
+                ni = ni + 1;
+            } else {
+                aiLd(s, AI_X9, a);
+                aiSpAccess(s, 3, false, 0, AI_X9, 8 * st);
+                st = st + 1;
+            }
+        }
+    }
+    if (ind) {
+        aiLd(s, AI_X9, lirArg(f, i, 0));
+        ae(s, a64Blr(aiNew(), AI_X9));
+    } else {
+        ae(s, a64Bl(aiNew(), 0));
+        aiReloc(s, lirSymOf(f, i), AI_CALL26);
+    }
+    let d = lirDst(f, i);
+    if (d >= 0) {
+        let ty = lirTy(f, i);
+        if (lirIsFloat(ty)) {
+            aiStV(s, d, 0, ty);
+        } else {
+            aiCanon(s, 0, ty);
+            aiSt(s, d, 0);
+        }
+    }
+}
+
+func aiCallSym(s: int, sym: int) {
+    ae(s, a64Bl(aiNew(), 0));
+    aiReloc(s, sym, AI_CALL26);
+}
+
+/// x9 = x9 op x10 for the integer binary ops.
+func aiIntBin(s: int, op: int, ty: int) {
+    if (op == OP_ADD) { ae(s, a64AddSubReg(aiNew(), A64_ADD, true, AI_X9, AI_X9, AI_X10, 0, 0)); }
+    if (op == OP_SUB) { ae(s, a64AddSubReg(aiNew(), A64_SUB, true, AI_X9, AI_X9, AI_X10, 0, 0)); }
+    if (op == OP_AND) { ae(s, a64LogicReg(aiNew(), A64_AND, true, AI_X9, AI_X9, AI_X10, 0, 0)); }
+    if (op == OP_OR) { ae(s, a64LogicReg(aiNew(), A64_ORR, true, AI_X9, AI_X9, AI_X10, 0, 0)); }
+    if (op == OP_XOR) { ae(s, a64LogicReg(aiNew(), A64_EOR, true, AI_X9, AI_X9, AI_X10, 0, 0)); }
+    if (op == OP_MUL) { ae(s, a64MulAdd(aiNew(), false, true, AI_X9, AI_X9, AI_X10, A64_ZR)); }
+    if (op == OP_UDIV || op == OP_UREM) {
+        aiZext(s, AI_X9, ty);
+        aiZext(s, AI_X10, ty);
+    }
+    if (op == OP_SDIV || op == OP_SREM || op == OP_UDIV || op == OP_UREM) {
+        let signed = op == OP_SDIV || op == OP_SREM;
+        ae(s, a64Div(aiNew(), signed, true, AI_X11, AI_X9, AI_X10));
+        if (op == OP_SDIV || op == OP_UDIV) {
+            ae(s, a64LogicReg(aiNew(), A64_ORR, true, AI_X9, A64_ZR, AI_X11, 0, 0));
+        } else {
+            ae(s, a64MulAdd(aiNew(), true, true, AI_X9, AI_X11, AI_X10, AI_X9));
+        }
+    }
+    if (op == OP_SHL || op == OP_LSHR || op == OP_ASHR) {
+        let bits = lirBits(ty);
+        if (bits == 1) { return; }
+        if (bits < 64) { ae(s, a64LogicImm(aiNew(), A64_AND, true, AI_X10, AI_X10, bits - 1)); }
+        let mut sh = A64_LSL;
+        if (op == OP_LSHR) {
+            sh = A64_LSR;
+            aiZext(s, AI_X9, ty);
+        }
+        if (op == OP_ASHR) { sh = A64_ASR; }
+        ae(s, a64ShiftReg(aiNew(), sh, true, AI_X9, AI_X9, AI_X10));
+    }
+}
+
+/// x9 = fcmp p v16, v17 (0/1).
+func aiFcmp(s: int, p: int, prec: int) {
+    ae(s, a64Fcmp(aiNew(), prec, AI_V16, AI_V17));
+    if (p == F_ONE) {
+        ae(s, a64Cset(aiNew(), true, AI_X9, A64_MI));
+        ae(s, a64Cset(aiNew(), true, AI_X11, A64_GT));
+        ae(s, a64LogicReg(aiNew(), A64_ORR, true, AI_X9, AI_X9, AI_X11, 0, 0));
+        return;
+    }
+    let mut cond = A64_EQ;
+    if (p == F_OLT) { cond = A64_MI; }
+    if (p == F_OLE) { cond = A64_LS; }
+    if (p == F_OGT) { cond = A64_GT; }
+    if (p == F_OGE) { cond = A64_GE; }
+    if (p == F_UNO) { cond = A64_VS; }
+    if (p == F_UNE) { cond = A64_NE; }
+    ae(s, a64Cset(aiNew(), true, AI_X9, cond));
+}
+
+func aiAtomic(s: int, f: LirFunc, i: int) -> string {
+    let kind = lirImm(f, i);
+    let ty = lirTy(f, i);
+    let d = lirDst(f, i);
+    let bytes = lirBytes(ty);
+    if (bytes != 4 && bytes != 8) { return "atomic on a " + intstr(bytes) + "-byte type"; }
+    let sf = bytes == 8;
+    if (kind == A_LOAD) {
+        aiLd(s, AI_X12, lirArg(f, i, 0));
+        ae(s, a64Ldar(aiNew(), sf, AI_X9, AI_X12));
+        aiCanon(s, AI_X9, ty);
+        aiSt(s, d, AI_X9);
+        return "";
+    }
+    if (kind == A_STORE) {
+        aiLd(s, AI_X9, lirArg(f, i, 0));
+        aiLd(s, AI_X12, lirArg(f, i, 1));
+        ae(s, a64Stlr(aiNew(), sf, AI_X9, AI_X12));
+        return "";
+    }
+    aiLd(s, AI_X12, lirArg(f, i, 0));
+    aiLd(s, AI_X10, lirArg(f, i, 1));
+    if (kind == A_CAS) { aiLd(s, AI_X11, lirArg(f, i, 2)); }
+    let top = aiLen(s);
+    ae(s, a64Ldaxr(aiNew(), sf, AI_X9, AI_X12));
+    let mut exitPos = -1;
+    let mut val = AI_X11;
+    if (kind == A_ADD) { ae(s, a64AddSubReg(aiNew(), A64_ADD, true, AI_X11, AI_X9, AI_X10, 0, 0)); }
+    if (kind == A_AND) { ae(s, a64LogicReg(aiNew(), A64_AND, true, AI_X11, AI_X9, AI_X10, 0, 0)); }
+    if (kind == A_OR) { ae(s, a64LogicReg(aiNew(), A64_ORR, true, AI_X11, AI_X9, AI_X10, 0, 0)); }
+    if (kind == A_XCHG) { val = AI_X10; }
+    if (kind == A_CAS) {
+        ae(s, a64AddSubReg(aiNew(), A64_SUBS, sf, A64_ZR, AI_X9, AI_X10, 0, 0));
+        exitPos = aiLen(s);
+        ae(s, a64BCond(aiNew(), A64_NE, 0));
+    }
+    ae(s, a64Stlxr(aiNew(), sf, AI_X13, val, AI_X12));
+    ae(s, a64Cbz(aiNew(), true, false, AI_X13, top - aiLen(s)));
+    if (exitPos >= 0) {
+        let w = aiWordAt(s, exitPos) & 4278190111;
+        aiSetWord(s, exitPos, w | ((((aiLen(s) - exitPos) >> 2) & 524287) << 5));
+    }
+    aiCanon(s, AI_X9, ty);
+    aiSt(s, d, AI_X9);
+    return "";
+}
+
+func aiInst(f: LirFunc, s: int, i: int) -> string {
+    let op = lirOp(f, i);
+    let ty = lirTy(f, i);
+    let d = lirDst(f, i);
+    if (op == OP_ICONST || op == OP_FCONST) {
+        ae(s, a64MovImm(aiNew(), true, AI_X9, lirImm(f, i)));
+        aiCanon(s, AI_X9, ty);
+        aiSt(s, d, AI_X9);
+        return "";
+    }
+    if (op >= OP_ADD && op <= OP_ASHR) {
+        aiLd(s, AI_X9, lirArg(f, i, 0));
+        aiLd(s, AI_X10, lirArg(f, i, 1));
+        aiIntBin(s, op, ty);
+        aiCanon(s, AI_X9, ty);
+        aiSt(s, d, AI_X9);
+        return "";
+    }
+    if (op == OP_NEG || op == OP_NOT) {
+        aiLd(s, AI_X9, lirArg(f, i, 0));
+        if (op == OP_NEG) { ae(s, a64AddSubReg(aiNew(), A64_SUB, true, AI_X9, A64_ZR, AI_X9, 0, 0)); } else { ae(s, a64LogicReg(aiNew(), A64_ORN, true, AI_X9, A64_ZR, AI_X9, 0, 0)); }
+        aiCanon(s, AI_X9, ty);
+        aiSt(s, d, AI_X9);
+        return "";
+    }
+    if (op == OP_BSWAP) {
+        // rev w9, w9 (i32: the upper half becomes zero) or rev x9, x9 (i64)
+        aiLd(s, AI_X9, lirArg(f, i, 0));
+        if (ty == T_I64) { ae(s, a64Word(aiNew(), 3670019072 | (AI_X9 << 5) | AI_X9)); } else { ae(s, a64Word(aiNew(), 1522534400 | (AI_X9 << 5) | AI_X9)); }
+        aiCanon(s, AI_X9, ty);
+        aiSt(s, d, AI_X9);
+        return "";
+    }
+    if (op == OP_CLZ) {
+        let bits = lirBits(ty);
+        aiLd(s, AI_X9, lirArg(f, i, 0));
+        aiZext(s, AI_X9, ty);
+        ae(s, a64Word(aiNew(), 3670020096 | (AI_X9 << 5) | AI_X9));     // clz x9, x9
+        if (bits < 64) { ae(s, a64AddSubImm(aiNew(), A64_SUB, true, AI_X9, AI_X9, 64 - bits, false)); }
+        aiSt(s, d, AI_X9);
+        return "";
+    }
+    if (op >= OP_FADD && op <= OP_FDIV) {
+        let mut fop = 2;
+        if (op == OP_FSUB) { fop = 3; }
+        if (op == OP_FMUL) { fop = 0; }
+        if (op == OP_FDIV) { fop = 1; }
+        aiLdV(s, AI_V16, lirArg(f, i, 0));
+        aiLdV(s, AI_V17, lirArg(f, i, 1));
+        ae(s, a64FArith(aiNew(), fop, aiPrec(ty), AI_V16, AI_V16, AI_V17));
+        aiStV(s, d, AI_V16, ty);
+        return "";
+    }
+    if (op == OP_FNEG || op == OP_FSQRT) {
+        let mut u = 2;
+        if (op == OP_FSQRT) { u = 3; }
+        aiLdV(s, AI_V16, lirArg(f, i, 0));
+        ae(s, a64FUnary(aiNew(), u, aiPrec(ty), AI_V16, AI_V16));
+        aiStV(s, d, AI_V16, ty);
+        return "";
+    }
+    if (op == OP_ICMP) {
+        aiLd(s, AI_X9, lirArg(f, i, 0));
+        aiLd(s, AI_X10, lirArg(f, i, 1));
+        ae(s, a64AddSubReg(aiNew(), A64_SUBS, true, A64_ZR, AI_X9, AI_X10, 0, 0));
+        ae(s, a64Cset(aiNew(), true, AI_X9, aiIcmpCond(lirImm(f, i))));
+        aiSt(s, d, AI_X9);
+        return "";
+    }
+    if (op == OP_FCMP) {
+        aiLdV(s, AI_V16, lirArg(f, i, 0));
+        aiLdV(s, AI_V17, lirArg(f, i, 1));
+        aiFcmp(s, lirImm(f, i), aiPrec(ty));
+        aiSt(s, d, AI_X9);
+        return "";
+    }
+    if (op == OP_SELECT) {
+        aiLd(s, AI_X9, lirArg(f, i, 2));
+        aiLd(s, AI_X10, lirArg(f, i, 1));
+        aiLd(s, AI_X11, lirArg(f, i, 0));
+        ae(s, a64AddSubImm(aiNew(), A64_SUBS, true, A64_ZR, AI_X11, 0, false));
+        ae(s, a64CondSel(aiNew(), 0, true, AI_X9, AI_X10, AI_X9, A64_NE));
+        aiSt(s, d, AI_X9);
+        return "";
+    }
+    if (op == OP_CHK) {
+        aiLd(s, AI_X9, lirArg(f, i, 0));
+        aiLd(s, AI_X10, lirArg(f, i, 1));
+        let k = lirImm(f, i);
+        let wide = lirBits(ty) == 64;
+        if (k == 2) {
+            ae(s, a64MulHigh(aiNew(), true, AI_X11, AI_X9, AI_X10));
+            ae(s, a64MulAdd(aiNew(), false, true, AI_X9, AI_X9, AI_X10, A64_ZR));
+            if (wide) {
+                // overflow when the high half is not the sign of the low half
+                ae(s, a64AddSubReg(aiNew(), A64_SUBS, true, A64_ZR, AI_X11, AI_X9, A64_ASR, 63));
+                ae(s, a64Cset(aiNew(), true, AI_X9, A64_NE));
+                aiSt(s, d, AI_X9);
+                return "";
+            }
+        } else {
+            let mut aop = A64_ADD;
+            if (k == 1) { aop = A64_SUB; }
+            if (wide) { aop = aop + 1; }
+            ae(s, a64AddSubReg(aiNew(), aop, true, AI_X9, AI_X9, AI_X10, 0, 0));
+            if (wide) {
+                ae(s, a64Cset(aiNew(), true, AI_X9, A64_VS));
+                aiSt(s, d, AI_X9);
+                return "";
+            }
+        }
+        ae(s, a64LogicReg(aiNew(), A64_ORR, true, AI_X11, A64_ZR, AI_X9, 0, 0));
+        aiCanon(s, AI_X11, ty);
+        ae(s, a64AddSubReg(aiNew(), A64_SUBS, true, A64_ZR, AI_X9, AI_X11, 0, 0));
+        ae(s, a64Cset(aiNew(), true, AI_X9, A64_NE));
+        aiSt(s, d, AI_X9);
+        return "";
+    }
+    if (op >= OP_SEXT && op <= OP_BITCAST) { return aiConv(f, s, i, op, ty, d); }
+    if (op == OP_LOAD) {
+        aiLd(s, AI_X10, lirArg(f, i, 0));
+        aiLoadTy(s, AI_X9, aiAddr(s, AI_X10, lirImm(f, i)), ty);
+        aiSt(s, d, AI_X9);
+        return "";
+    }
+    if (op == OP_STORE) {
+        aiLd(s, AI_X9, lirArg(f, i, 0));
+        aiLd(s, AI_X10, lirArg(f, i, 1));
+        ae(s, a64LoadStore(aiNew(), aiSizeLog(ty), false, 0, AI_X9, aiAddr(s, AI_X10, lirImm(f, i)), 0));
+        return "";
+    }
+    if (op == OP_ADDRSLOT) {
+        aiAddOff(s, AI_X9, A64_SP, rvGet(aiC(s, AI_SOFF), lirImm(f, i)));
+        aiSt(s, d, AI_X9);
+        return "";
+    }
+    if (op == OP_ADDRSYM) {
+        ae(s, a64Adrp(aiNew(), AI_X9, 0));
+        aiReloc(s, lirSymOf(f, i), AI_PG_HI21);
+        ae(s, a64AddSubImm(aiNew(), A64_ADD, true, AI_X9, AI_X9, 0, false));
+        aiReloc(s, lirSymOf(f, i), AI_ADD_LO12);
+        aiSt(s, d, AI_X9);
+        return "";
+    }
+    if (op == OP_GEP) {
+        aiLd(s, AI_X9, lirArg(f, i, 0));
+        aiLd(s, AI_X10, lirArg(f, i, 1));
+        ae(s, a64MovImm(aiNew(), true, AI_X11, lirImm2(f, i)));
+        ae(s, a64MulAdd(aiNew(), false, true, AI_X9, AI_X10, AI_X11, AI_X9));
+        if (lirImm(f, i) != 0) {
+            ae(s, a64MovImm(aiNew(), true, AI_X11, lirImm(f, i)));
+            ae(s, a64AddSubReg(aiNew(), A64_ADD, true, AI_X9, AI_X9, AI_X11, 0, 0));
+        }
+        aiSt(s, d, AI_X9);
+        return "";
+    }
+    if (op == OP_MEMCPY || op == OP_MEMSET || op == OP_MEMMOVE) {
+        aiLd(s, 0, lirArg(f, i, 0));
+        aiLd(s, 1, lirArg(f, i, 1));
+        aiLd(s, 2, lirArg(f, i, 2));
+        let mut k = 2;
+        if (op == OP_MEMSET) { k = 3; }
+        if (op == OP_MEMMOVE) { k = 4; }
+        aiCallSym(s, aiMeta(s, k));
+        return "";
+    }
+    if (op == OP_ATOMIC) { return aiAtomic(s, f, i); }
+    if (op == OP_FENCE) {
+        ae(s, a64DmbIsh(aiNew()));
+        return "";
+    }
+    if (op == OP_TLSADDR) {
+        // local-exec TLS: thread pointer + the symbol's offset in the static TLS block
+        ae(s, a64Word(aiNew(), 3577466944 | AI_X9));                    // mrs x9, tpidr_el0
+        ae(s, a64AddSubImm(aiNew(), A64_ADD, true, AI_X9, AI_X9, 0, true));
+        aiReloc(s, lirSymOf(f, i), AI_TPREL_HI12);
+        ae(s, a64AddSubImm(aiNew(), A64_ADD, true, AI_X9, AI_X9, 0, false));
+        aiReloc(s, lirSymOf(f, i), AI_TPREL_LO12);
+        aiSt(s, d, AI_X9);
+        return "";
+    }
+    if (op == OP_CALL || op == OP_CALLIND) {
+        aiCall(f, s, i, op == OP_CALLIND);
+        return "";
+    }
+    let off = fget(f, F_IA, i);
+    if (op == OP_BR) {
+        let t = lirArg(f, i, 0);
+        aiCopies(f, s, t, off + 2, lirArg(f, i, 1));
+        aiBBlock(s, t);
+        return "";
+    }
+    if (op == OP_CBR) {
+        let t = lirArg(f, i, 1);
+        let nt = lirArg(f, i, 2);
+        let fo = 3 + nt;
+        let fb = lirArg(f, i, fo);
+        aiLd(s, AI_X9, lirArg(f, i, 0));
+        ae(s, a64Cbz(aiNew(), true, true, AI_X9, 8));               // cbnz x9, +8
+        let p = aiLen(s);
+        ae(s, a64B(aiNew(), 0));                                    // b false edge
+        aiCopies(f, s, t, off + 3, nt);
+        aiBBlock(s, t);
+        aiPatchB(s, p, aiLen(s));
+        aiCopies(f, s, fb, off + fo + 2, lirArg(f, i, fo + 1));
+        aiBBlock(s, fb);
+        return "";
+    }
+    if (op == OP_SWITCH) {
+        aiLd(s, AI_X9, lirArg(f, i, 0));
+        for (let mut k = 0; k < lirArg(f, i, 2); k = k + 1) {
+            let key = lirArg(f, i, 3 + k * 2);
+            if (key >= 0 && key < 4096) {
+                ae(s, a64AddSubImm(aiNew(), A64_SUBS, true, A64_ZR, AI_X9, key, false));
+            } else {
+                ae(s, a64MovImm(aiNew(), true, AI_X10, key));
+                ae(s, a64AddSubReg(aiNew(), A64_SUBS, true, A64_ZR, AI_X9, AI_X10, 0, 0));
+            }
+            ae(s, a64BCond(aiNew(), A64_NE, 8));
+            aiBBlock(s, lirArg(f, i, 4 + k * 2));
+        }
+        aiBBlock(s, lirArg(f, i, 1));
+        return "";
+    }
+    if (op == OP_RET) {
+        if (lirNArgs(f, i) > 0) {
+            let v = lirArg(f, i, 0);
+            if (lirIsFloat(lirVregType(f, v))) { aiLdV(s, 0, v); } else { aiLd(s, 0, v); }
+        }
+        aiSaves(s, 1);
+        ae(s, a64AddSubImm(aiNew(), A64_ADD, true, A64_SP, 29, 0, false));     // mov sp, x29
+        ae(s, a64Pair(aiNew(), true, 2, false, 29, 30, A64_SP, 16, 1));        // ldp x29, x30, [sp], #16
+        rvPush(aiC(s, AI_EPI), aiLen(s));
+        ae(s, a64Ret(aiNew()));
+        return "";
+    }
+    if (op == OP_UNREACHABLE || op == OP_TRAP) {
+        ae(s, a64Brk(aiNew(), 1));
+        return "";
+    }
+    return "unsupported op " + intstr(op);
+}
+
+func aiConv(f: LirFunc, s: int, i: int, op: int, ty: int, d: int) -> string {
+    let a = lirArg(f, i, 0);
+    let src = lirVregType(f, a);
+    if (op == OP_FPTOSI || op == OP_FPTOUI) {
+        aiLdV(s, AI_V16, a);
+        ae(s, a64FToInt(aiNew(), op == OP_FPTOSI, true, aiPrec(src), AI_X9, AI_V16));
+        aiCanon(s, AI_X9, ty);
+        aiSt(s, d, AI_X9);
+        return "";
+    }
+    if (op == OP_FPEXT || op == OP_FPTRUNC) {
+        aiLdV(s, AI_V16, a);
+        ae(s, a64Fcvt(aiNew(), aiPrec(ty), AI_V16, AI_V16));
+        aiStV(s, d, AI_V16, ty);
+        return "";
+    }
+    aiLd(s, AI_X9, a);
+    if (op == OP_SITOFP || op == OP_UITOFP) {
+        if (op == OP_UITOFP) { aiZext(s, AI_X9, src); }
+        ae(s, a64IntToF(aiNew(), op == OP_SITOFP, true, aiPrec(ty), AI_V16, AI_X9));
+        aiStV(s, d, AI_V16, ty);
+        return "";
+    }
+    if (op == OP_SEXT && src == T_I1) { ae(s, a64AddSubReg(aiNew(), A64_SUB, true, AI_X9, A64_ZR, AI_X9, 0, 0)); }
+    if (op == OP_ZEXT) { aiZext(s, AI_X9, src); }
+    aiCanon(s, AI_X9, ty);
+    aiSt(s, d, AI_X9);
+    return "";
+}
+
+func aiFunc(m: LirModule, f: LirFunc, s: int) -> string {
+    // vreg locations: x registers (x19-x28 callee-saved, x14-x15), v registers (d8-d15
+    // callee-saved, v18-v31), else slots
+    let loc = aiC(s, AI_LOC);
+    rvTruncate(loc, 0);
+    let nv = lirNumVregs(f);
+    let mut gr = -1;
+    let mut fr = -1;
+    if (aiMeta(s, 5) != 0) {
+        let want = rvFilled(nv, 0);
+        let mut nfl = 0;
+        for (let mut v = 0; v < nv; v = v + 1) {
+            if (lirIsFloat(lirVregType(f, v))) {
+                rvSet(want, v, 1);
+                nfl = nfl + 1;
+            }
+        }
+        if (nfl > 0) { fr = raAlloc(f, 8, 14, 14, want); }
+        for (let mut v = 0; v < nv; v = v + 1) {
+            if (fr >= 0 && rvGet(fr, v) >= 0) { rvSet(want, v, 0); } else { rvSet(want, v, 1); }
+        }
+        gr = raAlloc(f, 10, 2, 2, want);
+        rvFree(want);
+    }
+    let mut gmask = 0;
+    let mut fmask = 0;
+    let mut nslot = 0;
+    for (let mut v = 0; v < nv; v = v + 1) {
+        if (fr >= 0 && rvGet(fr, v) >= 0) {
+            let k = rvGet(fr, v);
+            if (k < 8) {
+                rvPush(loc, 40 + k);
+                if (!aiBit(fmask, 8 + k)) { fmask = fmask + (1 << (8 + k)); }
+            } else {
+                rvPush(loc, 42 + k);
+            }
+        } else if (gr >= 0 && rvGet(gr, v) >= 0) {
+            let k = rvGet(gr, v);
+            if (k < 10) {
+                rvPush(loc, 19 + k);
+                if (!aiBit(gmask, 19 + k)) { gmask = gmask + (1 << (19 + k)); }
+            } else {
+                rvPush(loc, 4 + k);
+            }
+        } else {
+            rvPush(loc, -1 - nslot);
+            nslot = nslot + 1;
+        }
+    }
+    if (gr >= 0) { rvFree(gr); }
+    if (fr >= 0) { rvFree(fr); }
+    let mut nsave = 0;
+    for (let mut r = 0; r < 32; r = r + 1) {
+        if (aiBit(gmask, r)) { nsave = nsave + 1; }
+        if (aiBit(fmask, r)) { nsave = nsave + 1; }
+    }
+    // frame from sp up: outgoing stack args, vreg slots, allocas, saved registers, frame record
+    let mut out = 0;
+    for (let mut k = 0; k < lirNumLaid(f); k = k + 1) {
+        let mut i = lirFirst(f, lirLaid(f, k));
+        while (i >= 0) {
+            let op = lirOp(f, i);
+            if (op == OP_CALL || op == OP_CALLIND) {
+                let mut first = 0;
+                if (op == OP_CALLIND) { first = 1; }
+                let n = 8 * aiStackArgs(f, i, first);
+                if (n > out) { out = n; }
+            }
+            i = lirNext(f, i);
+        }
+    }
+    out = ((out + 15) / 16) * 16;
+    let meta = aiC(s, AI_META);
+    rvSet(meta, 0, out);
+    let mut o = out + 8 * nslot;
+    let soff = aiC(s, AI_SOFF);
+    rvTruncate(soff, 0);
+    for (let mut sl = 0; sl < lirNumSlots(f); sl = sl + 1) {
+        let mut al = fget(f, F_SALIGN, sl);
+        if (al < 1) { al = 1; }
+        if (al > 16) { return "slot alignment above 16"; }
+        o = ((o + al - 1) / al) * al;
+        rvPush(soff, o);
+        o = o + fget(f, F_SSIZE, sl);
+    }
+    o = ((o + 7) / 8) * 8;
+    let body = ((o + 8 * nsave + 15) / 16) * 16;
+    rvSet(meta, 6, body);
+    let boff = aiC(s, AI_BOFF);
+    rvTruncate(boff, 0);
+    for (let mut b = 0; b < lirNumBlocks(f); b = b + 1) { rvPush(boff, -1); }
+    rvTruncate(aiC(s, AI_FIXP), 0);
+    rvTruncate(aiC(s, AI_FIXB), 0);
+
+    // prologue: frame record, then the body below it
+    rvPush(aiC(s, AI_FUNW), body + 16);
+    let mut lastLine = lirDeclLine(f);
+    if (lastLine > 0) {
+        rvPush(aiC(s, AI_LPOS), aiLen(s));
+        rvPush(aiC(s, AI_LLINE), lastLine);
+    }
+    ae(s, a64Pair(aiNew(), false, 2, false, 29, 30, A64_SP, -16, 3));    // stp x29, x30, [sp, #-16]!
+    ae(s, a64AddSubImm(aiNew(), A64_ADD, true, 29, A64_SP, 0, false));     // mov x29, sp
+    if (body >= 4096) {
+        if (body >= 16777216) { return "frame above 16 MB"; }
+        ae(s, a64AddSubImm(aiNew(), A64_SUB, true, A64_SP, A64_SP, body >> 12, true));
+    }
+    if ((body & 4095) != 0) { ae(s, a64AddSubImm(aiNew(), A64_SUB, true, A64_SP, A64_SP, body & 4095, false)); }
+    let sv = aiC(s, AI_SAVE);
+    rvPush(sv, gmask);
+    rvPush(sv, fmask);
+    aiSaves(s, 0);
+    rvPush(sv, aiLen(s) - rvGet(aiC(s, AI_FOFF), rvLen(aiC(s, AI_FOFF)) - 1));
+    let entry = lirEntry(f);
+    let mut ni = 0;
+    let mut nf = 0;
+    let mut st = 0;
+    for (let mut k = 0; k < lirNumParams(f); k = k + 1) {
+        let p = lirBlockParam(f, entry, k);
+        let ty = lirParamTy(f, k);
+        if (lirIsFloat(ty) && nf < 8) {
+            aiStV(s, p, nf, ty);
+            nf = nf + 1;
+        } else if (!lirIsFloat(ty) && ni < 8) {
+            aiCanon(s, ni, ty);
+            aiSt(s, p, ni);
+            ni = ni + 1;
+        } else {
+            ae(s, a64LoadStore(aiNew(), 3, false, 1, AI_X9, 29, 16 + 8 * st));
+            st = st + 1;
+            aiCanon(s, AI_X9, ty);
+            aiSt(s, p, AI_X9);
+        }
+    }
+    for (let mut k = 0; k < lirNumLaid(f); k = k + 1) {
+        let b = lirLaid(f, k);
+        rvSet(boff, b, aiLen(s));
+        let mut i = lirFirst(f, b);
+        while (i >= 0) {
+            let srcLine = lirLine(f, i);
+            if (srcLine > 0 && srcLine != lastLine) {
+                rvPush(aiC(s, AI_LPOS), aiLen(s));
+                rvPush(aiC(s, AI_LLINE), srcLine);
+                lastLine = srcLine;
+            }
+            let err = aiInst(f, s, i);
+            if (err != "") { return lirFuncName(m, f) + ": " + err; }
+            i = lirNext(f, i);
+        }
+    }
+    let fixp = aiC(s, AI_FIXP);
+    let fixb = aiC(s, AI_FIXB);
+    for (let mut k = 0; k < rvLen(fixp); k = k + 1) {
+        let target = rvGet(boff, rvGet(fixb, k));
+        if (target < 0) { return lirFuncName(m, f) + ": branch to a block that is not laid out"; }
+        aiPatchB(s, rvGet(fixp, k), target);
+    }
+    return "";
+}
+
+/// Stores (opc 0) or loads (opc 1) the saved registers of the current function: x19-x28 in increasing
+/// order, then d8-d15, the k-th at [x29 - 8 (k + 1)] = [sp + body - 8 (k + 1)].
+func aiSaves(s: int, opc: int) {
+    let sv = aiC(s, AI_SAVE);
+    let n = rvLen(sv);
+    let mut gmask = rvGet(sv, n - 2);
+    let mut fmask = rvGet(sv, n - 1);
+    if (opc == 1) {
+        gmask = rvGet(sv, n - 3);
+        fmask = rvGet(sv, n - 2);
+    }
+    let body = aiMeta(s, 6);
+    let mut k = 0;
+    for (let mut r = 19; r < 29; r = r + 1) {
+        if (aiBit(gmask, r)) {
+            k = k + 1;
+            aiSpAccess(s, 3, false, opc, r, body - 8 * k);
+        }
+    }
+    for (let mut r = 8; r < 16; r = r + 1) {
+        if (aiBit(fmask, r)) {
+            k = k + 1;
+            aiSpAccess(s, 3, true, opc, r, body - 8 * k);
+        }
+    }
+}
+
+/// Generates AArch64 code for every function of m.
+pub func aiModule(m: LirModule) -> AiOut {
+    let s = rvNew();
+    for (let mut c = 0; c < AI_NCOLS; c = c + 1) { rvPush(s, rvNew()); }
+    let meta = aiC(s, AI_META);
+    rvPush(meta, 0);
+    rvPush(meta, 0);
+    rvPush(meta, lirSym(m, "memcpy"));
+    rvPush(meta, lirSym(m, "memset"));
+    rvPush(meta, lirSym(m, "memmove"));
+    if (env("SALIVO_KILN_RA", "1") != "0") { rvPush(meta, 1); } else { rvPush(meta, 0); }
+    rvPush(meta, 0);
+    for (let mut fi = 0; fi < lirNumFuncs(m); fi = fi + 1) {
+        while (aiLen(s) % 16 != 0) { ae(s, a64Brk(aiNew(), 0)); }
+        rvPush(aiC(s, AI_FOFF), aiLen(s));
+        rvPush(aiC(s, AI_LFUN), rvLen(aiC(s, AI_LPOS)));
+        let err = aiFunc(m, lirFunc(m, fi), s);
+        if (err != "") { return AiOut { s: s, err: err }; }
+    }
+    return AiOut { s: s, err: "" };
+}

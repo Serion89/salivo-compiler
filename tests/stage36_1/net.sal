@@ -1,0 +1,287 @@
+module main;
+
+// Stage 36.1 networking: TCP (100 concurrent clients, 1000 requests, partial transfers,
+// disconnects, refused connections, listener shutdown) and UDP (delivery, concurrent
+// senders/receivers, truncation, invalid endpoints, close).
+
+><salivo.std.core::{Result, ok, err, panic};
+><salivo.std.runtime::{
+    expectListener, expectStream, expectUdp,
+    AioError, Runtime, Task, Channel, TcpListener, TcpStream, UdpSocket, Buffer, Datagram,
+    runtimeCreate, runtimeRun, runtimeShutdown, runtimeJoin, runtimeDestroy, runtimeStat,
+    spawn, join, release, sleep, channel, send, recv, freeChannel,
+    tcpListen, listenerPort, tcpAccept, listenerClose, tcpConnect, tcpRead, tcpReadExact, tcpWrite,
+    tcpWriteText, tcpShutdown, tcpClose,
+    udpBind, udpPort, udpSendTo, udpRecvFrom, udpClose,
+    bufferNew, bufferFree, bufferGet, bufferSet, bufferText, bufferPutText
+};
+
+func must(r: Result<int, AioError>, what: string) -> int {
+    if (!r.is_ok) { panic("FAIL: " + what); }
+    return r.value;
+}
+
+func mustTask(r: Result<Task, AioError>) -> Task {
+    if (!r.is_ok) { panic("FAIL: spawn"); }
+    return r.value;
+}
+
+func mustBuf(n: int) -> Buffer {
+    let r = bufferNew(n);
+    if (!r.is_ok) { panic("FAIL: buffer"); }
+    return r.value;
+}
+
+func expectErr(r: Result<int, AioError>, e: AioError, what: string) {
+    if (r.is_ok) { panic("FAIL (expected error): " + what); }
+    if (r.error != e) { panic("FAIL (wrong error): " + what); }
+}
+
+global let g_port = 0;
+global let g_results = 0;
+global let g_udp_port = 0;
+
+// Echoes one connection until the peer closes (Eof) or resets.
+func echoConn(h: int) -> int {
+    let s = TcpStream { handle: h };
+    let b = mustBuf(4096);
+    let mut open = true;
+    while (open) {
+        let r = tcpRead(s, b, 4096);
+        if (r.is_ok) {
+            let w = tcpWrite(s, b, r.value);
+            if (!w.is_ok) { open = false; }
+        } else {
+            open = false;
+        }
+    }
+    must(tcpClose(s), "echo close");
+    must(bufferFree(b), "free");
+    return 0;
+}
+
+// Accept loop: one task per connection; no worker is dedicated to a client.
+func acceptLoop(lh: int) -> int {
+    let l = TcpListener { handle: lh };
+    let mut accepted = 0;
+    let mut running = true;
+    while (running) {
+        let r = tcpAccept(l);
+        if (r.is_ok) {
+            must(release(mustTask(spawn(echoConn, r.value.handle))), "release conn");
+            accepted = accepted + 1;
+        } else {
+            if (r.error != AioError::Closed) { panic("FAIL: accept error"); }
+            running = false;
+        }
+    }
+    return accepted;
+}
+
+// 10 request/response round trips; reports the number of exact echoes.
+func client(id: int) -> int {
+    let cr = tcpConnect("127.0.0.1", g_port);
+    if (!cr.is_ok) { panic("FAIL: connect"); }
+    let c = cr.value;
+    let b = mustBuf(64);
+    let mut good = 0;
+    let mut i = 0;
+    while (i < 10) {
+        let msg = $"client-{id}-req-{i};";
+        let n = must(tcpWriteText(c, msg), "client write");
+        must(tcpReadExact(c, b, n), "client read");
+        if (bufferText(b, n) == msg) { good = good + 1; }
+        i = i + 1;
+    }
+    must(tcpClose(c), "client close");
+    must(bufferFree(b), "free");
+    must(send(Channel { handle: g_results }, good), "report");
+    return good;
+}
+
+// Streams `size` bytes of a known pattern, half-closes, and reads the echo back in uneven
+// chunks: exercises partial writes and partial reads end to end.
+func bulkClient(size: int) -> int {
+    let c = expectStream(tcpConnect("127.0.0.1", g_port), "connect");
+    let out = mustBuf(size);
+    let mut i = 0;
+    while (i < size) {
+        must(bufferSet(out, i, (i * 31 + 7) % 256), "fill");
+        i = i + 1;
+    }
+    if (must(tcpWrite(c, out, size), "bulk write") != size) { panic("FAIL: short write"); }
+    must(tcpShutdown(c), "half close");
+    let chunk = mustBuf(1000);
+    let mut got = 0;
+    let mut open = true;
+    while (open) {
+        let r = tcpRead(c, chunk, 997);
+        if (r.is_ok) {
+            let mut k = 0;
+            while (k < r.value) {
+                if (bufferGet(chunk, k) != ((got + k) * 31 + 7) % 256) { panic("FAIL: bulk data corrupted"); }
+                k = k + 1;
+            }
+            got = got + r.value;
+        } else {
+            if (r.error != AioError::Eof) { panic("FAIL: bulk read error"); }
+            open = false;
+        }
+    }
+    must(tcpClose(c), "bulk close");
+    must(bufferFree(out), "f1");
+    must(bufferFree(chunk), "f2");
+    return got;
+}
+
+func abruptClient(x: int) -> int {
+    let c = expectStream(tcpConnect("127.0.0.1", g_port), "connect");
+    must(tcpWriteText(c, "partial"), "abrupt write");
+    must(tcpClose(c), "abrupt close");
+    return 0;
+}
+
+func tcpRoot(arg: int) -> int {
+    let l = expectListener(tcpListen("127.0.0.1", 0, 512), "listen");
+    g_port = listenerPort(l);
+    if (g_port <= 0) { panic("FAIL: listener port"); }
+    let server = mustTask(spawn(acceptLoop, l.handle));
+
+    // 100 concurrent clients x 10 requests = 1000 round trips
+    let results = channel(0).value;
+    g_results = results.handle;
+    let mut i = 0;
+    while (i < 100) {
+        must(release(mustTask(spawn(client, i))), "release client");
+        i = i + 1;
+    }
+    let mut total = 0;
+    let mut k = 0;
+    while (k < 100) {
+        total = total + must(recv(results), "client result");
+        k = k + 1;
+    }
+    if (total != 1000) { panic("FAIL: echo mismatch"); }
+    must(freeChannel(results), "free results");
+    outln("PASS tcp-100-clients-1000-requests");
+
+    if (must(join(mustTask(spawn(bulkClient, 1048576))), "bulk") != 1048576) { panic("FAIL: bulk"); }
+    outln("PASS tcp-partial-transfer");
+
+    must(join(mustTask(spawn(abruptClient, 0))), "abrupt");
+    outln("PASS tcp-disconnect");
+
+    // refused connection on a port nobody listens on
+    let spare = expectListener(tcpListen("127.0.0.1", 0, 1), "listen");
+    let deadPort = listenerPort(spare);
+    must(listenerClose(spare), "close spare");
+    let refused = tcpConnect("127.0.0.1", deadPort);
+    if (refused.is_ok) { panic("FAIL: connect to closed port"); }
+    if (refused.error != AioError::ConnectionRefused) { panic("FAIL: expected ConnectionRefused"); }
+    let dup = tcpListen("127.0.0.1", g_port, 1);
+    if (dup.is_ok || dup.error != AioError::AddressInUse) { panic("FAIL: expected AddressInUse"); }
+    let bad = tcpConnect("256.1.1.1", 80);
+    if (bad.is_ok || bad.error != AioError::InvalidArgument) { panic("FAIL: invalid address"); }
+    outln("PASS tcp-errors");
+
+    // closing the listener ends the pending accept with Closed; the server task exits
+    must(listenerClose(l), "close listener");
+    if (must(join(server), "server") < 102) { panic("FAIL: accepted connections"); }
+    expectErr(listenerClose(l), AioError::InvalidHandle, "double close listener");
+    outln("PASS tcp-server-shutdown");
+    return 0;
+}
+
+// Receives `count` datagrams and reports the sum of their first bytes.
+func udpReceiver(arg: int) -> int {
+    let u = UdpSocket { handle: arg / 10000 };
+    let count = arg % 10000;
+    let b = mustBuf(512);
+    let mut sum = 0;
+    let mut i = 0;
+    while (i < count) {
+        let r = udpRecvFrom(u, b, 512);
+        if (!r.is_ok) { panic("FAIL: udp recv"); }
+        sum = sum + bufferGet(b, 0);
+        i = i + 1;
+    }
+    must(bufferFree(b), "free");
+    return sum;
+}
+
+// Sends 50 one-byte datagrams whose value is `v`.
+func udpSender(v: int) -> int {
+    let u = expectUdp(udpBind("127.0.0.1", 0), "bind");
+    let b = mustBuf(1);
+    must(bufferSet(b, 0, v), "set");
+    let mut i = 0;
+    while (i < 50) {
+        must(udpSendTo(u, b, 1, "127.0.0.1", g_udp_port), "udp send");
+        i = i + 1;
+    }
+    must(udpClose(u), "sender close");
+    must(bufferFree(b), "free");
+    return 0;
+}
+
+func udpRoot(arg: int) -> int {
+    let a = expectUdp(udpBind("127.0.0.1", 0), "bind");
+    let bsock = expectUdp(udpBind("127.0.0.1", 0), "bind");
+    let buf = mustBuf(64);
+    let n = bufferPutText(buf, "hello-udp");
+    must(udpSendTo(a, buf, n, "127.0.0.1", udpPort(bsock)), "send");
+    let d = udpRecvFrom(bsock, buf, 64);
+    if (!d.is_ok) { panic("FAIL: recv"); }
+    if (d.value.len != 9 || bufferText(buf, 9) != "hello-udp") { panic("FAIL: payload"); }
+    if (d.value.peerPort != udpPort(a) || d.value.peerIp != 2130706433) { panic("FAIL: peer endpoint"); }
+    outln("PASS udp-delivery");
+
+    // buffer boundaries: an exact fit succeeds, a larger datagram is reported Truncated
+    must(udpSendTo(a, buf, 9, "127.0.0.1", udpPort(bsock)), "send exact");
+    let exact = udpRecvFrom(bsock, buf, 9);
+    if (!exact.is_ok || exact.value.len != 9) { panic("FAIL: exact-size datagram"); }
+    must(udpSendTo(a, buf, 9, "127.0.0.1", udpPort(bsock)), "send big");
+    let small = udpRecvFrom(bsock, buf, 4);
+    if (small.is_ok || small.error != AioError::Truncated) { panic("FAIL: expected Truncated"); }
+    outln("PASS udp-boundaries");
+
+    // concurrent senders (4 x 50) and concurrent receivers (2 x 100) on one socket
+    g_udp_port = udpPort(bsock);
+    let r1 = mustTask(spawn(udpReceiver, bsock.handle * 10000 + 100));
+    let r2 = mustTask(spawn(udpReceiver, bsock.handle * 10000 + 100));
+    let mut v = 1;
+    while (v <= 4) {
+        must(release(mustTask(spawn(udpSender, v))), "release sender");
+        v = v + 1;
+    }
+    let sum = must(join(r1), "r1") + must(join(r2), "r2");
+    // loopback UDP does not drop at this rate; every datagram must arrive exactly once
+    if (sum != 50 * (1 + 2 + 3 + 4)) { panic("FAIL: udp datagrams lost or duplicated"); }
+    outln("PASS udp-concurrency");
+
+    // invalid endpoints and use-after-close
+    expectErr(udpSendTo(a, buf, 1, "not-a-host.invalid", 9), AioError::InvalidArgument, "bad host");
+    expectErr(udpSendTo(a, buf, 1, "127.0.0.1", 70000), AioError::InvalidArgument, "bad port");
+    expectErr(udpSendTo(a, buf, 1, "127.0.0.1", 0), AioError::InvalidArgument, "port 0");
+    must(udpClose(a), "close a");
+    must(udpClose(bsock), "close b");
+    expectErr(udpClose(a), AioError::InvalidHandle, "double close");
+    expectErr(udpSendTo(a, buf, 1, "127.0.0.1", 9), AioError::InvalidHandle, "send after close");
+    must(bufferFree(buf), "free");
+    outln("PASS udp-errors");
+    return 0;
+}
+
+pub func main() -> int {
+    let rt = runtimeCreate(0).value;
+    must(runtimeRun(rt, tcpRoot, 0), "tcp");
+    must(runtimeRun(rt, udpRoot, 0), "udp");
+    if (runtimeStat(rt, 13) != 0) { panic("FAIL: invariant violations"); }
+    if (runtimeStat(rt, 4) != 0) { panic("FAIL: pending I/O left"); }
+    must(runtimeShutdown(rt), "shutdown");
+    must(runtimeJoin(rt, 10000), "join");
+    if (runtimeStat(rt, 21) != 0) { panic("FAIL: sockets leaked"); }
+    must(runtimeDestroy(rt), "destroy");
+    outln("NET OK");
+    return 0;
+}

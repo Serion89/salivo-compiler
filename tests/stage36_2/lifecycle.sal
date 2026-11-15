@@ -1,0 +1,313 @@
+module main;
+
+// Stage 36.2 lifecycle: backpressure (HTTP/1.1 and HTTP/2 slow readers against a producer that
+// never buffers), write timeout, HTTP/2 stream timeout, cancellation of tasks blocked in HTTP
+// operations, and repeated connect/request/close + open/cancel/close cycles with leak evidence
+// taken from live counters before anything is reclaimed.
+
+><salivo.std.core::{Result, ok, err, panic};
+><salivo.std.runtime::{
+    AioError, Runtime, Task, TcpListener, TcpStream, Buffer, Channel,
+    runtimeCreate, runtimeRun, runtimeShutdown, runtimeJoin, runtimeDestroy, runtimeStat,
+    spawn, join, release, sleep, cancel, currentTask, nowMicros, channel, send, recv, freeChannel,
+    tcpListen, listenerPort, tcpAccept, listenerClose, tcpConnect, tcpRead, tcpWriteText, tcpClose,
+    bufferNew, bufferFree, bufferSet
+};
+><salivo.std.http::{
+    HttpError, HttpConn, HttpStream, httpServer, httpClient, nextRequest, request, addHeader,
+    respond, sendRequest, writeBody, finish, respondText, awaitResponse, readBody, nextChunk,
+    readAll, path, freeStream, httpClose, httpStat, protoAuto, protoHttp1, protoHttp2, openStreams,
+    setDefaultLimit, setLimit, limitBodySize, timeoutWrite, timeoutStream, resetStream
+};
+
+func must(r: Result<int, AioError>, what: string) -> int {
+    if (!r.is_ok) { panic("FAIL: " + what); }
+    return r.value;
+}
+
+func mh(r: Result<int, HttpError>, what: string) -> int {
+    if (!r.is_ok) { panic("FAIL: " + what); }
+    return r.value;
+}
+
+func check(c: bool, what: string) {
+    if (!c) { panic("FAIL: " + what); }
+}
+
+global let g_port = 0;
+global let g_rt = 0;
+global let g_written = 0;   // bytes the firehose handler has handed to writeBody
+global let g_events = 0;    // channel: handler outcomes
+global let g_parked = 0;    // channel: parked handler task handles
+
+func report(v: int) {
+    must(send(Channel { handle: g_events }, v), "report");
+}
+
+// ---- server ---------------------------------------------------------------------------------
+func streamTask(h: int) -> int {
+    let s = HttpStream { handle: h };
+    let p = path(s);
+    if (p == "/firehose") {
+        // 32 MiB produced in 64 KiB writes; every write waits for the transport
+        let b = bufferNew(65536).value;
+        let mut i = 0;
+        while (i < 65536) {
+            must(bufferSet(b, i, 120), "fill");
+            i = i + 1;
+        }
+        let mut failed = 0;
+        let hr = respond(s, 200, -1);
+        let mut sent = 0;
+        while (failed == 0 && sent < 33554432) {
+            let w = writeBody(s, b, 65536);
+            if (w.is_ok) {
+                sent = sent + 65536;
+                g_written = g_written + 65536;
+            } else {
+                failed = 1;
+                if (w.error == HttpError::Timeout) { report(-4); } else { report(-99); }
+            }
+        }
+        if (failed == 0) {
+            let f = finish(s);
+            report(1);
+        }
+        must(bufferFree(b), "free");
+    } else if (p == "/park") {
+        // blocks on a body that never arrives until this task is cancelled
+        let r = nextChunk(s);
+        if (!r.is_ok && r.error == HttpError::Cancelled) { report(-5); } else { report(-98); }
+    } else if (p == "/slowpoke") {
+        let z = sleep(1000);
+        let x = respondText(s, 200, "late");
+    } else {
+        let x = respondText(s, 200, "ok");
+    }
+    let y = freeStream(s);
+    return 0;
+}
+
+func serveConn(h: int) -> int {
+    let c = httpServer(TcpStream { handle: h }, protoAuto()).value;
+    let mut open = true;
+    while (open) {
+        let r = nextRequest(c);
+        if (r.is_ok) {
+            if (path(r.value) == "/idle-park") {
+                // HTTP/1.1 handler that parks in nextRequest on the same connection
+                let x = respondText(r.value, 200, "ok");
+                let y = freeStream(r.value);
+                let n = nextRequest(c);
+                if (!n.is_ok && n.error == HttpError::Cancelled) { report(-5); } else { report(-97); }
+                open = false;
+            } else {
+                let parkIt = path(r.value) == "/park";
+                let t = spawn(streamTask, r.value.handle).value;
+                if (parkIt) {
+                    must(send(Channel { handle: g_parked }, t.handle), "parked");
+                } else {
+                    must(release(t), "detach");
+                }
+            }
+        } else {
+            open = false;
+        }
+    }
+    let mut waited = 0;
+    while (openStreams(c) > 0 && waited < 5000) {
+        let z = sleep(5);
+        waited = waited + 5;
+    }
+    let q = httpClose(c);
+    return 0;
+}
+
+func acceptLoop(lh: int) -> int {
+    let l = TcpListener { handle: lh };
+    let mut running = true;
+    while (running) {
+        let r = tcpAccept(l);
+        if (r.is_ok) {
+            must(release(spawn(serveConn, r.value.handle).value), "release");
+        } else {
+            running = false;
+        }
+    }
+    return 0;
+}
+
+func connect(proto: int) -> HttpConn {
+    let s = tcpConnect("127.0.0.1", g_port);
+    if (!s.is_ok) { panic("FAIL: connect"); }
+    return httpClient(s.value, proto).value;
+}
+
+func open(c: HttpConn, t: string) -> HttpStream {
+    let s = request(c, "GET", t).value;
+    mh(addHeader(s, "host", "localhost"), "host");
+    mh(sendRequest(s, 0), "send");
+    return s;
+}
+
+// Reads the firehose slowly and checks the producer never runs far ahead of the reader.
+func slowRead(proto: int, label: string) {
+    let c = connect(proto);
+    mh(setLimit(c, limitBodySize(), 67108864), "body limit");
+    g_written = 0;
+    let mem0 = runtimeStat(Runtime { handle: g_rt }, 28);
+    let s = open(c, "/firehose");
+    check(mh(awaitResponse(s), "firehose head") == 200, "firehose status");
+    let b = bufferNew(65536).value;
+    let mut got = 0;
+    let mut maxAhead = 0;
+    let mut reading = true;
+    while (reading) {
+        let r = readBody(s, b, 65536);
+        if (r.is_ok) {
+            got = got + r.value;
+            let ahead = g_written - got;
+            if (ahead > maxAhead) { maxAhead = ahead; }
+            if (got % 1048576 < 65536) { must(sleep(2), "slow reader"); }
+        } else {
+            check(r.error == HttpError::Eof, label + " body");
+            reading = false;
+        }
+    }
+    check(got == 33554432, label + " received everything");
+    check(must(recv(Channel { handle: g_events }), "producer done") == 1, label + " producer finished");
+    let grew = runtimeStat(Runtime { handle: g_rt }, 28) - mem0;
+    outln($"{label} backpressure ok: producer at most {maxAhead} bytes ahead, memory growth {grew} bytes");
+    check(maxAhead < 16777216, label + " producer bounded by the reader");
+    check(grew < 33554432, label + " memory bounded");
+    mh(freeStream(s), "free");
+    mh(httpClose(c), "close");
+    must(bufferFree(b), "free");
+}
+
+func rootTask(arg: int) -> int {
+    let l = tcpListen("127.0.0.1", 0, 512).value;
+    g_port = listenerPort(l);
+    let accTask = spawn(acceptLoop, l.handle).value;
+    let ev = channel(0).value;
+    g_events = ev.handle;
+    let pk = channel(0).value;
+    g_parked = pk.handle;
+
+    // G21: backpressure
+    slowRead(protoHttp1(), "HTTP/1.1");
+    slowRead(protoHttp2(), "HTTP/2");
+
+    // write timeout: the client never reads, the producer's write times out
+    mh(setDefaultLimit(timeoutWrite(), 300), "write timeout");
+    let wc = connect(protoHttp1());
+    let ws = open(wc, "/firehose");
+    let t0 = nowMicros();
+    check(must(recv(ev), "write outcome") == -4, "write timeout reported");
+    check(nowMicros() - t0 < 5000000, "write timeout bounded");
+    mh(setDefaultLimit(timeoutWrite(), 30000), "restore");
+    let wf = freeStream(ws);
+    let wx = httpClose(wc);
+    outln("write timeout ok");
+
+    // HTTP/2 stream timeout: no response within 200 ms
+    let tc = connect(protoHttp2());
+    mh(setLimit(tc, timeoutStream(), 200), "stream timeout");
+    let ts = open(tc, "/slowpoke");
+    let t1 = nowMicros();
+    let tr = awaitResponse(ts);
+    check(!tr.is_ok && tr.error == HttpError::Timeout, "stream timeout");
+    check(nowMicros() - t1 < 1000000, "stream timeout bounded");
+    mh(freeStream(ts), "free");
+    mh(httpClose(tc), "close");
+    outln("stream timeout ok");
+
+    // G19: cancellation of a handler parked on an HTTP/2 body read; the client sees the reset
+    let cc = connect(protoHttp2());
+    let cs = request(cc, "POST", "/park").value;
+    mh(addHeader(cs, "host", "localhost"), "host");
+    mh(sendRequest(cs, -1), "park head");
+    let parked = Task { handle: must(recv(pk), "parked handler") };
+    must(cancel(parked), "cancel handler");
+    check(must(recv(ev), "handler outcome") == -5, "handler observed Cancelled");
+    let pj = join(parked);
+    let cr = awaitResponse(cs);
+    check(!cr.is_ok && cr.error == HttpError::StreamReset, "client saw the stream reset");
+    mh(freeStream(cs), "free");
+    must(sleep(20), "settle");
+    check(openStreams(cc) == 0, "no stream left behind");
+    mh(httpClose(cc), "close");
+    // cancellation of a connection task parked in nextRequest (HTTP/1.1 keep-alive)
+    let l2 = tcpListen("127.0.0.1", 0, 4).value;
+    let ics = tcpConnect("127.0.0.1", listenerPort(l2)).value;
+    let ptask = spawn(serveConn, tcpAccept(l2).value.handle).value;
+    let ic = httpClient(ics, protoHttp1()).value;
+    let is = open(ic, "/idle-park");
+    check(mh(awaitResponse(is), "idle-park") == 200, "idle-park status");
+    let ib = bufferNew(64).value;
+    let ir = readAll(is, ib);
+    mh(freeStream(is), "free");
+    must(sleep(50), "server parks in nextRequest");
+    must(cancel(ptask), "cancel conn task");
+    check(must(recv(ev), "conn outcome") == -5, "nextRequest observed Cancelled");
+    let pj2 = join(ptask);
+    must(listenerClose(l2), "close l2");
+    mh(httpClose(ic), "close");
+    must(bufferFree(ib), "free");
+    outln("cancellation ok");
+
+    // G22: leak cycles; evidence is read from live counters before any reclamation
+    must(sleep(1200), "earlier connections finish lingering");
+    let base = runtimeStat(Runtime { handle: g_rt }, 9);
+    let mut i = 0;
+    while (i < 200) {
+        let c = connect(protoHttp1());
+        let s = open(c, "/");
+        check(mh(awaitResponse(s), "cycle") == 200, "cycle status");
+        mh(freeStream(s), "free");
+        mh(httpClose(c), "close");
+        i = i + 1;
+    }
+    let mut k = 0;
+    while (k < 100) {
+        let c = connect(protoHttp2());
+        let a = open(c, "/");
+        let b2 = open(c, "/slowpoke");
+        let d = open(c, "/");
+        mh(resetStream(b2, 8), "cancel stream");
+        check(mh(awaitResponse(a), "a") == 200 && mh(awaitResponse(d), "d") == 200, "h2 cycle");
+        mh(freeStream(a), "free");
+        mh(freeStream(b2), "free");
+        mh(freeStream(d), "free");
+        mh(httpClose(c), "close");
+        k = k + 1;
+    }
+    must(sleep(1500), "server side of the cycles winds down");
+    let liveConns = httpStat(10);
+    let liveEx = httpStat(11);
+    let liveSegs = httpStat(3);
+    let objects = runtimeStat(Runtime { handle: g_rt }, 9) - base;
+    outln($"leak evidence: conns={liveConns} exchanges={liveEx} segments={liveSegs} extra runtime objects={objects}");
+    check(liveConns == 0 && liveEx == 0 && liveSegs == 0, "no HTTP object leaked");
+    check(objects <= 0, "no runtime object leaked");
+    outln("leak cycles ok");
+
+    must(listenerClose(l), "listener close");
+    must(join(accTask), "accept loop");
+    must(freeChannel(ev), "free");
+    must(freeChannel(pk), "free");
+    return 42;
+}
+
+pub func main() -> int {
+    let rt = runtimeCreate(4).value;
+    g_rt = rt.handle;
+    check(must(runtimeRun(rt, rootTask, 0), "run") == 42, "root");
+    must(runtimeShutdown(rt), "shutdown");
+    must(runtimeJoin(rt, 10000), "join");
+    check(runtimeStat(rt, 13) == 0, "scheduler invariant violations");
+    must(runtimeDestroy(rt), "destroy (no leaked handles)");
+    check(runtimeStat(rt, 23) == 0, "destroy leak count");
+    outln("LIFECYCLE OK");
+    return 0;
+}

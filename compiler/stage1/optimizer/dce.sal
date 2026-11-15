@@ -1,0 +1,447 @@
+module compiler_stage1_optimizer_dce;
+// SPDX-License-Identifier: FSL-1.1-Apache-2.0
+><compiler_stage1_mir::{MirInstructionKind, MirTerminatorKind, IntBuffer, emptyintbuffer, intbufferpush, intbufferpushunique, intbuffercontains, intbufferget};
+><compiler_stage1_semantic::{TypeKind};
+><compiler_stage1_ssa::{SSAProgram, SSAFunction, SSABasicBlock, SSAInstruction, SSAOperand, SSAOperandKind, SSAPhi, SSAInstructionBuffer, SSABlockBuffer, SSAFunctionBuffer, ssainstructionbufferget, ssainstructionbufferpush, emptyssainstructionbuffer, ssablockbufferget, ssablockbufferpush, ssablockbufferset, emptyssablockbuffer, ssafunctionbufferget, ssafunctionbufferpush, emptyssafunctionbuffer, verifyssaprogram, emptyssaoperand, emptyssaphi};
+
+/// Context tracking optimization metrics during Dead Code Elimination
+pub struct DCEContext {
+    IntBuffer live_instruction_ids;
+    IntBuffer live_block_ids;
+    int instructions_removed;
+    int blocks_removed;
+    int phi_nodes_removed;
+    int functions_optimized;
+}
+
+/// Helper creating initial DCEContext
+pub func createdcecontext() -> DCEContext {
+    let empty_b = emptyintbuffer();
+    return DCEContext {
+        live_instruction_ids: empty_b,
+        live_block_ids: empty_b,
+        instructions_removed: 0,
+        blocks_removed: 0,
+        phi_nodes_removed: 0,
+        functions_optimized: 0,
+    };
+}
+
+/// DeadCodeEliminator pass manager
+pub struct DeadCodeEliminator {
+    DCEContext ctx;
+}
+
+/// Helper creating DeadCodeEliminator
+pub func createdeadcodeeliminator() -> DeadCodeEliminator {
+    return DeadCodeEliminator {
+        ctx: createdcecontext(),
+    };
+}
+
+/// Checks if instruction ID is marked live in DCEContext
+pub func isinstructionlive(DCEContext ctx, int inst_id) -> bool {
+    return intbuffercontains(ctx.live_instruction_ids, inst_id);
+}
+
+/// Marks instruction ID live in DCEContext
+pub func markinstructionlive(DCEContext ctx, int inst_id) -> DCEContext {
+    if (isinstructionlive(ctx, inst_id)) {
+        return ctx;
+    }
+    let updated_ids = intbufferpushunique(ctx.live_instruction_ids, inst_id);
+    return DCEContext {
+        live_instruction_ids: updated_ids,
+        live_block_ids: ctx.live_block_ids,
+        instructions_removed: ctx.instructions_removed,
+        blocks_removed: ctx.blocks_removed,
+        phi_nodes_removed: ctx.phi_nodes_removed,
+        functions_optimized: ctx.functions_optimized,
+    };
+}
+
+/// Checks if block ID is marked live in DCEContext
+pub func isblocklive(DCEContext ctx, int block_id) -> bool {
+    return intbuffercontains(ctx.live_block_ids, block_id);
+}
+
+/// Marks basic block ID live in DCEContext
+pub func markblocklive(DCEContext ctx, int block_id) -> DCEContext {
+    if (isblocklive(ctx, block_id)) {
+        return ctx;
+    }
+    let updated_blocks = intbufferpushunique(ctx.live_block_ids, block_id);
+    return DCEContext {
+        live_instruction_ids: ctx.live_instruction_ids,
+        live_block_ids: updated_blocks,
+        instructions_removed: ctx.instructions_removed,
+        blocks_removed: ctx.blocks_removed,
+        phi_nodes_removed: ctx.phi_nodes_removed,
+        functions_optimized: ctx.functions_optimized,
+    };
+}
+
+/// Marks SSA Operand definition live
+pub func markoperandlive(DCEContext ctx, SSAOperand op, SSAFunction func) -> DCEContext {
+    if (op.kind == SSAOperandKind::Constant) {
+        return ctx;
+    }
+    let cur_ctx = ctx;
+    let b_idx = 0;
+    while (b_idx < func.blocks.length) {
+        let blk = ssablockbufferget(func.blocks, b_idx);
+        let i_idx = 0;
+        while (i_idx < blk.instructions.length) {
+            let inst = ssainstructionbufferget(blk.instructions, i_idx);
+            if (inst.dest_name == op.name && inst.dest_version == op.version) {
+                cur_ctx = markinstructionlive(cur_ctx, inst.id);
+                cur_ctx = markblocklive(cur_ctx, blk.block_id);
+            }
+            i_idx = i_idx + 1;
+        }
+        b_idx = b_idx + 1;
+    }
+    return cur_ctx;
+}
+
+/// Identifies inherently live root instructions (Return, Store, Side-effecting Calls)
+pub func marklive(DCEContext ctx, SSAFunction func) -> DCEContext {
+    let cur_ctx = markblocklive(ctx, func.entry_block_id);
+    let b_idx = 0;
+    while (b_idx < func.blocks.length) {
+        let blk = ssablockbufferget(func.blocks, b_idx);
+        let i_idx = 0;
+        while (i_idx < blk.instructions.length) {
+            let inst = ssainstructionbufferget(blk.instructions, i_idx);
+
+            // Store and Call with side-effects are root live instructions
+            if (inst.kind == MirInstructionKind::Store || inst.kind == MirInstructionKind::Call) {
+                cur_ctx = markinstructionlive(cur_ctx, inst.id);
+                cur_ctx = markblocklive(cur_ctx, blk.block_id);
+            }
+            i_idx = i_idx + 1;
+        }
+
+        // Terminators are inherently live
+        if (blk.terminator.kind == MirTerminatorKind::Return ||
+            blk.terminator.kind == MirTerminatorKind::BranchIf ||
+            blk.terminator.kind == MirTerminatorKind::Goto) {
+            cur_ctx = markblocklive(cur_ctx, blk.block_id);
+        }
+
+        b_idx = b_idx + 1;
+    }
+    return cur_ctx;
+}
+
+/// Backward liveness propagation transitively marking operand producer instructions live
+pub func propagateliveness(DCEContext ctx, SSAFunction func) -> DCEContext {
+    let cur_ctx = ctx;
+    let changed = true;
+    let iterations = 0;
+
+    while (changed && iterations < 100) {
+        changed = false;
+        let prev_live_count = cur_ctx.live_instruction_ids.length;
+
+        let b_idx = 0;
+        while (b_idx < func.blocks.length) {
+            let blk = ssablockbufferget(func.blocks, b_idx);
+            let i_idx = 0;
+            while (i_idx < blk.instructions.length) {
+                let inst = ssainstructionbufferget(blk.instructions, i_idx);
+                if (isinstructionlive(cur_ctx, inst.id)) {
+                    if (inst.is_phi) {
+                        let op0 = SSAOperand { kind: SSAOperandKind::Variable, name: inst.phi.var_name, val: inst.phi.src_version0, version: inst.phi.src_version0 };
+                        let op1 = SSAOperand { kind: SSAOperandKind::Variable, name: inst.phi.var_name, val: inst.phi.src_version1, version: inst.phi.src_version1 };
+                        cur_ctx = markoperandlive(cur_ctx, op0, func);
+                        cur_ctx = markoperandlive(cur_ctx, op1, func);
+                    } else {
+                        cur_ctx = markoperandlive(cur_ctx, inst.op0, func);
+                        cur_ctx = markoperandlive(cur_ctx, inst.op1, func);
+                    }
+                }
+                i_idx = i_idx + 1;
+            }
+            b_idx = b_idx + 1;
+        }
+
+        if (cur_ctx.live_instruction_ids.length > prev_live_count) {
+            changed = true;
+        }
+        iterations = iterations + 1;
+    }
+
+    return cur_ctx;
+}
+
+/// Removes dead instructions from SSABasicBlock
+pub func removedeadinstructions(SSABasicBlock blk, DCEContext ctx) -> SSABasicBlock {
+    let clean_insts = emptyssainstructionbuffer();
+    let i = 0;
+    while (i < blk.instructions.length) {
+        let inst = ssainstructionbufferget(blk.instructions, i);
+        if (isinstructionlive(ctx, inst.id)) {
+            clean_insts = ssainstructionbufferpush(clean_insts, inst);
+        }
+        i = i + 1;
+    }
+
+    return SSABasicBlock {
+        block_id: blk.block_id,
+        label: blk.label,
+        instructions: clean_insts,
+        terminator: blk.terminator,
+        predecessors: blk.predecessors,
+        successors: blk.successors,
+        dominators: blk.dominators,
+        idom: blk.idom,
+        dominance_frontier: blk.dominance_frontier,
+    };
+}
+
+/// Removes unreachable basic blocks from SSAFunction
+pub func removedeadblocks(SSAFunction func, DCEContext ctx) -> SSAFunction {
+    let clean_blocks = emptyssablockbuffer();
+    let i = 0;
+    while (i < func.blocks.length) {
+        let blk = ssablockbufferget(func.blocks, i);
+        if (isblocklive(ctx, blk.block_id)) {
+            let clean_blk = removedeadinstructions(blk, ctx);
+            clean_blocks = ssablockbufferpush(clean_blocks, clean_blk);
+        }
+        i = i + 1;
+    }
+
+    return SSAFunction {
+        func_id: func.func_id,
+        name: func.name,
+        symbol_id: func.symbol_id,
+        blocks: clean_blocks,
+        entry_block_id: func.entry_block_id,
+        exit_block_id: func.exit_block_id,
+        block_count: clean_blocks.length,
+    };
+}
+
+/// Recomputes predecessor and successor lists across all surviving basic blocks
+pub func reconstructcfgedges(SSAFunction func) -> SSAFunction {
+    let updated_blocks = func.blocks;
+
+    let i = 0;
+    while (i < func.blocks.length) {
+        let blk = ssablockbufferget(updated_blocks, i);
+        let succs = emptyintbuffer();
+
+        if (blk.terminator.kind == MirTerminatorKind::Goto) {
+            if (blk.terminator.target_bb0 >= 0) {
+                succs = intbufferpushunique(succs, blk.terminator.target_bb0);
+            }
+        } else if (blk.terminator.kind == MirTerminatorKind::BranchIf) {
+            if (blk.terminator.target_bb0 >= 0) {
+                succs = intbufferpushunique(succs, blk.terminator.target_bb0);
+            }
+            if (blk.terminator.target_bb1 >= 0) {
+                succs = intbufferpushunique(succs, blk.terminator.target_bb1);
+            }
+        }
+
+        let updated_blk = SSABasicBlock {
+            block_id: blk.block_id,
+            label: blk.label,
+            instructions: blk.instructions,
+            terminator: blk.terminator,
+            predecessors: emptyintbuffer(),
+            successors: succs,
+            dominators: blk.dominators,
+            idom: blk.idom,
+            dominance_frontier: blk.dominance_frontier,
+        };
+        updated_blocks = ssablockbufferset(updated_blocks, i, updated_blk);
+        i = i + 1;
+    }
+
+    let src_idx = 0;
+    while (src_idx < func.blocks.length) {
+        let src_blk = ssablockbufferget(updated_blocks, src_idx);
+        let succ_idx = 0;
+        while (succ_idx < src_blk.successors.length) {
+            let target_id = intbufferget(src_blk.successors, succ_idx);
+
+            let target_idx = 0;
+            while (target_idx < func.blocks.length) {
+                let target_blk = ssablockbufferget(updated_blocks, target_idx);
+                if (target_blk.block_id == target_id) {
+                    let new_preds = intbufferpushunique(target_blk.predecessors, src_blk.block_id);
+                    let updated_target = SSABasicBlock {
+                        block_id: target_blk.block_id,
+                        label: target_blk.label,
+                        instructions: target_blk.instructions,
+                        terminator: target_blk.terminator,
+                        predecessors: new_preds,
+                        successors: target_blk.successors,
+                        dominators: target_blk.dominators,
+                        idom: target_blk.idom,
+                        dominance_frontier: target_blk.dominance_frontier,
+                    };
+                    updated_blocks = ssablockbufferset(updated_blocks, target_idx, updated_target);
+                }
+                target_idx = target_idx + 1;
+            }
+            succ_idx = succ_idx + 1;
+        }
+        src_idx = src_idx + 1;
+    }
+
+    return SSAFunction {
+        func_id: func.func_id,
+        name: func.name,
+        symbol_id: func.symbol_id,
+        blocks: updated_blocks,
+        entry_block_id: func.entry_block_id,
+        exit_block_id: func.exit_block_id,
+        block_count: func.block_count,
+    };
+}
+
+/// Repairs Phi nodes by removing incoming references from deleted predecessors
+pub func repairphinodes(SSAFunction func) -> SSAFunction {
+    let updated_blocks = func.blocks;
+    let i = 0;
+    while (i < func.blocks.length) {
+        let blk = ssablockbufferget(func.blocks, i);
+        let updated_insts = emptyssainstructionbuffer();
+
+        let inst_idx = 0;
+        while (inst_idx < blk.instructions.length) {
+            let inst = ssainstructionbufferget(blk.instructions, inst_idx);
+            if (inst.is_phi) {
+                let valid_src0 = intbuffercontains(blk.predecessors, inst.phi.src_bb0);
+                let valid_src1 = intbuffercontains(blk.predecessors, inst.phi.src_bb1);
+
+                if (valid_src0 || valid_src1) {
+                    updated_insts = ssainstructionbufferpush(updated_insts, inst);
+                }
+            } else {
+                updated_insts = ssainstructionbufferpush(updated_insts, inst);
+            }
+            inst_idx = inst_idx + 1;
+        }
+
+        let updated_blk = SSABasicBlock {
+            block_id: blk.block_id,
+            label: blk.label,
+            instructions: updated_insts,
+            terminator: blk.terminator,
+            predecessors: blk.predecessors,
+            successors: blk.successors,
+            dominators: blk.dominators,
+            idom: blk.idom,
+            dominance_frontier: blk.dominance_frontier,
+        };
+        updated_blocks = ssablockbufferset(updated_blocks, i, updated_blk);
+        i = i + 1;
+    }
+
+    return SSAFunction {
+        func_id: func.func_id,
+        name: func.name,
+        symbol_id: func.symbol_id,
+        blocks: updated_blocks,
+        entry_block_id: func.entry_block_id,
+        exit_block_id: func.exit_block_id,
+        block_count: func.block_count,
+    };
+}
+
+/// Performs reachability pass pruning blocks unreachable from entry
+pub func performreachabilitypass(SSAFunction func) -> SSAFunction {
+    let reachable_blocks = emptyintbuffer();
+    reachable_blocks = intbufferpushunique(reachable_blocks, func.entry_block_id);
+
+    let changed = true;
+    while (changed) {
+        changed = false;
+        let prev_count = reachable_blocks.length;
+
+        let i = 0;
+        while (i < func.blocks.length) {
+            let blk = ssablockbufferget(func.blocks, i);
+            if (intbuffercontains(reachable_blocks, blk.block_id)) {
+                let s_idx = 0;
+                while (s_idx < blk.successors.length) {
+                    let succ_id = intbufferget(blk.successors, s_idx);
+                    reachable_blocks = intbufferpushunique(reachable_blocks, succ_id);
+                    s_idx = s_idx + 1;
+                }
+            }
+            i = i + 1;
+        }
+
+        if (reachable_blocks.length > prev_count) {
+            changed = true;
+        }
+    }
+
+    let clean_blocks = emptyssablockbuffer();
+    let b_idx = 0;
+    while (b_idx < func.blocks.length) {
+        let blk = ssablockbufferget(func.blocks, b_idx);
+        if (intbuffercontains(reachable_blocks, blk.block_id)) {
+            clean_blocks = ssablockbufferpush(clean_blocks, blk);
+        }
+        b_idx = b_idx + 1;
+    }
+
+    return SSAFunction {
+        func_id: func.func_id,
+        name: func.name,
+        symbol_id: func.symbol_id,
+        blocks: clean_blocks,
+        entry_block_id: func.entry_block_id,
+        exit_block_id: func.exit_block_id,
+        block_count: clean_blocks.length,
+    };
+}
+
+/// Production Control Flow Graph (CFG) reconstruction repairing predecessors, successors, Phi nodes, and reachability
+pub func rewritecfg(SSAFunction func) -> SSAFunction {
+    let fn_edges = reconstructcfgedges(func);
+    let fn_phi = repairphinodes(fn_edges);
+    return performreachabilitypass(fn_phi);
+}
+
+/// Main entry point running Dead Code Elimination (DCE) on SSAProgram
+pub func rundce(SSAProgram ssa) -> SSAProgram {
+    let eliminator = createdeadcodeeliminator();
+    let updated_funcs = emptyssafunctionbuffer();
+    let total_inst_count = 0;
+
+    let i = 0;
+    while (i < ssa.functions.length) {
+        let fn_val = ssafunctionbufferget(ssa.functions, i);
+        let root_ctx = marklive(eliminator.ctx, fn_val);
+        let prop_ctx = propagateliveness(root_ctx, fn_val);
+        let clean_fn = removedeadblocks(fn_val, prop_ctx);
+        let cfg_fn = rewritecfg(clean_fn);
+        updated_funcs = ssafunctionbufferpush(updated_funcs, cfg_fn);
+
+        let b_idx = 0;
+        while (b_idx < cfg_fn.blocks.length) {
+            let blk = ssablockbufferget(cfg_fn.blocks, b_idx);
+            total_inst_count = total_inst_count + blk.instructions.length;
+            b_idx = b_idx + 1;
+        }
+
+        i = i + 1;
+    }
+
+    return SSAProgram {
+        functions: updated_funcs,
+        function_count: ssa.function_count,
+        instruction_count: total_inst_count,
+        phi_node_count: ssa.phi_node_count,
+        dominator_tree_depth: ssa.dominator_tree_depth,
+        is_valid: ssa.is_valid,
+    };
+}

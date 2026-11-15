@@ -1,0 +1,432 @@
+module main;
+
+// Phase 8, U1 leak gate: loops of every allocating desktop / game / audio / gui call, error paths included, must
+// leave the process heap and the GDI / USER object and handle counts flat. Each case runs once to warm up the
+// allocators and the driver, then again while measured (the driver and the OS pool memory in the first pass).
+// Built with SALIVO_RUNTIME_TEST=1 (externs). Run from the repository root; it opens (hidden) windows on the real
+// desktop. The numbers of the C runtime (tests/runtime_feat/diff_old_new.sh with the reference tree) are the baseline.
+
+><salivo.std.sys::{heapBytes};
+><salivo.std.mem::{alloc};
+
+extern "kernel32" func salivo_gfxl_x_GetCurrentProcess() -> int = "GetCurrentProcess";
+extern "user32" func salivo_gfxl_x_GetGuiResources(h: int, which: u32) -> u32 = "GetGuiResources";
+extern "kernel32" func salivo_gfxl_x_GetProcessHandleCount(h: int, count: int) -> i32 = "GetProcessHandleCount";
+extern "kernel32" func salivo_gfxl_x_Sleep(ms: u32) = "Sleep";
+
+global let mut lkFails = 0;
+global let mut lkScratch = 0;
+global let mut lkHeap0 = 0;
+global let mut lkGdi0 = 0;
+global let mut lkUser0 = 0;
+global let mut lkHandles0 = 0;
+global let mut lkWin = 0;
+global let mut lkFont = 0;
+
+func heap() -> int {
+    return heapBytes(0, 1099511627776);
+}
+
+func gdi() -> int {
+    return salivo_gfxl_x_GetGuiResources(salivo_gfxl_x_GetCurrentProcess(), 0);
+}
+
+func usr() -> int {
+    return salivo_gfxl_x_GetGuiResources(salivo_gfxl_x_GetCurrentProcess(), 1);
+}
+
+func handles() -> int {
+    salivo_gfxl_x_GetProcessHandleCount(salivo_gfxl_x_GetCurrentProcess(), lkScratch);
+    return rtmemreadu32(lkScratch, 0);
+}
+
+/// Waits until the handle and USER object counts are unchanged over five 20 ms samples (at most 2 s). MCI opens a
+/// hidden DirectShow helper (window, threads, about 12 handles) and tears it down asynchronously, on every runtime,
+/// the C one included; without the wait it lands in the warm-up or in the measured pass at random.
+func settle() {
+    let mut h = handles();
+    let mut u = usr();
+    let mut same = 0;
+    let mut k = 0;
+    while (same < 5 && k < 100) {
+        salivo_gfxl_x_Sleep(20);
+        let h2 = handles();
+        let u2 = usr();
+        if (h2 == h && u2 == u) { same = same + 1; } else { same = 0; }
+        h = h2;
+        u = u2;
+        k = k + 1;
+    }
+}
+
+/// The sound case, measured three times: a leak grows the counts in every pass, while MCI's hidden DirectShow helper
+/// (a window, threads, about 12 handles, tens of KB) starts or stops once at a random moment, on the C runtime too.
+/// The median growth of each count over the three passes is judged against the usual limits (one outlier pass, in
+/// either direction, cannot hide a leak or fake one).
+func soundCase() -> int {
+    let mut acc = 0;
+    let d = alloc(96, 8);
+    let mut p = 0;
+    while (p < 3) {
+        settle();
+        start();
+        acc = acc + cSound(500);
+        settle();
+        rtmemwritei64(d, p * 8, heap() - lkHeap0);
+        rtmemwritei64(d, 24 + p * 8, gdi() - lkGdi0);
+        rtmemwritei64(d, 48 + p * 8, usr() - lkUser0);
+        rtmemwritei64(d, 72 + p * 8, handles() - lkHandles0);
+        p = p + 1;
+    }
+    let dh = med3(rtmemreadi64(d, 0), rtmemreadi64(d, 8), rtmemreadi64(d, 16));
+    let dg = med3(rtmemreadi64(d, 24), rtmemreadi64(d, 32), rtmemreadi64(d, 40));
+    let du = med3(rtmemreadi64(d, 48), rtmemreadi64(d, 56), rtmemreadi64(d, 64));
+    let dk = med3(rtmemreadi64(d, 72), rtmemreadi64(d, 80), rtmemreadi64(d, 88));
+    // heap: MCI itself grows about 20 to 41 KB per 500 loads, the C runtime included (median of 3, 2026-11-14), and
+    // one pass reached 65548; 128 KB catches any leak of a per-load buffer of 130 bytes or more (the command buffer
+    // is about 380 bytes). Smaller per-load leaks are below MCI's own growth and cannot be seen here.
+    if (dh < 131072 && dg <= 2 && du <= 2 && dk <= 4) {
+        outln($"PASS sound x500 (median of 3): heap {dh} gdi {dg} user {du} handles {dk}");
+    } else {
+        lkFails = lkFails + 1;
+        outln($"FAIL sound x500 (median of 3): heap {dh} gdi {dg} user {du} handles {dk}");
+    }
+    return acc;
+}
+
+func med3(a: int, b: int, c: int) -> int {
+    let mut lo = a;
+    let mut hi = b;
+    if (b < a) {
+        lo = b;
+        hi = a;
+    }
+    if (c <= lo) { return lo; }
+    if (c >= hi) { return hi; }
+    return c;
+}
+
+func start() {
+    lkHeap0 = heap();
+    lkGdi0 = gdi();
+    lkUser0 = usr();
+    lkHandles0 = handles();
+}
+
+func finish(tag: string, n: int) {
+    finishLimit(tag, n, 65536);
+}
+
+/// limit: the heap growth allowed. The driver and the OS keep pools of their own: the C runtime shows the same growth
+/// in these loops (tex.create 2.2 to 3.1 MB over 50000 calls, measured on the C and the Salivo runtime in the same
+/// session; sound.corrupt about 150 KB), which is why they get a larger limit. tex.create's smallest possible leak is
+/// one 64-byte block per call (texture block or 4x4 pixels), +3.2 MB, so 4 MB still catches it.
+func finishLimit(tag: string, n: int, limit: int) {
+    let dh = heap() - lkHeap0;
+    let dg = gdi() - lkGdi0;
+    let du = usr() - lkUser0;
+    let dk = handles() - lkHandles0;
+    if (dh < limit && dg <= 2 && du <= 2 && dk <= 4) {
+        outln($"PASS {tag} x{n}: heap {dh} gdi {dg} user {du} handles {dk}");
+    } else {
+        lkFails = lkFails + 1;
+        outln($"FAIL {tag} x{n}: heap {dh} gdi {dg} user {du} handles {dk}");
+    }
+}
+
+/// Presents the frame being drawn and starts the next one, so the driver's command buffer does not grow
+func flush() {
+    rtsysframepixel(lkWin, 1, 1);
+    rtsysframepresent(lkWin);
+    rtsysframebegin(lkWin);
+}
+
+func cWinError(n: int) -> int {
+    let mut acc = 0;
+    let mut i = 0;
+    while (i < n) { acc = acc + rtsyswincreate("", 0, 10) + rtsyswincreate("x", 99999, 10) + rtsyswintitle(lkWin, "t"); i = i + 1; }
+    return acc;
+}
+
+func cTexCreate(n: int) -> int {
+    let mut acc = 0;
+    let mut i = 0;
+    while (i < n) { let t = rtsystexcreate(lkWin, 4, 4); acc = acc + rtsystexdestroy(t); i = i + 1; }
+    return acc;
+}
+
+func cTexScale(n: int) -> int {
+    let mut acc = 0;
+    let mut i = 0;
+    while (i < n) { let t = rtsystexcreate(lkWin, 8, 8); let s = rtsystexscale(t, 3, 5); acc = acc + rtsystexdestroy(s) + rtsystexdestroy(t); i = i + 1; }
+    return acc;
+}
+
+func cLoadBmp(n: int) -> int {
+    let mut acc = 0;
+    let mut i = 0;
+    while (i < n) { let t = rtsystexload(lkWin, "tests/stage38_2/assets/checker.bmp"); acc = acc + rtsystexdestroy(t); i = i + 1; }
+    return acc;
+}
+
+func cLoadError(n: int) -> int {
+    let mut acc = 0;
+    let mut i = 0;
+    while (i < n) {
+        acc = acc + rtsystexload(lkWin, "tests/stage38_2/assets/nothing.bmp") + rtsystexload(lkWin, "tests/stage38_2/assets/corrupt.bmp");
+        acc = acc + rtsystexload(lkWin, "tests/stage38_2/assets/not_image.bmp") + rtsystexload(lkWin, "");
+        i = i + 1;
+    }
+    return acc;
+}
+
+func cLoadPng(n: int) -> int {
+    let mut acc = 0;
+    let mut i = 0;
+    while (i < n) { let t = rtsystexload(lkWin, "tests/stage38_3/assets/sheet.png"); acc = acc + rtsystexdestroy(t); i = i + 1; }
+    return acc;
+}
+
+func cLoadPngError(n: int) -> int {
+    let mut acc = 0;
+    let mut i = 0;
+    while (i < n) { acc = acc + rtsystexload(lkWin, "tests/stage38_3/assets/corrupt.png"); i = i + 1; }
+    return acc;
+}
+
+func cMesh(n: int) -> int {
+    let mut acc = 0;
+    let mut i = 0;
+    while (i < n) {
+        let m = rtsysmeshcreate(lkWin);
+        let mut v = 0;
+        while (v < 10) { acc = acc + rtsysmeshvertex(m, v, v, v, 0xffffffff, v, v); v = v + 1; }
+        acc = acc + rtsysmeshdestroy(m);
+        i = i + 1;
+    }
+    return acc;
+}
+
+func cShader(n: int) -> int {
+    let mut acc = 0;
+    let mut i = 0;
+    while (i < n) {
+        let s = rtsysshadercreate(lkWin, "void main() { gl_Position = ftransform(); }", "void main() { gl_FragColor = vec4(1.0); }");
+        acc = acc + rtsysshaderdestroy(s);
+        acc = acc + rtsysshadercreate(lkWin, "void main() { oops }", "void main() { oops }");
+        i = i + 1;
+    }
+    return acc;
+}
+
+func cFontLoad(n: int) -> int {
+    let mut acc = 0;
+    let mut i = 0;
+    while (i < n) { let f = rtsysfontload(lkWin, "Arial", 14); acc = acc + rtsystexdestroy(f); i = i + 1; }
+    return acc;
+}
+
+func cFontError(n: int) -> int {
+    let mut acc = 0;
+    let mut i = 0;
+    while (i < n) {
+        acc = acc + rtsysfontload(lkWin, "No Such Family 1", 14) + rtsysfontload(lkWin, "tests/stage38_3/assets/bad.ttf", 14);
+        acc = acc + rtsysfontload(lkWin, "tests/stage38_3/assets/missing.ttf", 14) + rtsysfontload(lkWin, "", 14);
+        i = i + 1;
+    }
+    return acc;
+}
+
+func cText(n: int) -> int {
+    let mut acc = 0;
+    let mut i = 0;
+    while (i < n) {
+        acc = acc + rtsysdrawtext(lkWin, lkFont, "Hello, Salivo\né世x", 3, 3, 0xffffffff) + rtsystextsize(lkFont, "abc\ndef", 0);
+        if (i % 200 == 199) { flush(); }
+        i = i + 1;
+    }
+    return acc;
+}
+
+func cCanvas(n: int) -> int {
+    let mut acc = 0;
+    let mut i = 0;
+    while (i < n) {
+        acc = acc + rtsysframerect(lkWin, 1, 2, 30, 30, 0xff0000ff) + rtsysframeround(lkWin, 1, 2, 30, 30, 5, 0xff0000ff);
+        if (i % 200 == 199) { flush(); }
+        i = i + 1;
+    }
+    return acc;
+}
+
+func cSound(n: int) -> int {
+    let mut acc = 0;
+    let mut i = 0;
+    while (i < n) {
+        let s = rtsyssoundload("tests/stage38_3/assets/beep.wav");
+        acc = acc + rtsyssounddestroy(s);
+        i = i + 1;
+    }
+    return acc;
+}
+
+func cSoundError(n: int) -> int {
+    let mut acc = 0;
+    let mut i = 0;
+    while (i < n) { acc = acc + rtsyssoundload("tests/stage38_3/assets/nothing.wav") + rtsyssoundload("") + rtsyssoundplay(65537, 0); i = i + 1; }
+    return acc;
+}
+
+func cSoundCorrupt(n: int) -> int {
+    let mut acc = 0;
+    let mut i = 0;
+    while (i < n) { acc = acc + rtsyssoundload("tests/stage38_3/assets/corrupt.wav"); i = i + 1; }
+    return acc;
+}
+
+func cWinCreate(n: int) -> int {
+    let mut acc = 0;
+    let mut i = 0;
+    while (i < n) {
+        let w2 = rtsyswincreate("gfx leak two", 64, 64);
+        let t = rtsystexcreate(w2, 8, 8);
+        acc = acc + rtsyswindestroy(w2) + t;
+        i = i + 1;
+    }
+    return acc;
+}
+
+func cClipboard(n: int) -> int {
+    let mut acc = 0;
+    let mut i = 0;
+    while (i < n) {
+        rtguisetclipboard("clipboard leak check");
+        acc = acc + len(rtguigetclipboard());
+        i = i + 1;
+    }
+    return acc;
+}
+
+func cProcSnap(n: int) -> int {
+    let mut acc = 0;
+    let mut i = 0;
+    while (i < n) {
+        let snap = rtsysprocsnap();
+        acc = acc + rtsysprocfree(snap);
+        i = i + 1;
+    }
+    return acc;
+}
+
+func main() -> int {
+    lkScratch = alloc(64, 8);
+    lkWin = rtsyswincreate("gfx leak", 256, 256);
+    rtsyswinvsync(lkWin, 0);
+    rtsysframebegin(lkWin);
+    lkFont = rtsysfontload(lkWin, "Arial", 14);
+    let mut acc = 0;
+    let n = 100000;
+
+    acc = acc + cWinError(n / 2);
+    start();
+    acc = acc + cWinError(n / 2);
+    finish("win.error", n / 2);
+
+    acc = acc + cTexCreate(n / 2);
+    start();
+    acc = acc + cTexCreate(n / 2);
+    finishLimit("tex.create", n / 2, 4194304);
+
+    acc = acc + cTexScale(n / 2);
+    start();
+    acc = acc + cTexScale(n / 2);
+    finish("tex.scale", n / 2);
+
+    acc = acc + cLoadBmp(10000);
+    start();
+    acc = acc + cLoadBmp(10000);
+    finish("tex.load.bmp", 10000);
+
+    acc = acc + cLoadError(n / 2);
+    start();
+    acc = acc + cLoadError(n / 2);
+    finish("tex.load.error", n / 2);
+
+    acc = acc + cLoadPng(1000);
+    start();
+    acc = acc + cLoadPng(1000);
+    finish("tex.load.png", 1000);
+
+    acc = acc + cLoadPngError(10000);
+    start();
+    acc = acc + cLoadPngError(10000);
+    finish("tex.load.png.error", 10000);
+
+    acc = acc + cMesh(n / 2);
+    start();
+    acc = acc + cMesh(n / 2);
+    finish("mesh", n / 2);
+
+    acc = acc + cShader(1000);
+    start();
+    acc = acc + cShader(1000);
+    finish("shader", 1000);
+
+    acc = acc + cFontLoad(500);
+    start();
+    acc = acc + cFontLoad(500);
+    finish("font.load", 500);
+
+    acc = acc + cFontError(n / 2);
+    start();
+    acc = acc + cFontError(n / 2);
+    finish("font.error", n / 2);
+
+    acc = acc + cText(n / 2);
+    start();
+    acc = acc + cText(n / 2);
+    finish("text", n / 2);
+
+    acc = acc + cCanvas(n / 2);
+    start();
+    acc = acc + cCanvas(n / 2);
+    finish("canvas", n / 2);
+
+    acc = acc + cSound(500);
+    acc = acc + soundCase();
+
+    acc = acc + cSoundError(n / 2);
+    start();
+    acc = acc + cSoundError(n / 2);
+    finish("sound.missing", n / 2);
+
+    acc = acc + cSoundCorrupt(300);
+    start();
+    acc = acc + cSoundCorrupt(300);
+    finishLimit("sound.corrupt", 300, 524288);
+
+    acc = acc + cWinCreate(300);
+    start();
+    acc = acc + cWinCreate(300);
+    finish("win.create", 300);
+
+    acc = acc + cClipboard(n / 2);
+    start();
+    acc = acc + cClipboard(n / 2);
+    finish("gui.clipboard", n / 2);
+
+    acc = acc + cProcSnap(500);
+    start();
+    acc = acc + cProcSnap(500);
+    finish("sys.procsnap", 500);
+
+    rtsystexdestroy(lkFont);
+    rtsysframepresent(lkWin);
+    rtsyswindestroy(lkWin);
+    if (lkFails != 0) {
+        outln("FAIL gfx_leak");
+        return 1;
+    }
+    outln("OK gfx_leak");
+    return 0;
+}

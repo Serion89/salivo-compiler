@@ -1,0 +1,470 @@
+module compiler.custom_backend_test.lir_main;
+// SPDX-License-Identifier: FSL-1.1-Apache-2.0
+
+// `lir-check <file.lir>`: parse, print, compare the round trip, verify, and (with run) interpret.
+// Output lines: "ROUNDTRIP ok|FAIL", "VERIFY ok" or the verifier error, then program output.
+
+><salivo.std.core::{Result};
+><compiler.custom_backend_test.lir_text::{lirParse, lirPrintModule};
+><compiler.stage3.native.lir_verify::{lirVerify};
+><compiler.custom_backend_test.lir_interp::{lirInterpret};
+><compiler.stage3.native.lir::{lirModuleFree};
+><compiler.stage3.native.ll_lift::{llLift};
+><compiler.custom_backend_test.lir_llvm::{lirToLlvm};
+><compiler.stage3.native.isel_x64::{xiModule};
+><compiler.stage3.native.lir_opt::{loOptimize};
+><compiler.stage3.native.link_elf::{linkElf};
+><compiler.stage3.native.ledger::{ledgerBuild};
+><compiler.stage3.native.kiln_check::{kcCheckObject, kcWritesAt};
+><compiler.stage3.native.sys::{nsAllocZero, nsDealloc, nsWrite8, nsSplit};
+><compiler.stage3.native.kiln::{knFrames, knSigNames, knSigArgs, knFnSigs, knIndSigs, knIndCounts, knAllowance};
+><compiler.stage3.native.coff_writer::{coffWrite};
+><compiler.stage3.native.isel_a64::{aiModule};
+><compiler.stage3.native.elf_writer::{elfWrite};
+><compiler.stage3.native.link_pe::{linkPe};
+><salivo.std.args::{arg, argCount};
+><salivo.std.collections::{Vec, vecNew, push, get, veclen};
+><salivo.std.io::{readStr, writeStr};
+
+
+/// The input without comment-only lines and trailing spaces, for the round-trip comparison.
+func lmStripComments(text: string) -> string {
+    let mut out = "";
+    let mut line = "";
+    let n = len(text);
+    let mut i = 0;
+    while (i <= n) {
+        let c = lmIf(i < n, text, i);
+        if (i == n || c == 10) {
+            let t = lmTrimEnd(line);
+            if (!(len(t) > 0 && t:slice(0, 1) == ";")) { out = out + t + "\n"; }
+            line = "";
+        } else if (c != 13) {
+            line = line + text:slice(i, i + 1);
+        }
+        i = i + 1;
+    }
+    // collapse the trailing blank lines to the single newline the printer ends with
+    while (len(out) >= 2 && out:slice(len(out) - 2, len(out)) == "\n\n") { out = out:slice(0, len(out) - 1); }
+    return out;
+}
+
+func lmIf(ok: bool, s: string, i: int) -> int {
+    if (!ok) { return -1; }
+    return rtcharat(s, i);
+}
+
+func lmTrimEnd(s: string) -> string {
+    let mut e = len(s);
+    while (e > 0 && (s:slice(e - 1, e) == " " || s:slice(e - 1, e) == "\t")) { e = e - 1; }
+    return s:slice(0, e);
+}
+
+pub func runLirCheck(path: string, run: bool) -> int {
+    let text = match readStr(path) {
+        Result::Ok(t) => t,
+        Result::Err(e) => "",
+    };
+    if (text == "") {
+        outln("ERROR cannot read " + path);
+        return 2;
+    }
+    let p = lirParse(text);
+    if (p.err != "") {
+        outln("PARSE " + p.err);
+        return 1;
+    }
+    let printed = lirPrintModule(p.m);
+    if (printed == lmStripComments(text)) { outln("ROUNDTRIP ok"); } else {
+        outln("ROUNDTRIP FAIL");
+        outln("----- printed");
+        out(printed);
+        outln("-----");
+    }
+    let err = lirVerify(p.m);
+    if (err != "") {
+        outln("VERIFY " + err);
+        return 1;
+    }
+    outln("VERIFY ok");
+    if (run) {
+        outln("RUN");
+        let res = lirInterpret(p.m);
+        outln("");
+        outln(res);
+    }
+    lirModuleFree(p.m);
+    return 0;
+}
+
+func lmReadAll(path: string) -> string {
+    return match readStr(path) {
+        Result::Ok(t) => t,
+        Result::Err(e) => "",
+    };
+}
+
+/// `ll-lift IN.ll [OUT.lir]`: lowers Stage 3's LLVM IR to LIR, verifies it, writes the LIR text.
+/// `ll-rt IN.ll OUT.ll`: lowers to LIR, verifies, and prints LLVM IR back (the phase 2 oracle).
+pub func runLlLift(inPath: string, outPath: string, toLlvm: bool) -> int {
+    let text = lmReadAll(inPath);
+    if (text == "") {
+        outln("ERROR cannot read " + inPath);
+        return 2;
+    }
+    let r = llLift(text);
+    if (r.err != "") {
+        outln("LIFT " + r.err);
+        return 1;
+    }
+    let err = lirVerify(r.m);
+    if (err != "") {
+        outln("VERIFY " + err);
+        if (outPath != "" && !toLlvm) { writeStr(outPath, lirPrintModule(r.m)); }
+        return 1;
+    }
+    if (env("SALIVO_KILN_OPT", "1") != "0") {
+        loOptimize(r.m, true);
+        let oerr = lirVerify(r.m);
+        if (oerr != "") {
+            outln("VERIFY-OPT " + oerr);
+            if (outPath != "" && !toLlvm) { writeStr(outPath, lirPrintModule(r.m)); }
+            return 1;
+        }
+    }
+    if (outPath != "") {
+        if (toLlvm) { writeStr(outPath, lirToLlvm(r.m)); } else { writeStr(outPath, lirPrintModule(r.m)); }
+    }
+    outln("OK");
+    lirModuleFree(r.m);
+    return 0;
+}
+
+/// `ll-obj IN.ll OUT.obj`: lowers Stage 3's LLVM IR to LIR, verifies it, and writes native x64 code
+/// as a COFF object (phase 3a).
+pub func runLlObj(inPath: string, outPath: string) -> int {
+    let text = lmReadAll(inPath);
+    if (text == "") {
+        outln("ERROR cannot read " + inPath);
+        return 2;
+    }
+    let r = llLift(text);
+    if (r.err != "") {
+        outln("LIFT " + r.err);
+        return 1;
+    }
+    let err = lirVerify(r.m);
+    if (err != "") {
+        outln("VERIFY " + err);
+        return 1;
+    }
+    if (env("SALIVO_KILN_OPT", "1") != "0") {
+        loOptimize(r.m, true);
+        let oerr = lirVerify(r.m);
+        if (oerr != "") {
+            outln("VERIFY-OPT " + oerr);
+            return 1;
+        }
+    }
+    let x = xiModule(r.m, false);
+    if (x.err != "") {
+        outln("ISEL " + x.err);
+        return 1;
+    }
+    let werr = coffWrite(r.m, x.s, outPath);
+    if (werr != "") {
+        outln("COFF " + werr);
+        return 1;
+    }
+    outln("OK");
+    return 0;
+}
+
+/// `link OUT.exe [-L DIR] [-l LIB] [--deny CATS] [--manifest PATH] OBJ...`: Kiln's PE linker (phase 3b)
+/// with capability enforcement over the reachable imports (D3.9).
+pub func runLink() -> int {
+    let mut objs = vecNew<string>();
+    let mut libs = vecNew<string>();
+    let mut dirs = vecNew<string>();
+    let mut deny = "";
+    let mut manifest = "";
+    let mut i = 3;
+    while (i < argCount()) {
+        let a = arg(i);
+        if (a == "--deny") {
+            deny = arg(i + 1);
+            i = i + 2;
+        } else if (a == "--manifest") {
+            manifest = arg(i + 1);
+            i = i + 2;
+        } else if (a == "-L") {
+            dirs = push<string>(dirs, arg(i + 1));
+            i = i + 2;
+        } else if (a == "-l") {
+            libs = push<string>(libs, arg(i + 1));
+            i = i + 2;
+        } else {
+            objs = push<string>(objs, a);
+            i = i + 1;
+        }
+    }
+    let err = linkPe(objs, libs, dirs, arg(2), deny, manifest, "");
+    if (err != "") {
+        outln("LINK " + err);
+        return 1;
+    }
+    outln("OK");
+    return 0;
+}
+
+/// `ll-obj-x64-elf IN.ll OUT.o`: Stage 3's (x86-64 Linux) LLVM IR -> LIR -> x86-64 ELF object
+/// (System V ABI).
+pub func runLlObjX64Elf(inPath: string, outPath: string) -> int {
+    let text = lmReadAll(inPath);
+    if (text == "") {
+        outln("ERROR cannot read " + inPath);
+        return 2;
+    }
+    let r = llLift(text);
+    if (r.err != "") {
+        outln("LIFT " + r.err);
+        return 1;
+    }
+    let err = lirVerify(r.m);
+    if (err != "") {
+        outln("VERIFY " + err);
+        return 1;
+    }
+    if (env("SALIVO_KILN_OPT", "1") != "0") {
+        loOptimize(r.m, true);
+        let oerr = lirVerify(r.m);
+        if (oerr != "") {
+            outln("VERIFY-OPT " + oerr);
+            return 1;
+        }
+    }
+    let x = xiModule(r.m, true);
+    if (x.err != "") {
+        outln("ISEL " + x.err);
+        return 1;
+    }
+    let werr = elfWrite(r.m, x.s, outPath, true);
+    if (werr != "") {
+        outln("ELF " + werr);
+        return 1;
+    }
+    outln("OK");
+    return 0;
+}
+
+/// `ll-obj-a64 IN.ll OUT.o`: Stage 3's (aarch64 Linux) LLVM IR -> LIR -> AArch64 ELF object.
+pub func runLlObjA64(inPath: string, outPath: string) -> int {
+    let text = lmReadAll(inPath);
+    if (text == "") {
+        outln("ERROR cannot read " + inPath);
+        return 2;
+    }
+    let r = llLift(text);
+    if (r.err != "") {
+        outln("LIFT " + r.err);
+        return 1;
+    }
+    let err = lirVerify(r.m);
+    if (err != "") {
+        outln("VERIFY " + err);
+        return 1;
+    }
+    if (env("SALIVO_KILN_OPT", "1") != "0") {
+        loOptimize(r.m, false);
+        let oerr = lirVerify(r.m);
+        if (oerr != "") {
+            outln("VERIFY-OPT " + oerr);
+            return 1;
+        }
+    }
+    let x = aiModule(r.m);
+    if (x.err != "") {
+        outln("ISEL " + x.err);
+        return 1;
+    }
+    let werr = elfWrite(r.m, x.s, outPath, false);
+    if (werr != "") {
+        outln("ELF " + werr);
+        return 1;
+    }
+    outln("OK");
+    return 0;
+}
+
+/// `link-elf OUT --arch x64|a64 [-L DIR]... [--deny CATS] [--manifest PATH] OBJ...`: Kiln's ELF
+/// linker (static, musl); crt objects and archives are searched in the -L directories.
+pub func runLinkElf() -> int {
+    let mut objs = vecNew<string>();
+    let mut dirs = vecNew<string>();
+    let mut deny = "";
+    let mut manifest = "";
+    let mut x64 = true;
+    let mut i = 3;
+    while (i < argCount()) {
+        let a = arg(i);
+        if (a == "--deny") {
+            deny = arg(i + 1);
+            i = i + 2;
+        } else if (a == "--manifest") {
+            manifest = arg(i + 1);
+            i = i + 2;
+        } else if (a == "--arch") {
+            x64 = arg(i + 1) == "x64";
+            i = i + 2;
+        } else if (a == "-L") {
+            dirs = push<string>(dirs, arg(i + 1));
+            i = i + 2;
+        } else {
+            objs = push<string>(objs, a);
+            i = i + 1;
+        }
+    }
+    let err = linkElf(objs, dirs, x64, arg(2), deny, manifest, "");
+    if (err != "") {
+        outln("LINK " + err);
+        return 1;
+    }
+    outln("OK");
+    return 0;
+}
+
+/// `cert IN.ll OUT.obj [--elf]` (x86-64): writes Kiln's object, builds the Ledger and runs the
+/// machine-code checker on the object; prints both and whether their stack bounds agree.
+/// `check-obj IN.ll OBJ [--elf]`: checks an existing object (e.g. a modified one) against the
+/// signatures IN.ll gives.
+pub func runCert(inPath: string, objPath: string, elf: bool, writeObj: bool) -> int {
+    let text = lmReadAll(inPath);
+    if (text == "") {
+        outln("ERROR cannot read " + inPath);
+        return 2;
+    }
+    let r = llLift(text);
+    if (r.err != "") {
+        outln("LIFT " + r.err);
+        return 1;
+    }
+    if (env("SALIVO_KILN_OPT", "1") != "0") { loOptimize(r.m, true); }
+    let x = xiModule(r.m, elf);
+    if (x.err != "") {
+        outln("ISEL " + x.err);
+        return 1;
+    }
+    let frames = knFrames(r.m, x.s, false);
+    let mut tgt = "x86_64-windows";
+    if (elf) { tgt = "x86_64-linux"; }
+    let mut ledMain = -1;
+    let mut ledTasks = -1;
+    let mut ledText = "";
+    if (writeObj) {
+        let led = ledgerBuild(r.m, frames, knAllowance(), tgt);
+        ledMain = led.mainStack;
+        ledTasks = led.taskStack;
+        ledText = led.text;
+    }
+    let sigN = knSigNames(r.m);
+    let sigA = knSigArgs(r.m, elf);
+    let sigF = knFnSigs(r.m);
+    let indS = knIndSigs(r.m);
+    let indC = knIndCounts(r.m);
+    if (writeObj) {
+        let mut werr = "";
+        if (elf) { werr = elfWrite(r.m, x.s, objPath, true); } else { werr = coffWrite(r.m, x.s, objPath); }
+        if (werr != "") {
+            outln("WRITE " + werr);
+            return 1;
+        }
+        outln(ledText + "}");
+    }
+    let kc = kcCheckObject(objPath, !elf, sigN, sigA, sigF, indS, indC, knAllowance());
+    if (kc.err != "") {
+        outln("CHECK-FAIL " + kc.err);
+        return 1;
+    }
+    outln("CHECK-OK functions " + intstr(kc.functions) + " stack " + intstr(kc.frameAcc) + " global " + intstr(kc.globalAcc) + " tls " + intstr(kc.tlsAcc) + " pointer " + intstr(kc.ptrAcc) + " main " + intstr(kc.mainStack) + " tasks " + intstr(kc.taskStack));
+    if (kc.mainInsns < 0) {
+        outln("INSNS main unbounded: " + kc.insnWhy);
+    } else {
+        outln("INSNS main " + intstr(kc.mainInsns) + " ccalls " + intstr(kc.mainCcalls));
+    }
+    outln("LOOPS proven " + intstr(kc.loopsOk) + " unproven " + intstr(kc.loopsBad) + " " + kc.loopsBy);
+    // --funcs: the module's function names (the Kiln functions of an executable built from this IR)
+    for (let mut a = 4; a < argCount(); a = a + 1) {
+        if (arg(a) == "--funcs") {
+            for (let mut k = 0; k < veclen<string>(sigN); k = k + 1) { outln("KFUNC " + get<string>(sigN, k)); }
+        }
+    }
+    if (writeObj && (kc.mainStack != ledMain || kc.taskStack != ledTasks)) {
+        outln("MISMATCH ledger main " + intstr(ledMain) + " tasks " + intstr(ledTasks));
+        return 1;
+    }
+    return 0;
+}
+
+
+func lmInt(t: string) -> int {
+    let mut v = 0;
+    let mut neg = false;
+    for (let mut i = 0; i < len(t); i = i + 1) {
+        let c = rtcharat(t, i);
+        if (c == 45) { neg = true; } else if (c >= 48 && c <= 57) { v = v * 10 + c - 48; }
+    }
+    if (neg) { return 0 - v; }
+    return v;
+}
+
+func lmHexVal(c: int) -> int {
+    if (c >= 97) { return c - 87; }
+    if (c >= 65) { return c - 55; }
+    return c - 48;
+}
+
+/// `writes-table FILE`: each line is `HEX<TAB>WIN64 MASK<TAB>SYSV MASK<TAB>ASM` (one instruction's bytes
+/// and the registers its asm text says it writes, -1 when the form is not classified). kcWrites must
+/// return the mask, or 65535 (listed, allowed); a rejected encoding is skipped. Exit 1 on any wrong mask.
+pub func runWritesTable(path: string) -> int {
+    let text = lmReadAll(path);
+    if (text == "") {
+        outln("ERROR cannot read " + path);
+        return 2;
+    }
+    let lines = nsSplit(text, "\n");
+    let mut ok = 0;
+    let mut allw = 0;
+    let mut skip = 0;
+    let mut bad = 0;
+    for (let mut i = 0; i < veclen<string>(lines); i = i + 1) {
+        let cols = nsSplit(get<string>(lines, i), "\t");
+        if (veclen<string>(cols) >= 4) {
+            let hex = get<string>(cols, 0);
+            let nb = len(hex) / 2;
+            let buf = nsAllocZero(nb + 16, 16);
+            for (let mut k = 0; k < nb; k = k + 1) { nsWrite8(buf, k, lmHexVal(rtcharat(hex, 2 * k)) * 16 + lmHexVal(rtcharat(hex, 2 * k + 1))); }
+            for (let mut abi = 0; abi < 2; abi = abi + 1) {
+                let got = kcWritesAt(buf, nb, abi == 1);
+                let want = lmInt(get<string>(cols, 1 + abi));
+                if (got < 0) {
+                    skip = skip + 1;
+                } else if (got == 65535 && want != 65535) {
+                    allw = allw + 1;
+                    outln("ALLW " + get<string>(cols, 3));
+                } else if (got == want || got == 65535) {
+                    ok = ok + 1;
+                } else {
+                    bad = bad + 1;
+                    let mut tag = "";
+                    if (abi == 1) { tag = " (sysv)"; }
+                    outln("BAD " + get<string>(cols, 3) + " got " + intstr(got) + " want " + intstr(want) + tag);
+                }
+            }
+            nsDealloc(buf, nb + 16, 16);
+        }
+    }
+    outln("WRITES ok " + intstr(ok) + " allw " + intstr(allw) + " skipped " + intstr(skip) + " bad " + intstr(bad));
+    if (bad > 0) { return 1; }
+    return 0;
+}

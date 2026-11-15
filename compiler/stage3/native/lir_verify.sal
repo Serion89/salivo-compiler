@@ -1,0 +1,630 @@
+module compiler.stage3.native.lir_verify;
+// SPDX-License-Identifier: FSL-1.1-Apache-2.0
+
+// LIR verifier. lirVerify returns "" when the module is well formed, else the first error as
+// "LIR0xx @func: message". Codes (LIR001/LIR002 are parser errors):
+//   LIR003 vreg defined twice            LIR013 call to an unknown function
+//   LIR004 vreg used but never defined   LIR014 call arguments do not match the callee
+//   LIR005 use not dominated by its def  LIR015 operand or result type invalid for the opcode
+//   LIR006 empty block / no terminator   LIR016 unknown slot
+//   LIR007 terminator before block end   LIR017 branch condition is not i1
+//   LIR008 branch to an unlaid block     LIR018 duplicate symbol
+//   LIR009 branch args vs block params   LIR019 branch to the entry block
+//   LIR010 operand type mismatch         LIR020 bad addr/tls_addr symbol
+//   LIR011 ret does not match signature  LIR021 conversion widths invalid
+//   LIR012 entry params vs signature     LIR022 duplicate switch key
+//   LIR023 wrong operand count
+
+><salivo.std.collections::{Vec, vecNew, push, get, veclen};
+><compiler.stage3.native.rawvec::{rvNew, rvLen, rvGet, rvSet, rvPush, rvPop, rvFree, rvFilled};
+><compiler.stage3.native.lir::{LirModule, LirFunc, lirFuncName, lirSymName, lirNumSyms, lirNumBlocks, lirNumInsts, lirNumVregs, lirNumSlots, lirNumLaid, lirLaid, lirEntry, lirFirst, lirLast, lirNext, lirOp, lirTy, lirDst, lirNArgs, lirImm, lirImm2, lirSymOf, lirArg, lirRetTy, lirNumParams, lirParamTy, lirVregType, lirBlockParam, lirBlockParamCount, lirIsTerminator, lirIsFloat, lirIsInt, lirBits, lirBytes, lirTypeName, lirOpName, lirNumFuncs, lirFunc, lirFuncSym, lirFindFuncSym, lirFindGlobal, lirFindExtern, mget, mlen, fget, F_IA, F_POOL, M_GSYM, M_GKIND, M_ESYM, M_ERET, M_EPOFF, M_EPCNT, M_EPOOL, M_EVAR, T_VOID, T_I1, T_I8, T_I64, T_F32, T_F64, T_PTR, OP_ICONST, OP_FCONST, OP_ADD, OP_ASHR, OP_NEG, OP_NOT, OP_CLZ, OP_BSWAP, OP_FADD, OP_FDIV, OP_VSPLAT, OP_VOP, OP_VCVT, OP_VLOAD, OP_VSTORE, OP_VZU, T_V128, T_V512, lirIsVec, LV_MULHU, LV_UMIN, LV_USUBS, LV_SAD, VC_ZEXTLO, VC_PACKUS, OP_FNEG, OP_FSQRT, OP_ICMP, OP_FCMP, OP_SELECT, OP_CHK, OP_SEXT, OP_ZEXT, OP_TRUNC, OP_SITOFP, OP_UITOFP, OP_FPTOSI, OP_FPTOUI, OP_FPEXT, OP_FPTRUNC, OP_BITCAST, OP_LOAD, OP_STORE, OP_ADDRSLOT, OP_ADDRSYM, OP_GEP, OP_MEMCPY, OP_MEMSET, OP_MEMMOVE, OP_ATOMIC, OP_FENCE, OP_TLSADDR, OP_CALL, OP_CALLIND, OP_BR, OP_CBR, OP_SWITCH, OP_RET, OP_UNREACHABLE, OP_TRAP, A_LOAD, A_STORE, A_CAS, G_TLS};
+
+// ---------------------------------------------------------------- CFG and dominators
+
+/// Successor blocks of block b (from its terminator), as a new rawvec.
+pub func lirSuccs(f: LirFunc, b: int) -> int {
+    let out = rvNew();
+    let i = lirLast(f, b);
+    if (i < 0) { return out; }
+    let op = lirOp(f, i);
+    if (op == OP_BR) {
+        rvPush(out, lirArg(f, i, 0));
+    } else if (op == OP_CBR) {
+        rvPush(out, lirArg(f, i, 1));
+        rvPush(out, lirArg(f, i, 3 + lirArg(f, i, 2)));
+    } else if (op == OP_SWITCH) {
+        rvPush(out, lirArg(f, i, 1));
+        let n = lirArg(f, i, 2);
+        for (let mut k = 0; k < n; k = k + 1) { rvPush(out, lirArg(f, i, 4 + k * 2)); }
+    }
+    return out;
+}
+
+/// Dominator tree over the layout: idom[b] (-1 = unreachable; entry's idom is itself),
+/// rpo = reachable blocks in reverse postorder, rpoIndex[b] (-1 = unreachable). Free with lirDomFree.
+pub struct LirDom { idom: int, rpo: int, rpoIndex: int }
+
+/// Cooper-Harvey-Kennedy iterative dominators from the entry block.
+pub func lirDominators(f: LirFunc) -> LirDom {
+    let nb = lirNumBlocks(f);
+    let idom = rvFilled(nb, -1);
+    let rpoIndex = rvFilled(nb, -1);
+    let rpo = rvNew();
+    if (lirNumLaid(f) == 0) { return LirDom { idom: idom, rpo: rpo, rpoIndex: rpoIndex }; }
+    let entry = lirEntry(f);
+    let seen = rvFilled(nb, 0);
+    let post = rvNew();
+    let stackB = rvNew();
+    let stackK = rvNew();
+    rvPush(stackB, entry);
+    rvPush(stackK, 0);
+    rvSet(seen, entry, 1);
+    while (rvLen(stackB) > 0) {
+        let top = rvLen(stackB) - 1;
+        let b = rvGet(stackB, top);
+        let k = rvGet(stackK, top);
+        let succs = lirSuccs(f, b);
+        if (k < rvLen(succs)) {
+            rvSet(stackK, top, k + 1);
+            let s = rvGet(succs, k);
+            if (s >= 0 && s < nb && rvGet(seen, s) == 0) {
+                rvSet(seen, s, 1);
+                rvPush(stackB, s);
+                rvPush(stackK, 0);
+            }
+        } else {
+            rvPush(post, b);
+            rvPop(stackB);
+            rvPop(stackK);
+        }
+        rvFree(succs);
+    }
+    for (let mut q = rvLen(post) - 1; q >= 0; q = q - 1) {
+        rvSet(rpoIndex, rvGet(post, q), rvLen(rpo));
+        rvPush(rpo, rvGet(post, q));
+    }
+    // predecessors of reachable blocks as (pred, succ) edge lists
+    let edgeFrom = rvNew();
+    let edgeTo = rvNew();
+    for (let mut q = 0; q < rvLen(rpo); q = q + 1) {
+        let b = rvGet(rpo, q);
+        let succs = lirSuccs(f, b);
+        for (let mut k = 0; k < rvLen(succs); k = k + 1) {
+            rvPush(edgeFrom, b);
+            rvPush(edgeTo, rvGet(succs, k));
+        }
+        rvFree(succs);
+    }
+    // grouped by target (stable): preds of b are predList[predStart[b] .. predStart[b + 1])
+    let ne = rvLen(edgeTo);
+    let predStart = rvFilled(nb + 1, 0);
+    for (let mut e = 0; e < ne; e = e + 1) {
+        let t = rvGet(edgeTo, e);
+        if (t >= 0 && t < nb) { rvSet(predStart, t + 1, rvGet(predStart, t + 1) + 1); }
+    }
+    for (let mut b = 0; b < nb; b = b + 1) { rvSet(predStart, b + 1, rvGet(predStart, b + 1) + rvGet(predStart, b)); }
+    let predList = rvFilled(ne, 0);
+    let cursor = rvFilled(nb, 0);
+    for (let mut e = 0; e < ne; e = e + 1) {
+        let t = rvGet(edgeTo, e);
+        if (t >= 0 && t < nb) {
+            rvSet(predList, rvGet(predStart, t) + rvGet(cursor, t), rvGet(edgeFrom, e));
+            rvSet(cursor, t, rvGet(cursor, t) + 1);
+        }
+    }
+    rvSet(idom, entry, entry);
+    let mut changed = true;
+    while (changed) {
+        changed = false;
+        for (let mut q = 1; q < rvLen(rpo); q = q + 1) {
+            let b = rvGet(rpo, q);
+            let mut nd = -1;
+            for (let mut e = rvGet(predStart, b); e < rvGet(predStart, b + 1); e = e + 1) {
+                let pr = rvGet(predList, e);
+                if (rvGet(idom, pr) >= 0) {
+                    if (nd < 0) { nd = pr; } else { nd = lvIntersect(idom, rpoIndex, pr, nd); }
+                }
+            }
+            if (nd >= 0 && rvGet(idom, b) != nd) {
+                rvSet(idom, b, nd);
+                changed = true;
+            }
+        }
+    }
+    rvFree(seen);
+    rvFree(post);
+    rvFree(stackB);
+    rvFree(stackK);
+    rvFree(edgeFrom);
+    rvFree(edgeTo);
+    rvFree(predStart);
+    rvFree(predList);
+    rvFree(cursor);
+    return LirDom { idom: idom, rpo: rpo, rpoIndex: rpoIndex };
+}
+
+pub func lirDomFree(d: LirDom) {
+    rvFree(d.idom);
+    rvFree(d.rpo);
+    rvFree(d.rpoIndex);
+}
+
+func lvIntersect(idom: int, rpoIndex: int, a: int, b: int) -> int {
+    let mut x = a;
+    let mut y = b;
+    while (x != y) {
+        while (rvGet(rpoIndex, x) > rvGet(rpoIndex, y)) { x = rvGet(idom, x); }
+        while (rvGet(rpoIndex, y) > rvGet(rpoIndex, x)) { y = rvGet(idom, y); }
+    }
+    return x;
+}
+
+/// Whether block a dominates block b (b reachable).
+pub func lirDominates(d: LirDom, a: int, b: int) -> bool {
+    let mut x = b;
+    let mut guard = 0;
+    while (guard <= rvLen(d.idom)) {
+        if (x == a) { return true; }
+        let up = rvGet(d.idom, x);
+        if (up == x || up < 0) { return false; }
+        x = up;
+        guard = guard + 1;
+    }
+    return false;
+}
+
+// ---------------------------------------------------------------- verifier
+
+// Per-function facts: defBlk/defPos per vreg (defPos -1 = block parameter), laid per block,
+// pos per instruction (index within its block).
+struct LvCtx { m: LirModule, f: LirFunc, dom: LirDom, defBlk: int, defPos: int, laid: int, pos: int }
+
+func lvErr(c: LvCtx, code: string, msg: string) -> string {
+    return code + " @" + lirFuncName(c.m, c.f) + ": " + msg;
+}
+
+/// Checks one use of vreg v in block b at position p.
+func lvUse(c: LvCtx, v: int, b: int, p: int) -> string {
+    if (lirVregType(c.f, v) < 0 || rvGet(c.defBlk, v) < 0) { return lvErr(c, "LIR004", "v" + intstr(v) + " is never defined"); }
+    if (rvGet(c.dom.rpoIndex, b) < 0) { return ""; }
+    let db = rvGet(c.defBlk, v);
+    if (rvGet(c.dom.rpoIndex, db) < 0) { return lvErr(c, "LIR005", "v" + intstr(v) + " is defined in an unreachable block"); }
+    if (db == b) {
+        if (rvGet(c.defPos, v) >= p) { return lvErr(c, "LIR005", "v" + intstr(v) + " used before its definition"); }
+        return "";
+    }
+    if (!lirDominates(c.dom, db, b)) { return lvErr(c, "LIR005", "the definition of v" + intstr(v) + " does not dominate its use in b" + intstr(b)); }
+    return "";
+}
+
+func lvExpect(c: LvCtx, v: int, ty: int, what: string) -> string {
+    let t = lirVregType(c.f, v);
+    if (t != ty) { return lvErr(c, "LIR010", what + ": v" + intstr(v) + " is " + lirTypeName(t) + ", expected " + lirTypeName(ty)); }
+    return "";
+}
+
+func lvExpect2(c: LvCtx, a: int, b: int, ty: int, what: string) -> string {
+    let e = lvExpect(c, a, ty, what);
+    if (e != "") { return e; }
+    return lvExpect(c, b, ty, what);
+}
+
+/// The vector instructions: v128 results and operands, lane types and sub-operations they define.
+func lvVec(c: LvCtx, i: int) -> string {
+    let f = c.f;
+    let op = lirOp(f, i);
+    let lane = lirImm(f, i);
+    let k = lirImm2(f, i);
+    let mut n = 2;
+    if (op == OP_VSPLAT || op == OP_VLOAD) { n = 1; }
+    // a masked store (v512) has a third operand, the byte mask
+    if (op == OP_VSTORE && lirNArgs(f, i) == 3) { n = 3; }
+    let e = lvCount(c, i, n);
+    if (e != "") { return e; }
+    let vt = lirTy(f, i);
+    if (!lirIsVec(vt)) { return lvErr(c, "LIR015", lirOpName(op) + " needs a vector type"); }
+    if (op == OP_VLOAD || op == OP_VSTORE) {
+        if (k != 8 && k != 16 && k != 32 && k != 64 || k > lirBytes(vt)) { return lvErr(c, "LIR015", lirOpName(op) + " moves 8, 16, 32 or 64 bytes"); }
+        if (op == OP_VLOAD) { return lvExpect(c, lirArg(f, i, 0), T_PTR, "vload address"); }
+        let e2 = lvExpect(c, lirArg(f, i, 0), vt, "vstore value");
+        if (e2 != "") { return e2; }
+        if (n == 3) {
+            if (vt != T_V512) { return lvErr(c, "LIR015", "a masked vstore is a v512 store"); }
+            let e4 = lvExpect(c, lirArg(f, i, 2), vt, "vstore mask");
+            if (e4 != "") { return e4; }
+        }
+        return lvExpect(c, lirArg(f, i, 1), T_PTR, "vstore address");
+    }
+    if (lane < T_I8 || lane > T_F64) { return lvErr(c, "LIR015", lirOpName(op) + " lane type"); }
+    if (op == OP_VSPLAT) { return lvExpect(c, lirArg(f, i, 0), lane, "vsplat lane"); }
+    if (op == OP_VCVT) {
+        if (k != VC_ZEXTLO && k != VC_PACKUS) { return lvErr(c, "LIR015", "vcvt kind"); }
+        // the operands are one vector type, any width (v128 to v256 widens, v512 to v256 narrows)
+        let at = lirVregType(f, lirArg(f, i, 0));
+        if (!lirIsVec(at)) { return lvErr(c, "LIR010", "vcvt operand"); }
+        return lvExpect(c, lirArg(f, i, 1), at, "vcvt");
+    }
+    let e3 = lvExpect(c, lirArg(f, i, 0), vt, "vop");
+    if (e3 != "") { return e3; }
+    if (k == OP_LSHR || k == OP_SHL) { return lvExpect(c, lirArg(f, i, 1), T_I64, "vop shift count"); }
+    let fl = lane == T_F32 || lane == T_F64;
+    let iok = !fl && (k == OP_ADD || k == OP_SUB || k == OP_MUL || k == OP_AND || k == OP_OR || k == OP_XOR || k == LV_MULHU || (lane == T_I8 && (k == LV_UMIN || k == LV_USUBS || k == LV_SAD)));
+    let fok = fl && k >= OP_FADD && k <= OP_FDIV;
+    if (!iok && !fok) { return lvErr(c, "LIR015", "vop sub-operation"); }
+    return lvExpect(c, lirArg(f, i, 1), vt, "vop");
+}
+
+func lvCount(c: LvCtx, i: int, n: int) -> string {
+    if (lirNArgs(c.f, i) != n) { return lvErr(c, "LIR023", lirOpName(lirOp(c.f, i)) + " takes " + intstr(n) + " operands"); }
+    return "";
+}
+
+/// Branch target at pool offset off (target, nargs, args...), used from block b at position p.
+func lvTarget(c: LvCtx, off: int, b: int, p: int) -> string {
+    let f = c.f;
+    let t = fget(f, F_POOL, off);
+    let n = fget(f, F_POOL, off + 1);
+    if (t < 0 || t >= lirNumBlocks(f) || rvGet(c.laid, t) == 0) { return lvErr(c, "LIR008", "branch to b" + intstr(t) + " which has no body"); }
+    if (t == lirEntry(f)) { return lvErr(c, "LIR019", "branch to the entry block"); }
+    if (n != lirBlockParamCount(f, t)) { return lvErr(c, "LIR009", "b" + intstr(t) + " takes " + intstr(lirBlockParamCount(f, t)) + " arguments, got " + intstr(n)); }
+    for (let mut k = 0; k < n; k = k + 1) {
+        let v = fget(f, F_POOL, off + 2 + k);
+        let e = lvUse(c, v, b, p);
+        if (e != "") { return e; }
+        let e2 = lvExpect(c, v, lirVregType(f, lirBlockParam(f, t, k)), "argument " + intstr(k) + " to b" + intstr(t));
+        if (e2 != "") { return e2; }
+    }
+    return "";
+}
+
+func lvSwitchTarget(c: LvCtx, t: int) -> string {
+    let f = c.f;
+    if (t < 0 || t >= lirNumBlocks(f) || rvGet(c.laid, t) == 0) { return lvErr(c, "LIR008", "switch to b" + intstr(t) + " which has no body"); }
+    if (t == lirEntry(f)) { return lvErr(c, "LIR019", "switch to the entry block"); }
+    if (lirBlockParamCount(f, t) != 0) { return lvErr(c, "LIR009", "switch target b" + intstr(t) + " must take no arguments"); }
+    return "";
+}
+
+func lvArg(f: LirFunc, i: int, k: int) -> int {
+    if (k >= lirNArgs(f, i)) { return -1; }
+    return lirArg(f, i, k);
+}
+
+func lvConv(c: LvCtx, op: int, src: int, dst: int) -> string {
+    let sb = lirBits(src);
+    let db = lirBits(dst);
+    let si = lirIsInt(src);
+    let di = lirIsInt(dst);
+    let sf = lirIsFloat(src);
+    let df = lirIsFloat(dst);
+    let mut ok = false;
+    if (op == OP_SEXT || op == OP_ZEXT) { ok = si && di && db > sb; }
+    if (op == OP_TRUNC) { ok = si && di && db < sb; }
+    if (op == OP_SITOFP || op == OP_UITOFP) { ok = si && df; }
+    if (op == OP_FPTOSI || op == OP_FPTOUI) { ok = sf && di; }
+    if (op == OP_FPEXT) { ok = src == T_F32 && dst == T_F64; }
+    if (op == OP_FPTRUNC) { ok = src == T_F64 && dst == T_F32; }
+    if (op == OP_BITCAST) { ok = sb == db && sb >= 8 && src != dst; }
+    if (!ok) { return lvErr(c, "LIR021", lirOpName(op) + " from " + lirTypeName(src) + " to " + lirTypeName(dst)); }
+    return "";
+}
+
+/// Callee signature as a Vec: [ret, variadic, param types...]; empty if sym is not callable.
+func lvSig(m: LirModule, sym: int) -> Vec<int> {
+    let mut out = vecNew<int>();
+    let fi = lirFindFuncSym(m, sym);
+    if (fi >= 0) {
+        let g = lirFunc(m, fi);
+        out = push<int>(push<int>(out, lirRetTy(g)), 0);
+        for (let mut k = 0; k < lirNumParams(g); k = k + 1) { out = push<int>(out, lirParamTy(g, k)); }
+        return out;
+    }
+    let e = lirFindExtern(m, sym);
+    if (e >= 0) {
+        out = push<int>(push<int>(out, mget(m, M_ERET, e)), mget(m, M_EVAR, e));
+        let off = mget(m, M_EPOFF, e);
+        for (let mut k = 0; k < mget(m, M_EPCNT, e); k = k + 1) { out = push<int>(out, mget(m, M_EPOOL, off + k)); }
+    }
+    return out;
+}
+
+func lvInst(c: LvCtx, i: int, b: int, p: int) -> string {
+    let f = c.f;
+    let op = lirOp(f, i);
+    let ty = lirTy(f, i);
+    let n = lirNArgs(f, i);
+    let off = fget(f, F_IA, i);
+    if (op != OP_BR && op != OP_CBR && op != OP_SWITCH) {
+        for (let mut k = 0; k < n; k = k + 1) {
+            let e = lvUse(c, fget(f, F_POOL, off + k), b, p);
+            if (e != "") { return e; }
+        }
+    }
+    let a0 = lvArg(f, i, 0);
+    let a1 = lvArg(f, i, 1);
+    let a2 = lvArg(f, i, 2);
+    let mut e = "";
+    if (op == OP_ICONST || op == OP_FCONST) {
+        if (op == OP_ICONST && !lirIsInt(ty)) { return lvErr(c, "LIR015", "iconst needs an integer type"); }
+        if (op == OP_FCONST && !lirIsFloat(ty)) { return lvErr(c, "LIR015", "fconst needs a float type"); }
+        return lvCount(c, i, 0);
+    }
+    if ((op >= OP_ADD && op <= OP_ASHR) || op == OP_ICMP || op == OP_CHK) {
+        if (!lirIsInt(ty) || (op == OP_CHK && ty == T_I1)) { return lvErr(c, "LIR015", lirOpName(op) + " needs an integer type"); }
+        // an unsigned division may carry a third operand: lir_opt's magic multiplier, a constant that
+        // lir_ra can keep in a register for isel's mulx (not part of the semantics)
+        let third = (op == OP_UDIV || op == OP_UREM) && ty == T_I64 && lirNArgs(c.f, i) == 3;
+        if (third) { e = lvCount(c, i, 3); } else { e = lvCount(c, i, 2); }
+        if (e != "") { return e; }
+        if (third) {
+            e = lvExpect(c, a2, ty, lirOpName(op));
+            if (e != "") { return e; }
+        }
+        return lvExpect2(c, a0, a1, ty, lirOpName(op));
+    }
+    if (op == OP_NEG || op == OP_NOT || op == OP_CLZ) {
+        if (!lirIsInt(ty)) { return lvErr(c, "LIR015", lirOpName(op) + " needs an integer type"); }
+        e = lvCount(c, i, 1);
+        if (e != "") { return e; }
+        return lvExpect(c, a0, ty, lirOpName(op));
+    }
+    if (op == OP_BSWAP) {
+        if (ty != T_I32 && ty != T_I64) { return lvErr(c, "LIR015", "bswap needs i32 or i64"); }
+        e = lvCount(c, i, 1);
+        if (e != "") { return e; }
+        return lvExpect(c, a0, ty, lirOpName(op));
+    }
+    if ((op >= OP_FADD && op <= OP_FDIV) || op == OP_FCMP) {
+        if (!lirIsFloat(ty)) { return lvErr(c, "LIR015", lirOpName(op) + " needs a float type"); }
+        e = lvCount(c, i, 2);
+        if (e != "") { return e; }
+        return lvExpect2(c, a0, a1, ty, lirOpName(op));
+    }
+    if (op == OP_FNEG || op == OP_FSQRT) {
+        if (!lirIsFloat(ty)) { return lvErr(c, "LIR015", lirOpName(op) + " needs a float type"); }
+        e = lvCount(c, i, 1);
+        if (e != "") { return e; }
+        return lvExpect(c, a0, ty, lirOpName(op));
+    }
+    if (op == OP_SELECT) {
+        if (ty == T_VOID) { return lvErr(c, "LIR015", "select needs a value type"); }
+        e = lvCount(c, i, 3);
+        if (e != "") { return e; }
+        e = lvExpect(c, a0, T_I1, "select condition");
+        if (e != "") { return e; }
+        return lvExpect2(c, a1, a2, ty, "select");
+    }
+    if (op >= OP_SEXT && op <= OP_BITCAST) {
+        e = lvCount(c, i, 1);
+        if (e != "") { return e; }
+        return lvConv(c, op, lirVregType(f, a0), ty);
+    }
+    if (op == OP_VSPLAT || op == OP_VOP || op == OP_VCVT || op == OP_VLOAD || op == OP_VSTORE) { return lvVec(c, i); }
+    if (op == OP_VZU) { return lvCount(c, i, 0); }
+    if (op == OP_LOAD) {
+        if (ty == T_VOID) { return lvErr(c, "LIR015", "load needs a value type"); }
+        e = lvCount(c, i, 1);
+        if (e != "") { return e; }
+        return lvExpect(c, a0, T_PTR, "load address");
+    }
+    if (op == OP_STORE) {
+        if (ty == T_VOID) { return lvErr(c, "LIR015", "store needs a value type"); }
+        e = lvCount(c, i, 2);
+        if (e != "") { return e; }
+        e = lvExpect(c, a0, ty, "stored value");
+        if (e != "") { return e; }
+        return lvExpect(c, a1, T_PTR, "store address");
+    }
+    if (op == OP_ADDRSLOT) {
+        if (lirImm(f, i) < 0 || lirImm(f, i) >= lirNumSlots(f)) { return lvErr(c, "LIR016", "slot s" + intstr(lirImm(f, i)) + " does not exist"); }
+        return "";
+    }
+    if (op == OP_ADDRSYM || op == OP_TLSADDR) {
+        let sym = lirSymOf(f, i);
+        let g = lirFindGlobal(c.m, sym);
+        let isTls = g >= 0 && mget(c.m, M_GKIND, g) == G_TLS;
+        if (op == OP_TLSADDR && !isTls) { return lvErr(c, "LIR020", "tls_addr needs a tls global"); }
+        if (op == OP_ADDRSYM && isTls) { return lvErr(c, "LIR020", "addr of a tls global (use tls_addr)"); }
+        if (g < 0 && lirFindFuncSym(c.m, sym) < 0 && lirFindExtern(c.m, sym) < 0) { return lvErr(c, "LIR020", "unknown symbol @" + lirSymName(c.m, sym)); }
+        return "";
+    }
+    if (op == OP_GEP) {
+        e = lvCount(c, i, 2);
+        if (e != "") { return e; }
+        e = lvExpect(c, a0, T_PTR, "gep base");
+        if (e != "") { return e; }
+        return lvExpect(c, a1, T_I64, "gep index");
+    }
+    if (op == OP_MEMCPY || op == OP_MEMMOVE || op == OP_MEMSET) {
+        e = lvCount(c, i, 3);
+        if (e != "") { return e; }
+        e = lvExpect(c, a0, T_PTR, lirOpName(op) + " destination");
+        if (e != "") { return e; }
+        if (op == OP_MEMSET) { e = lvExpect(c, a1, T_I8, "memset value"); } else { e = lvExpect(c, a1, T_PTR, lirOpName(op) + " source"); }
+        if (e != "") { return e; }
+        return lvExpect(c, a2, T_I64, lirOpName(op) + " length");
+    }
+    if (op == OP_ATOMIC) {
+        if (!lirIsInt(ty) || ty == T_I1) { return lvErr(c, "LIR015", "atomic needs an integer or ptr type"); }
+        let kind = lirImm(f, i);
+        if (kind == A_LOAD) {
+            e = lvCount(c, i, 1);
+            if (e != "") { return e; }
+            return lvExpect(c, a0, T_PTR, "atomic address");
+        }
+        if (kind == A_STORE) {
+            e = lvCount(c, i, 2);
+            if (e != "") { return e; }
+            e = lvExpect(c, a0, ty, "atomic value");
+            if (e != "") { return e; }
+            return lvExpect(c, a1, T_PTR, "atomic address");
+        }
+        if (kind == A_CAS) {
+            e = lvCount(c, i, 3);
+            if (e != "") { return e; }
+            e = lvExpect(c, a0, T_PTR, "atomic address");
+            if (e != "") { return e; }
+            return lvExpect2(c, a1, a2, ty, "cas operand");
+        }
+        e = lvCount(c, i, 2);
+        if (e != "") { return e; }
+        e = lvExpect(c, a0, T_PTR, "atomic address");
+        if (e != "") { return e; }
+        return lvExpect(c, a1, ty, "atomic operand");
+    }
+    if (op == OP_FENCE || op == OP_UNREACHABLE || op == OP_TRAP) { return lvCount(c, i, 0); }
+    if (op == OP_CALL) {
+        let sym = lirSymOf(f, i);
+        let sig = lvSig(c.m, sym);
+        let cname = "@" + lirSymName(c.m, sym);
+        if (veclen<int>(sig) == 0) { return lvErr(c, "LIR013", "call to unknown function " + cname); }
+        if (get<int>(sig, 0) != ty) { return lvErr(c, "LIR014", "call result type does not match " + cname); }
+        let np = veclen<int>(sig) - 2;
+        if (n < np || (n > np && get<int>(sig, 1) == 0)) { return lvErr(c, "LIR014", "wrong argument count for " + cname); }
+        for (let mut k = 0; k < np; k = k + 1) {
+            if (lirVregType(f, fget(f, F_POOL, off + k)) != get<int>(sig, 2 + k)) { return lvErr(c, "LIR014", "argument " + intstr(k) + " type does not match " + cname); }
+        }
+        return "";
+    }
+    if (op == OP_CALLIND) {
+        if (n < 1) { return lvErr(c, "LIR023", "call_ind needs a callee"); }
+        return lvExpect(c, a0, T_PTR, "call_ind callee");
+    }
+    if (op == OP_BR) { return lvTarget(c, off, b, p); }
+    if (op == OP_CBR) {
+        e = lvUse(c, a0, b, p);
+        if (e != "") { return e; }
+        if (lirVregType(f, a0) != T_I1) { return lvErr(c, "LIR017", "cbr condition v" + intstr(a0) + " is not i1"); }
+        e = lvTarget(c, off + 1, b, p);
+        if (e != "") { return e; }
+        return lvTarget(c, off + 3 + fget(f, F_POOL, off + 2), b, p);
+    }
+    if (op == OP_SWITCH) {
+        e = lvUse(c, a0, b, p);
+        if (e != "") { return e; }
+        if (!lirIsInt(ty) || lirVregType(f, a0) != ty) { return lvErr(c, "LIR010", "switch value type"); }
+        e = lvSwitchTarget(c, fget(f, F_POOL, off + 1));
+        if (e != "") { return e; }
+        let cases = fget(f, F_POOL, off + 2);
+        for (let mut k = 0; k < cases; k = k + 1) {
+            let key = fget(f, F_POOL, off + 3 + k * 2);
+            for (let mut q = 0; q < k; q = q + 1) {
+                if (fget(f, F_POOL, off + 3 + q * 2) == key) { return lvErr(c, "LIR022", "duplicate switch key " + intstr(key)); }
+            }
+            e = lvSwitchTarget(c, fget(f, F_POOL, off + 4 + k * 2));
+            if (e != "") { return e; }
+        }
+        return "";
+    }
+    if (op == OP_RET) {
+        let rt = lirRetTy(f);
+        if (rt == T_VOID) {
+            if (n != 0) { return lvErr(c, "LIR011", "ret with a value in a void function"); }
+            return "";
+        }
+        if (n != 1) { return lvErr(c, "LIR011", "ret needs one value"); }
+        if (lirVregType(f, a0) != rt) { return lvErr(c, "LIR011", "ret type " + lirTypeName(lirVregType(f, a0)) + " does not match " + lirTypeName(rt)); }
+        return "";
+    }
+    return lvErr(c, "LIR015", "unknown opcode " + intstr(op));
+}
+
+func lvFuncErr(m: LirModule, f: LirFunc, code: string, msg: string) -> string {
+    return code + " @" + lirFuncName(m, f) + ": " + msg;
+}
+
+/// Structural pass: entry signature, block shapes, single definitions. Fills defBlk/defPos/pos.
+func lvStructure(m: LirModule, f: LirFunc, defBlk: int, defPos: int, pos: int) -> string {
+    let entry = lirEntry(f);
+    if (lirBlockParamCount(f, entry) != lirNumParams(f)) {
+        return lvFuncErr(m, f, "LIR012", "entry block has " + intstr(lirBlockParamCount(f, entry)) + " params, the signature has " + intstr(lirNumParams(f)));
+    }
+    for (let mut k = 0; k < lirNumParams(f); k = k + 1) {
+        if (lirVregType(f, lirBlockParam(f, entry, k)) != lirParamTy(f, k)) { return lvFuncErr(m, f, "LIR012", "entry param " + intstr(k) + " type"); }
+    }
+    for (let mut k = 0; k < lirNumLaid(f); k = k + 1) {
+        let b = lirLaid(f, k);
+        for (let mut q = 0; q < lirBlockParamCount(f, b); q = q + 1) {
+            let v = lirBlockParam(f, b, q);
+            if (rvGet(defBlk, v) >= 0) { return lvFuncErr(m, f, "LIR003", "v" + intstr(v) + " defined twice"); }
+            rvSet(defBlk, v, b);
+        }
+        let mut i = lirFirst(f, b);
+        if (i < 0) { return lvFuncErr(m, f, "LIR006", "b" + intstr(b) + " is empty"); }
+        let mut p = 0;
+        while (i >= 0) {
+            rvSet(pos, i, p);
+            let isLast = lirNext(f, i) < 0;
+            let term = lirIsTerminator(lirOp(f, i));
+            if (term && !isLast) { return lvFuncErr(m, f, "LIR007", "instruction after the terminator in b" + intstr(b)); }
+            if (isLast && !term) { return lvFuncErr(m, f, "LIR006", "b" + intstr(b) + " does not end in a terminator"); }
+            let d = lirDst(f, i);
+            if (d >= 0) {
+                if (rvGet(defBlk, d) >= 0) { return lvFuncErr(m, f, "LIR003", "v" + intstr(d) + " defined twice"); }
+                rvSet(defBlk, d, b);
+                rvSet(defPos, d, p);
+            }
+            p = p + 1;
+            i = lirNext(f, i);
+        }
+    }
+    return "";
+}
+
+func lvFunc(m: LirModule, f: LirFunc) -> string {
+    if (lirNumLaid(f) == 0) { return lvFuncErr(m, f, "LIR006", "function has no blocks"); }
+    let nv = lirNumVregs(f);
+    let defBlk = rvFilled(nv, -1);
+    let defPos = rvFilled(nv, -1);
+    let pos = rvFilled(lirNumInsts(f), -1);
+    let laid = rvFilled(lirNumBlocks(f), 0);
+    for (let mut k = 0; k < lirNumLaid(f); k = k + 1) { rvSet(laid, lirLaid(f, k), 1); }
+    let mut err = lvStructure(m, f, defBlk, defPos, pos);
+    let dom = lirDominators(f);
+    let c = LvCtx { m: m, f: f, dom: dom, defBlk: defBlk, defPos: defPos, laid: laid, pos: pos };
+    let mut k = 0;
+    while (err == "" && k < lirNumLaid(f)) {
+        let b = lirLaid(f, k);
+        let mut i = lirFirst(f, b);
+        while (err == "" && i >= 0) {
+            err = lvInst(c, i, b, rvGet(pos, i));
+            i = lirNext(f, i);
+        }
+        k = k + 1;
+    }
+    lirDomFree(dom);
+    rvFree(defBlk);
+    rvFree(defPos);
+    rvFree(pos);
+    rvFree(laid);
+    return err;
+}
+
+/// Verifies the whole module; "" when valid.
+pub func lirVerify(m: LirModule) -> string {
+    // each symbol may be one function, one global or one extern
+    let owner = rvFilled(lirNumSyms(m), 0);
+    let mut err = "";
+    for (let mut k = 0; k < lirNumFuncs(m); k = k + 1) {
+        let s = lirFuncSym(lirFunc(m, k));
+        if (err == "" && rvGet(owner, s) != 0) { err = "LIR018 @" + lirSymName(m, s) + ": defined twice"; }
+        rvSet(owner, s, 1);
+    }
+    for (let mut g = 0; g < mlen(m, M_GSYM); g = g + 1) {
+        let s = mget(m, M_GSYM, g);
+        if (err == "" && rvGet(owner, s) != 0) { err = "LIR018 @" + lirSymName(m, s) + ": defined twice"; }
+        rvSet(owner, s, 1);
+    }
+    for (let mut e = 0; e < mlen(m, M_ESYM); e = e + 1) {
+        let s = mget(m, M_ESYM, e);
+        if (err == "" && rvGet(owner, s) != 0) { err = "LIR018 @" + lirSymName(m, s) + ": defined twice"; }
+        rvSet(owner, s, 1);
+    }
+    rvFree(owner);
+    let mut k = 0;
+    while (err == "" && k < lirNumFuncs(m)) {
+        err = lvFunc(m, lirFunc(m, k));
+        k = k + 1;
+    }
+    return err;
+}

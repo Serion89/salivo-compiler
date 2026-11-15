@@ -1,0 +1,934 @@
+module runtime.fmt;
+// SPDX-License-Identifier: Apache-2.0
+
+// Runtime module (phase 8, module 2): float to text and text to float without the C library.
+//
+// - salivo_fmt_f64_into(buf, cap, bits): the text snprintf(buf, cap, "%f", d) writes, and its return value
+// - salivo_fmt_parse_f64(p): the IEEE-754 bits of strtod(p, NULL), exactly rounded (round half to even)
+// - salivo_fmt_parse_f64d(p): the same as a double; float literals in emitted IR call it once per function entry
+// - rtfloatstr, rtstrfloat, rtreadfloat: the std builtins that used snprintf / atof
+//
+// No float literal may appear in this file: every float literal is parsed by salivo_fmt_parse_f64d at run time,
+// so a literal here would recurse. Floats are made with rtinttofloat.
+
+extern "lib" func salivo_fmt_x_malloc(size: int) -> int = "malloc";
+extern "lib" func salivo_fmt_x_free(ptr: int) = "free";
+
+// Constants (runtime modules have no const items): 136 limbs of 32 bits (in 64-bit words) per big number, 4352 bits.
+// The parser's largest operand is 10^1125 shifted left by about 60 bits (about 3800 bits); the formatter's is below 2^1045.
+// 800 significant decimal digits the parser keeps; the rest only set a sticky digit. Exact rounding needs 768.
+// Exponent digits stop accumulating at 100000000 (any larger exponent is already inf or zero)
+// 9218868437227405312 = 0x7FF0000000000000, the bits of +inf
+// 9221120237041090560 = 0x7FF8000000000000, the bits of the quiet NaN musl and macOS strtod return for "nan"
+
+/// Reinterprets IEEE-754 bits as a double (slow path only: one heap word)
+func salivo_fmt_from_bits(bits: int) -> float {
+    let p = salivo_fmt_x_malloc(8);
+    rtmemwritei64(p, 0, bits);
+    let f = rtmemreadvalfloat(p, 0);
+    salivo_fmt_x_free(p);
+    return f;
+}
+
+// -----------------------------------------------------------------------------
+// Big unsigned integers: 136 32-bit limbs in 64-bit words, least significant first
+// -----------------------------------------------------------------------------
+
+func salivo_fmt_big_alloc() -> int {
+    let p = salivo_fmt_x_malloc(136 * 8);
+    salivo_fmt_big_zero(p);
+    return p;
+}
+
+func salivo_fmt_big_free(p: int) {
+    if (p != 0) {
+        salivo_fmt_x_free(p);
+    }
+}
+
+func salivo_fmt_big_zero(p: int) {
+    let mut i = 0;
+    while (i < 136) {
+        rtmemwritei64(p, i * 8, 0);
+        i = i + 1;
+    }
+}
+
+func salivo_fmt_big_copy(dst: int, src: int, len: int) {
+    let mut i = 0;
+    while (i < len) {
+        rtmemwritei64(dst, i * 8, rtmemreadi64(src, i * 8));
+        i = i + 1;
+    }
+    while (i < 136) {
+        rtmemwritei64(dst, i * 8, 0);
+        i = i + 1;
+    }
+}
+
+func salivo_fmt_big_set_u64(p: int, val: int) -> int {
+    salivo_fmt_big_zero(p);
+    rtmemwritei64(p, 0, val & 4294967295);
+    let hi = (val >> 32) & 4294967295;
+    if (hi != 0) {
+        rtmemwritei64(p, 8, hi);
+        return 2;
+    }
+    if ((val & 4294967295) != 0) {
+        return 1;
+    }
+    return 0;
+}
+
+func salivo_fmt_big_trim(p: int, len: int) -> int {
+    let mut cur = len;
+    while (cur > 0 && rtmemreadi64(p, (cur - 1) * 8) == 0) {
+        cur = cur - 1;
+    }
+    return cur;
+}
+
+/// p = p * small (small < 2^31)
+func salivo_fmt_big_mul_small(p: int, len: int, small: int) -> int {
+    if (len == 0 || small == 0) {
+        salivo_fmt_big_zero(p);
+        return 0;
+    }
+    let mut carry = 0;
+    let mut i = 0;
+    while (i < len) {
+        let limb = rtmemreadi64(p, i * 8);
+        let prod = limb * small + carry;
+        rtmemwritei64(p, i * 8, prod & 4294967295);
+        carry = prod >> 32;
+        i = i + 1;
+    }
+    let mut cur_len = len;
+    while (carry > 0 && cur_len < 136) {
+        rtmemwritei64(p, cur_len * 8, carry & 4294967295);
+        cur_len = cur_len + 1;
+        carry = carry >> 32;
+    }
+    return cur_len;
+}
+
+/// p = p + small (0 <= small < 2^32)
+func salivo_fmt_big_add_small(p: int, len: int, small: int) -> int {
+    if (len == 0) {
+        return salivo_fmt_big_set_u64(p, small);
+    }
+    let mut carry = small;
+    let mut i = 0;
+    while (i < len && carry > 0) {
+        let sum = rtmemreadi64(p, i * 8) + carry;
+        rtmemwritei64(p, i * 8, sum & 4294967295);
+        carry = sum >> 32;
+        i = i + 1;
+    }
+    let mut cur_len = len;
+    while (carry > 0 && cur_len < 136) {
+        rtmemwritei64(p, cur_len * 8, carry & 4294967295);
+        cur_len = cur_len + 1;
+        carry = carry >> 32;
+    }
+    return cur_len;
+}
+
+func salivo_fmt_big_shl(p: int, len: int, bits: int) -> int {
+    if (len == 0 || bits <= 0) {
+        return len;
+    }
+    let limb_shift = bits >> 5;
+    let bit_shift = bits & 31;
+    let mut cur_len = len;
+    if (bit_shift > 0) {
+        let mut carry = 0;
+        let mut i = 0;
+        while (i < cur_len) {
+            let limb = rtmemreadi64(p, i * 8);
+            let val = (limb << bit_shift) | carry;
+            rtmemwritei64(p, i * 8, val & 4294967295);
+            carry = limb >> (32 - bit_shift);
+            i = i + 1;
+        }
+        if (carry > 0 && cur_len < 136) {
+            rtmemwritei64(p, cur_len * 8, carry);
+            cur_len = cur_len + 1;
+        }
+    }
+    if (limb_shift > 0) {
+        let mut j = cur_len - 1;
+        while (j >= 0) {
+            if (j + limb_shift < 136) {
+                rtmemwritei64(p, (j + limb_shift) * 8, rtmemreadi64(p, j * 8));
+            }
+            j = j - 1;
+        }
+        let mut k = 0;
+        while (k < limb_shift && k < 136) {
+            rtmemwritei64(p, k * 8, 0);
+            k = k + 1;
+        }
+        cur_len = cur_len + limb_shift;
+        if (cur_len > 136) {
+            cur_len = 136;
+        }
+    }
+    return salivo_fmt_big_trim(p, cur_len);
+}
+
+func salivo_fmt_big_shr(p: int, len: int, bits: int) -> int {
+    if (len == 0 || bits <= 0) { return len; }
+    let limb_shift = bits >> 5;
+    let bit_shift = bits & 31;
+    if (limb_shift >= len) {
+        salivo_fmt_big_zero(p);
+        return 0;
+    }
+    let cur_len = len - limb_shift;
+    if (limb_shift > 0) {
+        let mut i = 0;
+        while (i < cur_len) {
+            rtmemwritei64(p, i * 8, rtmemreadi64(p, (i + limb_shift) * 8));
+            i = i + 1;
+        }
+        let mut j = cur_len;
+        while (j < len) {
+            rtmemwritei64(p, j * 8, 0);
+            j = j + 1;
+        }
+    }
+    if (bit_shift > 0) {
+        let mut carry = 0;
+        let mut i = cur_len - 1;
+        while (i >= 0) {
+            let limb = rtmemreadi64(p, i * 8);
+            let val = (limb >> bit_shift) | (carry << (32 - bit_shift));
+            rtmemwritei64(p, i * 8, val & 4294967295);
+            carry = limb & ((1 << bit_shift) - 1);
+            i = i - 1;
+        }
+    }
+    return salivo_fmt_big_trim(p, cur_len);
+}
+
+func salivo_fmt_big_bit_len(p: int, len: int) -> int {
+    let t_len = salivo_fmt_big_trim(p, len);
+    if (t_len == 0) { return 0; }
+    let mut v = rtmemreadi64(p, (t_len - 1) * 8);
+    let mut top_bits = 0;
+    while (v > 0) {
+        top_bits = top_bits + 1;
+        v = v >> 1;
+    }
+    return (t_len - 1) * 32 + top_bits;
+}
+
+/// 1 when any of the low nbits bits of p is set
+func salivo_fmt_big_low_nz(p: int, nbits: int) -> int {
+    let full = nbits >> 5;
+    let mut i = 0;
+    while (i < full) {
+        if (rtmemreadi64(p, i * 8) != 0) { return 1; }
+        i = i + 1;
+    }
+    let rem = nbits & 31;
+    if (rem > 0 && (rtmemreadi64(p, full * 8) & ((1 << rem) - 1)) != 0) { return 1; }
+    return 0;
+}
+
+func salivo_fmt_big_cmp(p1: int, len1: int, p2: int, len2: int) -> int {
+    let l1 = salivo_fmt_big_trim(p1, len1);
+    let l2 = salivo_fmt_big_trim(p2, len2);
+    if (l1 > l2) { return 1; }
+    if (l1 < l2) { return 0 - 1; }
+    let mut i = l1 - 1;
+    while (i >= 0) {
+        let v1 = rtmemreadi64(p1, i * 8);
+        let v2 = rtmemreadi64(p2, i * 8);
+        if (v1 > v2) { return 1; }
+        if (v1 < v2) { return 0 - 1; }
+        i = i - 1;
+    }
+    return 0;
+}
+
+/// p1 = p1 - p2, requires p1 >= p2
+func salivo_fmt_big_sub(p1: int, len1: int, p2: int, len2: int) -> int {
+    let mut borrow = 0;
+    let mut i = 0;
+    while (i < len1) {
+        let v1 = rtmemreadi64(p1, i * 8);
+        let mut v2 = 0;
+        if (i < len2) {
+            v2 = rtmemreadi64(p2, i * 8);
+        }
+        let diff = v1 - v2 - borrow;
+        if (diff < 0) {
+            rtmemwritei64(p1, i * 8, diff + 4294967296);
+            borrow = 1;
+        } else {
+            rtmemwritei64(p1, i * 8, diff);
+            borrow = 0;
+        }
+        i = i + 1;
+    }
+    return salivo_fmt_big_trim(p1, len1);
+}
+
+/// p = p / 10^9, returns the remainder
+func salivo_fmt_big_div_1e9(p: int, len: int) -> int {
+    let mut rem = 0;
+    let mut i = len - 1;
+    while (i >= 0) {
+        let limb = rtmemreadi64(p, i * 8);
+        let cur = (rem << 32) | limb;
+        rtmemwritei64(p, i * 8, cur / 1000000000);
+        rem = cur % 1000000000;
+        i = i - 1;
+    }
+    return rem;
+}
+
+/// p = p * 10^exp
+func salivo_fmt_big_mul_pow10(p: int, len: int, exp: int) -> int {
+    let mut cur = len;
+    let mut e = exp;
+    while (e >= 9) {
+        cur = salivo_fmt_big_mul_small(p, cur, 1000000000);
+        e = e - 9;
+    }
+    while (e > 0) {
+        cur = salivo_fmt_big_mul_small(p, cur, 10);
+        e = e - 1;
+    }
+    return cur;
+}
+
+// -----------------------------------------------------------------------------
+// Formatter: salivo_fmt_f64_into
+// -----------------------------------------------------------------------------
+
+/// snprintf semantics for a fixed text: at most cap - 1 bytes and a NUL; returns the full length
+func salivo_fmt_write_str(buf: int, cap: int, text: string) -> int {
+    let n = rtstrlen(text);
+    if (buf != 0 && cap > 0) {
+        let mut write_len = n;
+        if (write_len > cap - 1) {
+            write_len = cap - 1;
+        }
+        let p_text = rtstrtoptr(text);
+        if (write_len > 0 && p_text != 0) {
+            rtmemcopy(p_text, buf, write_len);
+        }
+        rtmemwritebyte(buf, write_len, 0);
+    }
+    return n;
+}
+
+/// The NaN text of the target's C library
+func salivo_fmt_nan(buf: int, cap: int, sign: int, m: int) -> int {
+    let style = salivo_os_nan_style();
+    let quiet = m & 2251799813685248;
+    if (style == 2 || (style == 1 && sign == 0)) {
+        return salivo_fmt_write_str(buf, cap, "nan");
+    }
+    if (style == 1) {
+        return salivo_fmt_write_str(buf, cap, "-nan");
+    }
+    // Windows UCRT
+    if (sign == 0) {
+        if (quiet != 0) {
+            return salivo_fmt_write_str(buf, cap, "nan");
+        }
+        return salivo_fmt_write_str(buf, cap, "nan(snan)");
+    }
+    if (m == 2251799813685248) {
+        return salivo_fmt_write_str(buf, cap, "-nan(ind)");
+    }
+    if (quiet != 0) {
+        return salivo_fmt_write_str(buf, cap, "-nan");
+    }
+    return salivo_fmt_write_str(buf, cap, "-nan(snan)");
+}
+
+/// Writes the text snprintf(buf, cap, "%f", d) would write; returns its full length
+pub func salivo_fmt_f64_into(buf: int, cap: int, bits: int) -> int {
+    let sign = (bits >> 63) & 1;
+    let e = (bits >> 52) & 2047;
+    let m = bits & 4503599627370495; // (1 << 52) - 1
+
+    // 1. Inf and NaN
+    if (e == 2047) {
+        if (m == 0) {
+            if (sign != 0) {
+                return salivo_fmt_write_str(buf, cap, "-inf");
+            }
+            return salivo_fmt_write_str(buf, cap, "inf");
+        }
+        return salivo_fmt_nan(buf, cap, sign, m);
+    }
+
+    // 2. Zero
+    if (e == 0 && m == 0) {
+        if (sign != 0) {
+            return salivo_fmt_write_str(buf, cap, "-0.000000");
+        }
+        return salivo_fmt_write_str(buf, cap, "0.000000");
+    }
+
+    // 3. N = round(|d| * 10^6), half to even, from the exact binary value mant * 2^exp2
+    let mut exp2 = 0;
+    let mut mant = 0;
+    if (e == 0) {
+        exp2 = 0 - 1074;
+        mant = m;
+    } else {
+        exp2 = e - 1075;
+        mant = m | 4503599627370496; // 1 << 52
+    }
+
+    let p_N = salivo_fmt_big_alloc();
+    let mut len_N = 0;
+
+    if (exp2 >= 0) {
+        len_N = salivo_fmt_big_set_u64(p_N, mant);
+        len_N = salivo_fmt_big_shl(p_N, len_N, exp2);
+        len_N = salivo_fmt_big_mul_small(p_N, len_N, 1000000);
+    } else {
+        let shift = 0 - exp2;
+        // mant * 10^6 < 2^73, so a shift of 74 or more leaves less than one half: N = 0
+        if (shift < 74) {
+            let p_T = salivo_fmt_big_alloc();
+            let mut len_T = salivo_fmt_big_set_u64(p_T, mant);
+            len_T = salivo_fmt_big_mul_small(p_T, len_T, 1000000);
+
+            salivo_fmt_big_copy(p_N, p_T, len_T);
+            len_N = salivo_fmt_big_shr(p_N, len_T, shift);
+
+            let round_bit_idx = shift - 1;
+            let round_bit = (rtmemreadi64(p_T, (round_bit_idx >> 5) * 8) >> (round_bit_idx & 31)) & 1;
+            let sticky = salivo_fmt_big_low_nz(p_T, round_bit_idx);
+
+            if (round_bit != 0) {
+                let mut lowest_word = 0;
+                if (len_N > 0) {
+                    lowest_word = rtmemreadi64(p_N, 0);
+                }
+                if (sticky != 0 || (lowest_word & 1) != 0) {
+                    len_N = salivo_fmt_big_add_small(p_N, len_N, 1);
+                }
+            }
+            salivo_fmt_big_free(p_T);
+        }
+    }
+
+    // 4. Decimal digits by repeated division by 10^9 (N < 2^1045: at most 315 digits, 35 groups)
+    let p_groups = salivo_fmt_x_malloc(320); // 40 * 8 bytes
+    let mut num_groups = 0;
+
+    if (len_N == 0) {
+        rtmemwritei64(p_groups, 0, 0);
+        num_groups = 1;
+    } else {
+        while (len_N > 0) {
+            let rem = salivo_fmt_big_div_1e9(p_N, len_N);
+            len_N = salivo_fmt_big_trim(p_N, len_N);
+            rtmemwritei64(p_groups, num_groups * 8, rem);
+            num_groups = num_groups + 1;
+        }
+    }
+    salivo_fmt_big_free(p_N);
+
+    // Digits, most significant first, padded with leading zeros to at least 7 (one before the point)
+    let p_digits = salivo_fmt_x_malloc(400);
+    let mut total_digits = 0;
+
+    let mut v = rtmemreadi64(p_groups, (num_groups - 1) * 8);
+    let mut top_len = 0;
+    let mut tv = v;
+    while (tv > 0) {
+        top_len = top_len + 1;
+        tv = tv / 10;
+    }
+    let mut pad_count = 0;
+    if (top_len + (num_groups - 1) * 9 < 7) {
+        pad_count = 7 - top_len - (num_groups - 1) * 9;
+    }
+    while (total_digits < pad_count) {
+        rtmemwritebyte(p_digits, total_digits, 48);
+        total_digits = total_digits + 1;
+    }
+    let mut ti = top_len - 1;
+    while (ti >= 0) {
+        rtmemwritebyte(p_digits, total_digits + ti, 48 + (v % 10));
+        v = v / 10;
+        ti = ti - 1;
+    }
+    total_digits = total_digits + top_len;
+
+    let mut g_idx = num_groups - 2;
+    while (g_idx >= 0) {
+        let mut grp = rtmemreadi64(p_groups, g_idx * 8);
+        let mut d_off = total_digits + 8;
+        let mut k = 0;
+        while (k < 9) {
+            rtmemwritebyte(p_digits, d_off, 48 + (grp % 10));
+            grp = grp / 10;
+            d_off = d_off - 1;
+            k = k + 1;
+        }
+        total_digits = total_digits + 9;
+        g_idx = g_idx - 1;
+    }
+    salivo_fmt_x_free(p_groups);
+
+    let full_len = sign + total_digits + 1;
+
+    if (buf != 0 && cap > 0) {
+        let mut out_pos = 0;
+        let cap_limit = cap - 1;
+
+        if (sign != 0 && out_pos < cap_limit) {
+            rtmemwritebyte(buf, out_pos, 45); // '-'
+            out_pos = out_pos + 1;
+        }
+
+        let int_digits = total_digits - 6;
+        let mut i = 0;
+        while (i < int_digits && out_pos < cap_limit) {
+            rtmemwritebyte(buf, out_pos, rtmemreadbyte(p_digits, i));
+            out_pos = out_pos + 1;
+            i = i + 1;
+        }
+
+        if (out_pos < cap_limit) {
+            rtmemwritebyte(buf, out_pos, 46); // '.'
+            out_pos = out_pos + 1;
+        }
+
+        let mut j = int_digits;
+        while (j < total_digits && out_pos < cap_limit) {
+            rtmemwritebyte(buf, out_pos, rtmemreadbyte(p_digits, j));
+            out_pos = out_pos + 1;
+            j = j + 1;
+        }
+
+        rtmemwritebyte(buf, out_pos, 0);
+    }
+
+    salivo_fmt_x_free(p_digits);
+    return full_len;
+}
+
+// -----------------------------------------------------------------------------
+// Parser: salivo_fmt_parse_f64, salivo_fmt_parse_f64d
+// -----------------------------------------------------------------------------
+
+func salivo_fmt_is_space(c: int) -> bool {
+    return c == 32 || (c >= 9 && c <= 13);
+}
+
+/// The value of an exponent "e[+-]digits" ("p..." for hex; letter 101 or 112, either case) at p + i, or 0 when absent.
+/// Digits stop accumulating at 100000000, so a long exponent cannot wrap.
+func salivo_fmt_exp_at(p: int, i: int, letter: int) -> int {
+    if ((rtmemreadbyte(p, i) | 32) != letter) { return 0; }
+    let mut j = i + 1;
+    let mut neg = false;
+    let cs = rtmemreadbyte(p, j);
+    if (cs == 45) {
+        neg = true;
+        j = j + 1;
+    } else if (cs == 43) {
+        j = j + 1;
+    }
+    let mut ev = 0;
+    while (true) {
+        let c = rtmemreadbyte(p, j);
+        if (c < 48 || c > 57) { break; }
+        if (ev < 100000000) {
+            ev = ev * 10 + (c - 48);
+        }
+        j = j + 1;
+    }
+    if (neg) { return 0 - ev; }
+    return ev;
+}
+
+/// Bits of the double nearest (half to even) to (mant + s) * 2^bexp, where 0 < mant < 2^63 and s is a sticky
+/// fraction in (0, 1) when sticky != 0, else 0. Handles subnormals, underflow to zero and overflow to inf.
+func salivo_fmt_round(mant: int, bexp: int, sticky: int, sign_bit: int) -> int {
+    let mut bl = 0;
+    let mut t = mant;
+    while (t > 0) {
+        bl = bl + 1;
+        t = t >> 1;
+    }
+    let exp2 = bexp + bl - 1;
+    if (exp2 > 1023) { return sign_bit | 9218868437227405312; }
+    // Exponent of the result's last mantissa bit: 52 below the leading bit, never below the subnormal unit 2^-1074
+    let mut elsb = exp2 - 52;
+    if (elsb < 0 - 1074) { elsb = 0 - 1074; }
+    let shift = elsb - bexp;
+    let mut q = 0;
+    if (shift <= 0) {
+        // bl <= 53 here, and sticky is 0 (a sticky fraction comes only with mant of 55 bits or more)
+        q = mant << (0 - shift);
+    } else {
+        // At least one half unit below the result's last bit is needed to round up
+        if (shift > bl) { return sign_bit; }
+        q = mant >> shift;
+        let round_bit = (mant >> (shift - 1)) & 1;
+        let mut st = sticky;
+        if (shift > 1 && (mant & ((1 << (shift - 1)) - 1)) != 0) { st = 1; }
+        if (round_bit != 0 && (st != 0 || (q & 1) != 0)) { q = q + 1; }
+    }
+    // q < 2^53 (2^53 after a carry): (elsb + 1074) * 2^52 + q is the biased exponent and fraction, for normal,
+    // subnormal (elsb = -1074, q < 2^52) and carry cases alike
+    let bits = ((elsb + 1074) << 52) + q;
+    if (bits >= 9218868437227405312) { return sign_bit | 9218868437227405312; }
+    return sign_bit | bits;
+}
+
+/// Hex float after "0x" at p + i: the bits strtod returns
+func salivo_fmt_parse_hex(p: int, start: int, sign_bit: int) -> int {
+    let mut i = start;
+    let mut mant = 0;
+    let mut bexp = 0;
+    let mut sticky = 0;
+    let mut dot = false;
+    let mut has = false;
+    while (true) {
+        let ch = rtmemreadbyte(p, i);
+        let mut v = 0 - 1;
+        if (ch >= 48 && ch <= 57) {
+            v = ch - 48;
+        } else if (ch >= 97 && ch <= 102) {
+            v = ch - 87;
+        } else if (ch >= 65 && ch <= 70) {
+            v = ch - 55;
+        } else if (ch == 46 && !dot) {
+            dot = true;
+        } else {
+            break;
+        }
+        if (v >= 0) {
+            has = true;
+            if (mant < 576460752303423488) {
+                // below 2^59: four more bits stay below 2^63
+                mant = (mant << 4) | v;
+                if (dot) { bexp = bexp - 4; }
+            } else {
+                if (v != 0) { sticky = 1; }
+                if (!dot) { bexp = bexp + 4; }
+            }
+        }
+        i = i + 1;
+    }
+    // "0x" without hex digits: strtod reads the "0"
+    if (!has || mant == 0) { return sign_bit; }
+    bexp = bexp + salivo_fmt_exp_at(p, i, 112);
+    return salivo_fmt_round(mant, bexp, sticky, sign_bit);
+}
+
+/// Returns the IEEE-754 bits of strtod(p, NULL) for the NUL-terminated text at p, exactly rounded
+pub func salivo_fmt_parse_f64(p: int) -> int {
+    if (p == 0) { return 0; }
+
+    let mut i = 0;
+    while (salivo_fmt_is_space(rtmemreadbyte(p, i))) {
+        i = i + 1;
+    }
+    let mut sign_bit = 0;
+    let c0 = rtmemreadbyte(p, i);
+    if (c0 == 45) {
+        sign_bit = 1 << 63;
+        i = i + 1;
+    } else if (c0 == 43) {
+        i = i + 1;
+    }
+
+    // "inf", "infinity", "nan": each byte is read only after the previous one matched (no read past the NUL)
+    let ci = rtmemreadbyte(p, i) | 32;
+    if (ci == 105 && (rtmemreadbyte(p, i + 1) | 32) == 110 && (rtmemreadbyte(p, i + 2) | 32) == 102) {
+        return sign_bit | 9218868437227405312;
+    }
+    if (ci == 110 && (rtmemreadbyte(p, i + 1) | 32) == 97 && (rtmemreadbyte(p, i + 2) | 32) == 110) {
+        // Windows UCRT returns all mantissa bits set (0x7FFF..F, or -1 with the sign); musl and macOS the quiet NaN
+        if (salivo_os_nan_style() == 0) {
+            return sign_bit | 9223372036854775807;
+        }
+        return sign_bit | 9221120237041090560;
+    }
+    if (rtmemreadbyte(p, i) == 48 && (rtmemreadbyte(p, i + 1) | 32) == 120) {
+        return salivo_fmt_parse_hex(p, i + 2, sign_bit);
+    }
+
+    // Decimal: D = the first 800 significant digits, value = D * 10^dexp
+    let p_D = salivo_fmt_big_alloc();
+    let mut len_D = 0;
+    let mut nsig = 0;
+    let mut dexp = 0;
+    let mut dropped = 0;
+    let mut dot = false;
+    let mut has = false;
+    while (true) {
+        let ch = rtmemreadbyte(p, i);
+        if (ch >= 48 && ch <= 57) {
+            has = true;
+            if (nsig > 0 || ch != 48) {
+                if (nsig < 800) {
+                    len_D = salivo_fmt_big_mul_small(p_D, len_D, 10);
+                    len_D = salivo_fmt_big_add_small(p_D, len_D, ch - 48);
+                    nsig = nsig + 1;
+                    if (dot) { dexp = dexp - 1; }
+                } else {
+                    if (ch != 48) { dropped = 1; }
+                    if (!dot) { dexp = dexp + 1; }
+                }
+            } else if (dot) {
+                dexp = dexp - 1;
+            }
+            i = i + 1;
+        } else if (ch == 46 && !dot) {
+            dot = true;
+            i = i + 1;
+        } else {
+            break;
+        }
+    }
+
+    // No digit: no conversion, strtod returns +0. Only zeros: a signed zero.
+    if (!has) {
+        salivo_fmt_big_free(p_D);
+        return 0;
+    }
+    if (nsig == 0) {
+        salivo_fmt_big_free(p_D);
+        return sign_bit;
+    }
+    // Dropped nonzero digits become one trailing 1: the value stays strictly between the same two
+    // neighbours on the grid of kept digits, and no rounding boundary lies strictly between them (768 digits suffice)
+    if (dropped != 0) {
+        len_D = salivo_fmt_big_mul_small(p_D, len_D, 10);
+        len_D = salivo_fmt_big_add_small(p_D, len_D, 1);
+        nsig = nsig + 1;
+        dexp = dexp - 1;
+    }
+    dexp = dexp + salivo_fmt_exp_at(p, i, 101);
+
+    // value in [10^(mag-1), 10^mag): above 10^309 it is inf, below 10^-324 it rounds to zero
+    let mag = nsig + dexp;
+    if (mag > 310) {
+        salivo_fmt_big_free(p_D);
+        return sign_bit | 9218868437227405312;
+    }
+    if (mag < 0 - 324) {
+        salivo_fmt_big_free(p_D);
+        return sign_bit;
+    }
+
+    if (dexp >= 0) {
+        // D * 10^dexp < 10^310: exact integer of at most 1030 bits; keep the top 62 bits and a sticky bit
+        len_D = salivo_fmt_big_mul_pow10(p_D, len_D, dexp);
+        let bl = salivo_fmt_big_bit_len(p_D, len_D);
+        let mut shift = 0;
+        let mut sticky = 0;
+        if (bl > 62) {
+            shift = bl - 62;
+            sticky = salivo_fmt_big_low_nz(p_D, shift);
+            len_D = salivo_fmt_big_shr(p_D, len_D, shift);
+        }
+        let mut top = rtmemreadi64(p_D, 0);
+        if (len_D > 1) {
+            top = top | (rtmemreadi64(p_D, 8) << 32);
+        }
+        salivo_fmt_big_free(p_D);
+        return salivo_fmt_round(top, shift, sticky, sign_bit);
+    }
+
+    // value = D / F with F = 10^-dexp (at most 10^1125). Scale by 2^k so that Q = floor(D * 2^k / F) has 55 bits.
+    let p_F = salivo_fmt_big_alloc();
+    let len_F = salivo_fmt_big_mul_pow10(p_F, salivo_fmt_big_set_u64(p_F, 1), 0 - dexp);
+
+    let mut k = 55 + salivo_fmt_big_bit_len(p_F, len_F) - salivo_fmt_big_bit_len(p_D, len_D);
+
+    let p_num = salivo_fmt_big_alloc();
+    salivo_fmt_big_copy(p_num, p_D, len_D);
+    let mut len_num = len_D;
+
+    let p_den = salivo_fmt_big_alloc();
+    salivo_fmt_big_copy(p_den, p_F, len_F);
+    let mut len_den = len_F;
+
+    if (k >= 0) {
+        len_num = salivo_fmt_big_shl(p_num, len_num, k);
+    } else {
+        len_den = salivo_fmt_big_shl(p_den, len_den, 0 - k);
+    }
+
+    let p_tmp = salivo_fmt_big_alloc();
+
+    // 2^54 <= num / den < 2^55
+    salivo_fmt_big_copy(p_tmp, p_den, len_den);
+    let mut len_t55 = salivo_fmt_big_shl(p_tmp, len_den, 55);
+    while (salivo_fmt_big_cmp(p_num, len_num, p_tmp, len_t55) >= 0) {
+        k = k - 1;
+        len_den = salivo_fmt_big_shl(p_den, len_den, 1);
+        salivo_fmt_big_copy(p_tmp, p_den, len_den);
+        len_t55 = salivo_fmt_big_shl(p_tmp, len_den, 55);
+    }
+
+    salivo_fmt_big_copy(p_tmp, p_den, len_den);
+    let mut len_t54 = salivo_fmt_big_shl(p_tmp, len_den, 54);
+    while (salivo_fmt_big_cmp(p_num, len_num, p_tmp, len_t54) < 0) {
+        k = k + 1;
+        len_num = salivo_fmt_big_shl(p_num, len_num, 1);
+        salivo_fmt_big_copy(p_tmp, p_den, len_den);
+        len_t54 = salivo_fmt_big_shl(p_tmp, len_den, 54);
+    }
+
+    // Binary long division: 55 quotient bits, the remainder is the sticky bit
+    let mut Q = 0;
+    let mut bit = 54;
+    while (bit >= 0) {
+        salivo_fmt_big_copy(p_tmp, p_den, len_den);
+        let len_sub = salivo_fmt_big_shl(p_tmp, len_den, bit);
+        if (salivo_fmt_big_cmp(p_num, len_num, p_tmp, len_sub) >= 0) {
+            len_num = salivo_fmt_big_sub(p_num, len_num, p_tmp, len_sub);
+            Q = Q | (1 << bit);
+        }
+        bit = bit - 1;
+    }
+
+    let mut sticky = 0;
+    if (len_num > 0) {
+        sticky = 1;
+    }
+    salivo_fmt_big_free(p_D);
+    salivo_fmt_big_free(p_F);
+    salivo_fmt_big_free(p_num);
+    salivo_fmt_big_free(p_den);
+    salivo_fmt_big_free(p_tmp);
+
+    return salivo_fmt_round(Q, 0 - k, sticky, sign_bit);
+}
+
+/// strtod(p, NULL) as a double. Fast path (Clinger): at most 15 significant digits and a decimal exponent in
+/// [-22, 22], where D and 10^|e| are exact doubles and one IEEE multiply or divide rounds once. Else the exact parser.
+pub func salivo_fmt_parse_f64d(p: int) -> float {
+    if (p == 0) { return rtinttofloat(0); }
+    let mut i = 0;
+    while (salivo_fmt_is_space(rtmemreadbyte(p, i))) {
+        i = i + 1;
+    }
+    let mut neg = false;
+    let c0 = rtmemreadbyte(p, i);
+    if (c0 == 45) {
+        neg = true;
+        i = i + 1;
+    } else if (c0 == 43) {
+        i = i + 1;
+    }
+    let mut d = 0;
+    let mut nsig = 0;
+    let mut ndig = 0;
+    let mut dexp = 0;
+    let mut dot = false;
+    let mut fast = true;
+    while (true) {
+        let ch = rtmemreadbyte(p, i);
+        if (ch >= 48 && ch <= 57) {
+            if (ndig == 0 && ch == 48 && (rtmemreadbyte(p, i + 1) | 32) == 120) {
+                fast = false;
+                break;
+            }
+            ndig = ndig + 1;
+            if (d != 0 || ch != 48) {
+                if (nsig >= 15) {
+                    fast = false;
+                    break;
+                }
+                d = d * 10 + (ch - 48);
+                nsig = nsig + 1;
+            }
+            if (dot) { dexp = dexp - 1; }
+            i = i + 1;
+        } else if (ch == 46 && !dot) {
+            dot = true;
+            i = i + 1;
+        } else {
+            break;
+        }
+    }
+    if (!fast || ndig == 0) {
+        return salivo_fmt_from_bits(salivo_fmt_parse_f64(p));
+    }
+    let zero = rtinttofloat(0);
+    if (d == 0) {
+        if (neg) { return zero * rtinttofloat(0 - 1); }
+        return zero;
+    }
+    dexp = dexp + salivo_fmt_exp_at(p, i, 101);
+    if (dexp < 0 - 22 || dexp > 22) {
+        return salivo_fmt_from_bits(salivo_fmt_parse_f64(p));
+    }
+    let ten = rtinttofloat(10);
+    let mut pw = rtinttofloat(1);
+    let mut ae = dexp;
+    if (ae < 0) { ae = 0 - ae; }
+    while (ae > 0) {
+        pw = pw * ten;
+        ae = ae - 1;
+    }
+    let mut r = rtinttofloat(d);
+    if (dexp < 0) {
+        r = r / pw;
+    } else {
+        r = r * pw;
+    }
+    if (neg) { return zero - r; }
+    return r;
+}
+
+// -----------------------------------------------------------------------------
+// std builtins
+// -----------------------------------------------------------------------------
+
+/// Formats a float like snprintf(buf, 64, "%f") into a fresh string (at most 63 characters, as the C runtime)
+pub func rtfloatstr(val: float) -> string {
+    let buf = salivo_fmt_x_malloc(64);
+    rtmemwritevalfloat(buf, 0, val);
+    let bits = rtmemreadi64(buf, 0);
+    let mut n = salivo_fmt_f64_into(buf, 64, bits);
+    if (n > 63) { n = 63; }
+    let r = salivo_rt_smalloc(n + 1);
+    if (r == 0) {
+        salivo_fmt_x_free(buf);
+        return "";
+    }
+    if (n > 0) {
+        rtmemcopy(buf, r, n);
+    }
+    rtmemwritebyte(r, n, 0);
+    salivo_fmt_x_free(buf);
+    return rtptrtostr(r);
+}
+
+/// Parses a string to a float like atof
+pub func rtstrfloat(s: string) -> float {
+    return salivo_fmt_parse_f64d(rtstrtoptr(s));
+}
+
+extern "lib" func salivo_fmt_x_read_line() -> int = "salivo_c_read_line_malloc";
+
+/// Reads a line from stdin and parses it like atof
+pub func rtreadfloat() -> float {
+    let line = salivo_fmt_x_read_line();
+    if (line == 0) {
+        return rtinttofloat(0);
+    }
+    let f = salivo_fmt_parse_f64d(line);
+    salivo_fmt_x_free(line);
+    return f;
+}

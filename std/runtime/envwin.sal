@@ -1,0 +1,300 @@
+module runtime.envwin;
+// SPDX-License-Identifier: Apache-2.0
+
+// Windows OS implementation of environment and system runtime layer (Phase 8, Module 3b).
+
+extern "lib" func salivo_env_x_malloc(size: int) -> int = "malloc";
+extern "lib" func salivo_env_x_calloc(count: int, size: int) -> int = "calloc";
+extern "lib" func salivo_env_x_realloc(ptr: int, size: int) -> int = "realloc";
+extern "lib" func salivo_env_x_free(ptr: int) = "free";
+
+extern "kernel32" func salivo_env_x_MultiByteToWideChar(CodePage: int, dwFlags: int, lpMultiByteStr: int, cbMultiByte: int, lpWideCharStr: int, cchWideChar: int) -> i32 = "MultiByteToWideChar";
+extern "kernel32" func salivo_env_x_WideCharToMultiByte(CodePage: int, dwFlags: int, lpWideCharStr: int, cchWideChar: int, lpMultiByteStr: int, cbMultiByte: int, lpDefaultChar: int, lpUsedDefaultChar: int) -> i32 = "WideCharToMultiByte";
+
+extern "kernel32" func salivo_env_x_GetEnvironmentStringsW() -> int = "GetEnvironmentStringsW";
+extern "kernel32" func salivo_env_x_FreeEnvironmentStringsW(penv: int) -> i32 = "FreeEnvironmentStringsW";
+extern "lib" func salivo_env_x__wputenv_s(name: int, value: int) -> i32 = "_wputenv_s";
+
+extern "kernel32" func salivo_env_x_GetCommandLineW() -> int = "GetCommandLineW";
+extern "shell32" func salivo_env_x_CommandLineToArgvW(lpCmdLine: int, pNumArgs: int) -> int = "CommandLineToArgvW";
+extern "kernel32" func salivo_env_x_LocalFree(hMem: int) -> int = "LocalFree";
+
+extern "kernel32" func salivo_env_x_AcquireSRWLockExclusive(SRWLock: int) = "AcquireSRWLockExclusive";
+extern "kernel32" func salivo_env_x_ReleaseSRWLockExclusive(SRWLock: int) = "ReleaseSRWLockExclusive";
+
+// -----------------------------------------------------------------------------
+// UTF-8 <-> UTF-16 conversion helpers
+// -----------------------------------------------------------------------------
+
+func salivo_env_utf8_to_w(p_utf8: int) -> int {
+    if (p_utf8 == 0) { return 0; }
+    // CP_UTF8 = 65001
+    let len: int = salivo_env_x_MultiByteToWideChar(65001, 0, p_utf8, 0 - 1, 0, 0);
+    if (len <= 0) { return 0; }
+    let w = salivo_env_x_malloc(len * 2);
+    if (w != 0) {
+        salivo_env_x_MultiByteToWideChar(65001, 0, p_utf8, 0 - 1, w, len);
+    }
+    return w;
+}
+
+func salivo_env_w_to_utf8(p_w: int, wlen: int, out_utf8_len: int) -> int {
+    if (p_w == 0) { return 0; }
+    let len: int = salivo_env_x_WideCharToMultiByte(65001, 0, p_w, wlen, 0, 0, 0, 0);
+    if (len <= 0) { return 0; }
+    let utf8 = salivo_env_x_malloc(len + 1);
+    if (utf8 != 0) {
+        salivo_env_x_WideCharToMultiByte(65001, 0, p_w, wlen, utf8, len, 0, 0);
+        rtmemwritebyte(utf8, len, 0);
+        if (out_utf8_len != 0) {
+            rtmemwritei64(out_utf8_len, 0, len);
+        }
+    }
+    return utf8;
+}
+
+func salivo_env_w_len(p_w: int) -> int {
+    if (p_w == 0) { return 0; }
+    let mut n = 0;
+    while (salivo_fs_read_u16(p_w, n * 2) != 0) {
+        n = n + 1;
+    }
+    return n;
+}
+
+// -----------------------------------------------------------------------------
+// Environment variables: list, set, unset
+// -----------------------------------------------------------------------------
+
+func salivo_env_os_list() -> string {
+    let env_block = salivo_env_x_GetEnvironmentStringsW();
+    if (env_block == 0) { return ""; }
+
+    let mut cap = 4096;
+    let mut len = 0;
+    let mut buf = salivo_env_x_malloc(cap);
+    if (buf == 0) {
+        salivo_env_x_FreeEnvironmentStringsW(env_block);
+        return "";
+    }
+
+    let p_ulen = salivo_env_x_malloc(8);
+    let mut cur = env_block;
+    while (salivo_fs_read_u16(cur, 0) != 0) {
+        let wlen = salivo_env_w_len(cur);
+        // Skip internal cmd variables like "=C:"
+        if (wlen > 0 && salivo_fs_read_u16(cur, 0) != 61) { // 61 is '='
+            let utf8 = salivo_env_w_to_utf8(cur, wlen, p_ulen);
+            if (utf8 != 0) {
+                let ulen = rtmemreadi64(p_ulen, 0);
+                while (len + ulen + 2 > cap) {
+                    cap = cap * 2;
+                    let nb = salivo_env_x_realloc(buf, cap);
+                    if (nb == 0) {
+                        salivo_env_x_free(utf8);
+                        salivo_env_x_free(buf);
+                        salivo_env_x_free(p_ulen);
+                        salivo_env_x_FreeEnvironmentStringsW(env_block);
+                        return "";
+                    }
+                    buf = nb;
+                }
+                rtmemcopy(utf8, buf + len, ulen);
+                len = len + ulen;
+                rtmemwritebyte(buf, len, 10); // '\n'
+                len = len + 1;
+                salivo_env_x_free(utf8);
+            }
+        }
+        cur = cur + (wlen + 1) * 2;
+    }
+
+    salivo_env_x_free(p_ulen);
+    salivo_env_x_FreeEnvironmentStringsW(env_block);
+    rtmemwritebyte(buf, len, 0);
+    let res = salivo_env_out_str(buf, len);
+    salivo_env_x_free(buf);
+    return res;
+}
+
+func salivo_env_os_set(key_ptr: int, val_ptr: int) -> int {
+    if (key_ptr == 0 || val_ptr == 0) { return 0 - 1; }
+    let wk = salivo_env_utf8_to_w(key_ptr);
+    let wv = salivo_env_utf8_to_w(val_ptr);
+    if (wk == 0 || wv == 0) {
+        if (wk != 0) { salivo_env_x_free(wk); }
+        if (wv != 0) { salivo_env_x_free(wv); }
+        return 0 - 1;
+    }
+    let rc: int = salivo_env_x__wputenv_s(wk, wv);
+    salivo_env_x_free(wk);
+    salivo_env_x_free(wv);
+    if (rc == 0) { return 0; }
+    return 0 - 1;
+}
+
+func salivo_env_os_unset(key_ptr: int) -> int {
+    if (key_ptr == 0) { return 0 - 1; }
+    let wk = salivo_env_utf8_to_w(key_ptr);
+    if (wk == 0) { return 0 - 1; }
+    let wempty = salivo_env_utf8_to_w(rtstrtoptr(""));
+    let rc: int = salivo_env_x__wputenv_s(wk, wempty);
+    salivo_env_x_free(wk);
+    salivo_env_x_free(wempty);
+    if (rc == 0) { return 0; }
+    return 0 - 1;
+}
+
+// -----------------------------------------------------------------------------
+// Command line arguments: argc, argv
+// -----------------------------------------------------------------------------
+
+shared let mut salivo_env_args_lock: [int; 1];
+shared let mut salivo_env_argc_val: [int; 1];
+shared let mut salivo_env_argv_tab: [int; 1];
+
+func salivo_env_args_lock_ptr() -> int {
+    let cell = salivo_env_args_lock;
+    let ptr = rtmemreadi64(cell, 0);
+    if (ptr != 0) { return ptr; }
+    let fresh = salivo_env_x_calloc(1, 8);
+    let prev = atomicCas(cell, 0, fresh);
+    if (prev == 0) { return fresh; }
+    salivo_env_x_free(fresh);
+    return prev;
+}
+
+func salivo_env_load_args() {
+    let c_argc = salivo_env_argc_val;
+    if (rtmemreadi64(c_argc, 0) > 0) { return; }
+
+    let lock = salivo_env_args_lock_ptr();
+    salivo_env_x_AcquireSRWLockExclusive(lock);
+    if (rtmemreadi64(c_argc, 0) > 0) {
+        salivo_env_x_ReleaseSRWLockExclusive(lock);
+        return;
+    }
+
+    let p_n = salivo_env_x_malloc(8);
+    let cmd = salivo_env_x_GetCommandLineW();
+    let w_argv = salivo_env_x_CommandLineToArgvW(cmd, p_n);
+    let n = salivo_fs_read_i32(p_n, 0);
+    salivo_env_x_free(p_n);
+
+    if (w_argv == 0 || n <= 0) {
+        rtmemwritei64(c_argc, 0, 0);
+        salivo_env_x_ReleaseSRWLockExclusive(lock);
+        return;
+    }
+
+    let argv_table = salivo_env_x_calloc(n + 1, 8);
+    let p_ulen = salivo_env_x_malloc(8);
+    for (let mut i = 0; i < n; i = i + 1) {
+        let w_arg = rtmemreadi64(w_argv, i * 8);
+        let wlen = salivo_env_w_len(w_arg);
+        let u8 = salivo_env_w_to_utf8(w_arg, wlen, p_ulen);
+        rtmemwritei64(argv_table, i * 8, u8);
+    }
+    salivo_env_x_free(p_ulen);
+    salivo_env_x_LocalFree(w_argv);
+
+    let c_argv = salivo_env_argv_tab;
+    rtmemwritei64(c_argv, 0, argv_table);
+    rtmemwritei64(c_argc, 0, n);
+    salivo_env_x_ReleaseSRWLockExclusive(lock);
+}
+
+func salivo_env_os_argc() -> int {
+    salivo_env_load_args();
+    let c_argc = salivo_env_argc_val;
+    return rtmemreadi64(c_argc, 0);
+}
+
+func salivo_env_os_argv(idx: int) -> string {
+    salivo_env_load_args();
+    let c_argc = salivo_env_argc_val;
+    let n = rtmemreadi64(c_argc, 0);
+    if (idx < 0 || idx >= n) { return ""; }
+    let c_argv = salivo_env_argv_tab;
+    let tab = rtmemreadi64(c_argv, 0);
+    if (tab == 0) { return ""; }
+    let p = rtmemreadi64(tab, idx * 8);
+    if (p == 0) { return ""; }
+    return salivo_env_out_cstr(p);
+}
+
+func salivo_env_os_hostname(name_ptr: int) -> int {
+    // Windows returns SYS_UNSUPPORTED (-12)
+    return 0 - 12;
+}
+
+// -----------------------------------------------------------------------------
+// Thread-safe Text store (65536 slots)
+// -----------------------------------------------------------------------------
+
+shared let mut salivo_env_text_cell: [int; 1];
+shared let mut salivo_env_text_lock_cell: [int; 1];
+
+func salivo_env_text_lock_ptr() -> int {
+    let cell = salivo_env_text_lock_cell;
+    let ptr = rtmemreadi64(cell, 0);
+    if (ptr != 0) { return ptr; }
+    let fresh = salivo_env_x_calloc(1, 8);
+    let prev = atomicCas(cell, 0, fresh);
+    if (prev == 0) { return fresh; }
+    salivo_env_x_free(fresh);
+    return prev;
+}
+
+func salivo_env_text_tab_ptr() -> int {
+    let cell = salivo_env_text_cell;
+    let ptr = rtmemreadi64(cell, 0);
+    if (ptr != 0) { return ptr; }
+    let fresh = salivo_env_x_calloc(65536, 8);
+    let prev = atomicCas(cell, 0, fresh);
+    if (prev == 0) { return fresh; }
+    salivo_env_x_free(fresh);
+    return prev;
+}
+
+func salivo_env_os_text_set(slot: int, text_ptr: int) -> int {
+    if (slot < 0 || slot >= 65536) { return 0 - 7; } // SYS_INVALID_ARG = -7
+    let lock = salivo_env_text_lock_ptr();
+    let tab = salivo_env_text_tab_ptr();
+    if (lock == 0 || tab == 0) { return 0 - 8; } // SYS_OS = -8
+
+    let mut n = 0;
+    if (text_ptr != 0) {
+        while (rtmemreadbyte(text_ptr, n) != 0) { n = n + 1; }
+    }
+    let copy = salivo_env_x_malloc(n + 1);
+    if (copy == 0) { return 0 - 8; }
+    if (n > 0) {
+        rtmemcopy(text_ptr, copy, n);
+    }
+    rtmemwritebyte(copy, n, 0);
+
+    salivo_env_x_AcquireSRWLockExclusive(lock);
+    let old = rtmemreadi64(tab, slot * 8);
+    rtmemwritei64(tab, slot * 8, copy);
+    salivo_env_x_ReleaseSRWLockExclusive(lock);
+
+    if (old != 0) {
+        salivo_env_x_free(old);
+    }
+    return 0;
+}
+
+func salivo_env_os_text_get(slot: int) -> string {
+    if (slot < 0 || slot >= 65536) { return ""; }
+    let lock = salivo_env_text_lock_ptr();
+    let tab = salivo_env_text_tab_ptr();
+    if (lock == 0 || tab == 0) { return ""; }
+
+    salivo_env_x_AcquireSRWLockExclusive(lock);
+    let p = rtmemreadi64(tab, slot * 8);
+    let res = salivo_env_out_cstr(p);
+    salivo_env_x_ReleaseSRWLockExclusive(lock);
+    return res;
+}
+

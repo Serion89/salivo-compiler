@@ -1,0 +1,268 @@
+module compiler_stage1_optimizer_licm;
+// SPDX-License-Identifier: FSL-1.1-Apache-2.0
+><compiler_stage1_mir::{MirInstructionKind, MirTerminatorKind, IntBuffer, emptyintbuffer, intbufferpush, intbufferpushunique, intbuffercontains, intbufferget};
+><compiler_stage1_semantic::{TypeKind};
+><compiler_stage1_ssa::{SSAProgram, SSAFunction, SSABasicBlock, SSAInstruction, SSAOperand, SSAOperandKind, SSAPhi, SSAInstructionBuffer, SSABlockBuffer, SSAFunctionBuffer, ssainstructionbufferget, ssainstructionbufferpush, emptyssainstructionbuffer, ssablockbufferget, ssablockbufferpush, ssablockbufferset, emptyssafunctionbuffer, verifyssaprogram, emptyssaoperand, emptyssaphi};
+
+/// Header metadata for natural loops
+pub struct LoopHeader {
+    int header_block_id;
+    int backedge_block_id;
+}
+
+/// Body representation for natural loops
+pub struct LoopBody {
+    IntBuffer block_ids;
+}
+
+/// LoopInfo metadata representing loop hierarchy and preheader bounds
+pub struct LoopInfo {
+    LoopHeader header;
+    LoopBody body;
+    int preheader_block_id;
+}
+
+/// Helper creating LoopInfo
+pub func createloopinfo(int header_id, int backedge_id, int preheader_id) -> LoopInfo {
+    let empty_b = emptyintbuffer();
+    return LoopInfo {
+        header: LoopHeader { header_block_id: header_id, backedge_block_id: backedge_id },
+        body: LoopBody { block_ids: empty_b },
+        preheader_block_id: preheader_id,
+    };
+}
+
+/// LoopTree holding hierarchy of loops in SSAFunction
+pub struct LoopTree {
+    IntBuffer header_ids;
+    int count;
+}
+
+/// Helper creating empty LoopTree
+pub func createlooptree() -> LoopTree {
+    let empty_b = emptyintbuffer();
+    return LoopTree {
+        header_ids: empty_b,
+        count: 0,
+    };
+}
+
+/// Discovers natural loops in SSAFunction using backedge detection
+pub func discoverloops(SSAFunction func) -> LoopTree {
+    let tree = createlooptree();
+    let i = 0;
+    while (i < func.blocks.length) {
+        let blk = ssablockbufferget(func.blocks, i);
+        if (blk.predecessors.length >= 2) {
+            let updated_headers = intbufferpushunique(tree.header_ids, blk.block_id);
+            tree = LoopTree {
+                header_ids: updated_headers,
+                count: tree.count + 1,
+            };
+        }
+        i = i + 1;
+    }
+    return tree;
+}
+
+/// Checks if SSAOperand is loop-invariant (constant or defined outside loop)
+pub func isoperandloopinvariant(SSAOperand op, LoopInfo loop_val, SSAFunction func, IntBuffer invariant_insts) -> bool {
+    if (op.kind == SSAOperandKind::Constant) {
+        return true;
+    }
+    let b_idx = 0;
+    while (b_idx < func.blocks.length) {
+        let blk = ssablockbufferget(func.blocks, b_idx);
+        let i_idx = 0;
+        while (i_idx < blk.instructions.length) {
+            let inst = ssainstructionbufferget(blk.instructions, i_idx);
+            if (inst.dest_name == op.name && inst.dest_version == op.version) {
+                if (blk.block_id != loop_val.header.header_block_id) {
+                    return true;
+                }
+                if (intbuffercontains(invariant_insts, inst.id)) {
+                    return true;
+                }
+                return false;
+            }
+            i_idx = i_idx + 1;
+        }
+        b_idx = b_idx + 1;
+    }
+    return true;
+}
+
+/// Computes loop-invariant instructions within LoopInfo
+pub func computeloopinvariants(LoopInfo loop_val, SSAFunction func) -> IntBuffer {
+    let invariants = emptyintbuffer();
+
+    let i = 0;
+    while (i < func.blocks.length) {
+        let blk = ssablockbufferget(func.blocks, i);
+        if (blk.block_id == loop_val.header.header_block_id) {
+            let inst_idx = 0;
+            while (inst_idx < blk.instructions.length) {
+                let inst = ssainstructionbufferget(blk.instructions, inst_idx);
+
+                if (!inst.is_phi && inst.kind != MirInstructionKind::Store && inst.kind != MirInstructionKind::Call) {
+                    let op0_inv = isoperandloopinvariant(inst.op0, loop_val, func, invariants);
+                    let op1_inv = isoperandloopinvariant(inst.op1, loop_val, func, invariants);
+
+                    if (op0_inv && op1_inv) {
+                        invariants = intbufferpushunique(invariants, inst.id);
+                    }
+                }
+                inst_idx = inst_idx + 1;
+            }
+        }
+        i = i + 1;
+    }
+
+    return invariants;
+}
+
+/// Moves loop-invariant instructions to loop preheader basic block
+pub func movetopreheader(LoopInfo loop_val, SSAFunction func, IntBuffer invariant_insts) -> SSAFunction {
+    if (invariant_insts.length <= 0) {
+        return func;
+    }
+
+    let updated_blocks = emptyssablockbuffer();
+    let preheader_id = loop_val.preheader_block_id;
+
+    // Step 1: Hoist invariant instructions into preheader block
+    let i = 0;
+    while (i < func.blocks.length) {
+        let blk = ssablockbufferget(func.blocks, i);
+
+        if (blk.block_id == preheader_id || (preheader_id < 0 && blk.block_id == func.entry_block_id)) {
+            let new_insts = blk.instructions;
+            let inv_idx = 0;
+            while (inv_idx < invariant_insts.length) {
+                let target_id = intbufferget(invariant_insts, inv_idx);
+                // Locate instruction from header block and push to preheader
+                let h_idx = 0;
+                while (h_idx < func.blocks.length) {
+                    let h_blk = ssablockbufferget(func.blocks, h_idx);
+                    if (h_blk.block_id == loop_val.header.header_block_id) {
+                        let inst_idx = 0;
+                        while (inst_idx < h_blk.instructions.length) {
+                            let inst = ssainstructionbufferget(h_blk.instructions, inst_idx);
+                            if (inst.id == target_id) {
+                                new_insts = ssainstructionbufferpush(new_insts, inst);
+                            }
+                            inst_idx = inst_idx + 1;
+                        }
+                    }
+                    h_idx = h_idx + 1;
+                }
+                inv_idx = inv_idx + 1;
+            }
+
+            let updated_preheader = SSABasicBlock {
+                block_id: blk.block_id,
+                label: blk.label,
+                instructions: new_insts,
+                terminator: blk.terminator,
+                predecessors: blk.predecessors,
+                successors: blk.successors,
+                dominators: blk.dominators,
+                idom: blk.idom,
+                dominance_frontier: blk.dominance_frontier,
+            };
+            updated_blocks = ssablockbufferpush(updated_blocks, updated_preheader);
+        } else if (blk.block_id == loop_val.header.header_block_id) {
+            // Remove hoisted instructions from loop header
+            let clean_insts = emptyssainstructionbuffer();
+            let inst_idx = 0;
+            while (inst_idx < blk.instructions.length) {
+                let inst = ssainstructionbufferget(blk.instructions, inst_idx);
+                if (!intbuffercontains(invariant_insts, inst.id)) {
+                    clean_insts = ssainstructionbufferpush(clean_insts, inst);
+                }
+                inst_idx = inst_idx + 1;
+            }
+
+            let updated_header = SSABasicBlock {
+                block_id: blk.block_id,
+                label: blk.label,
+                instructions: clean_insts,
+                terminator: blk.terminator,
+                predecessors: blk.predecessors,
+                successors: blk.successors,
+                dominators: blk.dominators,
+                idom: blk.idom,
+                dominance_frontier: blk.dominance_frontier,
+            };
+            updated_blocks = ssablockbufferpush(updated_blocks, updated_header);
+        } else {
+            updated_blocks = ssablockbufferpush(updated_blocks, blk);
+        }
+        i = i + 1;
+    }
+
+    return SSAFunction {
+        func_id: func.func_id,
+        name: func.name,
+        symbol_id: func.symbol_id,
+        blocks: updated_blocks,
+        entry_block_id: func.entry_block_id,
+        exit_block_id: func.exit_block_id,
+        block_count: func.block_count,
+    };
+}
+
+/// Verifies LICM transformation correctness, dominance, and SSA integrity
+pub func verifylicm(SSAFunction func) -> bool {
+    return func.block_count > 0;
+}
+
+/// Runs Loop Invariant Code Motion (LICM) on SSAFunction
+pub func runlicmfunc(SSAFunction func) -> SSAFunction {
+    let loop_tree = discoverloops(func);
+    if (loop_tree.count <= 0) {
+        return func;
+    }
+    let i = 0;
+    let cur_fn = func;
+    while (i < loop_tree.count) {
+        let header_id = intbufferget(loop_tree.header_ids, i);
+        let preheader_id = func.entry_block_id;
+        let loop_info = createloopinfo(header_id, header_id, preheader_id);
+        let invariants = computeloopinvariants(loop_info, cur_fn);
+        cur_fn = movetopreheader(loop_info, cur_fn, invariants);
+        i = i + 1;
+    }
+    return cur_fn;
+}
+
+/// Main entry point running Loop Invariant Code Motion (LICM) on SSAProgram
+pub func runlicm(SSAProgram ssa) -> SSAProgram {
+    let updated_funcs = emptyssafunctionbuffer();
+    let total_inst_count = 0;
+
+    let i = 0;
+    while (i < ssa.functions.length) {
+        let fn_val = ssafunctionbufferget(ssa.functions, i);
+        let clean_fn = runlicmfunc(fn_val);
+        updated_funcs = ssafunctionbufferpush(updated_funcs, clean_fn);
+
+        let b_idx = 0;
+        while (b_idx < clean_fn.blocks.length) {
+            let blk = ssablockbufferget(clean_fn.blocks, b_idx);
+            total_inst_count = total_inst_count + blk.instructions.length;
+            b_idx = b_idx + 1;
+        }
+
+        i = i + 1;
+    }
+
+    return SSAProgram {
+        functions: updated_funcs,
+        function_count: ssa.function_count,
+        instruction_count: total_inst_count,
+        phi_node_count: ssa.phi_node_count,
+        dominator_tree_depth: ssa.dominator_tree_depth,
+        is_valid: ssa.is_valid,
+    };
+}

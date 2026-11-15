@@ -1,0 +1,113 @@
+module salivohttp;
+><salivo.std.core::{panic, assert, Option, Result, ok, err};
+><salivo.std.runtime::{runtimeCreate, runtimeRun, runtimeShutdown, runtimeJoin, runtimeDestroy, tcpConnect, bufferNew, bufferFree, bufferText};
+><salivo.std.http::{httpClient, request, addHeader, sendRequest, awaitResponse, readAll, freeStream, httpClose, protoHttp1, contentLength};
+
+/// HTTP Request Representation
+pub struct Request {
+    string method;
+    string uri;
+    string body;
+}
+
+/// HTTP Response Builder
+pub struct Response {
+    int status_code;
+    string body;
+}
+
+/// Creates a 200 OK Response with a body
+pub func respok(body: string) -> Response {
+    return Response {
+        status_code: 200,
+        body: body,
+    };
+}
+
+// GET request/result slots shared with the runtime task (runtimeRun passes only an int)
+global let g_get_host = "";
+global let g_get_port = 0;
+global let g_get_path = "";
+global let g_get_status = 0;
+global let g_get_body = "";
+global let g_get_error = "";
+
+const GET_BODY_LIMIT = 16777216;
+
+func getTask(arg: int) -> int {
+    let s = tcpConnect(g_get_host, g_get_port);
+    if (!s.is_ok) { g_get_error = "connect failed"; return 0; }
+    let c = httpClient(s.value, protoHttp1());
+    if (!c.is_ok) { g_get_error = "http handshake failed"; return 0; }
+    let st = request(c.value, "GET", g_get_path);
+    if (!st.is_ok) { g_get_error = "request failed"; httpClose(c.value); return 0; }
+    addHeader(st.value, "host", g_get_host);
+    let sent = sendRequest(st.value, 0);
+    let status = awaitResponse(st.value);
+    if (!sent.is_ok || !status.is_ok) {
+        g_get_error = "no response";
+    } else {
+        // Exact size when Content-Length is known (0 is a valid empty body), else the cap
+        let known = contentLength(st.value);
+        let mut cap = GET_BODY_LIMIT;
+        if (known >= 0 && known < GET_BODY_LIMIT) { cap = known + 1; }
+        let b = bufferNew(cap);
+        if (!b.is_ok) {
+            g_get_error = "out of memory";
+        } else {
+            let n = readAll(st.value, b.value);
+            if (n.is_ok) {
+                g_get_status = status.value;
+                g_get_body = bufferText(b.value, n.value);
+            } else {
+                g_get_error = "body read failed";
+            }
+            bufferFree(b.value);
+        }
+    }
+    freeStream(st.value);
+    httpClose(c.value);
+    return 0;
+}
+
+/// HTTP/1.1 GET over the Stage 36 runtime. Accepts http://host[:port][/path]; https is not supported.
+pub func get(url: string) -> Result<Response, string> {
+    let n = len(url);
+    if (n <= 7 || slice(url, 0, 7) != "http://") {
+        return err<Response, string>("Invalid or unsupported URL (expected http://host[:port][/path])");
+    }
+    let mut i = 7;
+    while (i < n && slice(url, i, i + 1) != ":" && slice(url, i, i + 1) != "/") { i = i + 1; }
+    let host = slice(url, 7, i);
+    if (host == "") { return err<Response, string>("Missing host"); }
+    let mut port = 80;
+    if (i < n && slice(url, i, i + 1) == ":") {
+        let start = i + 1;
+        i = start;
+        port = 0;
+        while (i < n && slice(url, i, i + 1) != "/") {
+            let d = slice(url, i, i + 1);
+            if (d < "0" || d > "9") { return err<Response, string>("Invalid port"); }
+            port = port * 10 + d:int;
+            i = i + 1;
+        }
+        if (i == start || port <= 0 || port > 65535) { return err<Response, string>("Invalid port"); }
+    }
+    let mut path = "/";
+    if (i < n) { path = slice(url, i, n); }
+
+    g_get_host = host;
+    g_get_port = port;
+    g_get_path = path;
+    g_get_status = 0;
+    g_get_body = "";
+    g_get_error = "";
+    let rt = runtimeCreate(1);
+    if (!rt.is_ok) { return err<Response, string>("runtime unavailable"); }
+    runtimeRun(rt.value, getTask, 0);
+    runtimeShutdown(rt.value);
+    runtimeJoin(rt.value, 10000);
+    runtimeDestroy(rt.value);
+    if (g_get_error != "") { return err<Response, string>(g_get_error); }
+    return ok<Response, string>(Response { status_code: g_get_status, body: g_get_body });
+}

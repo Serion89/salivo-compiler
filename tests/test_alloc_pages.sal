@@ -1,0 +1,161 @@
+module main;
+
+// Phase 8 step 1 (D8.1): the allocator behind strings, Vec buffers and structs maps its large blocks and its
+// 256 KB chunks from the OS (VirtualAlloc / mmap) and caches them per thread.
+// salivo.std.mem's alloc/dealloc use the C runtime's own allocator, not this one, so the sizes below are
+// reached through strings (a string of length n allocates n + 1 bytes) and Vec buffers (32 + 8 * capacity).
+// Run with Stage 3 on both backends (sf run, and SALIVO_BACKEND=kiln); the output must be equal.
+
+><salivo.std.core::{assert, assertEq, outln};
+><salivo.std.mem::{activeAllocations};
+><salivo.std.text::{byteAtUnchecked};
+><salivo.std.collections::{Vec, vecNew, vecCap, push, get, veclen, capacity};
+><salivo.std.thread::{spawnwith, join};
+
+/// A string of len bytes: "abc...zabc..." (period 26)
+func makeStr(n: int) -> string {
+    let mut s = "abcdefghijklmnopqrstuvwxyz";
+    while (len(s) < n) {
+        s = s + s;
+    }
+    return slice(s, 0, n);
+}
+
+/// Builds a string of n characters, reads every one back; the string's allocation is n + 1 bytes
+func checkString(n: int) {
+    let s = makeStr(n);
+    assertEq(len(s), n, "string length");
+    let mut sum = 0;
+    for (let mut i = 0; i < n; i = i + 1) {
+        let b = byteAtUnchecked(s, i);
+        assertEq(b, 97 + i % 26, "string byte differs from what was written");
+        sum = sum + b;
+    }
+    // 26 letters sum to 2847; the tail past the last full period adds its own letters
+    let full = n / 26;
+    let rest = n % 26;
+    let mut want = full * 2847;
+    for (let mut i = 0; i < rest; i = i + 1) {
+        want = want + 97 + i;
+    }
+    assertEq(sum, want, "string byte sum");
+}
+
+func testStrings() {
+    // allocations of 48, 4096, 65000, 65488, 65489, 65536, 65537, 70000, 262144, 1000000, 10000000 bytes
+    let lens = vecNew<int>();
+    let mut l = push<int>(lens, 47);
+    l = push<int>(l, 4095);
+    l = push<int>(l, 64999);
+    l = push<int>(l, 65487);
+    l = push<int>(l, 65488);
+    l = push<int>(l, 65535);
+    l = push<int>(l, 65536);
+    l = push<int>(l, 69999);
+    l = push<int>(l, 262143);
+    l = push<int>(l, 999999);
+    l = push<int>(l, 9999999);
+    for (let mut i = 0; i < veclen<int>(l); i = i + 1) {
+        checkString(get<int>(l, i));
+    }
+}
+
+/// A Vec with room for cap ints, filled and read back; the buffer is 32 + 8 * cap bytes
+func checkVec(cap: int) {
+    let mut v = vecCap<int>(cap);
+    assertEq(capacity<int>(v), cap, "capacity");
+    for (let mut i = 0; i < cap; i = i + 1) {
+        v = push<int>(v, i * 3);
+    }
+    assertEq(capacity<int>(v), cap, "a full Vec must not have grown");
+    let mut sum = 0;
+    for (let mut i = 0; i < cap; i = i + 1) {
+        let x = get<int>(v, i);
+        assertEq(x, i * 3, "element differs from what was pushed");
+        sum = sum + x;
+    }
+    assertEq(sum, 3 * (cap * (cap - 1) / 2), "element sum");
+}
+
+func testVecs() {
+    // buffers of 96, 4128, 65536, 65544 (first through the page route), 65568, 262144+, 1 MB, 10 MB, 100 MB
+    let caps = vecNew<int>();
+    let mut c = push<int>(caps, 8);
+    c = push<int>(c, 508);
+    c = push<int>(c, 8188);
+    c = push<int>(c, 8189);
+    c = push<int>(c, 8192);
+    c = push<int>(c, 32768);
+    c = push<int>(c, 125000);
+    c = push<int>(c, 1250000);
+    c = push<int>(c, 12500000);
+    for (let mut i = 0; i < veclen<int>(c); i = i + 1) {
+        checkVec(get<int>(c, i));
+    }
+}
+
+/// A Vec of cap ints, written at both ends and freed again before the call returns
+func useVec(cap: int) -> int {
+    let mut v = vecCap<int>(cap);
+    for (let mut i = 0; i < cap; i = i + 4096) {
+        v = push<int>(v, i);
+    }
+    return veclen<int>(v);
+}
+
+/// A thousand free/allocate rounds of one large size (the freed region comes back from the per-thread cache)
+/// neither fail nor change the live count
+func testChurn() {
+    let before = activeAllocations();
+    for (let mut i = 0; i < 1000; i = i + 1) {
+        assertEq(useVec(500000), 123, "churn round");
+        assertEq(useVec(499900), 123, "churn round, same region class");
+    }
+    assertEq(activeAllocations(), before, "churn leaked an allocation");
+}
+
+/// A Vec<int> grown by pushes past 16 MB (the buffer moves through several region sizes)
+func testBigVec() {
+    let n = 3000000;
+    let mut v = vecNew<int>();
+    for (let mut i = 0; i < n; i = i + 1) {
+        v = push<int>(v, i);
+    }
+    assertEq(veclen<int>(v), n, "vec length");
+    let mut sum = 0;
+    for (let mut i = 0; i < n; i = i + 1) {
+        sum = sum + get<int>(v, i);
+    }
+    assertEq(sum, n * (n - 1) / 2, "vec sum");
+}
+
+/// A new thread starts with an empty page cache, uses it, and returns its regions to the OS when it ends
+func worker(arg: int) -> int {
+    let mut total = 0;
+    for (let mut round = 0; round < 50; round = round + 1) {
+        assertEq(useVec(arg), (arg + 4095) / 4096, "worker round");
+        total = total + 1;
+    }
+    checkVec(arg / 2);
+    checkString(arg);
+    return total + 42;
+}
+
+func testThreads() {
+    let t1 = spawnwith(worker, 300000);
+    let t2 = spawnwith(worker, 700000);
+    assertEq(join(t1), 92, "worker 1 result");
+    assertEq(join(t2), 92, "worker 2 result");
+}
+
+func main() -> int {
+    let start = activeAllocations();
+    testStrings();
+    testVecs();
+    testChurn();
+    testBigVec();
+    testThreads();
+    assertEq(activeAllocations(), start, "allocations did not return to the start value");
+    outln("alloc_pages OK");
+    return 0;
+}

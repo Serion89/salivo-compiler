@@ -1,0 +1,510 @@
+/* SPDX-License-Identifier: FSL-1.1-Apache-2.0 */
+/* std `rt*` intrinsics that the host backend lowers inline; Stage 3 links these instead. */
+#ifdef __wasm__
+#include "salivo_wasm_libc.h"
+#else
+#include <stdlib.h>
+#include <string.h>
+#endif
+
+/* Salivo passes strings as 64-bit address slots: take them as long long so the signatures match the
+   IR on 32-bit targets too (wasm32 would otherwise link the call to a trap) */
+long long rtcharat(long long s, long long i) {
+    return s ? (long long)((const unsigned char*)(size_t)s)[i] : 0;
+}
+
+void rtexit(long long code) {
+    exit((int)code);
+}
+
+long long rtfloattoint(double f) {
+    return (long long)f;
+}
+
+long long rtstrtoptr(long long s) {
+    return s;
+}
+
+/* Slot and `global let` accessors (rtmemreadval, rtglobalget, ...) are defined in the IR preamble. */
+
+/* ---- HashMap<K, V> lookup index ----
+   Map object: { len, cap, entries, index, index_cap }; entries = cap x { key, value }.
+   Lookups build an open-addressing index (slot = entry + 1, load <= 1/2) once a map holds 8+ keys.
+   The low bit of index_cap records the key kind (0 = string contents, 1 = 64-bit identity), so a map
+   probed both ways just rebuilds. salivo_map_index_add extends the index after an insert; removals
+   discard it and the next lookup rebuilds it. Slots are verified against the entry key. */
+typedef struct { long long len, cap, entries, index, index_cap; } SalivoMapObj;
+
+static unsigned long long shim_str_hash(const char* s) {
+    unsigned long long h = 1469598103934665603ULL;
+    while (*s) { h ^= (unsigned char)*s++; h *= 1099511628211ULL; }
+    return h;
+}
+
+static unsigned long long shim_int_hash(unsigned long long x) {
+    x ^= x >> 33; x *= 0xff51afd7ed558ccdULL; x ^= x >> 33; x *= 0xc4ceb9fe1a85ec53ULL; x ^= x >> 33;
+    return x;
+}
+
+static long long shim_map_raw_key(SalivoMapObj* m, long long i) { return ((long long*)m->entries)[2 * i]; }
+
+static const char* shim_map_key(SalivoMapObj* m, long long i) {
+    const char* k = (const char*)shim_map_raw_key(m, i);
+    return k ? k : "";
+}
+
+static unsigned long long shim_entry_hash(SalivoMapObj* m, long long i, int kind) {
+    return kind ? shim_int_hash((unsigned long long)shim_map_raw_key(m, i)) : shim_str_hash(shim_map_key(m, i));
+}
+
+static void shim_index_insert(SalivoMapObj* m, long long i) {
+    long long* ix = (long long*)m->index;
+    int kind = (int)(m->index_cap & 1);
+    unsigned long long mask = (unsigned long long)(m->index_cap & ~1LL) - 1;
+    unsigned long long h = shim_entry_hash(m, i, kind) & mask;
+    while (ix[h]) h = (h + 1) & mask;
+    ix[h] = i + 1;
+}
+
+void salivo_map_index_free(SalivoMapObj* m) {
+    if (m && m->index) {
+        free((void*)m->index);
+        m->index = 0;
+        m->index_cap = 0;
+    }
+}
+
+/* Phase 8 (U2): std/runtime/shims.sal calls salivo_map_index_free through this integer-address entry (the IR declares
+   the exported one with a `ptr` parameter, which cannot share a name with a Salivo extern). */
+void salivo_c_map_index_free(long long m) { salivo_map_index_free((SalivoMapObj*)m); }
+
+/* Phase 8 (U2): the lookup index below is std/runtime/shims.sal on Windows and Linux (salivo_map_index_free stays here: the IR
+   drop code calls it with a pointer, and wasm32 builds this file as is). */
+#if !defined(SALIVO_RT_MODULES) || (!defined(_WIN32) && !defined(__linux__))
+void salivo_map_index_add(long long handle, long long i) {
+    SalivoMapObj* m = (SalivoMapObj*)handle;
+    if (!m || !m->index) return;
+    if (m->len * 2 > (m->index_cap & ~1LL)) { salivo_map_index_free(m); return; }
+    shim_index_insert(m, i);
+}
+
+/* Returns 1 when m has an index of the given kind (building it if needed), 0 to fall back to a scan. */
+static int shim_index_ready(SalivoMapObj* m, int kind) {
+    if (m->index && (int)(m->index_cap & 1) == kind) return 1;
+    salivo_map_index_free(m);
+    long long cap = 16;
+    while (cap < m->len * 2 + 2) cap <<= 1;
+    m->index = (long long)calloc((size_t)cap, sizeof(long long));
+    if (!m->index) return 0;
+    m->index_cap = cap | kind;
+    for (long long i = 0; i < m->len; i++) shim_index_insert(m, i);
+    return 1;
+}
+
+long long salivo_map_find_str(long long handle, long long key) {
+    SalivoMapObj* m = (SalivoMapObj*)handle;
+    if (!m) return -1;
+    const char* k = key ? (const char*)key : "";
+    if (m->len < 8 || !shim_index_ready(m, 0)) {
+        for (long long i = 0; i < m->len; i++) if (strcmp(shim_map_key(m, i), k) == 0) return i;
+        return -1;
+    }
+    long long* ix = (long long*)m->index;
+    unsigned long long mask = (unsigned long long)(m->index_cap & ~1LL) - 1;
+    for (unsigned long long h = shim_str_hash(k) & mask; ix[h]; h = (h + 1) & mask) {
+        long long i = ix[h] - 1;
+        if (i < m->len && strcmp(shim_map_key(m, i), k) == 0) return i;
+    }
+    return -1;
+}
+
+long long salivo_map_find_int(long long handle, long long key) {
+    SalivoMapObj* m = (SalivoMapObj*)handle;
+    if (!m) return -1;
+    if (m->len < 8 || !shim_index_ready(m, 1)) {
+        for (long long i = 0; i < m->len; i++) if (shim_map_raw_key(m, i) == key) return i;
+        return -1;
+    }
+    long long* ix = (long long*)m->index;
+    unsigned long long mask = (unsigned long long)(m->index_cap & ~1LL) - 1;
+    for (unsigned long long h = shim_int_hash((unsigned long long)key) & mask; ix[h]; h = (h + 1) & mask) {
+        long long i = ix[h] - 1;
+        if (i < m->len && shim_map_raw_key(m, i) == key) return i;
+    }
+    return -1;
+}
+
+#endif
+
+/* ---- Scratch string cache: memo tables for the compiler, emptied explicitly by the caller ---- */
+typedef struct { char* key; char* value; } ShimKV;
+static ShimKV* shim_kv;
+static long long shim_kv_cap, shim_kv_len;
+
+long long salivo_scratch_clear(void) {
+    for (long long i = 0; i < shim_kv_cap; i++) {
+        free(shim_kv[i].key);
+        free(shim_kv[i].value);
+    }
+    free(shim_kv);
+    shim_kv = NULL;
+    shim_kv_cap = shim_kv_len = 0;
+    return 0;
+}
+
+static ShimKV* shim_kv_slot(ShimKV* table, long long cap, const char* key) {
+    unsigned long long mask = (unsigned long long)cap - 1;
+    unsigned long long h = shim_str_hash(key) & mask;
+    while (table[h].key && strcmp(table[h].key, key) != 0) h = (h + 1) & mask;
+    return &table[h];
+}
+
+long long salivo_scratch_get(const char* key) {
+    if (!shim_kv || !key) return 0;
+    ShimKV* s = shim_kv_slot(shim_kv, shim_kv_cap, key);
+    return s->key ? (long long)s->value : 0;
+}
+
+long long salivo_scratch_put(const char* key, const char* value) {
+    if (!key || !value) return 0;
+    if ((shim_kv_len + 1) * 2 > shim_kv_cap) {
+        long long cap = shim_kv_cap ? shim_kv_cap * 2 : 256;
+        ShimKV* table = (ShimKV*)calloc((size_t)cap, sizeof(ShimKV));
+        if (!table) return 0;
+        for (long long i = 0; i < shim_kv_cap; i++) {
+            if (shim_kv[i].key) *shim_kv_slot(table, cap, shim_kv[i].key) = shim_kv[i];
+        }
+        free(shim_kv);
+        shim_kv = table;
+        shim_kv_cap = cap;
+    }
+    ShimKV* s = shim_kv_slot(shim_kv, shim_kv_cap, key);
+    if (s->key) {
+        free(s->value);
+    } else {
+        s->key = strdup(key);
+        shim_kv_len++;
+    }
+    s->value = strdup(value);
+    return 0;
+}
+
+/* ---- activeAllocations: every thread's thread-local counter, summed on read ----
+   Threads register their counter's address when they start (main, and the runtime's thread procs via
+   salivo_thread_hooks) and unregister when they end, folding the final count into ac_retired. */
+typedef struct ShimAcNode { long long* count; struct ShimAcNode* next; } ShimAcNode;
+static ShimAcNode* ac_head;
+static long long ac_retired;
+static int ac_lock;
+static void ac_acquire(void) { while (__atomic_exchange_n(&ac_lock, 1, __ATOMIC_ACQUIRE)) {} }
+static void ac_release(void) { __atomic_store_n(&ac_lock, 0, __ATOMIC_RELEASE); }
+
+void salivo_ac_register(long long* count) {
+    ShimAcNode* n = (ShimAcNode*)malloc(sizeof(ShimAcNode));
+    if (!n) return;
+    n->count = count;
+    ac_acquire();
+    n->next = ac_head;
+    ac_head = n;
+    ac_release();
+}
+
+void salivo_ac_unregister(long long* count) {
+    ac_acquire();
+    for (ShimAcNode** p = &ac_head; *p; p = &(*p)->next) {
+        if ((*p)->count == count) {
+            ShimAcNode* n = *p;
+            *p = n->next;
+            ac_retired += __atomic_load_n(count, __ATOMIC_RELAXED);
+            free(n);
+            break;
+        }
+    }
+    ac_release();
+}
+
+long long salivo_ac_sum(void) {
+    ac_acquire();
+    long long sum = ac_retired;
+    for (ShimAcNode* n = ac_head; n; n = n->next) sum += __atomic_load_n(n->count, __ATOMIC_RELAXED);
+    ac_release();
+    return sum;
+}
+
+#ifdef __wasm__
+/* No threads on wasm32 (natively salivo_task_runtime.c defines the hooks) */
+void salivo_thread_hooks(void* enter, void* exit_fn) { (void)enter; (void)exit_fn; }
+#endif
+
+/* ---- outln/out output: flush stdout alone (fflush(NULL) walks every open stream on each line) ---- */
+#ifdef __wasm__
+int printf(const char* f, ...);
+void salivo_flush_stdout(void) {}
+void salivo_out_str(const char* s) { printf("%s", s); }
+#else
+#include <stdio.h>
+void salivo_flush_stdout(void) { fflush(stdout); }
+void salivo_out_str(const char* s) { fputs(s, stdout); fflush(stdout); }
+#endif
+
+/* ---- Panic backtraces: with SALIVO_BACKTRACE set (and not "0"), a panic, failed assertion,
+   overflow or out-of-bounds index prints the call stack to stderr before the program exits.
+   Windows: RtlCaptureStackBackTrace (unwind info), named by dbghelp from the PDB (functions and
+   lines; Kiln and lld write one under sf -g), else from the image's COFF symbol table (Kiln
+   executables carry one unless stripped). Linux: the frame-pointer chain (Kiln keeps rbp / x29),
+   named from /proc/self/exe's .symtab. macOS: backtrace(). ---- */
+#if defined(__wasm__)
+void salivo_panic_trace(void) {}
+#else
+static int shim_bt_wanted(void) {
+    const char* e = getenv("SALIVO_BACKTRACE");
+    return e && *e && strcmp(e, "0") != 0;
+}
+#if defined(_WIN32)
+#include <windows.h>
+typedef struct {
+    DWORD SizeOfStruct, TypeIndex;
+    DWORD64 Reserved[2];
+    DWORD Index, Size;
+    DWORD64 ModBase;
+    DWORD Flags;
+    DWORD64 Value, Address;
+    DWORD Register, Scope, Tag, NameLen, MaxNameLen;
+    char Name[256];
+} ShimSymInfo;
+typedef struct { DWORD SizeOfStruct; void* Key; DWORD LineNumber; char* FileName; DWORD64 Address; } ShimLineInfo;
+typedef DWORD (WINAPI *ShimSymSetOptions)(DWORD);
+typedef BOOL (WINAPI *ShimSymInitialize)(HANDLE, const char*, BOOL);
+typedef BOOL (WINAPI *ShimSymFromAddr)(HANDLE, DWORD64, DWORD64*, void*);
+typedef BOOL (WINAPI *ShimSymGetLine)(HANDLE, DWORD64, DWORD*, void*);
+
+/* The nearest function at or below rva in the executable's COFF symbol table (section 1, .text) */
+static int shim_coff_name(unsigned long long rva, char* out, size_t n, unsigned long long* disp) {
+    char path[MAX_PATH];
+    if (!GetModuleFileNameA(NULL, path, sizeof path)) return 0;
+    FILE* f = fopen(path, "rb");
+    if (!f) return 0;
+    unsigned char h[64];
+    int found = 0;
+    unsigned int lfanew = 0, symptr = 0, nsym = 0, va1 = 0;
+    unsigned short nsec = 0, opt = 0;
+    if (fread(h, 1, 64, f) == 64) {
+        lfanew = h[60] | h[61] << 8 | h[62] << 16 | (unsigned)h[63] << 24;
+        unsigned char ph[24];
+        if (fseek(f, (long)lfanew, SEEK_SET) == 0 && fread(ph, 1, 24, f) == 24) {
+            nsec = (unsigned short)(ph[6] | ph[7] << 8);
+            symptr = ph[12] | ph[13] << 8 | ph[14] << 16 | (unsigned)ph[15] << 24;
+            nsym = ph[16] | ph[17] << 8 | ph[18] << 16 | (unsigned)ph[19] << 24;
+            opt = (unsigned short)(ph[20] | ph[21] << 8);
+            unsigned char sh[40];
+            if (nsec > 0 && fseek(f, (long)(lfanew + 24 + opt), SEEK_SET) == 0 && fread(sh, 1, 40, f) == 40) {
+                va1 = sh[12] | sh[13] << 8 | sh[14] << 16 | (unsigned)sh[15] << 24;
+            }
+        }
+    }
+    if (symptr && nsym && va1) {
+        size_t symBytes = (size_t)nsym * 18;
+        unsigned char* syms = (unsigned char*)malloc(symBytes + 4);
+        unsigned int strSize = 0;
+        if (syms && fseek(f, (long)symptr, SEEK_SET) == 0 && fread(syms, 1, symBytes + 4, f) == symBytes + 4) {
+            strSize = syms[symBytes] | syms[symBytes + 1] << 8 | syms[symBytes + 2] << 16 | (unsigned)syms[symBytes + 3] << 24;
+            char* strs = (char*)malloc(strSize + 1);
+            if (strs && fseek(f, (long)(symptr + symBytes), SEEK_SET) == 0 && fread(strs, 1, strSize, f) == strSize) {
+                strs[strSize] = 0;
+                unsigned long long best = 0;
+                long bestIdx = -1;
+                for (unsigned int i = 0; i < nsym; i++) {
+                    unsigned char* s = syms + 18 * (size_t)i;
+                    unsigned int value = s[8] | s[9] << 8 | s[10] << 16 | (unsigned)s[11] << 24;
+                    short sec = (short)(s[12] | s[13] << 8);
+                    unsigned short type = (unsigned short)(s[14] | s[15] << 8);
+                    unsigned long long a = (unsigned long long)va1 + value;
+                    if (sec == 1 && type == 32 && a <= rva && (bestIdx < 0 || a >= best)) { best = a; bestIdx = (long)i; }
+                    i += s[17];
+                }
+                if (bestIdx >= 0) {
+                    unsigned char* s = syms + 18 * (size_t)bestIdx;
+                    if (s[0] == 0 && s[1] == 0 && s[2] == 0 && s[3] == 0) {
+                        unsigned int o = s[4] | s[5] << 8 | s[6] << 16 | (unsigned)s[7] << 24;
+                        snprintf(out, n, "%s", o < strSize ? strs + o : "?");
+                    } else {
+                        snprintf(out, n, "%.8s", (const char*)s);
+                    }
+                    *disp = rva - best;
+                    found = 1;
+                }
+            }
+            free(strs);
+        }
+        free(syms);
+    }
+    fclose(f);
+    return found;
+}
+
+void salivo_panic_trace(void) {
+    if (!shim_bt_wanted()) return;
+    void* pcs[64];
+    USHORT n = RtlCaptureStackBackTrace(1, 64, pcs, NULL);
+    HANDLE proc = GetCurrentProcess();
+    HMODULE dh = LoadLibraryA("dbghelp.dll");
+    ShimSymFromAddr fromAddr = NULL;
+    ShimSymGetLine getLine = NULL;
+    if (dh) {
+        ShimSymSetOptions setOpt = (ShimSymSetOptions)(void*)GetProcAddress(dh, "SymSetOptions");
+        ShimSymInitialize init = (ShimSymInitialize)(void*)GetProcAddress(dh, "SymInitialize");
+        fromAddr = (ShimSymFromAddr)(void*)GetProcAddress(dh, "SymFromAddr");
+        getLine = (ShimSymGetLine)(void*)GetProcAddress(dh, "SymGetLineFromAddr64");
+        if (setOpt) setOpt(0x2 | 0x10);                 /* SYMOPT_UNDNAME | SYMOPT_LOAD_LINES */
+        if (!init || !init(proc, NULL, TRUE)) { fromAddr = NULL; getLine = NULL; }
+    }
+    unsigned long long base = (unsigned long long)(size_t)GetModuleHandleA(NULL);
+    fflush(stdout);
+    fputs("stack backtrace:\n", stderr);
+    for (USHORT i = 0; i < n; i++) {
+        unsigned long long pc = (unsigned long long)(size_t)pcs[i];
+        ShimSymInfo si;
+        memset(&si, 0, sizeof si);
+        si.SizeOfStruct = 88;
+        si.MaxNameLen = sizeof si.Name - 1;
+        DWORD64 disp = 0;
+        char name[300];
+        unsigned long long cdisp = 0;
+        if (fromAddr && fromAddr(proc, pc, &disp, &si) && si.Name[0]) {
+            ShimLineInfo li;
+            DWORD ld = 0;
+            memset(&li, 0, sizeof li);
+            li.SizeOfStruct = sizeof li;
+            if (getLine && getLine(proc, pc - 1, &ld, &li) && li.FileName) {
+                fprintf(stderr, "  %2u: %s+0x%llx at %s:%lu\n", (unsigned)i, si.Name, (unsigned long long)disp, li.FileName, (unsigned long)li.LineNumber);
+            } else {
+                fprintf(stderr, "  %2u: %s+0x%llx\n", (unsigned)i, si.Name, (unsigned long long)disp);
+            }
+        } else if (pc >= base && shim_coff_name(pc - base, name, sizeof name, &cdisp)) {
+            fprintf(stderr, "  %2u: %s+0x%llx\n", (unsigned)i, name, cdisp);
+        } else {
+            fprintf(stderr, "  %2u: 0x%llx\n", (unsigned)i, pc);
+        }
+    }
+    fflush(stderr);
+}
+#elif defined(__APPLE__)
+#include <execinfo.h>
+void salivo_panic_trace(void) {
+    if (!shim_bt_wanted()) return;
+    void* pcs[64];
+    int n = backtrace(pcs, 64);
+    fflush(stdout);
+    fputs("stack backtrace:\n", stderr);
+    if (n > 1) backtrace_symbols_fd(pcs + 1, n - 1, 2);
+}
+#else
+/* /proc/self/exe's .symtab: function symbols (address, size, name), read once per panic */
+typedef struct { unsigned long long addr, size; unsigned int name; } ShimFn;
+
+static unsigned long long shim_rd(const unsigned char* p, int n) {
+    unsigned long long v = 0;
+    for (int i = n - 1; i >= 0; i--) v = v << 8 | p[i];
+    return v;
+}
+
+static unsigned char* shim_read_at(FILE* f, unsigned long long off, unsigned long long n) {
+    unsigned char* b = (unsigned char*)malloc((size_t)n + 1);
+    if (!b) return NULL;
+    if (fseek(f, (long)off, SEEK_SET) != 0 || fread(b, 1, (size_t)n, f) != (size_t)n) { free(b); return NULL; }
+    b[n] = 0;
+    return b;
+}
+
+void salivo_panic_trace(void) {
+    if (!shim_bt_wanted()) return;
+    ShimFn* fns = NULL;
+    size_t nfn = 0;
+    char* strs = NULL;
+    long long bias = 0;
+    FILE* f = fopen("/proc/self/exe", "rb");
+    if (f) {
+        unsigned char eh[64];
+        if (fread(eh, 1, 64, f) == 64 && eh[4] == 2) {
+            unsigned long long shoff = shim_rd(eh + 40, 8);
+            unsigned int shnum = (unsigned int)shim_rd(eh + 60, 2);
+            unsigned char* sh = shoff ? shim_read_at(f, shoff, 64ULL * shnum) : NULL;
+            for (unsigned int i = 0; sh && i < shnum; i++) {
+                unsigned char* s = sh + 64 * i;
+                if (shim_rd(s + 4, 4) == 2) {
+                    unsigned long long off = shim_rd(s + 24, 8), size = shim_rd(s + 32, 8);
+                    unsigned int link = (unsigned int)shim_rd(s + 40, 4);
+                    unsigned char* st = link < shnum ? sh + 64 * link : NULL;
+                    unsigned char* sy = shim_read_at(f, off, size);
+                    if (st) strs = (char*)shim_read_at(f, shim_rd(st + 24, 8), shim_rd(st + 32, 8));
+                    if (sy && strs) {
+                        size_t n = (size_t)(size / 24);
+                        fns = (ShimFn*)malloc(sizeof(ShimFn) * (n + 1));
+                        for (size_t k = 0; fns && k < n; k++) {
+                            unsigned char* e = sy + 24 * k;
+                            if ((e[4] & 15) == 2 && shim_rd(e + 8, 8) != 0) {
+                                fns[nfn].addr = shim_rd(e + 8, 8);
+                                fns[nfn].size = shim_rd(e + 16, 8);
+                                fns[nfn].name = (unsigned int)shim_rd(e, 4);
+                                if (strcmp(strs + fns[nfn].name, "salivo_panic_trace") == 0) {
+                                    bias = (long long)((unsigned long long)(size_t)&salivo_panic_trace - fns[nfn].addr);
+                                }
+                                nfn++;
+                            }
+                        }
+                    }
+                    free(sy);
+                }
+            }
+            free(sh);
+        }
+        fclose(f);
+    }
+    fflush(stdout);
+    fputs("stack backtrace:\n", stderr);
+    void** fp = (void**)__builtin_frame_address(0);
+    char* lo = (char*)fp;
+    for (int i = 0; i < 64 && fp; i++) {
+        unsigned long long pc = (unsigned long long)(size_t)fp[1];
+        if (pc == 0) break;
+        const char* name = NULL;
+        unsigned long long best = 0;
+        for (size_t k = 0; k < nfn; k++) {
+            unsigned long long a = fns[k].addr + (unsigned long long)bias;
+            if (a <= pc - 1 && a >= best && (fns[k].size == 0 || pc - 1 < a + fns[k].size)) { best = a; name = strs + fns[k].name; }
+        }
+        if (name) fprintf(stderr, "  %2d: %s+0x%llx\n", i, name, pc - best);
+        else fprintf(stderr, "  %2d: 0x%llx\n", i, pc);
+        void** next = (void**)fp[0];
+        if ((char*)next <= (char*)fp || (char*)next - lo > (8 << 20) || ((size_t)next & 7) != 0) break;
+        fp = next;
+    }
+    fflush(stderr);
+    free(fns);
+    free(strs);
+}
+#endif
+#endif
+
+/* Kiln's portable vector loops (D7.23) pick a variant by the CPU level this returns: 1 SSE2, 2 AVX2,
+   3 AVX-512 (F, BW, VL), each only when the OS saves its registers. A function with such loops calls
+   it once on entry, so the answer is cached here. No environment read: that would give every
+   vectorized program the `env` capability (D3.9). */
+long long salivo_cpu_level(void) {
+    static long long cached = 0;
+    if (cached) { return cached; }
+    long long lv = 1;
+#if defined(__x86_64__) || defined(_M_X64)
+    unsigned int a, b, c, d, lo, hi;
+    __asm__ volatile("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(1), "c"(0));
+    if ((c & (1u << 27)) && (c & (1u << 28))) { /* OSXSAVE, AVX */
+        __asm__ volatile("xgetbv" : "=a"(lo), "=d"(hi) : "c"(0));
+        __asm__ volatile("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(7), "c"(0));
+        if ((lo & 6) == 6 && (b & (1u << 5))) { lv = 2; }
+        /* AVX-512 F (16), DQ (17: vpmullq of i64 lanes), BW (30), VL (31); opmask and zmm state saved by the OS */
+        if (lv == 2 && (lo & 0xE0) == 0xE0 && (b & (1u << 16)) && (b & (1u << 17)) && (b & (1u << 30)) && (b & (1u << 31))) { lv = 3; }
+    }
+#endif
+    cached = lv;
+    return lv;
+}

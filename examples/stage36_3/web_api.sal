@@ -1,0 +1,138 @@
+module main;
+
+// A secure JSON API on the Stage 36.3 framework: bearer JWT authentication with scopes and
+// roles, CORS for one browser origin, per-client rate limiting, security headers, request IDs,
+// request logging, structured errors and graceful shutdown. HTTP/1.1 and HTTP/2 on one port.
+//
+// Keys come from the environment (WEB_API_KEY, a base64url HS256 key of at least 32 bytes),
+// never from source code. Without WEB_API_KEY the example makes a throwaway key for its own
+// self-test only. WEB_API_PORT / WEB_API_SERVE_MS keep it serving for external clients (used by
+// scripts/stage36_3.py); otherwise it calls itself and exits.
+
+><salivo.std.core::{Result, panic};
+><salivo.std.runtime::{runtimeCreate, runtimeRun, runtimeShutdown, runtimeJoin, runtimeDestroy, sleep, nowMicros};
+><salivo.std.http::{protoHttp1, protoHttp2};
+><salivo.std.web::{
+    WebServer, WebCtx, WebResponse, webServer, route, listen, shutdown, useMiddleware, setLimits, setTimeouts,
+    sendText, sendJson, param, subject, readJson, statusFor, jsonEscape, requireScope, requireRole, useJwt,
+    jwtVerifier, jwtAddKey, jwtIssuer, jwtAudience, jwtLeeway, jwtSign, corsAllowOrigin, corsAllowMethods,
+    corsAllowHeaders, corsExposeHeaders, corsMaxAge, corsAllowCredentials, rateLimit, identityIp, securityPolicy,
+    requestLogger, securityHeaders, cors, rateLimiter, authenticate, metricsText, server, webRequest,
+    respHeader, base64UrlEncode, configError
+};
+
+global let g_port = 0;
+
+func health(ctx: WebCtx) -> int { return sendJson(ctx, 200, "{\"status\":\"ok\"}"); }
+
+func getOrder(ctx: WebCtx) -> int {
+    let id = param(ctx, "id");
+    return sendJson(ctx, 200, "{\"id\":\"" + jsonEscape(id) + "\",\"owner\":\"" + jsonEscape(subject(ctx)) + "\"}");
+}
+
+func createOrder(ctx: WebCtx) -> int {
+    let body = readJson(ctx);
+    if (!body.is_ok) { return statusFor(body.error); }
+    return sendJson(ctx, 201, "{\"created\":" + body.value + "}");
+}
+
+func metrics(ctx: WebCtx) -> int { return sendText(ctx, 200, metricsText(server(ctx))); }
+
+func must(ok: bool, what: string) {
+    if (!ok) { panic("configuration failed: " + what); }
+}
+
+func buildServer(key: string) -> WebServer {
+    let srv = webServer();
+    must(setLimits(srv, 65536, 64, 16384, 2048).is_ok, "limits");
+    must(setTimeouts(srv, 5000, 30000, 10000, 10000, 5000, 5000).is_ok, "timeouts");
+    let v = jwtVerifier();
+    must(jwtAddKey(v, "main", "HS256", key).is_ok, "key");
+    jwtIssuer(v, "https://auth.example.com");
+    jwtAudience(v, "orders-api");
+    must(jwtLeeway(v, 30).is_ok, "leeway");
+    must(useJwt(srv, v).is_ok, "jwt");
+    must(corsAllowOrigin(srv, "https://shop.example.com").is_ok, "cors origin");
+    corsAllowCredentials(srv, true);
+    must(corsAllowMethods(srv, "GET, POST").is_ok, "cors methods");
+    must(corsAllowHeaders(srv, "authorization, content-type").is_ok, "cors headers");
+    must(corsExposeHeaders(srv, "x-request-id").is_ok, "cors expose");
+    must(corsMaxAge(srv, 600).is_ok, "cors max-age");
+    must(rateLimit(srv, 100, 1000, identityIp(), "", 0, 100000).is_ok, "rate limit");
+    must(securityPolicy(srv, "DENY", "no-referrer", "default-src 'none'; frame-ancestors 'none'").is_ok, "security policy");
+    // Order: log everything, harden every response, answer CORS, limit, then authenticate
+    must(useMiddleware(srv, requestLogger).is_ok, "logger");
+    must(useMiddleware(srv, securityHeaders).is_ok, "security headers");
+    must(useMiddleware(srv, cors).is_ok, "cors");
+    must(useMiddleware(srv, rateLimiter).is_ok, "rate limiter");
+    must(useMiddleware(srv, authenticate).is_ok, "authenticate");
+    must(route(srv, "GET", "/health", health).is_ok, "health");
+    let g = route(srv, "GET", "/orders/:id", getOrder);
+    must(g.is_ok && requireScope(srv, g.value, "orders:read").is_ok, "get order");
+    let p = route(srv, "POST", "/orders", createOrder);
+    must(p.is_ok && requireScope(srv, p.value, "orders:write").is_ok, "create order");
+    let m = route(srv, "GET", "/metrics", metrics);
+    must(m.is_ok && requireRole(srv, m.value, "ops").is_ok, "metrics");
+    return srv;
+}
+
+func token(key: string, scope: string) -> string {
+    let v = jwtVerifier();
+    let k = jwtAddKey(v, "main", "HS256", key);
+    let now = rttimenowms() / 1000;
+    let claims = "{\"iss\":\"https://auth.example.com\",\"aud\":\"orders-api\",\"sub\":\"customer-7\",\"scope\":\"" + scope +
+        "\",\"exp\":" + str(now + 300) + ",\"iat\":" + str(now) + ",\"jti\":\"" + str(nowMicros()) + "\"}";
+    return jwtSign(v, "main", claims).value;
+}
+
+func expect(r: WebResponse, status: int, what: string) {
+    if (r.status != status) { panic(what + $": expected {status}, got {r.status} " + r.body); }
+    outln($"{r.status} " + what);
+}
+
+func selfTest(key: string) {
+    let reader = "authorization: Bearer " + token(key, "orders:read");
+    let writer = "authorization: Bearer " + token(key, "orders:read orders:write");
+    expect(webRequest("127.0.0.1", g_port, protoHttp1(), "GET", "/health", "", "", 4096), 200, "public health check (HTTP/1.1)");
+    expect(webRequest("127.0.0.1", g_port, protoHttp2(), "GET", "/orders/A-1", reader, "", 4096), 200, "read order (HTTP/2)");
+    expect(webRequest("127.0.0.1", g_port, protoHttp1(), "GET", "/orders/A-1", "", "", 4096), 401, "missing token");
+    expect(webRequest("127.0.0.1", g_port, protoHttp1(), "POST", "/orders", reader + "\ncontent-type: application/json", "{\"item\":\"book\"}", 4096), 403, "read-only token cannot write");
+    expect(webRequest("127.0.0.1", g_port, protoHttp1(), "POST", "/orders", writer + "\ncontent-type: application/json", "{\"item\":\"book\"}", 4096), 201, "create order");
+    expect(webRequest("127.0.0.1", g_port, protoHttp1(), "POST", "/orders", writer + "\ncontent-type: application/json", "{\"item\":", 4096), 400, "malformed JSON");
+    let pre = webRequest("127.0.0.1", g_port, protoHttp1(), "OPTIONS", "/orders", "origin: https://shop.example.com\naccess-control-request-method: POST\naccess-control-request-headers: authorization, content-type", "", 4096);
+    expect(pre, 204, "CORS preflight from the shop origin");
+    if (respHeader(pre, "access-control-allow-origin") != "https://shop.example.com") { panic("CORS origin"); }
+    expect(webRequest("127.0.0.1", g_port, protoHttp1(), "GET", "/metrics", reader, "", 4096), 403, "metrics need the ops role");
+}
+
+func rootTask(arg: int) -> int {
+    let mut key = env("WEB_API_KEY", "");
+    let selfTesting = key == "";
+    if (selfTesting) {
+        // Throwaway key for the self-test only; production keys come from a secret store
+        key = base64UrlEncode(rtcryptosha256str(str(nowMicros()) + ":" + str(rtrandomint())));
+    }
+    let srv = buildServer(key);
+    let lp = listen(srv, "127.0.0.1", strint(env("WEB_API_PORT", "0")));
+    if (!lp.is_ok) { panic("listen failed: " + configError(srv)); }
+    g_port = lp.value;
+    outln($"listening on 127.0.0.1:{g_port}");
+    let serveMs = strint(env("WEB_API_SERVE_MS", "0"));
+    if (serveMs > 0) {
+        let z = sleep(serveMs);
+    } else {
+        selfTest(key);
+    }
+    let s = shutdown(srv);
+    outln("web_api example ok");
+    return 0;
+}
+
+pub func main() -> int {
+    let rt = runtimeCreate(4).value;
+    let r = runtimeRun(rt, rootTask, 0);
+    let s = runtimeShutdown(rt);
+    let j = runtimeJoin(rt, 10000);
+    let d = runtimeDestroy(rt);
+    return 0;
+}

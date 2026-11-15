@@ -1,0 +1,273 @@
+module runtime.envlinux;
+// SPDX-License-Identifier: Apache-2.0
+
+// Linux OS implementation of the environment, arguments, hostname and text-store layer (Phase 8, Module 3b, Linux port).
+// Ported line by line from crates/salivo_backend/src/salivo_fsx.inc (section 1) and salivo_sys_runtime.c (args_load,
+// salivo_sys_hostname, the text store); the C code is the specification. macOS keeps the C runtime.
+//
+// Left in C: salivo_rt_environ (salivo_fsx.inc), a one-line accessor of the C data symbol `environ`, which Salivo cannot read.
+// Constants: sethostname(2) takes (const char *name, size_t len); SYS_INVALID_ARG -7, SYS_OS -8.
+
+extern "c" func salivo_env_x_malloc(size: int) -> int = "malloc";
+extern "c" func salivo_env_x_calloc(count: int, size: int) -> int = "calloc";
+extern "c" func salivo_env_x_realloc(ptr: int, size: int) -> int = "realloc";
+extern "c" func salivo_env_x_free(ptr: int) = "free";
+extern "c" func salivo_env_x_errno_location() -> int = "__errno_location";
+extern "c" func salivo_env_x_rt_environ() -> int = "salivo_rt_environ";
+extern "c" func salivo_env_x_setenv(name: int, value: int, overwrite: i32) -> i32 = "setenv";
+extern "c" func salivo_env_x_unsetenv(name: int) -> i32 = "unsetenv";
+extern "c" func salivo_env_x_open(path: int, flags: i32) -> i32 = "open";
+extern "c" func salivo_env_x_read(fd: i32, buf: int, n: int) -> int = "read";
+extern "c" func salivo_env_x_close(fd: i32) -> i32 = "close";
+extern "c" func salivo_env_x_sethostname(name: int, len: int) -> i32 = "sethostname";
+extern "c" func salivo_env_x_pthread_mutex_init(m: int, attr: int) -> i32 = "pthread_mutex_init";
+extern "c" func salivo_env_x_pthread_mutex_lock(m: int) -> i32 = "pthread_mutex_lock";
+extern "c" func salivo_env_x_pthread_mutex_unlock(m: int) -> i32 = "pthread_mutex_unlock";
+
+func salivo_env_cstrlen(p: int) -> int {
+    if (p == 0) { return 0; }
+    let mut n = 0;
+    while (rtmemreadbyte(p, n) != 0) { n = n + 1; }
+    return n;
+}
+
+// -----------------------------------------------------------------------------
+// Environment variables: list, set, unset
+// -----------------------------------------------------------------------------
+
+/// Every variable of the current environment (envSet changes included), "NAME=value", one per line, each followed by "\n"
+func salivo_env_os_list() -> string {
+    let env = salivo_env_x_rt_environ();
+    let mut cap = 4096;
+    let mut len = 0;
+    let mut buf = salivo_env_x_malloc(cap);
+    if (buf == 0) { return ""; }
+    let mut i = 0;
+    while (env != 0) {
+        let e = rtmemreadi64(env, i * 8);
+        if (e == 0) { break; }
+        let elen = salivo_env_cstrlen(e);
+        while (len + elen + 2 > cap) {
+            if (cap > 4611686018427387904) {
+                salivo_env_x_free(buf);
+                return "";
+            }
+            cap = cap * 2;
+            let nb = salivo_env_x_realloc(buf, cap);
+            if (nb == 0) {
+                salivo_env_x_free(buf);
+                return "";
+            }
+            buf = nb;
+        }
+        rtmemcopy(e, buf + len, elen);
+        len = len + elen;
+        rtmemwritebyte(buf, len, 10);
+        len = len + 1;
+        i = i + 1;
+    }
+    rtmemwritebyte(buf, len, 0);
+    let res = salivo_env_out_str(buf, len);
+    salivo_env_x_free(buf);
+    return res;
+}
+
+func salivo_env_os_set(key_ptr: int, val_ptr: int) -> int {
+    if (key_ptr == 0 || val_ptr == 0) { return 0 - 1; }
+    let r: int = salivo_env_x_setenv(key_ptr, val_ptr, 1);
+    if (r == 0) { return 0; }
+    return 0 - 1;
+}
+
+func salivo_env_os_unset(key_ptr: int) -> int {
+    if (key_ptr == 0) { return 0 - 1; }
+    let r: int = salivo_env_x_unsetenv(key_ptr);
+    if (r == 0) { return 0; }
+    return 0 - 1;
+}
+
+// -----------------------------------------------------------------------------
+// Command line arguments (/proc/self/cmdline: arguments separated by NUL bytes)
+// The first caller builds the table; atomicCas publishes it (state block: argc +0, argv table +8); a thread that loses
+// the race frees its copy. Like C, an unreadable cmdline gives argc 0 for good.
+// -----------------------------------------------------------------------------
+
+shared let mut salivo_env_args_cell: [int; 1];
+
+/// Reads the whole of /proc/self/cmdline into a NUL-terminated heap block; sets its length at *plen (0 when unreadable)
+func salivo_env_read_cmdline(plen: int) -> int {
+    rtmemwritei64(plen, 0, 0);
+    let fd: int = salivo_env_x_open(rtstrtoptr("/proc/self/cmdline"), 0);
+    if (fd < 0) { return 0; }
+    let mut cap = 4096;
+    let mut buf = salivo_env_x_malloc(cap);
+    let mut n = 0;
+    while (buf != 0) {
+        if (n + 1 >= cap) {
+            cap = cap * 2;
+            let nb = salivo_env_x_realloc(buf, cap);
+            if (nb == 0) { salivo_env_x_free(buf); buf = 0; break; }
+            buf = nb;
+        }
+        let r = salivo_env_x_read(fd, buf + n, cap - 1 - n);
+        if (r < 0) {
+            if (salivo_env_read_i32(salivo_env_x_errno_location(), 0) == 4) { continue; } // EINTR
+            break;
+        }
+        if (r == 0) { break; }
+        n = n + r;
+    }
+    let c: int = salivo_env_x_close(fd);
+    if (buf == 0) { return 0; }
+    rtmemwritebyte(buf, n, 0);
+    rtmemwritei64(plen, 0, n);
+    return buf;
+}
+
+func salivo_env_read_i32(base: int, off: int) -> int {
+    let raw = (rtmemreadbyte(base, off) & 255) | ((rtmemreadbyte(base, off + 1) & 255) << 8) | ((rtmemreadbyte(base, off + 2) & 255) << 16) | ((rtmemreadbyte(base, off + 3) & 255) << 24);
+    if ((raw & 2147483648) != 0) { return raw | (0 - 4294967296); }
+    return raw;
+}
+
+/// The published state block of the arguments: argc +0, argv table +8 (0 only when out of memory)
+func salivo_env_args() -> int {
+    let cell = salivo_env_args_cell;
+    let cur = atomicLoad(cell);
+    if (cur != 0) { return cur; }
+    let st = salivo_env_x_calloc(1, 16);
+    if (st == 0) { return 0; }
+    let plen = salivo_env_x_malloc(8);
+    if (plen == 0) { salivo_env_x_free(st); return 0; }
+    let buf = salivo_env_read_cmdline(plen);
+    let n = rtmemreadi64(plen, 0);
+    salivo_env_x_free(plen);
+    let mut keep = 0; // 1 when buf and the table belong to the published block
+    if (buf != 0) {
+        let mut count = 0;
+        let mut i = 0;
+        while (i < n) {
+            if (rtmemreadbyte(buf, i) == 0) { count = count + 1; }
+            i = i + 1;
+        }
+        // table entry k: address +0, length +8 (so that argv(i) needs no strlen)
+        let tab = salivo_env_x_calloc(count + 1, 16);
+        if (tab != 0) {
+            let mut at = 0;
+            let mut k = 0;
+            while (k < count) {
+                let alen = salivo_env_cstrlen(buf + at);
+                rtmemwritei64(tab, k * 16, buf + at);
+                rtmemwritei64(tab, k * 16 + 8, alen);
+                at = at + alen + 1;
+                k = k + 1;
+            }
+            rtmemwritei64(st, 0, count);
+            rtmemwritei64(st, 8, tab);
+            keep = 1;
+        }
+    }
+    let prev = atomicCas(cell, 0, st);
+    if (prev == 0) { return st; }
+    // lost the race: free this copy (the table, if any, is the second block of st)
+    if (keep == 1) {
+        salivo_env_x_free(rtmemreadi64(st, 8));
+        salivo_env_x_free(buf);
+    } else if (buf != 0) {
+        salivo_env_x_free(buf);
+    }
+    salivo_env_x_free(st);
+    return prev;
+}
+
+func salivo_env_os_argc() -> int {
+    let st = salivo_env_args();
+    if (st == 0) { return 0; }
+    return rtmemreadi64(st, 0);
+}
+
+func salivo_env_os_argv(idx: int) -> string {
+    let st = salivo_env_args();
+    if (st == 0) { return ""; }
+    let n = rtmemreadi64(st, 0);
+    if (idx < 0 || idx >= n) { return ""; }
+    let tab = rtmemreadi64(st, 8);
+    if (tab == 0) { return ""; }
+    let p = rtmemreadi64(tab, idx * 16);
+    if (p == 0) { return ""; }
+    return salivo_env_out_str(p, rtmemreadi64(tab, idx * 16 + 8));
+}
+
+// -----------------------------------------------------------------------------
+// Hostname
+// -----------------------------------------------------------------------------
+
+func salivo_env_os_hostname(name_ptr: int) -> int {
+    if (name_ptr == 0) { return 0 - 7; } // SYS_INVALID_ARG
+    let r: int = salivo_env_x_sethostname(name_ptr, salivo_env_cstrlen(name_ptr));
+    if (r == 0) { return 0; }
+    return 0 - salivo_env_read_i32(salivo_env_x_errno_location(), 0);
+}
+
+// -----------------------------------------------------------------------------
+// Text store: 65536 slots holding heap copies of strings (C: static char **g_text under the sys lock); a slot is the
+// address of the copy +0 and its length +8 (the C strlen at get time)
+// State block (published with atomicCas): mutex +0 (64 bytes), slot table +64 (0 until the first set)
+// -----------------------------------------------------------------------------
+
+shared let mut salivo_env_text_cell: [int; 1];
+
+func salivo_env_text_state() -> int {
+    let cell = salivo_env_text_cell;
+    let cur = atomicLoad(cell);
+    if (cur != 0) { return cur; }
+    let fresh = salivo_env_x_calloc(1, 128);
+    if (fresh == 0) { return 0; }
+    let m: int = salivo_env_x_pthread_mutex_init(fresh, 0);
+    let prev = atomicCas(cell, 0, fresh);
+    if (prev == 0) { return fresh; }
+    salivo_env_x_free(fresh);
+    return prev;
+}
+
+func salivo_env_os_text_set(slot: int, text_ptr: int) -> int {
+    if (slot < 0 || slot >= 65536) { return 0 - 7; } // SYS_INVALID_ARG
+    let st = salivo_env_text_state();
+    if (st == 0) { return 0 - 8; } // SYS_OS
+    let n = salivo_env_cstrlen(text_ptr);
+    let lk: int = salivo_env_x_pthread_mutex_lock(st);
+    let mut tab = rtmemreadi64(st, 64);
+    if (tab == 0) {
+        tab = salivo_env_x_calloc(65536, 16);
+        if (tab == 0) {
+            let u: int = salivo_env_x_pthread_mutex_unlock(st);
+            return 0 - 8;
+        }
+        rtmemwritei64(st, 64, tab);
+    }
+    let copy = salivo_env_x_malloc(n + 1);
+    if (copy == 0) {
+        let u: int = salivo_env_x_pthread_mutex_unlock(st);
+        return 0 - 8;
+    }
+    if (n > 0) { rtmemcopy(text_ptr, copy, n); }
+    rtmemwritebyte(copy, n, 0);
+    let old = rtmemreadi64(tab, slot * 16);
+    rtmemwritei64(tab, slot * 16, copy);
+    rtmemwritei64(tab, slot * 16 + 8, n);
+    let u: int = salivo_env_x_pthread_mutex_unlock(st);
+    if (old != 0) { salivo_env_x_free(old); }
+    return 0;
+}
+
+func salivo_env_os_text_get(slot: int) -> string {
+    if (slot < 0 || slot >= 65536) { return ""; }
+    let st = salivo_env_text_state();
+    if (st == 0) { return ""; }
+    let lk: int = salivo_env_x_pthread_mutex_lock(st);
+    let tab = rtmemreadi64(st, 64);
+    let mut res = "";
+    if (tab != 0 && rtmemreadi64(tab, slot * 16) != 0) { res = salivo_env_out_str(rtmemreadi64(tab, slot * 16), rtmemreadi64(tab, slot * 16 + 8)); }
+    let u: int = salivo_env_x_pthread_mutex_unlock(st);
+    return res;
+}

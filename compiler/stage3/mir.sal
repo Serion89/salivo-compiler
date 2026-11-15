@@ -1,0 +1,3097 @@
+module compiler.stage3.mir;
+// SPDX-License-Identifier: FSL-1.1-Apache-2.0
+
+><salivo.std.core::{outln};
+><salivo.std.collections::{Vec, vecNew, veccap, push, get, veclen, HashMap, mapNew, put, has, lookupOr, maplen};
+><compiler.stage3.tokens::{intToStr};
+><compiler.stage3.hir::{HirProgram, HirItem, HirItemKind};
+><compiler.stage3.semantic::{getDropFunctionName, getPartialDropFunctionName, runtimeIntrinsicPart};
+
+/// MIR Instruction Classification Enum
+pub enum MirInstructionKind {
+    Assign,
+    Move,
+    Borrow,
+    Drop,
+    Call,
+    Aggregate,
+    BinaryOp,
+    UnaryOp,
+    Load,
+    Store,
+}
+
+/// Executable MIR Instruction representation with typed operands
+pub struct MirInstruction {
+    int id;
+    MirInstructionKind kind;
+    int dest_local;
+    string op;
+    int op1;
+    int op2;
+    string target_name;
+    string callee;
+    string type_name;
+    // source line of the HIR item it lowers (SALIVO_DEBUG=1), else 0
+    int line;
+}
+
+/// MIR Terminator Classification Enum
+pub enum MirTerminatorKind {
+    Goto,
+    BranchCond,
+    Return,
+    Exit,
+}
+
+/// MIR Basic Block Terminator representation
+pub struct MirTerminator {
+    MirTerminatorKind kind;
+    int target_block_1;
+    int target_block_2;
+    int return_val;
+}
+
+/// MIR Basic Block representation with executable instruction stream
+pub struct MirBlock {
+    int id;
+    string label;
+    int statement_count;
+    int successor_count;
+    Vec<MirInstruction> instructions;
+    MirTerminator terminator;
+}
+
+/// MIR Function representation
+pub struct MirFunction {
+    int id;
+    string name;
+    string return_type;
+    Vec<MirBlock> blocks;
+    int local_vars;
+    int param_count;
+    Vec<string> param_names;
+    Vec<string> param_types;
+    int return_val;
+}
+
+/// Complete Mid-Level IR Program container
+pub struct MirProgram {
+    Vec<MirFunction> functions;
+    int basic_block_count;
+    int arc_cleanup_points;
+    int ownership_errors;
+}
+
+/// Finds the basic block ID matching label in a function's blocks
+pub func findBlockIdByLabel(blocks: Vec<MirBlock>, label: string) -> int {
+    let b_count = veclen<MirBlock>(blocks);
+    let mut i = 0;
+    while (i < b_count) {
+        let b = get<MirBlock>(blocks, i);
+        if (b.label == label) {
+            return b.id;
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+/// Ownership record for one local binding whose type owns resources
+pub struct OwnedLocal {
+    string name;
+    string type_name;
+    int decl_id;
+    int depth;
+    bool owning;
+    bool live;
+    bool in_scope;
+    bool escapable;
+    bool dropped_explicitly;
+    string dropped_fields;
+}
+
+/// Ownership state captured at an if/else statement for merging branch results
+pub struct OwnershipIfFrame {
+    Vec<int> entry_live;
+    bool entry_dead;
+    Vec<int> then_live;
+    bool then_dead;
+    bool has_else;
+}
+
+/// Ownership state captured at the start of a loop body
+pub struct OwnershipLoopFrame {
+    Vec<int> entry_live;
+    bool entry_dead;
+    int body_depth;
+    bool is_while;
+}
+
+/// Reports an ownership analysis diagnostic
+pub func reportOwnershipError(code: string, fn_name: string, message: string) {
+    outln("[Stage 3 Ownership Error] " + code + ": " + message + " (in function '" + fn_name + "')");
+}
+
+/// Initializer category: value has no resources to own (literal, arithmetic, no initializer)
+pub func producerStatic() -> int { return 0; }
+/// Initializer category: expression yields a fresh owned value (constructor, call result, aggregate)
+pub func producerOwned() -> int { return 1; }
+/// Initializer category: expression yields a view into storage owned elsewhere
+pub func producerBorrowed() -> int { return 2; }
+/// Initializer category: expression is a bare identifier (ownership follows the named binding)
+pub func producerIdentifier() -> int { return 3; }
+
+/// Returns true when a HIR item is a let/let mut binding (lowered as a desugared statement)
+pub func isHirLetBinding(item: HirItem) -> bool {
+    if (item.kind != HirItemKind::Statement) { return false; }
+    if (!item.is_desugared) { return false; }
+    return item.op != "param";
+}
+
+/// Returns true when a HIR expression yields a C string (`string` literal, variable, or call result)
+pub func isHirCStringValued(item: HirItem) -> bool {
+    if (item.kind != HirItemKind::Expression) { return false; }
+    if (item.target_type == "string" || item.target_type == "str") { return true; }
+    return false;
+}
+
+/// Builds the call that copies a C string into a newly owned String (string literal auto-coercion)
+pub func makeStringFromCStr(id: int) -> MirInstruction {
+    return MirInstruction {
+        id: id,
+        kind: MirInstructionKind::Call,
+        dest_local: id,
+        op: "call",
+        op1: 1,
+        op2: 0,
+        target_name: "salivo_string_from_cstr",
+        callee: "salivo_string_from_cstr",
+        type_name: "String",
+        line: 0,
+    };
+}
+
+/// True for the short-circuit logical operators
+pub func isHirLogicalOp(item: HirItem) -> bool {
+    if (item.kind != HirItemKind::Expression) { return false; }
+    if (item.op == "&&" || item.op == "||") { return true; }
+    return false;
+}
+
+/// For every `&&` / `||` in [lower_bound, upper_bound), records the item index where its right operand starts
+pub func collectLogicalRhsStarts(items: Vec<HirItem>, lower_bound: int, upper_bound: int) -> Vec<int> {
+    let mut starts = vecNew<int>();
+    let mut i = lower_bound;
+    while (i < upper_bound) {
+        let item = get<HirItem>(items, i);
+        if (isHirLogicalOp(item)) {
+            starts = push<int>(starts, hirSubtreeStart(items, i - 1, lower_bound));
+        } else {
+            starts = push<int>(starts, 0 - 1);
+        }
+        i = i + 1;
+    }
+    return starts;
+}
+
+/// Hidden storage binding carrying the value of a short-circuit expression across its blocks
+pub func logicBindingName(op_idx: int) -> string {
+    return "logic." + intToStr(op_idx);
+}
+
+/// Stores the value on top of the evaluation stack into a short-circuit binding
+pub func makeLogicStore(id: int, op_idx: int) -> MirInstruction {
+    return MirInstruction {
+        id: id,
+        kind: MirInstructionKind::Assign,
+        dest_local: id,
+        op: "=",
+        op1: 0,
+        op2: 0,
+        target_name: logicBindingName(op_idx),
+        callee: "",
+        type_name: "bool",
+        line: 0,
+    };
+}
+
+/// Reads a short-circuit binding back onto the evaluation stack
+pub func makeLogicLoad(id: int, op_idx: int) -> MirInstruction {
+    return MirInstruction {
+        id: id,
+        kind: MirInstructionKind::BinaryOp,
+        dest_local: id,
+        op: "",
+        op1: 0,
+        op2: 0,
+        target_name: logicBindingName(op_idx),
+        callee: logicBindingName(op_idx),
+        type_name: "bool",
+        line: 0,
+    };
+}
+
+/// Index of the first occurrence of a character in a string, or -1
+pub func findCharIndex(text: string, ch: string) -> int {
+    let n = len(text);
+    let mut i = 0;
+    while (i < n) {
+        if (slice(text, i, i + 1) == ch) {
+            return i;
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+/// Returns true when a HIR item is a bare identifier expression
+pub func isHirBareIdentifier(item: HirItem) -> bool {
+    if (item.kind != HirItemKind::Expression) { return false; }
+    if (item.op != "") { return false; }
+    return item.is_lvalue;
+}
+
+/// Returns true when a HIR expression item is a function call or struct literal
+pub func isHirCallLike(item: HirItem) -> bool {
+    if (item.kind != HirItemKind::Expression) { return false; }
+    if (item.op == "call" || item.op == "struct") { return true; }
+    if (item.item_type == "call" || item.item_type == "struct") { return true; }
+    return false;
+}
+
+/// Number of operand subtrees consumed by a HIR expression item in the post-order stream
+pub func hirExprArity(item: HirItem) -> int {
+    if (isHirCallLike(item)) { return item.int_val; }
+    if (item.op == "?" || item.op == "unary" || item.op == "get_field") { return 1; }
+    if (item.op == "") { return 0; }
+    return 2;
+}
+
+/// Finds the first index of the expression subtree rooted at root_idx, or -1 if the stream is malformed
+pub func hirSubtreeStart(items: Vec<HirItem>, root_idx: int, lower_bound: int) -> int {
+    let mut needed = 1;
+    let mut j = root_idx;
+    while (j >= lower_bound) {
+        let it = get<HirItem>(items, j);
+        if (it.kind != HirItemKind::Expression) {
+            return 0 - 1;
+        }
+        needed = needed - 1 + hirExprArity(it);
+        if (needed == 0) {
+            return j;
+        }
+        j = j - 1;
+    }
+    return 0 - 1;
+}
+
+/// Returns the item indices of the operand roots of an n-ary expression, in source order
+pub func hirOperandRoots(items: Vec<HirItem>, expr_idx: int, lower_bound: int) -> Vec<int> {
+    let expr = get<HirItem>(items, expr_idx);
+    let arity = hirExprArity(expr);
+    let mut reversed = vecNew<int>();
+    let mut root = expr_idx - 1;
+    let mut n = 0;
+    while (n < arity) {
+        if (root < lower_bound) {
+            return vecNew<int>();
+        }
+        reversed = push<int>(reversed, root);
+        let start = hirSubtreeStart(items, root, lower_bound);
+        if (start < 0) {
+            return vecNew<int>();
+        }
+        root = start - 1;
+        n = n + 1;
+    }
+    let mut roots = vecNew<int>();
+    let mut k = veclen<int>(reversed) - 1;
+    while (k >= 0) {
+        roots = push<int>(roots, get<int>(reversed, k));
+        k = k - 1;
+    }
+    return roots;
+}
+
+/// Runtime collection symbol without its key/element comparison suffix ("salivo_map_put_String" -> "salivo_map_put")
+pub func collectionBaseName(raw: string) -> string {
+    let mut name = raw;
+    let mut n = len(name);
+    if (n > 8 && slice(name, n - 8, n) == "__dropKV") {
+        name = slice(name, 0, n - 8);
+    } else if (n > 7 && (slice(name, n - 7, n) == "__dropK" || slice(name, n - 7, n) == "__dropV")) {
+        name = slice(name, 0, n - 7);
+    }
+    n = len(name);
+    if (n < 8 || slice(name, 0, 7) != "salivo_") { return name; }
+    if (n > 7 && slice(name, n - 7, n) == "_String") { return slice(name, 0, n - 7); }
+    if (n > 4 && slice(name, n - 4, n) == "_str") { return slice(name, 0, n - 4); }
+    return name;
+}
+
+/// Builtins whose result is their first argument's handle (the argument is consumed into the result)
+pub func isPassThroughBuiltin(raw_name: string) -> bool {
+    let name = collectionBaseName(raw_name);
+    if (name == "push" || name == "salivo_vec_push" || name == "put" || name == "salivo_map_put") { return true; }
+    if (name == "pushStr" || name == "pushstr" || name == "pushByte" || name == "pushbyte" || name == "salivo_string_push") { return true; }
+    if (name == "salivo_string_push_cp" || name == "salivo_string_clear" || name == "salivo_string_reserve") { return true; }
+    if (name == "salivo_vec_remove" || name == "salivo_vec_swap_remove" || name == "salivo_vec_insert") { return true; }
+    if (name == "salivo_vec_truncate" || name == "salivo_vec_resize" || name == "salivo_vec_clear") { return true; }
+    if (name == "salivo_deque_push_back" || name == "salivo_deque_push_front" || name == "salivo_map_delete") { return true; }
+    if (name == "salivo_set_add") { return true; }
+    if (name == "salivo_vec_reserve" || name == "salivo_vec_reserve_exact" || name == "salivo_deque_clear") { return true; }
+    if (name == "salivo_map_clear" || name == "salivo_set_remove" || name == "salivo_set_clear") { return true; }
+    return false;
+}
+
+/// Builtins that store (and therefore take ownership of) the argument at position arg_pos
+pub func isInsertionArgument(raw_name: string, arg_pos: int) -> bool {
+    let name = collectionBaseName(raw_name);
+    if (name == "push" || name == "salivo_vec_push") {
+        return arg_pos == 1;
+    }
+    if (name == "put" || name == "salivo_map_put") {
+        if (arg_pos == 1) { return true; }
+        return arg_pos == 2;
+    }
+    if (name == "set" || name == "salivo_vec_insert" || name == "salivo_vec_resize") {
+        return arg_pos == 2;
+    }
+    if (name == "salivo_deque_push_back" || name == "salivo_deque_push_front") {
+        return arg_pos == 1;
+    }
+    if (name == "salivo_set_add") {
+        return arg_pos == 1;
+    }
+    return false;
+}
+
+/// Builtins returning a fresh object that owns what it holds: values moved out of a collection
+/// (wrapped in a new Option) or a newly built set
+pub func isFreshResultBuiltin(raw_name: string) -> bool {
+    let name = collectionBaseName(raw_name);
+    // Runtime intrinsics documented to return a new string owned by the caller, and functions that
+    // only return such results (collectFreshReturningFunctions)
+    if (name == "rtdbtext" || name == "rtdbcolname" || name == "rtdberror") { return true; }
+    if (name == "salivo_vec_pop" || name == "salivo_vec_take" || name == "salivo_deque_pop_front" || name == "salivo_deque_pop_back" || name == "salivo_map_take") { return true; }
+    if (name == "salivo_set_union" || name == "salivo_set_intersection" || name == "salivo_set_difference") { return true; }
+    return false;
+}
+
+/// Wrapper builtins that capture an argument inside a non-owning Option/Result object
+pub func isWrapperBuiltin(name: string) -> bool {
+    if (name == "some" || name == "ok" || name == "err") { return true; }
+    return false;
+}
+
+/// Builtins that return a view into storage owned by one of their arguments
+pub func isBorrowingBuiltin(raw_name: string) -> bool {
+    let name = collectionBaseName(raw_name);
+    if (name == "get" || name == "getRef" || name == "lookup" || name == "lookupOr" || name == "peek") { return true; }
+    if (name == "salivo_map_lookup" || name == "salivo_map_lookup_or" || name == "salivo_deque_get") { return true; }
+    if (name == "front" || name == "back" || name == "first" || name == "last") { return true; }
+    if (name == "asStr" || name == "asstr" || name == "salivo_strslice_from_cstr") { return true; }
+    return false;
+}
+
+/// Finds the innermost in-scope owned-type binding with the given name, or -1
+pub func findOwnedLocal(locals: Vec<OwnedLocal>, name: string) -> int {
+    let mut i = veclen<OwnedLocal>(locals) - 1;
+    while (i >= 0) {
+        let loc = get<OwnedLocal>(locals, i);
+        if (loc.in_scope && loc.name == name) {
+            return i;
+        }
+        i = i - 1;
+    }
+    return 0 - 1;
+}
+
+/// Returns a copy of the binding table with one entry's liveness replaced
+pub func setOwnedLive(locals: Vec<OwnedLocal>, idx: int, live: bool) -> Vec<OwnedLocal> {
+    let mut res = vecNew<OwnedLocal>();
+    let n = veclen<OwnedLocal>(locals);
+    let mut i = 0;
+    while (i < n) {
+        let loc = get<OwnedLocal>(locals, i);
+        if (i == idx) {
+            let updated = OwnedLocal {
+                name: loc.name,
+                type_name: loc.type_name,
+                decl_id: loc.decl_id,
+                depth: loc.depth,
+                owning: loc.owning,
+                live: live,
+                in_scope: loc.in_scope,
+                escapable: loc.escapable,
+                dropped_explicitly: loc.dropped_explicitly,
+                dropped_fields: loc.dropped_fields,
+            };
+            res = push<OwnedLocal>(res, updated);
+        } else {
+            res = push<OwnedLocal>(res, loc);
+        }
+        i = i + 1;
+    }
+    return res;
+}
+
+/// Marks every binding declared at depth >= scope_depth as out of lexical scope
+pub func endOwnedScope(locals: Vec<OwnedLocal>, scope_depth: int) -> Vec<OwnedLocal> {
+    let mut res = vecNew<OwnedLocal>();
+    let n = veclen<OwnedLocal>(locals);
+    let mut i = 0;
+    while (i < n) {
+        let loc = get<OwnedLocal>(locals, i);
+        if (loc.in_scope && loc.depth >= scope_depth) {
+            let ended = OwnedLocal {
+                name: loc.name,
+                type_name: loc.type_name,
+                decl_id: loc.decl_id,
+                depth: loc.depth,
+                owning: loc.owning,
+                live: false,
+                in_scope: false,
+                escapable: loc.escapable,
+                dropped_explicitly: loc.dropped_explicitly,
+                dropped_fields: loc.dropped_fields,
+            };
+            res = push<OwnedLocal>(res, ended);
+        } else {
+            res = push<OwnedLocal>(res, loc);
+        }
+        i = i + 1;
+    }
+    return res;
+}
+
+/// Captures the liveness of every binding (1 = live)
+pub func snapshotOwnedLive(locals: Vec<OwnedLocal>) -> Vec<int> {
+    let mut snap = vecNew<int>();
+    let n = veclen<OwnedLocal>(locals);
+    let mut i = 0;
+    while (i < n) {
+        let loc = get<OwnedLocal>(locals, i);
+        if (loc.live) {
+            snap = push<int>(snap, 1);
+        } else {
+            snap = push<int>(snap, 0);
+        }
+        i = i + 1;
+    }
+    return snap;
+}
+
+/// Restores the liveness of the bindings covered by a snapshot
+pub func restoreOwnedLive(locals: Vec<OwnedLocal>, snap: Vec<int>) -> Vec<OwnedLocal> {
+    let mut res = vecNew<OwnedLocal>();
+    let n = veclen<OwnedLocal>(locals);
+    let s_len = veclen<int>(snap);
+    let mut i = 0;
+    while (i < n) {
+        let loc = get<OwnedLocal>(locals, i);
+        if (i < s_len) {
+            let restored = OwnedLocal {
+                name: loc.name,
+                type_name: loc.type_name,
+                decl_id: loc.decl_id,
+                depth: loc.depth,
+                owning: loc.owning,
+                live: (get<int>(snap, i) == 1),
+                in_scope: loc.in_scope,
+                escapable: loc.escapable,
+                dropped_explicitly: loc.dropped_explicitly,
+                dropped_fields: loc.dropped_fields,
+            };
+            res = push<OwnedLocal>(res, restored);
+        } else {
+            res = push<OwnedLocal>(res, loc);
+        }
+        i = i + 1;
+    }
+    return res;
+}
+
+/// Returns the name of the first in-scope owning binding whose liveness differs between two snapshots, or ""
+pub func findOwnershipDivergence(locals: Vec<OwnedLocal>, snap_a: Vec<int>, snap_b: Vec<int>, limit: int) -> string {
+    let len_a = veclen<int>(snap_a);
+    let len_b = veclen<int>(snap_b);
+    let len_locals = veclen<OwnedLocal>(locals);
+    let mut i = 0;
+    while (i < limit && i < len_a && i < len_b && i < len_locals) {
+        let loc = get<OwnedLocal>(locals, i);
+        if (loc.in_scope && loc.owning && get<int>(snap_a, i) != get<int>(snap_b, i)) {
+            return loc.name;
+        }
+        i = i + 1;
+    }
+    return "";
+}
+
+/// Returns a copy of the binding table recording one explicitly dropped field
+pub func markOwnedFieldDropped(locals: Vec<OwnedLocal>, idx: int, field: string) -> Vec<OwnedLocal> {
+    let mut res = vecNew<OwnedLocal>();
+    let n = veclen<OwnedLocal>(locals);
+    let mut i = 0;
+    while (i < n) {
+        let loc = get<OwnedLocal>(locals, i);
+        if (i == idx) {
+            let mut fields = loc.dropped_fields;
+            if (fields == "") {
+                fields = ",";
+            }
+            let updated = OwnedLocal {
+                name: loc.name,
+                type_name: loc.type_name,
+                decl_id: loc.decl_id,
+                depth: loc.depth,
+                owning: loc.owning,
+                live: loc.live,
+                in_scope: loc.in_scope,
+                escapable: loc.escapable,
+                dropped_explicitly: loc.dropped_explicitly,
+                dropped_fields: fields + field + ",",
+            };
+            res = push<OwnedLocal>(res, updated);
+        } else {
+            res = push<OwnedLocal>(res, loc);
+        }
+        i = i + 1;
+    }
+    return res;
+}
+
+/// True when a field name appears in an encoded ",a,b," field list
+pub func fieldListContains(fields: string, field: string) -> bool {
+    let needle = "," + field + ",";
+    let n = len(fields);
+    let m = len(needle);
+    let mut i = 0;
+    while (i + m <= n) {
+        if (slice(fields, i, i + m) == needle) {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+/// Builds a typed MIR drop of an owning local: carries its concrete type and destructor symbol
+pub func makeOwnedDrop(id: int, loc: OwnedLocal) -> MirInstruction {
+    let mut destructor = getDropFunctionName(loc.type_name);
+    if (loc.dropped_fields != "") {
+        destructor = getPartialDropFunctionName(loc.type_name, loc.dropped_fields);
+    }
+    return MirInstruction {
+        id: id,
+        kind: MirInstructionKind::Drop,
+        dest_local: loc.decl_id,
+        op: "drop",
+        op1: 0,
+        op2: 0,
+        target_name: loc.name,
+        callee: destructor,
+        type_name: loc.type_name,
+        line: 0,
+    };
+}
+
+/// Builds drops (innermost declaration first) for live owning bindings declared at depth >= min_depth
+pub func collectOwnedDrops(locals: Vec<OwnedLocal>, min_depth: int, exclude_idx: int, first_id: int) -> Vec<MirInstruction> {
+    let mut drops = vecNew<MirInstruction>();
+    let mut next_id = first_id;
+    let mut i = veclen<OwnedLocal>(locals) - 1;
+    while (i >= 0) {
+        let loc = get<OwnedLocal>(locals, i);
+        if (i != exclude_idx && loc.in_scope && loc.owning && loc.live && loc.depth >= min_depth) {
+            let drop_inst = makeOwnedDrop(next_id, loc);
+            drops = push<MirInstruction>(drops, drop_inst);
+            next_id = next_id + 1;
+        }
+        i = i - 1;
+    }
+    return drops;
+}
+
+/// Appends instructions to a block instruction stream
+pub func appendMirInstructions(insts: Vec<MirInstruction>, extra: Vec<MirInstruction>) -> Vec<MirInstruction> {
+    let mut res = insts;
+    let n = veclen<MirInstruction>(extra);
+    let mut i = 0;
+    while (i < n) {
+        res = push<MirInstruction>(res, get<MirInstruction>(extra, i));
+        i = i + 1;
+    }
+    return res;
+}
+
+/// Returns true when a parameter with the given name has a type that owns resources
+pub func isOwningTypeParameter(param_names: Vec<string>, param_owning: Vec<int>, name: string) -> bool {
+    let n = veclen<string>(param_names);
+    let owning_len = veclen<int>(param_owning);
+    let mut i = 0;
+    while (i < n) {
+        if (get<string>(param_names, i) == name && i < owning_len) {
+            return get<int>(param_owning, i) == 1;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+/// True when an expression may carry a handle to resource-owning storage (literals and scalar arithmetic never do)
+pub func hirMayCarryHandle(item: HirItem) -> bool {
+    if (item.kind != HirItemKind::Expression) { return false; }
+    if (item.op == "" && !item.is_lvalue) { return false; }
+    if (isHirCallLike(item)) { return item.requires_drop; }
+    if (item.op == "" || item.op == "get_field" || item.op == "?") { return item.requires_drop; }
+    return false;
+}
+
+/// True when an operand yields an owned value: an owned producer or an owning binding
+func operandIsOwned(items: Vec<HirItem>, root_idx: int, lower_bound: int, locals: Vec<OwnedLocal>, fresh: HashMap<string, int>) -> bool {
+    let kind = classifyProducer(items, root_idx, lower_bound, locals, fresh);
+    if (kind == producerOwned()) {
+        return true;
+    }
+    if (kind == producerIdentifier()) {
+        let src = findOwnedLocal(locals, get<HirItem>(items, root_idx).name);
+        if (src >= 0) {
+            return get<OwnedLocal>(locals, src).owning;
+        }
+    }
+    return false;
+}
+
+/// Classifies how the value produced by the expression rooted at root_idx is owned.
+/// A value is owned only when it is fresh: a constructor result, a call that receives no
+/// resource handles, or an aggregate built from owned parts. Anything that may alias other
+/// storage (field access, views, calls receiving handles) is borrowed and is never destroyed.
+/// fresh: functions known to return values that alias none of their arguments (collectFreshReturningFunctions)
+pub func classifyProducer(items: Vec<HirItem>, root_idx: int, lower_bound: int, locals: Vec<OwnedLocal>, fresh: HashMap<string, int>) -> int {
+    if (root_idx < lower_bound) {
+        return producerStatic();
+    }
+    let root = get<HirItem>(items, root_idx);
+    if (root.kind != HirItemKind::Expression) {
+        return producerStatic();
+    }
+    if (isHirBareIdentifier(root)) {
+        return producerIdentifier();
+    }
+    if (root.op == "get_field") {
+        return producerBorrowed();
+    }
+    let roots = hirOperandRoots(items, root_idx, lower_bound);
+    let r_len = veclen<int>(roots);
+    if (hirExprArity(root) > 0 && r_len == 0) {
+        return producerBorrowed();
+    }
+    if (root.op == "?") {
+        if (operandIsOwned(items, get<int>(roots, 0), lower_bound, locals, fresh)) {
+            return producerOwned();
+        }
+        return producerBorrowed();
+    }
+    if (!isHirCallLike(root)) {
+        return producerStatic();
+    }
+    if (root.op == "struct" || root.item_type == "struct") {
+        let mut fi = 0;
+        while (fi < r_len) {
+            let field_root = get<int>(roots, fi);
+            if (hirMayCarryHandle(get<HirItem>(items, field_root))) {
+                if (!operandIsOwned(items, field_root, lower_bound, locals, fresh)) {
+                    return producerBorrowed();
+                }
+            }
+            fi = fi + 1;
+        }
+        return producerOwned();
+    }
+    if (isBorrowingBuiltin(root.name)) {
+        return producerBorrowed();
+    }
+    if (isPassThroughBuiltin(root.name) || root.is_move) {
+        // The result is the first argument's handle; inserted elements must be owned too
+        if (!operandIsOwned(items, get<int>(roots, 0), lower_bound, locals, fresh)) {
+            return producerBorrowed();
+        }
+        let mut ai = 1;
+        while (ai < r_len) {
+            let arg_root = get<int>(roots, ai);
+            if (isInsertionArgument(root.name, ai)) {
+                if (hirMayCarryHandle(get<HirItem>(items, arg_root))) {
+                    if (!operandIsOwned(items, arg_root, lower_bound, locals, fresh)) {
+                        return producerBorrowed();
+                    }
+                }
+            }
+            ai = ai + 1;
+        }
+        return producerOwned();
+    }
+    if (isWrapperBuiltin(root.name)) {
+        return producerOwned();
+    }
+    if (isFreshResultBuiltin(root.name) || (lookupOr<string, int>(fresh, root.name, 0) == 1 && isConcreteOwningType(root.target_type))) {
+        return producerOwned();
+    }
+    // A call that receives resource handles may return storage aliasing them
+    let mut ci = 0;
+    while (ci < r_len) {
+        if (hirMayCarryHandle(get<HirItem>(items, get<int>(roots, ci)))) {
+            return producerBorrowed();
+        }
+        ci = ci + 1;
+    }
+    return producerOwned();
+}
+
+/// True when a value may safely outlive the function: it never refers to storage that an
+/// owning binding of this function destroys (parameters, statics, and leaked values qualify)
+pub func hirExprEscapable(items: Vec<HirItem>, root_idx: int, lower_bound: int, locals: Vec<OwnedLocal>) -> bool {
+    if (root_idx < lower_bound) {
+        return true;
+    }
+    let item = get<HirItem>(items, root_idx);
+    if (item.kind != HirItemKind::Expression) {
+        return true;
+    }
+    if (isHirBareIdentifier(item)) {
+        let src = findOwnedLocal(locals, item.name);
+        if (src < 0) {
+            return true;
+        }
+        let loc = get<OwnedLocal>(locals, src);
+        if (loc.owning) {
+            // A live owning binding is destroyed on return; a moved-out one is not
+            return !loc.live;
+        }
+        return loc.escapable;
+    }
+    if (item.op == "get_field" || item.op == "?" || isHirCallLike(item)) {
+        let roots = hirOperandRoots(items, root_idx, lower_bound);
+        let r_len = veclen<int>(roots);
+        if (hirExprArity(item) > 0 && r_len == 0) {
+            return false;
+        }
+        let mut ri = 0;
+        while (ri < r_len) {
+            if (!hirExprEscapable(items, get<int>(roots, ri), lower_bound, locals)) {
+                return false;
+            }
+            ri = ri + 1;
+        }
+    }
+    return true;
+}
+
+/// True when an expression is a call returning a fresh Option or iterator object whose payload is a view into
+/// storage owned elsewhere: the object itself is owned, its contents are not
+pub func isShellResultCall(items: Vec<HirItem>, root_idx: int, lower_bound: int) -> bool {
+    if (root_idx < lower_bound) { return false; }
+    let item = get<HirItem>(items, root_idx);
+    if (item.kind != HirItemKind::Expression || !isHirCallLike(item)) { return false; }
+    let name = collectionBaseName(item.name);
+    if (name == "salivo_vec_iter" || name == "salivo_deque_iter" || name == "salivo_map_iter" || name == "salivo_set_iter") { return true; }
+    if (name == "salivo_vec_next" || name == "salivo_deque_next" || name == "salivo_map_next" || name == "salivo_set_next") { return true; }
+    return name == "salivo_map_lookup" || name == "lookup";
+}
+
+/// Excluded-field list of an Option object that does not own its value
+pub func viewOptionExclusions() -> string {
+    return ",value,";
+}
+
+/// True when an owning binding holds an Option object whose value is a view (only the object is destroyed)
+pub func isViewOptionLocal(loc: OwnedLocal) -> bool {
+    return loc.dropped_fields == viewOptionExclusions() && startsWithText(loc.type_name, "Option<");
+}
+
+/// Prefix test on plain strings
+pub func startsWithText(text: string, prefix: string) -> bool {
+    let n = len(prefix);
+    if (len(text) < n) { return false; }
+    return slice(text, 0, n) == prefix;
+}
+
+/// Owning bindings to release when the binding at idx escapes: the storage it views, plus itself for a view Option
+pub func escapeReleaseSet(locals: Vec<OwnedLocal>, view_of: Vec<int>, view_owner: Vec<int>, idx: int, include_self: bool) -> Vec<int> {
+    let mut res = ownersViewedBy(locals, view_of, view_owner, idx);
+    if (include_self) {
+        res = push<int>(res, idx);
+    }
+    return res;
+}
+
+/// True when an expression is a pure view into storage owned by its operand (element or field access)
+pub func isViewProducer(items: Vec<HirItem>, root_idx: int, lower_bound: int) -> bool {
+    if (root_idx < lower_bound) { return false; }
+    let item = get<HirItem>(items, root_idx);
+    if (item.kind != HirItemKind::Expression) { return false; }
+    if (item.op == "get_field") { return true; }
+    return isHirCallLike(item) && isBorrowingBuiltin(item.name);
+}
+
+/// Call to a user function whose result is only ever a view of its arguments
+pub func isViewFunctionCall(items: Vec<HirItem>, root_idx: int, lower_bound: int, view_fns: HashMap<string, int>) -> bool {
+    if (root_idx < lower_bound) { return false; }
+    let item = get<HirItem>(items, root_idx);
+    return item.kind == HirItemKind::Expression && isHirCallLike(item) && has<string, int>(view_fns, item.name);
+}
+
+/// User functions whose every return is a parameter, a borrowing view, or a local bound to one, and whose body
+/// stores nothing (no insertions, struct literals, field writes or user calls that could keep an argument)
+/// Functions that return a new runtime resource wrapper: every return is a struct literal whose fields
+/// are all `int` results of runtime intrinsics (`DbRows { handle: rtdbquery(...) }`). Such a value
+/// aliases none of the call's arguments, so the caller owns it and may still destroy the arguments'
+/// owners. Deliberately narrow: anything built from parameters or other calls stays borrowed.
+pub func collectFreshReturningFunctions(items: Vec<HirItem>, f_indices: Vec<int>) -> HashMap<string, int> {
+    let mut fresh = mapNew<string, int>();
+    let f_count = veclen<int>(f_indices);
+    let h_len = veclen<HirItem>(items);
+    let mut fi = 0;
+    while (fi < f_count) {
+        let start = get<int>(f_indices, fi);
+        let fn_item = get<HirItem>(items, start);
+        let mut end = h_len;
+        if (fi + 1 < f_count) { end = get<int>(f_indices, fi + 1); }
+        let mut returns = 0;
+        let mut ok = true;
+        let mut k = start + 1;
+        while (k < end && ok) {
+            let it = get<HirItem>(items, k);
+            if (it.parent_fn_id == fn_item.id && (it.name == "return" || it.op == "return")) {
+                returns = returns + 1;
+                ok = it.right_id > 0 && isIntrinsicWrapperLiteral(items, k - 1, start + 1);
+            }
+            k = k + 1;
+        }
+        if (ok && returns > 0) {
+            fresh = put<string, int>(fresh, fn_item.name, 1);
+        }
+        fi = fi + 1;
+    }
+    return fresh;
+}
+
+/// True for a struct literal whose every field is an `int`-returning runtime intrinsic call
+func isIntrinsicWrapperLiteral(items: Vec<HirItem>, root_idx: int, lower_bound: int) -> bool {
+    if (root_idx < lower_bound) { return false; }
+    let root = get<HirItem>(items, root_idx);
+    if (root.kind != HirItemKind::Expression || !(root.op == "struct" || root.item_type == "struct")) { return false; }
+    let roots = hirOperandRoots(items, root_idx, lower_bound);
+    if (veclen<int>(roots) == 0) { return false; }
+    let mut i = 0;
+    while (i < veclen<int>(roots)) {
+        let f = get<HirItem>(items, get<int>(roots, i));
+        if (!isHirCallLike(f) || runtimeIntrinsicPart(f.name, 1) != "int") { return false; }
+        i = i + 1;
+    }
+    return true;
+}
+
+pub func collectViewReturningFunctions(items: Vec<HirItem>, f_indices: Vec<int>) -> HashMap<string, int> {
+    let mut fn_names = mapNew<string, int>();
+    let f_count = veclen<int>(f_indices);
+    let mut fi = 0;
+    while (fi < f_count) {
+        fn_names = put<string, int>(fn_names, get<HirItem>(items, get<int>(f_indices, fi)).name, 1);
+        fi = fi + 1;
+    }
+    let mut res = mapNew<string, int>();
+    let h_len = veclen<HirItem>(items);
+    fi = 0;
+    while (fi < f_count) {
+        let start = get<int>(f_indices, fi);
+        let fn_item = get<HirItem>(items, start);
+        let mut end = h_len;
+        if (fi + 1 < f_count) { end = get<int>(f_indices, fi + 1); }
+        let mut views = mapNew<string, int>();
+        let mut returns = 0;
+        let mut ok = true;
+        let mut k = start + 1;
+        while (k < end && ok) {
+            let it = get<HirItem>(items, k);
+            if (it.parent_fn_id == fn_item.id) {
+                if (it.op == "param") {
+                    views = put<string, int>(views, it.name, 1);
+                } else if (isHirLetBinding(it) && k - 1 > start) {
+                    let init = get<HirItem>(items, k - 1);
+                    if (isViewProducer(items, k - 1, start + 1) || has<string, int>(views, init.name)) {
+                        views = put<string, int>(views, it.name, 1);
+                    }
+                } else if (it.name == "return" && it.right_id > 0) {
+                    returns = returns + 1;
+                    let root = get<HirItem>(items, k - 1);
+                    let is_view_ident = !isHirCallLike(root) && root.op == "" && has<string, int>(views, root.name);
+                    if (!isViewProducer(items, k - 1, start + 1) && !is_view_ident) { ok = false; }
+                } else if (it.op == "struct" || it.op == "set_field") {
+                    ok = false;
+                } else if (isHirCallLike(it) && (has<string, int>(fn_names, it.name) || isInsertionArgument(it.name, 1) || isInsertionArgument(it.name, 2))) {
+                    ok = false;
+                }
+            }
+            k = k + 1;
+        }
+        if (ok && returns > 0) {
+            res = put<string, int>(res, fn_item.name, 1);
+        }
+        fi = fi + 1;
+    }
+    return res;
+}
+
+/// Live owning bindings a value refers to: owners reached directly, and owners of the views it names
+/// Owners of the storage an Option/iterator object views: those of its first operand (the collection or
+/// iterator); a lookup key is only read
+pub func collectShellOwners(items: Vec<HirItem>, root_idx: int, lower_bound: int, locals: Vec<OwnedLocal>, view_of: Vec<int>, view_owner: Vec<int>) -> Vec<int> {
+    let roots = hirOperandRoots(items, root_idx, lower_bound);
+    if (veclen<int>(roots) == 0) {
+        return vecNew<int>();
+    }
+    return collectAliasedOwners(items, get<int>(roots, 0), lower_bound, locals, view_of, view_owner);
+}
+
+pub func collectAliasedOwners(items: Vec<HirItem>, root_idx: int, lower_bound: int, locals: Vec<OwnedLocal>, view_of: Vec<int>, view_owner: Vec<int>) -> Vec<int> {
+    let mut sources = vecNew<int>();
+    if (root_idx < lower_bound) {
+        return sources;
+    }
+    let item = get<HirItem>(items, root_idx);
+    if (item.kind != HirItemKind::Expression) {
+        return sources;
+    }
+    if (isHirBareIdentifier(item)) {
+        let src = findOwnedLocal(locals, item.name);
+        if (src >= 0) {
+            let loc = get<OwnedLocal>(locals, src);
+            if (loc.owning) {
+                if (loc.live) {
+                    sources = push<int>(sources, src);
+                }
+            } else {
+                let owners = ownersViewedBy(locals, view_of, view_owner, src);
+                let o_len = veclen<int>(owners);
+                let mut oi = 0;
+                while (oi < o_len) {
+                    sources = push<int>(sources, get<int>(owners, oi));
+                    oi = oi + 1;
+                }
+            }
+        }
+        return sources;
+    }
+    if (item.op == "get_field" || item.op == "?" || isHirCallLike(item)) {
+        let roots = hirOperandRoots(items, root_idx, lower_bound);
+        let r_len = veclen<int>(roots);
+        let mut ri = 0;
+        while (ri < r_len) {
+            let nested = collectAliasedOwners(items, get<int>(roots, ri), lower_bound, locals, view_of, view_owner);
+            let n_len = veclen<int>(nested);
+            let mut ni = 0;
+            while (ni < n_len) {
+                sources = push<int>(sources, get<int>(nested, ni));
+                ni = ni + 1;
+            }
+            ri = ri + 1;
+        }
+    }
+    return sources;
+}
+
+/// Live owning bindings that the view binding at view_idx refers to
+pub func ownersViewedBy(locals: Vec<OwnedLocal>, view_of: Vec<int>, view_owner: Vec<int>, view_idx: int) -> Vec<int> {
+    let mut owners = vecNew<int>();
+    let n = veclen<int>(view_of);
+    let mut i = 0;
+    while (i < n) {
+        if (get<int>(view_of, i) == view_idx) {
+            let owner_idx = get<int>(view_owner, i);
+            let owner = get<OwnedLocal>(locals, owner_idx);
+            if (owner.owning && owner.live) {
+                owners = push<int>(owners, owner_idx);
+            }
+        }
+        i = i + 1;
+    }
+    return owners;
+}
+
+/// True when a view binding refers to an owner whose value moved to an untracked binding
+pub func viewOwnerMoved(locals: Vec<OwnedLocal>, view_of: Vec<int>, view_owner: Vec<int>, view_idx: int) -> bool {
+    let n = veclen<int>(view_of);
+    let mut i = 0;
+    while (i < n) {
+        if (get<int>(view_of, i) == view_idx) {
+            let owner = get<OwnedLocal>(locals, get<int>(view_owner, i));
+            if (owner.owning && !owner.live && !owner.dropped_explicitly && owner.in_scope) {
+                return true;
+            }
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+/// True when an in-scope view binding still refers to the owning binding at owner_idx
+pub func isOwnerViewed(locals: Vec<OwnedLocal>, view_of: Vec<int>, view_owner: Vec<int>, owner_idx: int) -> bool {
+    let n = veclen<int>(view_of);
+    let mut i = 0;
+    while (i < n) {
+        if (get<int>(view_owner, i) == owner_idx) {
+            let viewer = get<OwnedLocal>(locals, get<int>(view_of, i));
+            if (viewer.in_scope) {
+                return true;
+            }
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+/// Name of an in-scope view binding of the owner at owner_idx that is named again in HIR items (after, end), or ""
+pub func viewUsedAfter(items: Vec<HirItem>, locals: Vec<OwnedLocal>, view_of: Vec<int>, view_owner: Vec<int>, owner_idx: int, after: int, end: int) -> string {
+    let n = veclen<int>(view_of);
+    let mut i = 0;
+    while (i < n) {
+        if (get<int>(view_owner, i) == owner_idx) {
+            let viewer = get<OwnedLocal>(locals, get<int>(view_of, i));
+            if (viewer.in_scope && viewer.name != get<OwnedLocal>(locals, owner_idx).name) {
+                let mut j = after + 1;
+                while (j < end) {
+                    let it = get<HirItem>(items, j);
+                    if (isHirBareIdentifier(it) && it.name == viewer.name) { return viewer.name; }
+                    j = j + 1;
+                }
+            }
+        }
+        i = i + 1;
+    }
+    return "";
+}
+
+/// Every live owning binding of the function
+pub func allLiveOwners(locals: Vec<OwnedLocal>) -> Vec<int> {
+    let mut res = vecNew<int>();
+    let n = veclen<OwnedLocal>(locals);
+    let mut i = 0;
+    while (i < n) {
+        let loc = get<OwnedLocal>(locals, i);
+        if (loc.owning && loc.live) {
+            res = push<int>(res, i);
+        }
+        i = i + 1;
+    }
+    return res;
+}
+
+/// Owning bindings aliased by a borrowed value that outlives them stop owning: their storage is
+/// left undestroyed (a leak) so the borrowed value never observes freed memory
+pub func releaseOwningSources(locals: Vec<OwnedLocal>, sources: Vec<int>) -> Vec<OwnedLocal> {
+    let mut res = locals;
+    let n = veclen<int>(sources);
+    let mut i = 0;
+    while (i < n) {
+        res = setOwnedState(res, get<int>(sources, i), false, false, true);
+        i = i + 1;
+    }
+    return res;
+}
+
+/// Returns a copy of the binding table with one entry's ownership state replaced
+pub func setOwnedState(locals: Vec<OwnedLocal>, idx: int, owning: bool, live: bool, escapable: bool) -> Vec<OwnedLocal> {
+    let mut res = vecNew<OwnedLocal>();
+    let n = veclen<OwnedLocal>(locals);
+    let mut i = 0;
+    while (i < n) {
+        let loc = get<OwnedLocal>(locals, i);
+        if (i == idx) {
+            let updated = OwnedLocal {
+                name: loc.name,
+                type_name: loc.type_name,
+                decl_id: loc.decl_id,
+                depth: loc.depth,
+                owning: owning,
+                live: live,
+                in_scope: loc.in_scope,
+                escapable: escapable,
+                dropped_explicitly: loc.dropped_explicitly,
+                dropped_fields: loc.dropped_fields,
+            };
+            res = push<OwnedLocal>(res, updated);
+        } else {
+            res = push<OwnedLocal>(res, loc);
+        }
+        i = i + 1;
+    }
+    return res;
+}
+
+/// Marks an owning binding as destroyed by an explicit drop
+pub func markOwnedExplicitDrop(locals: Vec<OwnedLocal>, idx: int) -> Vec<OwnedLocal> {
+    let mut res = vecNew<OwnedLocal>();
+    let n = veclen<OwnedLocal>(locals);
+    let mut i = 0;
+    while (i < n) {
+        let loc = get<OwnedLocal>(locals, i);
+        if (i == idx) {
+            let dropped = OwnedLocal {
+                name: loc.name,
+                type_name: loc.type_name,
+                decl_id: loc.decl_id,
+                depth: loc.depth,
+                owning: loc.owning,
+                live: false,
+                in_scope: loc.in_scope,
+                escapable: loc.escapable,
+                dropped_explicitly: true,
+                dropped_fields: loc.dropped_fields,
+            };
+            res = push<OwnedLocal>(res, dropped);
+        } else {
+            res = push<OwnedLocal>(res, loc);
+        }
+        i = i + 1;
+    }
+    return res;
+}
+
+/// Name of the first explicitly dropped owning binding whose liveness differs between two paths, or ""
+pub func explicitDropDivergence(locals: Vec<OwnedLocal>, snap_a: Vec<int>, snap_b: Vec<int>, limit: int) -> string {
+    let len_a = veclen<int>(snap_a);
+    let len_b = veclen<int>(snap_b);
+    let len_locals = veclen<OwnedLocal>(locals);
+    let mut i = 0;
+    while (i < limit && i < len_a && i < len_b && i < len_locals) {
+        let loc = get<OwnedLocal>(locals, i);
+        if (loc.in_scope && loc.owning && loc.dropped_explicitly && get<int>(snap_a, i) != get<int>(snap_b, i)) {
+            return loc.name;
+        }
+        i = i + 1;
+    }
+    return "";
+}
+
+/// Owning bindings moved on only some paths stop owning: their value is left undestroyed
+/// (a leak) rather than destroyed on a path where it was moved away (a double free)
+pub func demoteDivergentLocals(locals: Vec<OwnedLocal>, snap_a: Vec<int>, snap_b: Vec<int>, limit: int) -> Vec<OwnedLocal> {
+    let mut res = locals;
+    let len_a = veclen<int>(snap_a);
+    let len_b = veclen<int>(snap_b);
+    let len_locals = veclen<OwnedLocal>(locals);
+    let mut i = 0;
+    while (i < limit && i < len_a && i < len_b && i < len_locals) {
+        let loc = get<OwnedLocal>(res, i);
+        if (loc.in_scope && loc.owning && get<int>(snap_a, i) != get<int>(snap_b, i)) {
+            res = setOwnedState(res, i, false, false, false);
+        }
+        i = i + 1;
+    }
+    return res;
+}
+
+/// Returns the if-frame stack with its top frame replaced
+pub func replaceTopIfFrame(frames: Vec<OwnershipIfFrame>, frame: OwnershipIfFrame) -> Vec<OwnershipIfFrame> {
+    let popped = popIfFrame(frames);
+    return push<OwnershipIfFrame>(popped, frame);
+}
+
+/// Returns the if-frame stack without its top frame
+pub func popIfFrame(frames: Vec<OwnershipIfFrame>) -> Vec<OwnershipIfFrame> {
+    let mut res = vecNew<OwnershipIfFrame>();
+    let n = veclen<OwnershipIfFrame>(frames);
+    let mut i = 0;
+    while (i < n - 1) {
+        res = push<OwnershipIfFrame>(res, get<OwnershipIfFrame>(frames, i));
+        i = i + 1;
+    }
+    return res;
+}
+
+/// Returns the loop-frame stack without its top frame
+pub func popLoopFrame(frames: Vec<OwnershipLoopFrame>) -> Vec<OwnershipLoopFrame> {
+    let mut res = vecNew<OwnershipLoopFrame>();
+    let n = veclen<OwnershipLoopFrame>(frames);
+    let mut i = 0;
+    while (i < n - 1) {
+        res = push<OwnershipLoopFrame>(res, get<OwnershipLoopFrame>(frames, i));
+        i = i + 1;
+    }
+    return res;
+}
+
+/// Finds the innermost enclosing while-loop frame (the target of break/continue), or -1
+pub func findInnermostWhileFrame(frames: Vec<OwnershipLoopFrame>) -> int {
+    let mut i = veclen<OwnershipLoopFrame>(frames) - 1;
+    while (i >= 0) {
+        if (get<OwnershipLoopFrame>(frames, i).is_while) {
+            return i;
+        }
+        i = i - 1;
+    }
+    return 0 - 1;
+}
+
+/// Lowers canonical typed HIR program into Control Flow Graph basic blocks (MIR)
+/// One MIR lowering and the return summaries it found (see lowerToMir)
+pub struct MirPassResult {
+    MirProgram program;
+    HashMap<string, int> summaries;
+}
+
+/// What a user function returns, for its callers: 1 when every return hands back a value the function
+/// owns (FRESH), 200 + mask when every return hands back a new value whose fields are owned or are the
+/// parameters in mask (BUILDS: the result takes those arguments over), 100 + k when every return hands
+/// back its parameter k's storage (PASS, `return push(v,
+/// x)`), absent otherwise. A first, quiet lowering collects them (a function's summary is used by the
+/// functions lowered after it); the second lowering also sees functions defined later.
+pub func lowerToMir(hir: HirProgram) -> MirProgram {
+    let first = lowerToMirPass(hir, mapNew<string, int>(), true);
+    return lowerToMirPass(hir, first.summaries, false).program;
+}
+
+/// Merges two return summaries of one function: equal ones stay, anything else is unknown (-1)
+pub func mergeReturnSummary(a: int, b: int) -> int {
+    if (a == 0) { return b; }
+    if (a == b) { return a; }
+    if ((a == 1 || a >= 200) && (b == 1 || b >= 200)) {
+        // FRESH is BUILDS with no parameters: the union of the kept parameters
+        let mut ma = 0;
+        if (a >= 200) { ma = a - 200; }
+        let mut mb = 0;
+        if (b >= 200) { mb = b - 200; }
+        let m = maskUnion(ma, mb);
+        if (m == 0) { return 1; }
+        return 200 + m;
+    }
+    return 0 - 1;
+}
+
+/// False for a generic owning type named without its type arguments (`Option`, `Vec`): no destructor
+/// can be resolved for it, so such a value is never destroyed
+pub func isConcreteOwningType(ty: string) -> bool {
+    return !(ty == "Option" || ty == "Result" || ty == "Vec" || ty == "HashMap" || ty == "HashSet" || ty == "Deque");
+}
+
+/// A PASS summary (100 + k)
+pub func isPassSummary(v: int) -> bool {
+    return v >= 100 && v < 200;
+}
+
+/// True when bit k of mask is set
+pub func maskHasBit(mask: int, k: int) -> bool {
+    if (k < 0 || k > 30) { return false; }
+    let mut m = mask;
+    let mut i = 0;
+    while (i < k) {
+        m = m / 2;
+        i = i + 1;
+    }
+    return m % 2 == 1;
+}
+
+/// Bitwise union of two masks
+pub func maskUnion(a: int, b: int) -> int {
+    let mut res = 0;
+    let mut bit = 1;
+    let mut x = a;
+    let mut y = b;
+    while (x > 0 || y > 0) {
+        if (x % 2 == 1 || y % 2 == 1) { res = res + bit; }
+        x = x / 2;
+        y = y / 2;
+        bit = bit * 2;
+    }
+    return res;
+}
+
+/// Mask of the parameters a returned new value keeps (a struct literal or some/ok/err whose
+/// handle-carrying parts are owned or are parameters / pass-throughs of parameters), 0 when it keeps
+/// none, -1 when it is not such a value
+pub func buildsMask(items: Vec<HirItem>, idx: int, lower_bound: int, locals: Vec<OwnedLocal>, fresh: HashMap<string, int>, p_names: Vec<string>) -> int {
+    if (idx < lower_bound) { return 0 - 1; }
+    let item = get<HirItem>(items, idx);
+    if (!isHirCallLike(item) || !(item.op == "struct" || item.item_type == "struct" || isWrapperBuiltin(item.name))) { return 0 - 1; }
+    let roots = hirOperandRoots(items, idx, lower_bound);
+    let mut mask = 0;
+    let mut i = 0;
+    while (i < veclen<int>(roots)) {
+        let r = get<int>(roots, i);
+        if (!returnsOwnedValue(items, r, lower_bound, locals, fresh)) {
+            let rn = passThroughRootName(items, r, lower_bound, fresh);
+            let pi = paramIndexOf(p_names, rn);
+            if (rn != "" && pi >= 0 && pi <= 30) {
+                let mut bit = 1;
+                let mut j = 0;
+                while (j < pi) { bit = bit * 2; j = j + 1; }
+                mask = maskUnion(mask, bit);
+            } else {
+                let sub_mask = buildsMask(items, r, lower_bound, locals, fresh, p_names);
+                if (sub_mask < 0) { return 0 - 1; }
+                mask = maskUnion(mask, sub_mask);
+            }
+        }
+        i = i + 1;
+    }
+    return mask;
+}
+
+/// True when a call to a BUILDS function gets an owned temporary at every position its result keeps:
+/// the result then owns them
+pub func buildsOwnedCall(items: Vec<HirItem>, idx: int, lower_bound: int, fresh: HashMap<string, int>, temp_owned: HashMap<int, int>) -> bool {
+    let item = get<HirItem>(items, idx);
+    let sv = lookupOr<string, int>(fresh, item.name, 0);
+    if (sv < 200) { return false; }
+    let roots = hirOperandRoots(items, idx, lower_bound);
+    let mut k = 0;
+    while (k < veclen<int>(roots)) {
+        if (maskHasBit(sv - 200, k) && !has<int, int>(temp_owned, get<int>(roots, k))) { return false; }
+        k = k + 1;
+    }
+    return true;
+}
+
+/// The binding a returned expression's storage comes from through pass-through calls (`push(v, x)`,
+/// a PASS user function), or "" when it is not a binding's storage
+pub func passThroughRootName(items: Vec<HirItem>, idx: int, lower_bound: int, summaries: HashMap<string, int>) -> string {
+    if (idx < lower_bound) { return ""; }
+    let item = get<HirItem>(items, idx);
+    if (item.kind != HirItemKind::Expression) { return ""; }
+    if (isHirBareIdentifier(item)) { return item.name; }
+    if (!isHirCallLike(item)) { return ""; }
+    let mut k = 0 - 1;
+    if (isPassThroughBuiltin(item.name)) {
+        k = 0;
+    } else if (isPassSummary(lookupOr<string, int>(summaries, item.name, 0))) {
+        k = lookupOr<string, int>(summaries, item.name, 0) - 100;
+    }
+    if (k < 0) { return ""; }
+    let roots = hirOperandRoots(items, idx, lower_bound);
+    if (k >= veclen<int>(roots)) { return ""; }
+    return passThroughRootName(items, get<int>(roots, k), lower_bound, summaries);
+}
+
+/// True when a returned expression is a value the function owns outright, checked strictly (a generic
+/// call's HIR type is its type argument, so handle detection alone misses `push(scope.names, x)`): an
+/// identifier of an owning type must be a live owning local, a pass-through call (push, a PASS
+/// function) must update such a local, struct literal fields and some/ok/err payloads must be owned
+/// the same way, and any other call must be an owned producer
+pub func returnsOwnedValue(items: Vec<HirItem>, idx: int, lower_bound: int, locals: Vec<OwnedLocal>, fresh: HashMap<string, int>) -> bool {
+    if (idx < lower_bound) { return false; }
+    let item = get<HirItem>(items, idx);
+    if (item.kind != HirItemKind::Expression) { return false; }
+    if (item.op == "get_field" || item.op == "?") { return false; }
+    if (isHirBareIdentifier(item)) {
+        let src = findOwnedLocal(locals, item.name);
+        if (src >= 0) {
+            return get<OwnedLocal>(locals, src).owning && get<OwnedLocal>(locals, src).live;
+        }
+        return !item.requires_drop;
+    }
+    if (!isHirCallLike(item)) {
+        return classifyProducer(items, idx, lower_bound, locals, fresh) != producerBorrowed();
+    }
+    let roots = hirOperandRoots(items, idx, lower_bound);
+    if (item.op == "struct" || item.item_type == "struct" || isWrapperBuiltin(item.name)) {
+        let mut i = 0;
+        while (i < veclen<int>(roots)) {
+            if (!returnsOwnedValue(items, get<int>(roots, i), lower_bound, locals, fresh)) { return false; }
+            i = i + 1;
+        }
+        return true;
+    }
+    let pass_root = passThroughRootName(items, idx, lower_bound, fresh);
+    if (pass_root != "" || isPassThroughBuiltin(item.name) || isPassSummary(lookupOr<string, int>(fresh, item.name, 0))) {
+        let src = findOwnedLocal(locals, pass_root);
+        return pass_root != "" && src >= 0 && get<OwnedLocal>(locals, src).owning && get<OwnedLocal>(locals, src).live;
+    }
+    if (isBorrowingBuiltin(item.name) && !item.requires_drop) {
+        // an element read (get/deqget/lookupOr carry the element type) that owns nothing, or a plain
+        // struct the backend copies out
+        return true;
+    }
+    return classifyProducer(items, idx, lower_bound, locals, fresh) == producerOwned();
+}
+
+/// Index of name in a parameter list, or -1
+pub func paramIndexOf(p_names: Vec<string>, name: string) -> int {
+    let mut i = 0;
+    while (i < veclen<string>(p_names)) {
+        if (get<string>(p_names, i) == name) { return i; }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+/// Reports an ownership error unless the lowering is the quiet summary pass
+pub func reportOwnershipErrorQ(quiet: bool, code: string, fn_name: string, message: string) {
+    if (!quiet) {
+        reportOwnershipError(code, fn_name, message);
+    }
+}
+
+pub func lowerToMirPass(hir: HirProgram, summaries_in: HashMap<string, int>, quiet: bool) -> MirPassResult {
+    let mut summaries = summaries_in;
+    let mut total_blocks = 0;
+    let mut arc_cleanups = 0;
+    let mut ownership_errors = 0;
+    let h_len = veclen<HirItem>(hir.items);
+
+    // Pass 1: Identify all function declarations
+    let mut f_indices = vecNew<int>();
+    if (h_len >= 100) {
+        f_indices = veccap<int>(500);
+    }
+    let mut i = 0;
+    while (i < h_len) {
+        let item = get<HirItem>(hir.items, i);
+        if (item.kind == HirItemKind::Function) {
+            f_indices = push<int>(f_indices, i);
+        }
+        i = i + 1;
+    }
+
+    let f_count = veclen<int>(f_indices);
+    let mut functions = veccap<MirFunction>(f_count + 8);
+    let mut view_fns = collectViewReturningFunctions(hir.items, f_indices);
+    let mut user_fns = mapNew<string, int>();
+    let mut ufi = 0;
+    while (ufi < veclen<int>(f_indices)) {
+        // 1: returns a scalar (never a view of its arguments), 2: may return a handle
+        let uf_item = get<HirItem>(hir.items, get<int>(f_indices, ufi));
+        let uf_ret = uf_item.item_type;
+        let mut uf_kind = 2;
+        if (uf_ret == "" || uf_ret == "void" || uf_ret == "int" || uf_ret == "i64" || uf_ret == "bool" || uf_ret == "float" ||
+            uf_ret == "f64" || uf_ret == "double" || uf_ret == "byte" || uf_ret == "u8" || uf_ret == "i32") {
+            uf_kind = 1;
+        }
+        user_fns = put<string, int>(user_fns, uf_item.name, uf_kind);
+        ufi = ufi + 1;
+    }
+    let mut fresh_fns = collectFreshReturningFunctions(hir.items, f_indices);
+    // Known return summaries: FRESH results are owned, PASS results view their argument's owners
+    let mut ski = 0;
+    while (ski < veclen<int>(f_indices)) {
+        let sk = get<HirItem>(hir.items, get<int>(f_indices, ski)).name;
+        let sv = lookupOr<string, int>(summaries, sk, 0);
+        if (sv == 1) {
+            fresh_fns = put<string, int>(fresh_fns, sk, 1);
+        } else if (isPassSummary(sv)) {
+            view_fns = put<string, int>(view_fns, sk, 1);
+            fresh_fns = put<string, int>(fresh_fns, sk, sv);
+        }
+        ski = ski + 1;
+    }
+    let mut f_idx = 0;
+
+    while (f_idx < f_count) {
+        let cur_item_idx = get<int>(f_indices, f_idx);
+        let fn_item = get<HirItem>(hir.items, cur_item_idx);
+
+        let mut next_item_idx = h_len;
+        if (f_idx + 1 < f_count) {
+            next_item_idx = get<int>(f_indices, f_idx + 1);
+        }
+        let mut uses_arena = false;
+        let mut ai = cur_item_idx;
+        while (ai < next_item_idx) {
+            let an = get<HirItem>(hir.items, ai).name;
+            if (an == "arenaReset" || an == "arenaMark") { uses_arena = true; }
+            ai = ai + 1;
+        }
+        // A function managing an arena owns only what is known without summaries: arenaReset reclaims
+        // values in bulk, so treating more call results as owned there would free reclaimed memory
+        let mut saved_fresh = mapNew<string, int>();
+        let mut saved_view = mapNew<string, int>();
+        if (uses_arena) {
+            saved_fresh = fresh_fns;
+            saved_view = view_fns;
+            fresh_fns = collectFreshReturningFunctions(hir.items, f_indices);
+            view_fns = collectViewReturningFunctions(hir.items, f_indices);
+        }
+
+        // Count statements, branches, and expressions belonging to this function
+        let mut stmts_in_fn = 0;
+        let mut has_branches = false;
+        let mut has_drops = false;
+        let mut has_ret_zero = false;
+        let mut fn_ret_val = 0;
+        let mut p_names = vecNew<string>();
+        let mut p_types = vecNew<string>();
+        let mut p_owning = vecNew<int>();
+        let mut local_vars_in_fn = 0;
+        let mut fn_summary = 0;
+        // HIR indices of owned temporaries (an owning value produced inside an expression), judged
+        // when they are produced, before their operands are consumed
+        let mut temp_owned = mapNew<int, int>();
+        // Locals holding another binding's storage through pass-through calls (`let w = push(v, 1)`)
+        let mut pass_alias = mapNew<string, string>();
+
+        let mut scan = cur_item_idx + 1;
+        while (scan < next_item_idx) {
+            let sub = get<HirItem>(hir.items, scan);
+            if (sub.parent_fn_id == fn_item.id || sub.parent_fn_id == 0) {
+                if (sub.op == "param") {
+                    p_names = push<string>(p_names, sub.name);
+                    let mut pty = sub.target_type;
+                    if (pty == "") { pty = sub.item_type; }
+                    p_types = push<string>(p_types, pty);
+                    if (sub.requires_drop) {
+                        p_owning = push<int>(p_owning, 1);
+                    } else {
+                        p_owning = push<int>(p_owning, 0);
+                    }
+                } else if (sub.kind == HirItemKind::Statement || sub.kind == HirItemKind::Expression) {
+                    stmts_in_fn = stmts_in_fn + 1;
+                    if (sub.is_lvalue || sub.op == "let" || sub.op == "mut") {
+                        local_vars_in_fn = local_vars_in_fn + 1;
+                    }
+                    if (sub.name == "if" || sub.name == "while" || sub.name == "for" || sub.name == "match" || sub.name == "try") {
+                        has_branches = true;
+                    }
+                    if (sub.name == "return") {
+                        let mut r_val = sub.int_val;
+                        if (r_val == 0 && scan + 1 < next_item_idx) {
+                            let next_sub = get<HirItem>(hir.items, scan + 1);
+                            if (next_sub.int_val != 0) {
+                                r_val = next_sub.int_val;
+                            }
+                        }
+                        if (r_val == 0) {
+                            has_ret_zero = true;
+                        } else if (fn_ret_val == 0) {
+                            fn_ret_val = r_val;
+                        }
+                    }
+                } else if (sub.kind == HirItemKind::DropGlue || sub.requires_drop) {
+                    has_drops = true;
+                }
+            }
+            scan = scan + 1;
+        }
+
+        if (fn_item.name == "main" && has_ret_zero) {
+            fn_ret_val = 0;
+        }
+
+        let mut p_count = fn_item.int_val;
+        if (veclen<string>(p_names) > p_count) {
+            p_count = veclen<string>(p_names);
+        }
+        if (veclen<string>(p_names) == 0 && p_count > 0) {
+            let mut pi = 0;
+            while (pi < p_count) {
+                p_names = push<string>(p_names, "arg" + intToStr(pi));
+                p_types = push<string>(p_types, "int");
+                p_owning = push<int>(p_owning, 0);
+                pi = pi + 1;
+            }
+        }
+
+        let mut blocks = vecNew<MirBlock>();
+        let mut entry_succ_count = 1;
+        if (has_branches) {
+            entry_succ_count = 2;
+        }
+
+        // Build executable instruction stream for the entry block
+        let mut cur_insts = vecNew<MirInstruction>();
+        let mut cur_label = "entry";
+        let mut mir_inst_id = 1;
+        let p_len = veclen<string>(p_names);
+        let mut pi = 0;
+        while (pi < p_len) {
+            let pname = get<string>(p_names, pi);
+            let ptype = get<string>(p_types, pi);
+            let p_inst = MirInstruction {
+                id: mir_inst_id,
+                kind: MirInstructionKind::Store,
+                dest_local: pi + 1,
+                op: "param",
+                op1: pi,
+                op2: 0,
+                target_name: pname,
+                callee: "",
+                type_name: ptype,
+                line: fn_item.line,
+            };
+            cur_insts = push<MirInstruction>(cur_insts, p_inst);
+            mir_inst_id = mir_inst_id + 1;
+            pi = pi + 1;
+        }
+
+        let mut if_stack = vecNew<int>();
+        let mut while_stack = vecNew<int>();
+
+        // Ownership analysis state: owning bindings, lexical depth, and structured control-flow frames.
+        // Parameters are borrowed from the caller and are never destroyed by the callee.
+        let mut owned = vecNew<OwnedLocal>();
+        // View bindings (element/field borrows) paired with the owning bindings whose storage they refer to
+        let mut view_of = vecNew<int>();
+        let mut view_owner = vecNew<int>();
+        let mut owned_decl_count = 0;
+        let mut scope_depth = 0;
+        let mut flow_dead = false;
+        let mut if_frames = vecNew<OwnershipIfFrame>();
+        let mut loop_frames = vecNew<OwnershipLoopFrame>();
+        let fn_lower_bound = cur_item_idx + 1;
+
+        // Short-circuit logic: `a && b` / `a || b` evaluate b only when needed (see collectLogicalRhsStarts)
+        let logic_rhs_starts = collectLogicalRhsStarts(hir.items, cur_item_idx + 1, next_item_idx);
+        let logic_starts_len = veclen<int>(logic_rhs_starts);
+        let mut logic_positions = mapNew<int, int>();
+        let mut lpi = 0;
+        while (lpi < logic_starts_len) {
+            logic_positions = put<int, int>(logic_positions, get<int>(logic_rhs_starts, lpi), 1);
+            lpi = lpi + 1;
+        }
+
+        let mut scan2 = cur_item_idx + 1;
+        while (scan2 < next_item_idx) {
+            let sub = get<HirItem>(hir.items, scan2);
+            // Right operand of a logical operator begins here: branch on the left operand first
+            let mut logic_k = 0;
+            if (!has<int, int>(logic_positions, scan2)) {
+                // no logical right operand starts at this item
+                logic_k = logic_starts_len;
+            }
+            while (logic_k < logic_starts_len) {
+                if (get<int>(logic_rhs_starts, logic_k) == scan2) {
+                    let logic_op_idx = cur_item_idx + 1 + logic_k;
+                    let logic_op = get<HirItem>(hir.items, logic_op_idx);
+                    let lhs_store = makeLogicStore(mir_inst_id, logic_op_idx);
+                    cur_insts = push<MirInstruction>(cur_insts, lhs_store);
+                    mir_inst_id = mir_inst_id + 1;
+                    let lhs_load = makeLogicLoad(mir_inst_id, logic_op_idx);
+                    cur_insts = push<MirInstruction>(cur_insts, lhs_load);
+                    mir_inst_id = mir_inst_id + 1;
+                    let mut logic_tag = 30;
+                    if (logic_op.op == "||") {
+                        logic_tag = 31;
+                    }
+                    let logic_term = MirTerminator {
+                        kind: MirTerminatorKind::BranchCond,
+                        target_block_1: logic_op_idx,
+                        target_block_2: logic_tag,
+                        return_val: 0,
+                    };
+                    let lhs_blk = MirBlock {
+                        id: total_blocks + 1,
+                        label: cur_label,
+                        statement_count: veclen<MirInstruction>(cur_insts),
+                        successor_count: 2,
+                        instructions: cur_insts,
+                        terminator: logic_term,
+                    };
+                    blocks = push<MirBlock>(blocks, lhs_blk);
+                    total_blocks = total_blocks + 1;
+                    cur_label = "logic_rhs_" + intToStr(logic_op_idx);
+                    cur_insts = vecNew<MirInstruction>();
+                }
+                logic_k = logic_k + 1;
+            }
+            if (isHirLogicalOp(sub)) {
+                // Right operand evaluated: store it and join
+                let rhs_store = makeLogicStore(mir_inst_id, scan2);
+                cur_insts = push<MirInstruction>(cur_insts, rhs_store);
+                mir_inst_id = mir_inst_id + 1;
+                let join_term = MirTerminator {
+                    kind: MirTerminatorKind::Goto,
+                    target_block_1: scan2,
+                    target_block_2: 32,
+                    return_val: 0,
+                };
+                let rhs_blk = MirBlock {
+                    id: total_blocks + 1,
+                    label: cur_label,
+                    statement_count: veclen<MirInstruction>(cur_insts),
+                    successor_count: 1,
+                    instructions: cur_insts,
+                    terminator: join_term,
+                };
+                blocks = push<MirBlock>(blocks, rhs_blk);
+                total_blocks = total_blocks + 1;
+                cur_label = "logic_join_" + intToStr(scan2);
+                cur_insts = vecNew<MirInstruction>();
+                let join_load = makeLogicLoad(mir_inst_id, scan2);
+                cur_insts = push<MirInstruction>(cur_insts, join_load);
+                mir_inst_id = mir_inst_id + 1;
+            } else if (sub.parent_fn_id == fn_item.id || sub.parent_fn_id == 0) {
+                let mut operand1 = sub.int_val;
+                let mut operand2 = sub.right_id;
+
+                let mut resolved_type = sub.target_type;
+                if (resolved_type == "") {
+                    resolved_type = sub.item_type;
+                }
+
+                if (sub.kind == HirItemKind::Statement && sub.op != "param") {
+                    if (sub.name == "if" || sub.op == "if" || sub.op == "branch") {
+                        let if_frame = OwnershipIfFrame {
+                            entry_live: snapshotOwnedLive(owned),
+                            entry_dead: flow_dead,
+                            then_live: vecNew<int>(),
+                            then_dead: false,
+                            has_else: false,
+                        };
+                        if_frames = push<OwnershipIfFrame>(if_frames, if_frame);
+                        scope_depth = scope_depth + 1;
+                        if_stack = push<int>(if_stack, sub.id);
+                        let b_term = MirTerminator {
+                            kind: MirTerminatorKind::BranchCond,
+                            target_block_1: sub.id,
+                            target_block_2: 20,
+                            return_val: 0,
+                        };
+                        let blk = MirBlock {
+                            id: total_blocks + 1,
+                            label: cur_label,
+                            statement_count: veclen<MirInstruction>(cur_insts),
+                            successor_count: 2,
+                            instructions: cur_insts,
+                            terminator: b_term,
+                        };
+                        blocks = push<MirBlock>(blocks, blk);
+                        total_blocks = total_blocks + 1;
+                        cur_label = "then_" + intToStr(sub.id);
+                        cur_insts = vecNew<MirInstruction>();
+                    } else if (sub.name == "else" || sub.op == "else" || sub.op == "branch_else") {
+                        let else_frames_len = veclen<OwnershipIfFrame>(if_frames);
+                        if (else_frames_len > 0) {
+                            let then_frame = get<OwnershipIfFrame>(if_frames, else_frames_len - 1);
+                            if (!flow_dead) {
+                                let then_drops = collectOwnedDrops(owned, scope_depth, 0 - 1, mir_inst_id);
+                                cur_insts = appendMirInstructions(cur_insts, then_drops);
+                                mir_inst_id = mir_inst_id + veclen<MirInstruction>(then_drops);
+                            }
+                            owned = endOwnedScope(owned, scope_depth);
+                            let else_frame = OwnershipIfFrame {
+                                entry_live: then_frame.entry_live,
+                                entry_dead: then_frame.entry_dead,
+                                then_live: snapshotOwnedLive(owned),
+                                then_dead: flow_dead,
+                                has_else: true,
+                            };
+                            if_frames = replaceTopIfFrame(if_frames, else_frame);
+                            owned = restoreOwnedLive(owned, then_frame.entry_live);
+                            flow_dead = then_frame.entry_dead;
+                        }
+                        let st_len = veclen<int>(if_stack);
+                        let mut this_if_id = 0;
+                        if (st_len > 0) {
+                            this_if_id = get<int>(if_stack, st_len - 1);
+                        }
+                        let mut is_post_ret = false;
+                        if (len(cur_label) >= 8 && (slice(cur_label, 0, 8) == "post_ret" || slice(cur_label, 0, 8) == "post_bre" || slice(cur_label, 0, 8) == "post_con")) {
+                            is_post_ret = true;
+                        }
+                        if (!is_post_ret) {
+                            let b_term = MirTerminator {
+                                kind: MirTerminatorKind::Goto,
+                                target_block_1: this_if_id,
+                                target_block_2: 10,
+                                return_val: 0,
+                            };
+                            let blk = MirBlock {
+                                id: total_blocks + 1,
+                                label: cur_label,
+                                statement_count: veclen<MirInstruction>(cur_insts),
+                                successor_count: 1,
+                                instructions: cur_insts,
+                                terminator: b_term,
+                            };
+                            blocks = push<MirBlock>(blocks, blk);
+                            total_blocks = total_blocks + 1;
+                        }
+                        cur_label = "else_" + intToStr(this_if_id);
+                        cur_insts = vecNew<MirInstruction>();
+                    } else if (sub.name == "if_end" || sub.op == "if_end" || sub.op == "branch_end") {
+                        let end_frames_len = veclen<OwnershipIfFrame>(if_frames);
+                        if (end_frames_len > 0) {
+                            let merge_frame = get<OwnershipIfFrame>(if_frames, end_frames_len - 1);
+                            if_frames = popIfFrame(if_frames);
+                            if (!flow_dead) {
+                                let branch_drops = collectOwnedDrops(owned, scope_depth, 0 - 1, mir_inst_id);
+                                cur_insts = appendMirInstructions(cur_insts, branch_drops);
+                                mir_inst_id = mir_inst_id + veclen<MirInstruction>(branch_drops);
+                            }
+                            owned = endOwnedScope(owned, scope_depth);
+                            if (scope_depth > 0) {
+                                scope_depth = scope_depth - 1;
+                            }
+                            let mut a_live = snapshotOwnedLive(owned);
+                            let mut a_dead = flow_dead;
+                            let mut b_live = merge_frame.entry_live;
+                            let mut b_dead = merge_frame.entry_dead;
+                            if (merge_frame.has_else) {
+                                a_live = merge_frame.then_live;
+                                a_dead = merge_frame.then_dead;
+                                b_live = snapshotOwnedLive(owned);
+                                b_dead = flow_dead;
+                            }
+                            if (a_dead && b_dead) {
+                                owned = restoreOwnedLive(owned, merge_frame.entry_live);
+                                flow_dead = true;
+                            } else if (a_dead) {
+                                owned = restoreOwnedLive(owned, b_live);
+                                flow_dead = false;
+                            } else if (b_dead) {
+                                owned = restoreOwnedLive(owned, a_live);
+                                flow_dead = false;
+                            } else {
+                                let diverged = explicitDropDivergence(owned, a_live, b_live, veclen<int>(merge_frame.entry_live));
+                                if (diverged != "") {
+                                    reportOwnershipErrorQ(quiet, "OWN003", fn_item.name, "'" + diverged + "' is dropped on only some branches of an if statement");
+                                    ownership_errors = ownership_errors + 1;
+                                }
+                                owned = restoreOwnedLive(owned, a_live);
+                                owned = demoteDivergentLocals(owned, a_live, b_live, veclen<int>(merge_frame.entry_live));
+                                flow_dead = false;
+                            }
+                        }
+                        let st_len = veclen<int>(if_stack);
+                        let mut this_if_id = 0;
+                        if (st_len > 0) {
+                            this_if_id = get<int>(if_stack, st_len - 1);
+                            let mut new_if_st = vecNew<int>();
+                            let mut si = 0;
+                            while (si < st_len - 1) {
+                                new_if_st = push<int>(new_if_st, get<int>(if_stack, si));
+                                si = si + 1;
+                            }
+                            if_stack = new_if_st;
+                        }
+                        let mut is_post_ret = false;
+                        if (len(cur_label) >= 8 && (slice(cur_label, 0, 8) == "post_ret" || slice(cur_label, 0, 8) == "post_bre" || slice(cur_label, 0, 8) == "post_con")) {
+                            is_post_ret = true;
+                        }
+                        if (!is_post_ret) {
+                            let b_term = MirTerminator {
+                                kind: MirTerminatorKind::Goto,
+                                target_block_1: this_if_id,
+                                target_block_2: 11,
+                                return_val: 0,
+                            };
+                            let blk = MirBlock {
+                                id: total_blocks + 1,
+                                label: cur_label,
+                                statement_count: veclen<MirInstruction>(cur_insts),
+                                successor_count: 1,
+                                instructions: cur_insts,
+                                terminator: b_term,
+                            };
+                            blocks = push<MirBlock>(blocks, blk);
+                            total_blocks = total_blocks + 1;
+                        }
+                        cur_label = "merge_" + intToStr(this_if_id);
+                        cur_insts = vecNew<MirInstruction>();
+                    } else if (sub.name == "while_start" || sub.op == "while_start" || sub.op == "loop_start") {
+                        while_stack = push<int>(while_stack, sub.id);
+                        let mut is_post_ret = false;
+                        if (len(cur_label) >= 8 && (slice(cur_label, 0, 8) == "post_ret" || slice(cur_label, 0, 8) == "post_bre" || slice(cur_label, 0, 8) == "post_con")) {
+                            is_post_ret = true;
+                        }
+                        if (!is_post_ret) {
+                            let b_term = MirTerminator {
+                                kind: MirTerminatorKind::Goto,
+                                target_block_1: sub.id,
+                                target_block_2: 12,
+                                return_val: 0,
+                            };
+                            let blk = MirBlock {
+                                id: total_blocks + 1,
+                                label: cur_label,
+                                statement_count: veclen<MirInstruction>(cur_insts),
+                                successor_count: 1,
+                                instructions: cur_insts,
+                                terminator: b_term,
+                            };
+                            blocks = push<MirBlock>(blocks, blk);
+                            total_blocks = total_blocks + 1;
+                        }
+                        cur_label = "while_cond_" + intToStr(sub.id);
+                        cur_insts = vecNew<MirInstruction>();
+                    } else if (sub.name == "while_cond" || sub.op == "while_cond" || sub.op == "loop_cond") {
+                        let while_frame = OwnershipLoopFrame {
+                            entry_live: snapshotOwnedLive(owned),
+                            entry_dead: flow_dead,
+                            body_depth: scope_depth + 1,
+                            is_while: true,
+                        };
+                        loop_frames = push<OwnershipLoopFrame>(loop_frames, while_frame);
+                        scope_depth = scope_depth + 1;
+                        let st_len = veclen<int>(while_stack);
+                        let mut this_w_id = 0;
+                        if (st_len > 0) {
+                            this_w_id = get<int>(while_stack, st_len - 1);
+                        }
+                        let b_term = MirTerminator {
+                            kind: MirTerminatorKind::BranchCond,
+                            target_block_1: this_w_id,
+                            target_block_2: 13,
+                            return_val: 0,
+                        };
+                        let blk = MirBlock {
+                            id: total_blocks + 1,
+                            label: cur_label,
+                            statement_count: veclen<MirInstruction>(cur_insts),
+                            successor_count: 2,
+                            instructions: cur_insts,
+                            terminator: b_term,
+                        };
+                        blocks = push<MirBlock>(blocks, blk);
+                        total_blocks = total_blocks + 1;
+                        cur_label = "while_body_" + intToStr(this_w_id);
+                        cur_insts = vecNew<MirInstruction>();
+                    } else if (sub.name == "while_end" || sub.op == "while_end" || sub.op == "loop_end") {
+                        let loops_len = veclen<OwnershipLoopFrame>(loop_frames);
+                        if (loops_len > 0) {
+                            let body_frame = get<OwnershipLoopFrame>(loop_frames, loops_len - 1);
+                            loop_frames = popLoopFrame(loop_frames);
+                            if (!flow_dead) {
+                                let body_drops = collectOwnedDrops(owned, scope_depth, 0 - 1, mir_inst_id);
+                                cur_insts = appendMirInstructions(cur_insts, body_drops);
+                                mir_inst_id = mir_inst_id + veclen<MirInstruction>(body_drops);
+                                let moved_in_loop = explicitDropDivergence(owned, snapshotOwnedLive(owned), body_frame.entry_live, veclen<int>(body_frame.entry_live));
+                                if (moved_in_loop != "") {
+                                    reportOwnershipErrorQ(quiet, "OWN002", fn_item.name, "'" + moved_in_loop + "' is dropped inside a loop body and not re-initialized before the next iteration");
+                                    ownership_errors = ownership_errors + 1;
+                                }
+                            }
+                            let body_end_live = snapshotOwnedLive(owned);
+                            let body_end_dead = flow_dead;
+                            owned = endOwnedScope(owned, scope_depth);
+                            if (scope_depth > 0) {
+                                scope_depth = scope_depth - 1;
+                            }
+                            owned = restoreOwnedLive(owned, body_frame.entry_live);
+                            if (!body_end_dead) {
+                                owned = demoteDivergentLocals(owned, body_end_live, body_frame.entry_live, veclen<int>(body_frame.entry_live));
+                            }
+                            flow_dead = body_frame.entry_dead;
+                        }
+                        let st_len = veclen<int>(while_stack);
+                        let mut this_w_id = 0;
+                        if (st_len > 0) {
+                            this_w_id = get<int>(while_stack, st_len - 1);
+                            let mut new_w_st = vecNew<int>();
+                            let mut si = 0;
+                            while (si < st_len - 1) {
+                                new_w_st = push<int>(new_w_st, get<int>(while_stack, si));
+                                si = si + 1;
+                            }
+                            while_stack = new_w_st;
+                        }
+                        let mut is_post_ret = false;
+                        if (len(cur_label) >= 8 && (slice(cur_label, 0, 8) == "post_ret" || slice(cur_label, 0, 8) == "post_bre" || slice(cur_label, 0, 8) == "post_con")) {
+                            is_post_ret = true;
+                        }
+                        if (!is_post_ret) {
+                            let b_term = MirTerminator {
+                                kind: MirTerminatorKind::Goto,
+                                target_block_1: this_w_id,
+                                target_block_2: 14,
+                                return_val: 0,
+                            };
+                            let blk = MirBlock {
+                                id: total_blocks + 1,
+                                label: cur_label,
+                                statement_count: veclen<MirInstruction>(cur_insts),
+                                successor_count: 1,
+                                instructions: cur_insts,
+                                terminator: b_term,
+                            };
+                            blocks = push<MirBlock>(blocks, blk);
+                            total_blocks = total_blocks + 1;
+                        }
+                        cur_label = "while_end_" + intToStr(this_w_id);
+                        cur_insts = vecNew<MirInstruction>();
+                    } else if (sub.op == "return" || sub.name == "return") {
+                        if (!flow_dead) {
+                            let mut moved_out_idx = 0 - 1;
+                            let mut ret_coerced = false;
+                            if (sub.right_id > 0 && scan2 - 1 >= fn_lower_bound && fn_item.item_type == "String") {
+                                if (isHirCStringValued(get<HirItem>(hir.items, scan2 - 1))) {
+                                    // `return "text"` from a String function returns an owned copy
+                                    let ret_coerce = makeStringFromCStr(mir_inst_id);
+                                    cur_insts = push<MirInstruction>(cur_insts, ret_coerce);
+                                    mir_inst_id = mir_inst_id + 1;
+                                    ret_coerced = true;
+                                }
+                            }
+                            if (!ret_coerced && sub.right_id > 0 && scan2 - 1 >= fn_lower_bound) {
+                                let ret_root_idx = scan2 - 1;
+                                let ret_kind = classifyProducer(hir.items, ret_root_idx, fn_lower_bound, owned, fresh_fns);
+                                let ret_root = get<HirItem>(hir.items, ret_root_idx);
+                                if (ret_kind == producerIdentifier()) {
+                                    let ret_src = findOwnedLocal(owned, ret_root.name);
+                                    if (ret_src >= 0) {
+                                        let ret_loc = get<OwnedLocal>(owned, ret_src);
+                                        if (ret_loc.owning && ret_loc.live && isViewOptionLocal(ret_loc)) {
+                                            // A returned view Option keeps its object and the storage it views alive
+                                            owned = releaseOwningSources(owned, escapeReleaseSet(owned, view_of, view_owner, ret_src, true));
+                                        } else if (ret_loc.owning) {
+                                            if (!ret_loc.live || ret_loc.dropped_fields != "") {
+                                                reportOwnershipErrorQ(quiet, "OWN001", fn_item.name, "'" + ret_root.name + "' is returned after it was moved or dropped");
+                                                ownership_errors = ownership_errors + 1;
+                                            } else {
+                                                moved_out_idx = ret_src;
+                                                owned = releaseOwningSources(owned, ownersViewedBy(owned, view_of, view_owner, ret_src));
+                                            }
+                                        } else if (viewOwnerMoved(owned, view_of, view_owner, ret_src)) {
+                                            // The viewed storage moved to an untracked binding: destroy nothing on this return
+                                            owned = releaseOwningSources(owned, allLiveOwners(owned));
+                                        } else {
+                                            // A returned view outlives the call: its owners must not be destroyed
+                                            owned = releaseOwningSources(owned, ownersViewedBy(owned, view_of, view_owner, ret_src));
+                                        }
+                                    }
+                                } else if (ret_kind == producerBorrowed() && hirMayCarryHandle(ret_root)) {
+                                    // The returned value may refer to owning locals: they must outlive the call
+                                    owned = releaseOwningSources(owned, collectAliasedOwners(hir.items, ret_root_idx, fn_lower_bound, owned, view_of, view_owner));
+                                }
+                            }
+                            // What this return hands back, for the function's summary
+                            let mut this_ret = 0 - 1;
+                            if (sub.right_id <= 0) {
+                                this_ret = 0;
+                            } else if (ret_coerced) {
+                                this_ret = 1;
+                            } else if (scan2 - 1 >= fn_lower_bound) {
+                                if (returnsOwnedValue(hir.items, scan2 - 1, fn_lower_bound, owned, fresh_fns) || moved_out_idx >= 0) {
+                                    this_ret = 1;
+                                } else {
+                                    let mut rn = passThroughRootName(hir.items, scan2 - 1, fn_lower_bound, fresh_fns);
+                                    let mut hops = 0;
+                                    while (lookupOr<string, string>(pass_alias, rn, "") != "" && hops < 32) {
+                                        rn = lookupOr<string, string>(pass_alias, rn, "");
+                                        hops = hops + 1;
+                                    }
+                                    let rpi = paramIndexOf(p_names, rn);
+                                    if (rn != "" && rpi >= 0) {
+                                        this_ret = 100 + rpi;
+                                    } else {
+                                        let bm = buildsMask(hir.items, scan2 - 1, fn_lower_bound, owned, fresh_fns, p_names);
+                                        if (bm > 0) {
+                                            this_ret = 200 + bm;
+                                        }
+                                    }
+                                }
+                            }
+                            if (this_ret != 0) {
+                                fn_summary = mergeReturnSummary(fn_summary, this_ret);
+                            }
+                            let return_drops = collectOwnedDrops(owned, 0, moved_out_idx, mir_inst_id);
+                            cur_insts = appendMirInstructions(cur_insts, return_drops);
+                            mir_inst_id = mir_inst_id + veclen<MirInstruction>(return_drops);
+                        }
+                        flow_dead = true;
+
+                        let r_term = MirTerminator {
+                            kind: MirTerminatorKind::Return,
+                            target_block_1: 0,
+                            target_block_2: 0,
+                            return_val: operand1,
+                        };
+                        let blk = MirBlock {
+                            id: total_blocks + 1,
+                            label: cur_label,
+                            statement_count: veclen<MirInstruction>(cur_insts),
+                            successor_count: 0,
+                            instructions: cur_insts,
+                            terminator: r_term,
+                        };
+                        blocks = push<MirBlock>(blocks, blk);
+                        total_blocks = total_blocks + 1;
+                        cur_label = "post_ret_" + intToStr(sub.id);
+                        cur_insts = vecNew<MirInstruction>();
+                    } else if (sub.name == "break" || sub.op == "break") {
+                        let ws_len = veclen<int>(while_stack);
+                        if (ws_len > 0) {
+                            let break_frame_idx = findInnermostWhileFrame(loop_frames);
+                            if (!flow_dead && break_frame_idx >= 0) {
+                                let break_frame = get<OwnershipLoopFrame>(loop_frames, break_frame_idx);
+                                let moved_before_break = explicitDropDivergence(owned, snapshotOwnedLive(owned), break_frame.entry_live, veclen<int>(break_frame.entry_live));
+                                if (moved_before_break != "") {
+                                    reportOwnershipErrorQ(quiet, "OWN002", fn_item.name, "'" + moved_before_break + "' is dropped inside a loop body before break");
+                                    ownership_errors = ownership_errors + 1;
+                                }
+                                owned = demoteDivergentLocals(owned, snapshotOwnedLive(owned), break_frame.entry_live, veclen<int>(break_frame.entry_live));
+                                let break_drops = collectOwnedDrops(owned, break_frame.body_depth, 0 - 1, mir_inst_id);
+                                cur_insts = appendMirInstructions(cur_insts, break_drops);
+                                mir_inst_id = mir_inst_id + veclen<MirInstruction>(break_drops);
+                            }
+                            flow_dead = true;
+                            let loop_id = get<int>(while_stack, ws_len - 1);
+                            let break_term = MirTerminator {
+                                kind: MirTerminatorKind::Goto,
+                                target_block_1: loop_id,
+                                target_block_2: 1,
+                                return_val: 0,
+                            };
+                            let blk = MirBlock {
+                                id: total_blocks + 1,
+                                label: cur_label,
+                                statement_count: veclen<MirInstruction>(cur_insts),
+                                successor_count: 1,
+                                instructions: cur_insts,
+                                terminator: break_term,
+                            };
+                            blocks = push<MirBlock>(blocks, blk);
+                            total_blocks = total_blocks + 1;
+                            cur_label = "post_break_" + intToStr(sub.id);
+                            cur_insts = vecNew<MirInstruction>();
+                        }
+                    } else if (sub.name == "continue" || sub.op == "continue") {
+                        let ws_len = veclen<int>(while_stack);
+                        if (ws_len > 0) {
+                            let continue_frame_idx = findInnermostWhileFrame(loop_frames);
+                            if (!flow_dead && continue_frame_idx >= 0) {
+                                let continue_frame = get<OwnershipLoopFrame>(loop_frames, continue_frame_idx);
+                                let moved_before_continue = explicitDropDivergence(owned, snapshotOwnedLive(owned), continue_frame.entry_live, veclen<int>(continue_frame.entry_live));
+                                if (moved_before_continue != "") {
+                                    reportOwnershipErrorQ(quiet, "OWN002", fn_item.name, "'" + moved_before_continue + "' is dropped inside a loop body before continue");
+                                    ownership_errors = ownership_errors + 1;
+                                }
+                                owned = demoteDivergentLocals(owned, snapshotOwnedLive(owned), continue_frame.entry_live, veclen<int>(continue_frame.entry_live));
+                                let continue_drops = collectOwnedDrops(owned, continue_frame.body_depth, 0 - 1, mir_inst_id);
+                                cur_insts = appendMirInstructions(cur_insts, continue_drops);
+                                mir_inst_id = mir_inst_id + veclen<MirInstruction>(continue_drops);
+                            }
+                            flow_dead = true;
+                            let loop_id = get<int>(while_stack, ws_len - 1);
+                            let cont_term = MirTerminator {
+                                kind: MirTerminatorKind::Goto,
+                                target_block_1: loop_id,
+                                target_block_2: 2,
+                                return_val: 0,
+                            };
+                            let blk = MirBlock {
+                                id: total_blocks + 1,
+                                label: cur_label,
+                                statement_count: veclen<MirInstruction>(cur_insts),
+                                successor_count: 1,
+                                instructions: cur_insts,
+                                terminator: cont_term,
+                            };
+                            blocks = push<MirBlock>(blocks, blk);
+                            total_blocks = total_blocks + 1;
+                            cur_label = "post_continue_" + intToStr(sub.id);
+                            cur_insts = vecNew<MirInstruction>();
+                        }
+                    } else if (sub.name == "block_start") {
+                        scope_depth = scope_depth + 1;
+                    } else if (sub.name == "block_end") {
+                        if (!flow_dead) {
+                            let block_drops = collectOwnedDrops(owned, scope_depth, 0 - 1, mir_inst_id);
+                            cur_insts = appendMirInstructions(cur_insts, block_drops);
+                            mir_inst_id = mir_inst_id + veclen<MirInstruction>(block_drops);
+                        }
+                        owned = endOwnedScope(owned, scope_depth);
+                        if (scope_depth > 0) {
+                            scope_depth = scope_depth - 1;
+                        }
+                    } else if (sub.name == "for_update") {
+                        // for-loop update block: the body scope ends here and `continue` jumps here
+                        let ws_len = veclen<int>(while_stack);
+                        if (ws_len > 0) {
+                            let loop_id = get<int>(while_stack, ws_len - 1);
+                            let update_frame_idx = findInnermostWhileFrame(loop_frames);
+                            if (!flow_dead) {
+                                let update_drops = collectOwnedDrops(owned, scope_depth, 0 - 1, mir_inst_id);
+                                cur_insts = appendMirInstructions(cur_insts, update_drops);
+                                mir_inst_id = mir_inst_id + veclen<MirInstruction>(update_drops);
+                                if (update_frame_idx >= 0) {
+                                    let body_entry = get<OwnershipLoopFrame>(loop_frames, update_frame_idx);
+                                    let moved_in_body = explicitDropDivergence(owned, snapshotOwnedLive(owned), body_entry.entry_live, veclen<int>(body_entry.entry_live));
+                                    if (moved_in_body != "") {
+                                        reportOwnershipErrorQ(quiet, "OWN002", fn_item.name, "'" + moved_in_body + "' is dropped inside a loop body and not re-initialized before the next iteration");
+                                        ownership_errors = ownership_errors + 1;
+                                    }
+                                    owned = demoteDivergentLocals(owned, snapshotOwnedLive(owned), body_entry.entry_live, veclen<int>(body_entry.entry_live));
+                                }
+                            }
+                            owned = endOwnedScope(owned, scope_depth);
+                            if (update_frame_idx >= 0) {
+                                let update_frame = get<OwnershipLoopFrame>(loop_frames, update_frame_idx);
+                                owned = restoreOwnedLive(owned, update_frame.entry_live);
+                                flow_dead = update_frame.entry_dead;
+                            }
+                            let mut is_post_ret = false;
+                            if (len(cur_label) >= 8 && (slice(cur_label, 0, 8) == "post_ret" || slice(cur_label, 0, 8) == "post_bre" || slice(cur_label, 0, 8) == "post_con")) {
+                                is_post_ret = true;
+                            }
+                            if (!is_post_ret) {
+                                let u_term = MirTerminator {
+                                    kind: MirTerminatorKind::Goto,
+                                    target_block_1: loop_id,
+                                    target_block_2: 15,
+                                    return_val: 0,
+                                };
+                                let u_blk = MirBlock {
+                                    id: total_blocks + 1,
+                                    label: cur_label,
+                                    statement_count: veclen<MirInstruction>(cur_insts),
+                                    successor_count: 1,
+                                    instructions: cur_insts,
+                                    terminator: u_term,
+                                };
+                                blocks = push<MirBlock>(blocks, u_blk);
+                                total_blocks = total_blocks + 1;
+                            }
+                            cur_label = "for_update_" + intToStr(loop_id);
+                            cur_insts = vecNew<MirInstruction>();
+                        }
+                    } else if (sub.op == "block" || (sub.item_type == "stmt" && (sub.name == "for" || sub.name == "match"))) {
+                        // Skip other control flow markers from creating spurious store/assign instructions
+                        if (sub.name == "for") {
+                            // The for scope holds the init binding; the loop itself is a while
+                            scope_depth = scope_depth + 1;
+                        }
+                    } else {
+                        if (sub.name == "for_end") {
+                            if (!flow_dead) {
+                                let for_drops = collectOwnedDrops(owned, scope_depth, 0 - 1, mir_inst_id);
+                                cur_insts = appendMirInstructions(cur_insts, for_drops);
+                                mir_inst_id = mir_inst_id + veclen<MirInstruction>(for_drops);
+                            }
+                            owned = endOwnedScope(owned, scope_depth);
+                            if (scope_depth > 0) {
+                                scope_depth = scope_depth - 1;
+                            }
+                        }
+                        let mut s_kind = MirInstructionKind::Assign;
+                        // by name only for calls (`move(x)`): a binding or its drop glue carries the
+                        // variable's own name, and a variable may be called `borrow` or `drop`
+                        let call_named = sub.item_type == "call";
+                        if (sub.is_move || sub.op == "move" || (call_named && sub.name == "move")) {
+                            s_kind = MirInstructionKind::Move;
+                        } else if (sub.is_borrow || sub.op == "borrow" || (call_named && sub.name == "borrow") || sub.op == "&") {
+                            s_kind = MirInstructionKind::Borrow;
+                        } else if (sub.op == "struct" || sub.op == "aggregate" || (call_named && sub.name == "struct")) {
+                            s_kind = MirInstructionKind::Aggregate;
+                        } else if (sub.op == "drop" || (call_named && sub.name == "drop")) {
+                            s_kind = MirInstructionKind::Drop;
+                        }
+                        if (isHirLetBinding(sub)) {
+                            // Ownership: register the binding; its initializer decides whether it owns a value
+                            if (!flow_dead && findOwnedLocal(owned, sub.name) >= 0) {
+                                reportOwnershipErrorQ(quiet, "OWN007", fn_item.name, "binding '" + sub.name + "' shadows an owning binding in an enclosing scope; Stage 3 stores both in one slot");
+                                ownership_errors = ownership_errors + 1;
+                            }
+                            if (sub.requires_drop) {
+                                let mut binding_owning = true;
+                                let mut binding_live = false;
+                                let mut binding_escapable = true;
+                                let mut binding_dropped_fields = "";
+                                let init_is_cstring = (sub.op == "=" && scan2 - 1 >= fn_lower_bound && resolved_type == "String" && isHirCStringValued(get<HirItem>(hir.items, scan2 - 1)));
+                                if (init_is_cstring) {
+                                    // `let s: String = "text"` owns a heap copy of the literal
+                                    let coerce_inst = makeStringFromCStr(mir_inst_id);
+                                    cur_insts = push<MirInstruction>(cur_insts, coerce_inst);
+                                    mir_inst_id = mir_inst_id + 1;
+                                    binding_live = true;
+                                } else if (sub.op == "=" && isShellResultCall(hir.items, scan2 - 1, fn_lower_bound)) {
+                                    // A fresh Option/iterator object: destroyed on scope exit, while the storage it views is
+                                    // still destroyed by its owners
+                                    binding_live = true;
+                                    if (startsWithText(resolved_type, "Option<")) {
+                                        binding_dropped_fields = viewOptionExclusions();
+                                    }
+                                    if (!flow_dead) {
+                                        let shell_owners = collectShellOwners(hir.items, scan2 - 1, fn_lower_bound, owned, view_of, view_owner);
+                                        let so_len = veclen<int>(shell_owners);
+                                        let mut soi = 0;
+                                        while (soi < so_len) {
+                                            view_of = push<int>(view_of, veclen<OwnedLocal>(owned));
+                                            view_owner = push<int>(view_owner, get<int>(shell_owners, soi));
+                                            soi = soi + 1;
+                                        }
+                                    }
+                                } else if (sub.op == "=") {
+                                    let mut init_kind = classifyProducer(hir.items, scan2 - 1, fn_lower_bound, owned, fresh_fns);
+                                    let init_pr = passThroughRootName(hir.items, scan2 - 1, fn_lower_bound, fresh_fns);
+                                    if (init_pr != "" && init_pr != sub.name && !isHirBareIdentifier(get<HirItem>(hir.items, scan2 - 1))) {
+                                        pass_alias = put<string, string>(pass_alias, sub.name, init_pr);
+                                    } else {
+                                        pass_alias = put<string, string>(pass_alias, sub.name, "");
+                                    }
+                                    let init_root_item = get<HirItem>(hir.items, scan2 - 1);
+                                    if (isHirCallLike(init_root_item) && buildsOwnedCall(hir.items, scan2 - 1, fn_lower_bound, fresh_fns, temp_owned)) {
+                                        init_kind = producerOwned();
+                                    }
+                                    if (isHirCallLike(init_root_item) && isPassSummary(lookupOr<string, int>(fresh_fns, init_root_item.name, 0))) {
+                                        let ir_roots = hirOperandRoots(hir.items, scan2 - 1, fn_lower_bound);
+                                        let ir_k = lookupOr<string, int>(fresh_fns, init_root_item.name, 0) - 100;
+                                        if (ir_k < veclen<int>(ir_roots) && has<int, int>(temp_owned, get<int>(ir_roots, ir_k))) {
+                                            init_kind = producerOwned();
+                                        }
+                                    }
+                                    if (init_kind == producerOwned()) {
+                                        binding_live = true;
+                                    } else if (init_kind == producerIdentifier()) {
+                                        let init_item = get<HirItem>(hir.items, scan2 - 1);
+                                        let init_src = findOwnedLocal(owned, init_item.name);
+                                        if (init_src >= 0 && get<OwnedLocal>(owned, init_src).owning) {
+                                            if (!flow_dead) {
+                                                if (!get<OwnedLocal>(owned, init_src).live) {
+                                                    reportOwnershipErrorQ(quiet, "OWN001", fn_item.name, "'" + init_item.name + "' is used after it was moved or dropped");
+                                                    ownership_errors = ownership_errors + 1;
+                                                } else if (isViewOptionLocal(get<OwnedLocal>(owned, init_src))) {
+                                                    // Moving a view Option would lose its partial destructor: leak it and its owners instead
+                                                    owned = releaseOwningSources(owned, escapeReleaseSet(owned, view_of, view_owner, init_src, true));
+                                                    binding_owning = false;
+                                                } else {
+                                                    owned = setOwnedLive(owned, init_src, false);
+                                                    binding_live = true;
+                                                    let moved_owners = ownersViewedBy(owned, view_of, view_owner, init_src);
+                                                    let mo_len = veclen<int>(moved_owners);
+                                                    let mut moi = 0;
+                                                    while (moi < mo_len) {
+                                                        view_of = push<int>(view_of, veclen<OwnedLocal>(owned));
+                                                        view_owner = push<int>(view_owner, get<int>(moved_owners, moi));
+                                                        moi = moi + 1;
+                                                    }
+                                                }
+                                            }
+                                        } else {
+                                            // Alias of a borrowed binding or parameter: it views the same owners
+                                            binding_owning = false;
+                                            if (!flow_dead && init_src >= 0) {
+                                                let alias_owners = ownersViewedBy(owned, view_of, view_owner, init_src);
+                                                let ao_len = veclen<int>(alias_owners);
+                                                let mut aoi = 0;
+                                                while (aoi < ao_len) {
+                                                    view_of = push<int>(view_of, veclen<OwnedLocal>(owned));
+                                                    view_owner = push<int>(view_owner, get<int>(alias_owners, aoi));
+                                                    aoi = aoi + 1;
+                                                }
+                                            }
+                                        }
+                                    } else {
+                                        // Borrowed or static value: nothing for this binding to destroy
+                                        binding_owning = false;
+                                        if (!flow_dead) {
+                                            let init_owners = collectAliasedOwners(hir.items, scan2 - 1, fn_lower_bound, owned, view_of, view_owner);
+                                            if (isViewProducer(hir.items, scan2 - 1, fn_lower_bound) || isViewFunctionCall(hir.items, scan2 - 1, fn_lower_bound, view_fns)) {
+                                                // An element/field view: its owners stay responsible for destruction
+                                                let io_len = veclen<int>(init_owners);
+                                                let mut ioi = 0;
+                                                while (ioi < io_len) {
+                                                    view_of = push<int>(view_of, veclen<OwnedLocal>(owned));
+                                                    view_owner = push<int>(view_owner, get<int>(init_owners, ioi));
+                                                    ioi = ioi + 1;
+                                                }
+                                            } else {
+                                                // Any other call or aggregate may store the handles it receives in its result
+                                                owned = releaseOwningSources(owned, init_owners);
+                                            }
+                                        }
+                                    }
+                                }
+                                let decl = OwnedLocal {
+                                    name: sub.name,
+                                    type_name: resolved_type,
+                                    decl_id: mir_inst_id,
+                                    depth: scope_depth,
+                                    owning: binding_owning,
+                                    live: (binding_live && !flow_dead),
+                                    in_scope: true,
+                                    escapable: binding_escapable,
+                                    dropped_explicitly: false,
+                                    dropped_fields: binding_dropped_fields,
+                                };
+                                owned = push<OwnedLocal>(owned, decl);
+                                owned_decl_count = owned_decl_count + 1;
+                            }
+                        } else if (sub.is_lvalue && !flow_dead) {
+                            // Ownership: assignment to a binding that owns resources
+                            let assign_idx = findOwnedLocal(owned, sub.name);
+                            if (assign_idx >= 0) {
+                                let rhs_kind = classifyProducer(hir.items, scan2 - 1, fn_lower_bound, owned, fresh_fns);
+                                let mut rhs_owned = (rhs_kind == producerOwned());
+                                let as_pr = passThroughRootName(hir.items, scan2 - 1, fn_lower_bound, fresh_fns);
+                                if (as_pr != "" && as_pr != sub.name && !isHirBareIdentifier(get<HirItem>(hir.items, scan2 - 1))) {
+                                    pass_alias = put<string, string>(pass_alias, sub.name, as_pr);
+                                } else if (as_pr != sub.name) {
+                                    pass_alias = put<string, string>(pass_alias, sub.name, "");
+                                }
+                                if (!rhs_owned && buildsOwnedCall(hir.items, scan2 - 1, fn_lower_bound, fresh_fns, temp_owned)) {
+                                    rhs_owned = true;
+                                }
+                                if (!rhs_owned && passThroughRootName(hir.items, scan2 - 1, fn_lower_bound, fresh_fns) == sub.name &&
+                                    get<OwnedLocal>(owned, assign_idx).owning && get<OwnedLocal>(owned, assign_idx).live &&
+                                    !isHirBareIdentifier(get<HirItem>(hir.items, scan2 - 1))) {
+                                    // `x = f(x, ...)` returning x's storage: x keeps owning it (nothing to destroy)
+                                    owned = setOwnedLive(owned, assign_idx, false);
+                                    rhs_owned = true;
+                                }
+                                if (!rhs_owned && isShellResultCall(hir.items, scan2 - 1, fn_lower_bound)) {
+                                    // A fresh Option/iterator object, as in `let`: the binding owns the object (the
+                                    // previous one is destroyed), the storage it views stays with its owners
+                                    rhs_owned = true;
+                                    let re_owners = collectShellOwners(hir.items, scan2 - 1, fn_lower_bound, owned, view_of, view_owner);
+                                    let mut roi2 = 0;
+                                    while (roi2 < veclen<int>(re_owners)) {
+                                        view_of = push<int>(view_of, assign_idx);
+                                        view_owner = push<int>(view_owner, get<int>(re_owners, roi2));
+                                        roi2 = roi2 + 1;
+                                    }
+                                }
+                                let mut self_assign = false;
+                                if (rhs_kind == producerIdentifier()) {
+                                    let rhs_item = get<HirItem>(hir.items, scan2 - 1);
+                                    let rhs_src = findOwnedLocal(owned, rhs_item.name);
+                                    if (rhs_src == assign_idx) {
+                                        self_assign = true;
+                                    } else if (rhs_src >= 0 && get<OwnedLocal>(owned, rhs_src).owning) {
+                                        if (!get<OwnedLocal>(owned, rhs_src).live) {
+                                            reportOwnershipErrorQ(quiet, "OWN001", fn_item.name, "'" + rhs_item.name + "' is used after it was moved or dropped");
+                                            ownership_errors = ownership_errors + 1;
+                                        } else {
+                                            owned = setOwnedLive(owned, rhs_src, false);
+                                            rhs_owned = true;
+                                        }
+                                    }
+                                }
+                                if (!self_assign) {
+                                    let assign_target = get<OwnedLocal>(owned, assign_idx);
+                                    if (assign_target.owning && assign_target.type_name == "String" && scan2 - 1 >= fn_lower_bound && isHirCStringValued(get<HirItem>(hir.items, scan2 - 1))) {
+                                        // `s = "text"` stores a heap copy of the literal
+                                        let assign_coerce = makeStringFromCStr(mir_inst_id);
+                                        cur_insts = push<MirInstruction>(cur_insts, assign_coerce);
+                                        mir_inst_id = mir_inst_id + 1;
+                                        rhs_owned = true;
+                                    }
+                                    if (assign_target.owning && rhs_owned) {
+                                        if (assign_target.live && !isOwnerViewed(owned, view_of, view_owner, assign_idx)) {
+                                            // The previous value is destroyed after the new value is computed and before it is stored;
+                                            // a value some live view still refers to is left undestroyed
+                                            let replaced_drop = makeOwnedDrop(mir_inst_id, assign_target);
+                                            cur_insts = push<MirInstruction>(cur_insts, replaced_drop);
+                                            mir_inst_id = mir_inst_id + 1;
+                                        }
+                                        owned = setOwnedLive(owned, assign_idx, true);
+                                    } else if (rhs_owned) {
+                                        // An owned value stored in a borrowed binding is never destroyed (it may be returned)
+                                        owned = setOwnedState(owned, assign_idx, false, false, true);
+                                    } else {
+                                        // A borrowed value may alias the previous value or other owning bindings
+                                        let rhs_owners = collectAliasedOwners(hir.items, scan2 - 1, fn_lower_bound, owned, view_of, view_owner);
+                                        let rhs_is_view = isViewProducer(hir.items, scan2 - 1, fn_lower_bound) || rhs_kind == producerIdentifier();
+                                        let target_depth = get<OwnedLocal>(owned, assign_idx).depth;
+                                        let ro_len = veclen<int>(rhs_owners);
+                                        let mut roi = 0;
+                                        while (roi < ro_len) {
+                                            let ro_idx = get<int>(rhs_owners, roi);
+                                            let ro_depth = get<OwnedLocal>(owned, ro_idx).depth;
+                                            if (rhs_is_view && ro_idx != assign_idx && ro_depth <= target_depth) {
+                                                view_of = push<int>(view_of, assign_idx);
+                                                view_owner = push<int>(view_owner, ro_idx);
+                                            } else {
+                                                // Stored by a call/aggregate, or outlived by the target's scope: never destroyed
+                                                let mut one_owner = vecNew<int>();
+                                                one_owner = push<int>(one_owner, ro_idx);
+                                                owned = releaseOwningSources(owned, one_owner);
+                                            }
+                                            roi = roi + 1;
+                                        }
+                                        owned = setOwnedState(owned, assign_idx, false, false, true);
+                                    }
+                                }
+                            }
+                        }
+                        if (sub.name != "for_end") {
+                            // for_end only closes the loop scope; it stores nothing
+                            let mut s_op = sub.op;
+                            if (isHirLetBinding(sub) && sub.op == "") {
+                                // `let x;` (a desugared `let x = match`) has no value on the stack
+                                s_op = "decl";
+                            }
+                            let s_inst = MirInstruction {
+                                id: mir_inst_id,
+                                kind: s_kind,
+                                dest_local: mir_inst_id,
+                                op: s_op,
+                                op1: operand1,
+                                op2: operand2,
+                                target_name: sub.name,
+                                callee: "",
+                                type_name: resolved_type,
+                                line: sub.line,
+                            };
+                            cur_insts = push<MirInstruction>(cur_insts, s_inst);
+                            mir_inst_id = mir_inst_id + 1;
+                        }
+                    }
+                } else if (sub.kind == HirItemKind::Expression) {
+                    let mut e_kind = MirInstructionKind::BinaryOp;
+                    if (sub.op == "struct" || sub.op == "aggregate" || sub.item_type == "struct") {
+                        e_kind = MirInstructionKind::Aggregate;
+                    } else if (sub.op == "call" || sub.item_type == "call" || sub.name == "call") {
+                        e_kind = MirInstructionKind::Call;
+                    } else if (sub.is_move || sub.op == "move") {
+                        e_kind = MirInstructionKind::Move;
+                    } else if (sub.is_borrow || sub.op == "borrow") {
+                        e_kind = MirInstructionKind::Borrow;
+                    } else if (sub.op == "get_field") {
+                        e_kind = MirInstructionKind::Load;
+                    } else if (sub.op == "set_field") {
+                        e_kind = MirInstructionKind::Store;
+                    } else if (sub.op == "!" || sub.name == "!" || sub.op == "unary" || sub.item_type == "unary") {
+                        e_kind = MirInstructionKind::UnaryOp;
+                    }
+                    let mut call_str = sub.name;
+                    if (sub.item_type == "string" || sub.name == "string" || sub.op == "string") {
+                        call_str = sub.str_val;
+                    } else if (sub.str_val != "") {
+                        call_str = sub.str_val;
+                    } else if (e_kind == MirInstructionKind::Call && scan2 > cur_item_idx + 1) {
+                        let prev_sub = get<HirItem>(hir.items, scan2 - 1);
+                        if (prev_sub.str_val != "") {
+                            call_str = prev_sub.str_val;
+                        }
+                    }
+                    let mut inst_ty = resolved_type;
+                    if (e_kind == MirInstructionKind::Aggregate) {
+                        inst_ty = sub.name;
+                    }
+                    let mut tmp_marker = "";
+                    if (!flow_dead && isHirCallLike(sub)) {
+                        if (sub.requires_drop && passThroughRootName(hir.items, scan2, fn_lower_bound, fresh_fns) == "" &&
+                            !isPassThroughBuiltin(sub.name) && !isBorrowingBuiltin(sub.name) && lookupOr<string, int>(fresh_fns, sub.name, 0) < 100 &&
+                            (classifyProducer(hir.items, scan2, fn_lower_bound, owned, fresh_fns) == producerOwned() ||
+                             buildsOwnedCall(hir.items, scan2, fn_lower_bound, fresh_fns, temp_owned))) {
+                            temp_owned = put<int, int>(temp_owned, scan2, 1);
+                        }
+                        // Only a callee that cannot keep the argument in its result: one returning a scalar, a
+                        // FRESH one (its result owns nothing borrowed), or a PASS one at another position
+                        let callee_sum = lookupOr<string, int>(fresh_fns, sub.name, 0);
+                        if (has<string, int>(user_fns, sub.name) && (lookupOr<string, int>(user_fns, sub.name, 0) == 1 || callee_sum == 1 || callee_sum >= 100)) {
+                            // (BUILDS: the arguments in its mask are kept by the result, the others are not)
+                            // A user function borrows its arguments: an owned temporary passed to it is destroyed
+                            // after the call (a PASS function's returned argument is not: it is the result)
+                            let t_roots = hirOperandRoots(hir.items, scan2, fn_lower_bound);
+                            let mut pass_k = 0 - 1;
+                            if (isPassSummary(callee_sum)) { pass_k = callee_sum - 100; }
+                            let mut toi = 0;
+                            while (toi < veclen<int>(t_roots)) {
+                                let tr = get<int>(t_roots, toi);
+                                if (has<int, int>(temp_owned, tr) && toi != pass_k && !(callee_sum >= 200 && maskHasBit(callee_sum - 200, toi))) {
+                                    let t_item = get<HirItem>(hir.items, tr);
+                                    let mut t_ty = t_item.target_type;
+                                    if (t_item.op == "struct" || t_item.item_type == "struct") { t_ty = t_item.name; }
+                                    if (t_ty != "" && isConcreteOwningType(t_ty)) {
+                                        tmp_marker = tmp_marker + intToStr(toi) + ":" + t_ty + ";";
+                                    }
+                                }
+                                toi = toi + 1;
+                            }
+                        }
+                    }
+                    if (!flow_dead && sub.op == "set_field") {
+                        // The stored value moves into the object
+                        let set_roots = hirOperandRoots(hir.items, scan2, fn_lower_bound);
+                        if (veclen<int>(set_roots) > 0) {
+                            let value_item = get<HirItem>(hir.items, get<int>(set_roots, 0));
+                            if (isHirBareIdentifier(value_item)) {
+                                let value_src = findOwnedLocal(owned, value_item.name);
+                                if (value_src >= 0 && get<OwnedLocal>(owned, value_src).owning) {
+                                    owned = setOwnedLive(owned, value_src, false);
+                                }
+                            }
+                        }
+                    }
+                    if (!flow_dead && isHirCallLike(sub)) {
+                        // Ownership: operands consumed by move(), aggregates, collection inserts, and pass-through builtins
+                        let is_struct_literal = (sub.op == "struct" || sub.item_type == "struct");
+                        let consumes_any = sub.is_move || is_struct_literal || isPassThroughBuiltin(sub.name) || isWrapperBuiltin(sub.name) || sub.name == "set";
+                        let operand_roots = hirOperandRoots(hir.items, scan2, fn_lower_bound);
+                        let operand_count = veclen<int>(operand_roots);
+                        if (consumes_any && hirExprArity(sub) > 0 && operand_count == 0) {
+                            reportOwnershipErrorQ(quiet, "OWN009", fn_item.name, "cannot resolve the operands of '" + sub.name + "' for ownership analysis");
+                            ownership_errors = ownership_errors + 1;
+                        }
+                        let mut oi = 0;
+                        while (oi < operand_count) {
+                            let operand_item = get<HirItem>(hir.items, get<int>(operand_roots, oi));
+                            let takes_ownership = sub.is_move || isInsertionArgument(sub.name, oi) || (is_struct_literal && sub.requires_drop);
+                            let consumes = takes_ownership || is_struct_literal || isWrapperBuiltin(sub.name) || (oi == 0 && isPassThroughBuiltin(sub.name));
+                            if (consumes && isHirBareIdentifier(operand_item)) {
+                                let operand_src = findOwnedLocal(owned, operand_item.name);
+                                if (operand_src >= 0) {
+                                    let operand_loc = get<OwnedLocal>(owned, operand_src);
+                                    if (operand_loc.owning && operand_loc.live && isViewOptionLocal(operand_loc)) {
+                                        owned = releaseOwningSources(owned, escapeReleaseSet(owned, view_of, view_owner, operand_src, true));
+                                    } else if (operand_loc.owning) {
+                                        if (!operand_loc.live || operand_loc.dropped_fields != "") {
+                                            reportOwnershipErrorQ(quiet, "OWN001", fn_item.name, "'" + operand_item.name + "' is used after it was moved or dropped");
+                                            ownership_errors = ownership_errors + 1;
+                                        } else {
+                                            owned = setOwnedLive(owned, operand_src, false);
+                                            owned = releaseOwningSources(owned, ownersViewedBy(owned, view_of, view_owner, operand_src));
+                                        }
+                                    } else if (sub.is_move) {
+                                        reportOwnershipErrorQ(quiet, "OWN004", fn_item.name, "cannot move borrowed binding '" + operand_item.name + "'");
+                                        ownership_errors = ownership_errors + 1;
+                                    }
+                                } else if (sub.is_move && isOwningTypeParameter(p_names, p_owning, operand_item.name)) {
+                                    reportOwnershipErrorQ(quiet, "OWN004", fn_item.name, "cannot move parameter '" + operand_item.name + "': parameters are borrowed from the caller");
+                                    ownership_errors = ownership_errors + 1;
+                                }
+                            }
+                            oi = oi + 1;
+                        }
+                    }
+                    let mut e_op = sub.op;
+                    if (tmp_marker != "") {
+                        e_op = "tmp:" + tmp_marker;
+                    }
+                    let e_inst = MirInstruction {
+                        id: mir_inst_id,
+                        kind: e_kind,
+                        dest_local: mir_inst_id,
+                        op: e_op,
+                        op1: operand1,
+                        op2: operand2,
+                        target_name: call_str,
+                        callee: sub.name,
+                        type_name: inst_ty,
+                        line: sub.line,
+                    };
+                    cur_insts = push<MirInstruction>(cur_insts, e_inst);
+                    mir_inst_id = mir_inst_id + 1;
+                } else if (sub.kind == HirItemKind::DropGlue && sub.op == "drop_field") {
+                    if (!flow_dead) {
+                        let field_sep = findCharIndex(sub.str_val, ":");
+                        let field_name = slice(sub.str_val, field_sep + 1, len(sub.str_val));
+                        let owner_idx = findOwnedLocal(owned, sub.name);
+                        if (owner_idx < 0) {
+                            if (sub.requires_drop) {
+                                reportOwnershipErrorQ(quiet, "OWN006", fn_item.name, "cannot drop field '" + field_name + "' of '" + sub.name + "': it is not an owning binding in scope");
+                                ownership_errors = ownership_errors + 1;
+                            }
+                        } else {
+                            let owner = get<OwnedLocal>(owned, owner_idx);
+                            if (!owner.owning) {
+                                reportOwnershipErrorQ(quiet, "OWN006", fn_item.name, "cannot drop field '" + field_name + "' of borrowed binding '" + sub.name + "'");
+                                ownership_errors = ownership_errors + 1;
+                            } else if (!owner.live || fieldListContains(owner.dropped_fields, field_name)) {
+                                reportOwnershipErrorQ(quiet, "OWN001", fn_item.name, "field '" + sub.name + "." + field_name + "' is dropped after it was moved or dropped");
+                                ownership_errors = ownership_errors + 1;
+                            } else if (sub.requires_drop) {
+                                let field_drop = MirInstruction {
+                                    id: mir_inst_id,
+                                    kind: MirInstructionKind::Drop,
+                                    dest_local: owner.decl_id,
+                                    op: "drop_field:" + field_name,
+                                    op1: 0,
+                                    op2: 0,
+                                    target_name: sub.name,
+                                    callee: getDropFunctionName(sub.target_type),
+                                    type_name: sub.target_type,
+                                    line: sub.line,
+                                };
+                                cur_insts = push<MirInstruction>(cur_insts, field_drop);
+                                mir_inst_id = mir_inst_id + 1;
+                                owned = markOwnedFieldDropped(owned, owner_idx, field_name);
+                            }
+                        }
+                    }
+                } else if (sub.kind == HirItemKind::DropGlue) {
+                    if (!flow_dead) {
+                        let drop_idx = findOwnedLocal(owned, sub.name);
+                        if (drop_idx >= 0) {
+                            let drop_target = get<OwnedLocal>(owned, drop_idx);
+                            if (!drop_target.owning) {
+                                reportOwnershipErrorQ(quiet, "OWN006", fn_item.name, "cannot drop borrowed binding '" + sub.name + "'");
+                                ownership_errors = ownership_errors + 1;
+                            } else if (!drop_target.live) {
+                                reportOwnershipErrorQ(quiet, "OWN001", fn_item.name, "'" + sub.name + "' is dropped after it was moved, dropped, or before it was initialized");
+                                ownership_errors = ownership_errors + 1;
+                            } else if (viewUsedAfter(hir.items, owned, view_of, view_owner, drop_idx, scan2, next_item_idx) != "") {
+                                reportOwnershipErrorQ(quiet, "OWN006", fn_item.name, "cannot drop '" + sub.name + "': '" + viewUsedAfter(hir.items, owned, view_of, view_owner, drop_idx, scan2, next_item_idx) + "' borrows it and is used afterwards");
+                                ownership_errors = ownership_errors + 1;
+                            } else {
+                                let explicit_drop = makeOwnedDrop(mir_inst_id, drop_target);
+                                cur_insts = push<MirInstruction>(cur_insts, explicit_drop);
+                                mir_inst_id = mir_inst_id + 1;
+                                owned = markOwnedExplicitDrop(owned, drop_idx);
+                            }
+                        } else if (sub.requires_drop) {
+                            reportOwnershipErrorQ(quiet, "OWN006", fn_item.name, "cannot drop '" + sub.name + "': it is not an owning binding in scope (parameters are borrowed from the caller)");
+                            ownership_errors = ownership_errors + 1;
+                        }
+                        // A binding whose type owns no resources has nothing to destroy: the drop is a no-op
+                    }
+                }
+            }
+            scan2 = scan2 + 1;
+        }
+
+        let mut is_post_ret = false;
+        if (len(cur_label) >= 8 && (slice(cur_label, 0, 8) == "post_ret" || slice(cur_label, 0, 8) == "post_bre" || slice(cur_label, 0, 8) == "post_con")) {
+            is_post_ret = true;
+        }
+        if (!is_post_ret || veclen<MirInstruction>(cur_insts) > 0) {
+            let mut last_target = total_blocks + 2;
+            let last_term = MirTerminator {
+                kind: MirTerminatorKind::Goto,
+                target_block_1: last_target,
+                target_block_2: 0,
+                return_val: 0,
+            };
+
+            let last_block = MirBlock {
+                id: total_blocks + 1,
+                label: cur_label,
+                statement_count: veclen<MirInstruction>(cur_insts),
+                successor_count: 1,
+                instructions: cur_insts,
+                terminator: last_term,
+            };
+            blocks = push<MirBlock>(blocks, last_block);
+            total_blocks = total_blocks + 1;
+        }
+
+        if (!is_post_ret) {
+            if (has_drops || hir.drop_glue_count > 0 || owned_decl_count > 0) {
+                let mut clean_insts = vecNew<MirInstruction>();
+                if (!flow_dead) {
+                    clean_insts = collectOwnedDrops(owned, 0, 0 - 1, mir_inst_id);
+                    mir_inst_id = mir_inst_id + veclen<MirInstruction>(clean_insts);
+                }
+
+                let clean_term = MirTerminator {
+                    kind: MirTerminatorKind::Goto,
+                    target_block_1: total_blocks + 2,
+                    target_block_2: 0,
+                    return_val: 0,
+                };
+
+                let cleanup_block = MirBlock {
+                    id: total_blocks + 1,
+                    label: "cleanup",
+                    statement_count: veclen<MirInstruction>(clean_insts),
+                    successor_count: 1,
+                    instructions: clean_insts,
+                    terminator: clean_term,
+                };
+                blocks = push<MirBlock>(blocks, cleanup_block);
+                total_blocks = total_blocks + 1;
+                arc_cleanups = arc_cleanups + 1;
+            }
+
+            let exit_term = MirTerminator {
+                kind: MirTerminatorKind::Return,
+                target_block_1: 0,
+                target_block_2: 0,
+                return_val: fn_ret_val,
+            };
+
+            let exit_block = MirBlock {
+                id: total_blocks + 1,
+                label: "exit",
+                statement_count: 1,
+                successor_count: 0,
+                instructions: vecNew<MirInstruction>(),
+                terminator: exit_term,
+            };
+            blocks = push<MirBlock>(blocks, exit_block);
+            total_blocks = total_blocks + 1;
+        }
+
+        // Pass 3: Resolve all terminators to exact MirBlock.id targets using indexed lookup
+        let b_count = veclen<MirBlock>(blocks);
+        let mut label_map = mapNew<string, int>();
+        let mut id_set = mapNew<int, int>();
+        let mut bi = 0;
+        while (bi < b_count) {
+            let blk_item = get<MirBlock>(blocks, bi);
+            label_map = put<string, int>(label_map, blk_item.label, blk_item.id);
+            id_set = put<int, int>(id_set, blk_item.id, 1);
+            bi = bi + 1;
+        }
+        let exit_id = lookupOr<string, int>(label_map, "exit", 0);
+        let cleanup_id = lookupOr<string, int>(label_map, "cleanup", 0);
+        let mut resolved_blocks = vecNew<MirBlock>();
+        let mut r_idx = 0;
+        while (r_idx < b_count) {
+            let blk = get<MirBlock>(blocks, r_idx);
+            let mut term = blk.terminator;
+
+            if (term.kind == MirTerminatorKind::Goto) {
+                let tag = term.target_block_2;
+                let sem_id = term.target_block_1;
+                let mut target_id = 0;
+
+                if (tag == 1) {
+                    // break -> while_end_<loop_id>
+                    target_id = lookupOr<string, int>(label_map, "while_end_" + intToStr(sem_id), 0);
+                    if (target_id == 0) { target_id = exit_id; }
+                } else if (tag == 2) {
+                    // continue -> for_update_<loop_id> for for-loops, otherwise while_cond_<loop_id>
+                    target_id = lookupOr<string, int>(label_map, "for_update_" + intToStr(sem_id), 0);
+                    if (target_id == 0) {
+                        target_id = lookupOr<string, int>(label_map, "while_cond_" + intToStr(sem_id), 0);
+                    }
+                } else if (tag == 32) {
+                    // short-circuit right operand -> join
+                    target_id = lookupOr<string, int>(label_map, "logic_join_" + intToStr(sem_id), 0);
+                } else if (tag == 15) {
+                    // for-loop body end -> for_update_<loop_id>
+                    target_id = lookupOr<string, int>(label_map, "for_update_" + intToStr(sem_id), 0);
+                } else if (tag == 10 || tag == 11) {
+                    // then/else jump to merge_<if_id>
+                    target_id = lookupOr<string, int>(label_map, "merge_" + intToStr(sem_id), 0);
+                    if (target_id == 0) { target_id = exit_id; }
+                } else if (tag == 12) {
+                    // while_start jump to while_cond_<loop_id>
+                    target_id = lookupOr<string, int>(label_map, "while_cond_" + intToStr(sem_id), 0);
+                } else if (tag == 14) {
+                    // while_end loop back to while_cond_<loop_id>
+                    target_id = lookupOr<string, int>(label_map, "while_cond_" + intToStr(sem_id), 0);
+                } else {
+                    if (blk.label == "cleanup") {
+                        target_id = exit_id;
+                    } else {
+                        if (has<int, int>(id_set, sem_id)) {
+                            target_id = sem_id;
+                        } else {
+                            if (cleanup_id > 0) {
+                                target_id = cleanup_id;
+                            } else {
+                                target_id = exit_id;
+                            }
+                        }
+                    }
+                }
+
+                term = MirTerminator {
+                    kind: MirTerminatorKind::Goto,
+                    target_block_1: target_id,
+                    target_block_2: 0,
+                    return_val: term.return_val,
+                };
+            } else if (term.kind == MirTerminatorKind::BranchCond) {
+                let tag = term.target_block_2;
+                let sem_id = term.target_block_1;
+                let mut true_id = 0;
+                let mut false_id = 0;
+
+                if (tag == 30) {
+                    // `a && b`: evaluate b only when a is true
+                    true_id = lookupOr<string, int>(label_map, "logic_rhs_" + intToStr(sem_id), 0);
+                    false_id = lookupOr<string, int>(label_map, "logic_join_" + intToStr(sem_id), 0);
+                } else if (tag == 31) {
+                    // `a || b`: evaluate b only when a is false
+                    true_id = lookupOr<string, int>(label_map, "logic_join_" + intToStr(sem_id), 0);
+                    false_id = lookupOr<string, int>(label_map, "logic_rhs_" + intToStr(sem_id), 0);
+                } else if (tag == 13) {
+                    // while_cond: true -> while_body_<loop_id>, false -> while_end_<loop_id>
+                    true_id = lookupOr<string, int>(label_map, "while_body_" + intToStr(sem_id), 0);
+                    false_id = lookupOr<string, int>(label_map, "while_end_" + intToStr(sem_id), 0);
+                    if (false_id == 0) { false_id = exit_id; }
+                } else {
+                    // tag == 20 or 0 (if): true -> then_<if_id>, false -> else_<if_id> or merge_<if_id>
+                    true_id = lookupOr<string, int>(label_map, "then_" + intToStr(sem_id), 0);
+                    false_id = lookupOr<string, int>(label_map, "else_" + intToStr(sem_id), 0);
+                    if (false_id == 0) {
+                        false_id = lookupOr<string, int>(label_map, "merge_" + intToStr(sem_id), 0);
+                    }
+                    if (false_id == 0) {
+                        false_id = exit_id;
+                    }
+                }
+
+                term = MirTerminator {
+                    kind: MirTerminatorKind::BranchCond,
+                    target_block_1: true_id,
+                    target_block_2: false_id,
+                    return_val: term.return_val,
+                };
+            }
+
+            let resolved_blk = MirBlock {
+                id: blk.id,
+                label: blk.label,
+                statement_count: blk.statement_count,
+                successor_count: blk.successor_count,
+                instructions: blk.instructions,
+                terminator: term,
+            };
+            resolved_blocks = push<MirBlock>(resolved_blocks, resolved_blk);
+            r_idx = r_idx + 1;
+        }
+        blocks = resolved_blocks;
+
+        let mut final_local_vars = local_vars_in_fn;
+        if (final_local_vars == 0) {
+            final_local_vars = 1;
+        }
+
+        let mir_fn = MirFunction {
+            id: fn_item.id,
+            name: fn_item.name,
+            return_type: fn_item.item_type,
+            blocks: blocks,
+            local_vars: final_local_vars,
+            param_count: p_count,
+            param_names: p_names,
+            param_types: p_types,
+            return_val: fn_ret_val,
+        };
+        functions = push<MirFunction>(functions, mir_fn);
+        if (uses_arena) {
+            fresh_fns = saved_fresh;
+            view_fns = saved_view;
+            saved_fresh = mapNew<string, int>();
+            saved_view = mapNew<string, int>();
+        }
+        if (fn_summary >= 1) {
+            summaries = put<string, int>(summaries, fn_item.name, fn_summary);
+            fresh_fns = put<string, int>(fresh_fns, fn_item.name, fn_summary);
+            if (isPassSummary(fn_summary)) {
+                view_fns = put<string, int>(view_fns, fn_item.name, 1);
+            }
+        }
+
+        f_idx = f_idx + 1;
+    }
+
+    // If no explicit functions found, create a synthesized module initialization function
+    if (veclen<MirFunction>(functions) == 0) {
+        let mut blocks = vecNew<MirBlock>();
+        let init_term = MirTerminator {
+            kind: MirTerminatorKind::Return,
+            target_block_1: 0,
+            target_block_2: 0,
+            return_val: 0,
+        };
+        let entry_block = MirBlock {
+            id: 1,
+            label: "module_init",
+            statement_count: h_len,
+            successor_count: 0,
+            instructions: vecNew<MirInstruction>(),
+            terminator: init_term,
+        };
+        blocks = push<MirBlock>(blocks, entry_block);
+        total_blocks = 1;
+
+        let mir_fn = MirFunction {
+            id: 1,
+            name: "init",
+            return_type: "void",
+            blocks: blocks,
+            local_vars: 1,
+            param_count: 0,
+            param_names: vecNew<string>(),
+            param_types: vecNew<string>(),
+            return_val: 0,
+        };
+        functions = push<MirFunction>(functions, mir_fn);
+    }
+
+    if (hir.drop_glue_count > 0 && arc_cleanups == 0) {
+        arc_cleanups = arc_cleanups + hir.drop_glue_count;
+    }
+
+    let program = MirProgram {
+        functions: functions,
+        basic_block_count: total_blocks,
+        arc_cleanup_points: arc_cleanups,
+        ownership_errors: ownership_errors,
+    };
+    return MirPassResult { program: program, summaries: summaries };
+}
+
+/// Validates MIR program control-flow invariants:
+/// - Every Goto terminator has target_block_1 > 0 targeting an existing block ID in the function
+/// - Every BranchCond terminator has target_block_1 > 0 and target_block_2 > 0 targeting existing block IDs
+pub func validateMir(mir: MirProgram) -> bool {
+    if (mir.ownership_errors > 0) {
+        return false;
+    }
+    let f_len = veclen<MirFunction>(mir.functions);
+    let mut fi = 0;
+    while (fi < f_len) {
+        let f = get<MirFunction>(mir.functions, fi);
+        let b_len = veclen<MirBlock>(f.blocks);
+        let mut bi = 0;
+        while (bi < b_len) {
+            let blk = get<MirBlock>(f.blocks, bi);
+            let blk_inst_len = veclen<MirInstruction>(blk.instructions);
+            let mut ii = 0;
+            while (ii < blk_inst_len) {
+                let minst = get<MirInstruction>(blk.instructions, ii);
+                if (minst.kind == MirInstructionKind::Drop) {
+                    if (minst.type_name == "" || minst.type_name == "void") {
+                        outln("[Stage 3 MIR Error] MIR010: drop of '" + minst.target_name + "' has no concrete type in function " + f.name);
+                        return false;
+                    }
+                    if (minst.target_name == "") {
+                        outln("[Stage 3 MIR Error] MIR011: drop instruction has no target binding in function " + f.name);
+                        return false;
+                    }
+                    let partial_prefix = getDropFunctionName(minst.type_name) + "__except__";
+                    let is_partial = (len(minst.callee) > len(partial_prefix) && slice(minst.callee, 0, len(partial_prefix)) == partial_prefix);
+                    if (minst.callee != getDropFunctionName(minst.type_name) && !is_partial) {
+                        outln("[Stage 3 MIR Error] MIR012: drop of '" + minst.target_name + "' does not name the destructor for '" + minst.type_name + "' in function " + f.name);
+                        return false;
+                    }
+                }
+                ii = ii + 1;
+            }
+            let term = blk.terminator;
+            if (term.kind == MirTerminatorKind::Goto) {
+                let tid = term.target_block_1;
+                if (tid <= 0) {
+                    return false;
+                }
+                let mut found = false;
+                let mut si = 0;
+                while (si < b_len) {
+                    let cand_blk = get<MirBlock>(f.blocks, si);
+                    if (cand_blk.id == tid) {
+                        found = true;
+                        si = b_len + 1;
+                    } else {
+                        si = si + 1;
+                    }
+                }
+                if (!found) {
+                    return false;
+                }
+            } else if (term.kind == MirTerminatorKind::BranchCond) {
+                let tid1 = term.target_block_1;
+                let tid2 = term.target_block_2;
+                if (tid1 <= 0 || tid2 <= 0) {
+                    return false;
+                }
+                let mut found1 = false;
+                let mut found2 = false;
+                let mut si = 0;
+                while (si < b_len) {
+                    let cand_blk = get<MirBlock>(f.blocks, si);
+                    if (cand_blk.id == tid1) {
+                        found1 = true;
+                    }
+                    if (cand_blk.id == tid2) {
+                        found2 = true;
+                    }
+                    si = si + 1;
+                }
+                if (!found1 || !found2) {
+                    return false;
+                }
+            }
+            bi = bi + 1;
+        }
+        fi = fi + 1;
+    }
+    return true;
+}

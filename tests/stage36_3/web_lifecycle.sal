@@ -1,0 +1,288 @@
+module main;
+
+// Stage 36.3 lifecycle tests over real sockets: handler timeouts (cancellation reaches the
+// handler, resources are released), graceful shutdown (idle keep-alive, active, slow and
+// streaming requests, HTTP/2 streams) and a concurrency stress run with request isolation.
+
+><salivo.std.core::{Result, panic};
+><salivo.std.runtime::{runtimeCreate, runtimeRun, runtimeShutdown, runtimeJoin, runtimeDestroy, sleep, nowMicros, bufferNew, bufferFree};
+><salivo.std.http::{protoHttp1, protoHttp2, httpConnect, request, sendRequest, awaitResponse, readAll, freeStream, httpClose, header};
+><salivo.std.web::{
+    WebServer, WebCtx, WebResponse, webServer, route, listen, shutdown, useMiddleware, setTimeouts, sendText,
+    streamStart, streamText, streamEnd, param, requestId, subject, securityHeaders, authenticate, requireAuth,
+    useJwt, jwtVerifier, jwtAddKey, jwtSign, setClock, webRequest, respHeader, metric, metricActive,
+    metricTimeouts, metricRequests, metricConnections, timedOut
+};
+
+global let g_port = 0;
+global let g_cancelled_seen = 0;
+global let g_ran_after_cancel = 0;
+global let g_results = 0;
+global let g_mismatch = 0;
+global let g_done = 0;
+global let g_token = "";
+
+func check(cond: bool, what: string) {
+    if (!cond) { panic("FAILED: " + what); }
+}
+
+func fixedClock(unused: int) -> int { return 1700000000; }
+
+// ---- handlers ------------------------------------------------------------------------------
+
+func hFast(ctx: WebCtx) -> int { return sendText(ctx, 200, "fast"); }
+
+// Sleeps far beyond the request timeout; returns as soon as it is cancelled.
+func hSlow(ctx: WebCtx) -> int {
+    for (let mut i = 0; i < 100; i = i + 1) {
+        let s = sleep(50);
+        if (!s.is_ok) {
+            let a = rtatomicintfetchadd(g_cancelled_seen, 1);
+            return 0 - 5;
+        }
+    }
+    let b = rtatomicintfetchadd(g_ran_after_cancel, 1);
+    return sendText(ctx, 200, "slow finished");
+}
+
+func hSlowOk(ctx: WebCtx) -> int {
+    let s = sleep(400);
+    if (!s.is_ok) { return 0 - 5; }
+    return sendText(ctx, 200, "slow ok");
+}
+
+func hSlowStream(ctx: WebCtx) -> int {
+    let st = streamStart(ctx, 200, "text/plain");
+    if (st < 0) { return st; }
+    for (let mut i = 0; i < 8; i = i + 1) {
+        let w = streamText(ctx, $"chunk {i}\n");
+        if (w < 0) { return w; }
+        let s = sleep(50);
+        if (!s.is_ok) { return 0 - 5; }
+    }
+    return streamEnd(ctx);
+}
+
+func hEcho(ctx: WebCtx) -> int {
+    return sendText(ctx, 200, param(ctx, "n") + "|" + subject(ctx) + "|" + requestId(ctx));
+}
+
+// ---- client tasks --------------------------------------------------------------------------
+
+func clientSlowOk(proto: int) -> int {
+    let r = webRequest("127.0.0.1", g_port, proto, "GET", "/slowok", "", "", 4096);
+    if (r.status == 200 && r.body == "slow ok") { let a = rtatomicintfetchadd(g_results, 1); }
+    let d = rtatomicintfetchadd(g_done, 1);
+    return 0;
+}
+
+func clientStream(proto: int) -> int {
+    let r = webRequest("127.0.0.1", g_port, proto, "GET", "/slowstream", "", "", 65536);
+    if (r.status == 200 && find(r.body, "chunk 7\n") > 0) { let a = rtatomicintfetchadd(g_results, 1); }
+    let d = rtatomicintfetchadd(g_done, 1);
+    return 0;
+}
+
+func clientSlow(proto: int) -> int {
+    let r = webRequest("127.0.0.1", g_port, proto, "GET", "/slow", "", "", 4096);
+    if (r.status == 503 || r.status < 0) { let a = rtatomicintfetchadd(g_results, 1); }
+    let d = rtatomicintfetchadd(g_done, 1);
+    return 0;
+}
+
+func resetCounters() {
+    g_results = rtatomicintcreate(0);
+    g_done = rtatomicintcreate(0);
+}
+
+func waitDone(n: int, ms: int) -> bool {
+    let deadline = nowMicros() + ms * 1000;
+    while (rtatomicintload(g_done) < n && nowMicros() < deadline) { let z = sleep(2); }
+    return rtatomicintload(g_done) >= n;
+}
+
+func build(requestTimeout: int, shutdownTimeout: int) -> WebServer {
+    let srv = webServer();
+    check(setTimeouts(srv, 5000, 60000, 5000, 5000, requestTimeout, shutdownTimeout).is_ok, "timeouts");
+    check(useMiddleware(srv, securityHeaders).is_ok, "security headers");
+    check(route(srv, "GET", "/fast", hFast).is_ok, "fast");
+    check(route(srv, "GET", "/slow", hSlow).is_ok, "slow");
+    check(route(srv, "GET", "/slowok", hSlowOk).is_ok, "slowok");
+    check(route(srv, "GET", "/slowstream", hSlowStream).is_ok, "slowstream");
+    let lp = listen(srv, "127.0.0.1", 0);
+    check(lp.is_ok, "listen");
+    g_port = lp.value;
+    return srv;
+}
+
+func testTimeout(proto: int) {
+    g_cancelled_seen = rtatomicintcreate(0);
+    g_ran_after_cancel = rtatomicintcreate(0);
+    let srv = build(200, 2000);
+    let t0 = nowMicros();
+    let r = webRequest("127.0.0.1", g_port, proto, "GET", "/slow", "", "", 4096);
+    let took = (nowMicros() - t0) / 1000;
+    check(r.status == 503, $"timed-out request answered 503 (got {r.status})");
+    check(took < 2000, $"timeout enforced promptly ({took} ms)");
+    check(find(r.body, "\"status\":503") >= 0, "structured timeout error");
+    check(rtatomicintload(g_cancelled_seen) == 1, "cancellation reached the handler");
+    let z = sleep(300);
+    check(rtatomicintload(g_ran_after_cancel) == 0, "handler did not keep running after the timeout");
+    check(metric(srv, metricTimeouts()) == 1 && metric(srv, metricActive()) == 0, "timeout metric, no request left active");
+    check(webRequest("127.0.0.1", g_port, proto, "GET", "/fast", "", "", 4096).body == "fast", "server healthy after timeout");
+    let s = shutdown(srv);
+    check(s.is_ok && s.value == 0, "clean shutdown after timeout test");
+}
+
+func testShutdownIdle() {
+    let srv = build(0, 5000);
+    // HTTP/1.1 keep-alive connection left idle after one request
+    let c = httpConnect("127.0.0.1", g_port, protoHttp1()).value;
+    let st = request(c, "GET", "/fast").value;
+    let x = sendRequest(st, 0);
+    check(awaitResponse(st).value == 200, "keep-alive request");
+    let buf = bufferNew(4096).value;
+    check(readAll(st, buf).value == 4, "keep-alive body read");
+    let f = freeStream(st);
+    // HTTP/2 connection left idle
+    let c2 = httpConnect("127.0.0.1", g_port, protoHttp2()).value;
+    let s2 = request(c2, "GET", "/fast").value;
+    let y = sendRequest(s2, 0);
+    check(awaitResponse(s2).value == 200, "h2 request");
+    let f2 = freeStream(s2);
+    let bf = bufferFree(buf);
+    check(metric(srv, metricConnections()) == 2, $"two live connections ({metric(srv, metricConnections())})");
+    let t0 = nowMicros();
+    let s = shutdown(srv);
+    let took = (nowMicros() - t0) / 1000;
+    check(s.is_ok && s.value == 0, "idle shutdown cancels nothing");
+    check(took < 2000, $"idle keep-alive connections closed promptly ({took} ms)");
+    check(metric(srv, metricConnections()) == 0, "no live connections after shutdown");
+    let q = httpClose(c);
+    let q2 = httpClose(c2);
+    let after = webRequest("127.0.0.1", g_port, protoHttp1(), "GET", "/fast", "", "", 4096);
+    check(after.status < 0, "no new connections after shutdown");
+    outln("graceful shutdown: idle HTTP/1.1 keep-alive + HTTP/2 ok");
+}
+
+func testShutdownActive() {
+    let srv = build(0, 5000);
+    resetCounters();
+    let a = rtaiorelease(rtaiospawn(clientSlowOk, protoHttp1()));
+    let b = rtaiorelease(rtaiospawn(clientSlowOk, protoHttp2()));
+    let c = rtaiorelease(rtaiospawn(clientStream, protoHttp1()));
+    let d = rtaiorelease(rtaiospawn(clientStream, protoHttp2()));
+    // three HTTP/2 streams on one connection
+    let hc = httpConnect("127.0.0.1", g_port, protoHttp2()).value;
+    let s1 = request(hc, "GET", "/slowok").value;
+    let s2 = request(hc, "GET", "/slowok").value;
+    let s3 = request(hc, "GET", "/slowok").value;
+    let e1 = sendRequest(s1, 0);
+    let e2 = sendRequest(s2, 0);
+    let e3 = sendRequest(s3, 0);
+    let z = sleep(120);
+    check(metric(srv, metricActive()) == 7, $"seven requests active before shutdown ({metric(srv, metricActive())})");
+    let t0 = nowMicros();
+    let s = shutdown(srv);
+    let took = (nowMicros() - t0) / 1000;
+    check(s.is_ok && s.value == 0, "active requests were allowed to finish");
+    check(waitDone(4, 3000), "clients finished");
+    check(rtatomicintload(g_results) == 4, $"active + streaming requests completed during shutdown ({rtatomicintload(g_results)}/4)");
+    check(awaitResponse(s1).value == 200 && awaitResponse(s2).value == 200 && awaitResponse(s3).value == 200, "HTTP/2 streams completed during shutdown");
+    let f1 = freeStream(s1);
+    let f2 = freeStream(s2);
+    let f3 = freeStream(s3);
+    let q = httpClose(hc);
+    check(took < 3000, $"shutdown finished once requests completed ({took} ms)");
+    check(metric(srv, metricActive()) == 0, "nothing active after shutdown");
+    outln("graceful shutdown: active, streaming and HTTP/2 multi-stream requests ok");
+}
+
+func testShutdownTimeout() {
+    g_cancelled_seen = rtatomicintcreate(0);
+    g_ran_after_cancel = rtatomicintcreate(0);
+    let srv = build(0, 300);
+    resetCounters();
+    let a = rtaiorelease(rtaiospawn(clientSlow, protoHttp1()));
+    let b = rtaiorelease(rtaiospawn(clientSlow, protoHttp2()));
+    let z = sleep(100);
+    let t0 = nowMicros();
+    let s = shutdown(srv);
+    let took = (nowMicros() - t0) / 1000;
+    check(s.is_ok && s.value == 2, $"slow requests cancelled at the shutdown deadline ({s.value})");
+    check(took < 3000, $"shutdown bounded by its timeout ({took} ms)");
+    check(waitDone(2, 3000), "slow clients finished");
+    check(rtatomicintload(g_results) == 2, "slow clients got 503 or a closed connection");
+    check(rtatomicintload(g_cancelled_seen) == 2 && rtatomicintload(g_ran_after_cancel) == 0, "cancelled handlers stopped");
+    check(metric(srv, metricActive()) == 0 && metric(srv, metricConnections()) == 0, "resources released after forced shutdown");
+    outln("graceful shutdown: timeout cancels remaining work ok");
+}
+
+// ---- stress --------------------------------------------------------------------------------
+
+func stressClient(i: int) -> int {
+    let mut proto = protoHttp1();
+    if (i % 2 == 1) { proto = protoHttp2(); }
+    for (let mut k = 0; k < 10; k = k + 1) {
+        let n = i * 100 + k;
+        let r = webRequest("127.0.0.1", g_port, proto, "GET", $"/echo/{n}", "authorization: Bearer " + g_token, "", 4096);
+        let expect = $"{n}|alice|";
+        if (r.status == 200 && find(r.body, expect) == 0 && respHeader(r, "x-request-id") == slice(r.body, len(expect), len(r.body))) {
+            let a = rtatomicintfetchadd(g_results, 1);
+        } else {
+            let b = rtatomicintfetchadd(g_mismatch, 1);
+        }
+    }
+    let d = rtatomicintfetchadd(g_done, 1);
+    return 0;
+}
+
+func testStress() {
+    let srv = webServer();
+    let v = jwtVerifier();
+    check(jwtAddKey(v, "k1", "HS256", "c2FsaXZvLXN0YWdlLTM2LjMtdGVzdC1rZXktQS0wMTIzNDU2Nzg5").is_ok, "key");
+    check(useJwt(srv, v).is_ok, "jwt");
+    setClock(srv, fixedClock);
+    g_token = jwtSign(v, "k1", "{\"sub\":\"alice\",\"exp\":1700000600}").value;
+    check(useMiddleware(srv, securityHeaders).is_ok && useMiddleware(srv, authenticate).is_ok, "middleware");
+    let rid = route(srv, "GET", "/echo/:n", hEcho);
+    check(rid.is_ok && requireAuth(srv, rid.value).is_ok, "echo route");
+    g_port = listen(srv, "127.0.0.1", 0).value;
+    resetCounters();
+    g_mismatch = rtatomicintcreate(0);
+    let t0 = nowMicros();
+    for (let mut i = 0; i < 100; i = i + 1) { let t = rtaiorelease(rtaiospawn(stressClient, i)); }
+    check(waitDone(100, 60000), "stress clients finished");
+    let ms = (nowMicros() - t0) / 1000;
+    check(rtatomicintload(g_mismatch) == 0, $"request isolation: {rtatomicintload(g_mismatch)} mismatched responses");
+    check(rtatomicintload(g_results) == 1000, "1000 authenticated requests");
+    check(metric(srv, metricRequests()) == 1000, "request metric counts every request");
+    let s = shutdown(srv);
+    check(s.is_ok && metric(srv, metricActive()) == 0, "stress shutdown");
+    outln($"stress: 1000 authenticated requests / 100 concurrent clients (HTTP/1.1 + HTTP/2) ok in {ms} ms");
+}
+
+func rootTask(arg: int) -> int {
+    testTimeout(protoHttp1());
+    testTimeout(protoHttp2());
+    outln("request timeout cancels the handler ok (HTTP/1.1 + HTTP/2)");
+    testShutdownIdle();
+    testShutdownActive();
+    testShutdownTimeout();
+    testStress();
+    outln("WEB LIFECYCLE OK");
+    return 0;
+}
+
+pub func main() -> int {
+    let rt = runtimeCreate(4).value;
+    let r = runtimeRun(rt, rootTask, 0);
+    let s = runtimeShutdown(rt);
+    let j = runtimeJoin(rt, 10000);
+    let d = runtimeDestroy(rt);
+    if (!r.is_ok || r.value != 0) { return 1; }
+    // runtimeDestroy fails if any task, socket, HTTP connection or stream was leaked
+    if (!d.is_ok) { outln("FAILED: runtime objects leaked"); return 1; }
+    outln("runtime objects released");
+    return 0;
+}

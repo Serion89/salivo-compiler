@@ -1,0 +1,436 @@
+module compiler.stage3.native.enc_a64;
+// SPDX-License-Identifier: FSL-1.1-Apache-2.0
+
+// AArch64 machine-code encoder. Every function appends one 32-bit instruction to `c` and returns it.
+// Registers: 0-30 = x0-x30 (w0-w30 when sf is false); 31 = sp or xzr/wzr depending on the instruction.
+// FP/SIMD registers 0-31 = v0-v31. `sf` selects 64-bit (true) or 32-bit (false) operation.
+
+><salivo.std.collections::{Vec, vecNew, push, get, veclen};
+
+pub const A64_ZR: int = 31;
+pub const A64_SP: int = 31;
+pub const A64_LR: int = 30;
+pub const A64_FP: int = 29;
+
+// Condition codes
+pub const A64_EQ: int = 0;
+pub const A64_NE: int = 1;
+pub const A64_HS: int = 2;
+pub const A64_LO: int = 3;
+pub const A64_MI: int = 4;
+pub const A64_PL: int = 5;
+pub const A64_VS: int = 6;
+pub const A64_VC: int = 7;
+pub const A64_HI: int = 8;
+pub const A64_LS: int = 9;
+pub const A64_GE: int = 10;
+pub const A64_LT: int = 11;
+pub const A64_GT: int = 12;
+pub const A64_LE: int = 13;
+
+// Shift types for shifted-register forms
+pub const A64_LSL: int = 0;
+pub const A64_LSR: int = 1;
+pub const A64_ASR: int = 2;
+pub const A64_ROR: int = 3;
+
+// Extend options for extended-register and register-offset forms
+pub const A64_UXTW: int = 2;
+pub const A64_UXTX: int = 3;
+pub const A64_SXTW: int = 6;
+pub const A64_SXTX: int = 7;
+
+// add/sub selectors
+pub const A64_ADD: int = 0;
+pub const A64_ADDS: int = 1;
+pub const A64_SUB: int = 2;
+pub const A64_SUBS: int = 3;
+
+// logical selectors (opc, N)
+pub const A64_AND: int = 0;
+pub const A64_ORR: int = 1;
+pub const A64_EOR: int = 2;
+pub const A64_ANDS: int = 3;
+pub const A64_BIC: int = 4;
+pub const A64_ORN: int = 5;
+pub const A64_EON: int = 6;
+pub const A64_BICS: int = 7;
+
+// FP precision
+pub const A64_S: int = 0;
+pub const A64_D: int = 1;
+
+/// Appends one instruction word, little-endian.
+pub func a64Word(c: Vec<int>, w: int) -> Vec<int> {
+    let mut b = push<int>(c, w & 255);
+    b = push<int>(b, (w >> 8) & 255);
+    b = push<int>(b, (w >> 16) & 255);
+    return push<int>(b, (w >> 24) & 255);
+}
+
+func aaSf(sf: bool) -> int {
+    if (sf) { return 1 << 31; }
+    return 0;
+}
+
+func aaBit(cond: bool, v: int) -> int {
+    if (cond) { return v; }
+    return 0;
+}
+
+pub func a64FitsSigned(v: int, bits: int) -> bool {
+    let lim = 1 << (bits - 1);
+    return v >= 0 - lim && v < lim;
+}
+
+func aaField(v: int, bits: int) -> int { return v & ((1 << bits) - 1); }
+
+// ---- arithmetic ----
+
+/// add/adds/sub/subs rd, rn, #imm12 [, lsl #12]   (rd/rn 31 = sp, except rd of adds/subs = zr)
+pub func a64AddSubImm(c: Vec<int>, op: int, sf: bool, rd: int, rn: int, imm: int, shift12: bool) -> Vec<int> {
+    return a64Word(c, aaSf(sf) | (op << 29) | 285212672 | aaBit(shift12, 1 << 22) | (imm << 10) | (rn << 5) | rd);
+}
+
+/// add/adds/sub/subs rd, rn, rm, <shift> #amount   (31 = zr)
+pub func a64AddSubReg(c: Vec<int>, op: int, sf: bool, rd: int, rn: int, rm: int, shift: int, amount: int) -> Vec<int> {
+    return a64Word(c, aaSf(sf) | (op << 29) | 184549376 | (shift << 22) | (rm << 16) | (amount << 10) | (rn << 5) | rd);
+}
+
+/// add/sub rd, rn, rm, <extend> #amount   (rn and rd 31 = sp)
+pub func a64AddSubExt(c: Vec<int>, op: int, sf: bool, rd: int, rn: int, rm: int, option: int, amount: int) -> Vec<int> {
+    return a64Word(c, aaSf(sf) | (op << 29) | 186646528 | (rm << 16) | (option << 13) | (amount << 10) | (rn << 5) | rd);
+}
+
+/// and/orr/eor/ands/bic/orn/eon/bics rd, rn, rm, <shift> #amount
+pub func a64LogicReg(c: Vec<int>, op: int, sf: bool, rd: int, rn: int, rm: int, shift: int, amount: int) -> Vec<int> {
+    let opc = op & 3;
+    let n = (op >> 2) & 1;
+    return a64Word(c, aaSf(sf) | (opc << 29) | 167772160 | (shift << 22) | (n << 21) | (rm << 16) | (amount << 10) | (rn << 5) | rd);
+}
+
+func aaOnes(n: int) -> int {
+    if (n >= 64) { return -1; }
+    return (1 << n) - 1;
+}
+
+/// Rotate right within an e-bit element.
+func aaRor(v: int, r: int, e: int) -> int {
+    if (r == 0) { return v; }
+    let m = aaOnes(e);
+    let x = v & m;
+    let lo = (x >> r) & aaOnes(e - r);
+    return (lo | (x << (e - r))) & m;
+}
+
+func aaPopcount(v: int, e: int) -> int {
+    let mut n = 0;
+    for (let mut i = 0; i < e; i = i + 1) {
+        if (((v >> i) & 1) == 1) { n = n + 1; }
+    }
+    return n;
+}
+
+/// Encodes a logical immediate as N:immr:imms (13 bits), or -1 if `value` is not a bitmask immediate.
+pub func a64BitmaskImm(value: int, sf: bool) -> int {
+    let width = aaIf64(sf);
+    let v = value & aaOnes(width);
+    if (v == 0 || v == aaOnes(width)) { return -1; }
+    let mut e = 2;
+    while (e <= width) {
+        let elem = v & aaOnes(e);
+        let mut repeats = true;
+        let mut k = e;
+        while (k < width) {
+            if (((v >> k) & aaOnes(e)) != elem) { repeats = false; }
+            k = k + e;
+        }
+        if (repeats) {
+            let ones = aaPopcount(elem, e);
+            if (ones == 0 || ones == e) { return -1; }
+            let pattern = aaOnes(ones);
+            for (let mut r = 0; r < e; r = r + 1) {
+                if (aaRor(pattern, r, e) == elem) {
+                    let n = aaBit(e == 64, 1);
+                    let imms = ((127 ^ (2 * e - 1)) & 63) | (ones - 1);
+                    return (n << 12) | (r << 6) | imms;
+                }
+            }
+            return -1;
+        }
+        e = e * 2;
+    }
+    return -1;
+}
+
+func aaIf64(sf: bool) -> int {
+    if (sf) { return 64; }
+    return 32;
+}
+
+/// and/orr/eor/ands rd, rn, #bitmask (caller checks a64BitmaskImm(imm) >= 0); rd 31 = sp except ands
+pub func a64LogicImm(c: Vec<int>, op: int, sf: bool, rd: int, rn: int, imm: int) -> Vec<int> {
+    let enc = a64BitmaskImm(imm, sf);
+    return a64Word(c, aaSf(sf) | ((op & 3) << 29) | 301989888 | (enc << 10) | (rn << 5) | rd);
+}
+
+/// movz (opc 2), movn (opc 0), movk (opc 3) rd, #imm16, lsl #(hw*16)
+pub func a64MovWide(c: Vec<int>, opc: int, sf: bool, rd: int, imm16: int, hw: int) -> Vec<int> {
+    return a64Word(c, aaSf(sf) | (opc << 29) | 310378496 | (hw << 21) | (imm16 << 5) | rd);
+}
+
+/// Materializes any constant into rd with the shortest movz/movn/orr + movk sequence.
+pub func a64MovImm(c: Vec<int>, sf: bool, rd: int, value: int) -> Vec<int> {
+    let width = aaIf64(sf);
+    let v = value & aaOnes(width);
+    let chunks = width / 16;
+    let mut zeros = 0;
+    let mut ffff = 0;
+    for (let mut i = 0; i < chunks; i = i + 1) {
+        let h = (v >> (i * 16)) & 65535;
+        if (h == 0) { zeros = zeros + 1; }
+        if (h == 65535) { ffff = ffff + 1; }
+    }
+    if (zeros < chunks - 1 && ffff < chunks - 1 && a64BitmaskImm(v, sf) >= 0) {
+        return a64LogicImm(c, A64_ORR, sf, rd, A64_ZR, v);
+    }
+    if (v == 0) { return a64MovWide(c, 2, sf, rd, 0, 0); }
+    if (v == aaOnes(width)) { return a64MovWide(c, 0, sf, rd, 0, 0); }
+    let useMovn = ffff > zeros;
+    let mut b = c;
+    let mut first = true;
+    for (let mut i = 0; i < chunks; i = i + 1) {
+        let h = (v >> (i * 16)) & 65535;
+        let skip = aaIf16(useMovn, h);
+        if (!skip) {
+            if (first) {
+                if (useMovn) { b = a64MovWide(b, 0, sf, rd, h ^ 65535, i); } else { b = a64MovWide(b, 2, sf, rd, h, i); }
+                first = false;
+            } else {
+                b = a64MovWide(b, 3, sf, rd, h, i);
+            }
+        }
+    }
+    return b;
+}
+
+func aaIf16(useMovn: bool, h: int) -> bool {
+    if (useMovn) { return h == 65535; }
+    return h == 0;
+}
+
+/// madd (sub false) / msub (sub true) rd, rn, rm, ra    (mul = madd with ra = zr)
+pub func a64MulAdd(c: Vec<int>, sub: bool, sf: bool, rd: int, rn: int, rm: int, ra: int) -> Vec<int> {
+    return a64Word(c, aaSf(sf) | 452984832 | (rm << 16) | aaBit(sub, 32768) | (ra << 10) | (rn << 5) | rd);
+}
+
+/// smulh (signed true) / umulh xd, xn, xm
+pub func a64MulHigh(c: Vec<int>, signed: bool, rd: int, rn: int, rm: int) -> Vec<int> {
+    let mut base = 2613051392;
+    if (signed) { base = 2604662784; }
+    return a64Word(c, base | (rm << 16) | (31 << 10) | (rn << 5) | rd);
+}
+
+/// sdiv (signed true) / udiv
+pub func a64Div(c: Vec<int>, signed: bool, sf: bool, rd: int, rn: int, rm: int) -> Vec<int> {
+    return a64Word(c, aaSf(sf) | 448792576 | (rm << 16) | aaBit(signed, 1024) | (rn << 5) | rd);
+}
+
+/// lslv/lsrv/asrv/rorv rd, rn, rm (shift = A64_LSL..A64_ROR)
+pub func a64ShiftReg(c: Vec<int>, shift: int, sf: bool, rd: int, rn: int, rm: int) -> Vec<int> {
+    return a64Word(c, aaSf(sf) | 448798720 | (rm << 16) | (shift << 10) | (rn << 5) | rd);
+}
+
+/// sbfm (signed true) / ubfm rd, rn, #immr, #imms
+pub func a64Bfm(c: Vec<int>, signed: bool, sf: bool, rd: int, rn: int, immr: int, imms: int) -> Vec<int> {
+    let mut opc = 2;
+    if (signed) { opc = 0; }
+    return a64Word(c, aaSf(sf) | (opc << 29) | 318767104 | aaBit(sf, 1 << 22) | (immr << 16) | (imms << 10) | (rn << 5) | rd);
+}
+
+/// Immediate shift via bitfield move (shift = A64_LSL, A64_LSR, A64_ASR)
+pub func a64ShiftImm(c: Vec<int>, shift: int, sf: bool, rd: int, rn: int, amount: int) -> Vec<int> {
+    let w = aaIf64(sf);
+    if (shift == A64_LSL) { return a64Bfm(c, false, sf, rd, rn, (w - amount) % w, w - 1 - amount); }
+    if (shift == A64_LSR) { return a64Bfm(c, false, sf, rd, rn, amount, w - 1); }
+    return a64Bfm(c, true, sf, rd, rn, amount, w - 1);
+}
+
+/// Sign/zero extend the low `fromBits` (8, 16, 32) of rn into rd.
+pub func a64Extend(c: Vec<int>, signed: bool, sf: bool, rd: int, rn: int, fromBits: int) -> Vec<int> {
+    return a64Bfm(c, signed, sf, rd, rn, 0, fromBits - 1);
+}
+
+/// csel (0), csinc (1), csinv (2), csneg (3) rd, rn, rm, cond
+pub func a64CondSel(c: Vec<int>, kind: int, sf: bool, rd: int, rn: int, rm: int, cond: int) -> Vec<int> {
+    let op = (kind >> 1) & 1;
+    let o2 = kind & 1;
+    return a64Word(c, aaSf(sf) | (op << 30) | 444596224 | (rm << 16) | (cond << 12) | (o2 << 10) | (rn << 5) | rd);
+}
+
+/// cset rd, cond
+pub func a64Cset(c: Vec<int>, sf: bool, rd: int, cond: int) -> Vec<int> {
+    return a64CondSel(c, 1, sf, rd, A64_ZR, A64_ZR, cond ^ 1);
+}
+
+// ---- loads and stores ----
+// size: 0 = byte, 1 = half, 2 = word, 3 = dword. opc: 0 store, 1 load, 2 load signed to 64, 3 load signed to 32.
+// fp: true for FP/SIMD registers (size 0 with opc 2/3 = 128-bit q).
+
+func aaLdst(size: int, fp: bool, opc: int) -> int {
+    return (size << 30) | 939524096 | aaBit(fp, 1 << 26) | (opc << 22);
+}
+
+/// [rn, #offset]: scaled unsigned form when possible, else unscaled (ldur/stur) for -256..255.
+pub func a64LoadStore(c: Vec<int>, size: int, fp: bool, opc: int, rt: int, rn: int, offset: int) -> Vec<int> {
+    let mut scale = size;
+    if (fp && size == 0 && opc >= 2) { scale = 4; }
+    let unit = 1 << scale;
+    if (offset >= 0 && offset % unit == 0 && offset / unit < 4096) {
+        return a64Word(c, aaLdst(size, fp, opc) | 16777216 | ((offset / unit) << 10) | (rn << 5) | rt);
+    }
+    return a64Word(c, aaLdst(size, fp, opc) | (aaField(offset, 9) << 12) | (rn << 5) | rt);
+}
+
+/// [rn, #offset]! (pre true) or [rn], #offset
+pub func a64LoadStoreIdx(c: Vec<int>, size: int, fp: bool, opc: int, rt: int, rn: int, offset: int, pre: bool) -> Vec<int> {
+    let mut mode = 1024;
+    if (pre) { mode = 3072; }
+    return a64Word(c, aaLdst(size, fp, opc) | (aaField(offset, 9) << 12) | mode | (rn << 5) | rt);
+}
+
+/// [rn, rm{, <extend> {#shift}}]; scaled true shifts the index by the access size.
+pub func a64LoadStoreReg(c: Vec<int>, size: int, fp: bool, opc: int, rt: int, rn: int, rm: int, option: int, scaled: bool) -> Vec<int> {
+    return a64Word(c, aaLdst(size, fp, opc) | 2099200 | (rm << 16) | (option << 13) | aaBit(scaled, 4096) | (rn << 5) | rt);
+}
+
+/// ldp/stp. kind: 0 = 32-bit gpr, 2 = 64-bit gpr, fp kinds 0 = s, 1 = d, 2 = q. mode: 1 post, 2 offset, 3 pre.
+pub func a64Pair(c: Vec<int>, load: bool, kind: int, fp: bool, rt: int, rt2: int, rn: int, offset: int, mode: int) -> Vec<int> {
+    let mut scale = 2 + kind / 2;
+    if (fp) { scale = 2 + kind; }
+    let imm7 = aaField(offset >> scale, 7);
+    return a64Word(c, (kind << 30) | 671088640 | aaBit(fp, 1 << 26) | (mode << 23) | aaBit(load, 1 << 22) | (imm7 << 15) | (rt2 << 10) | (rn << 5) | rt);
+}
+
+/// adr rd, pc + disp (disp within +-1 MiB)
+pub func a64Adr(c: Vec<int>, rd: int, disp: int) -> Vec<int> {
+    let d = aaField(disp, 21);
+    return a64Word(c, 268435456 | ((d & 3) << 29) | ((d >> 2) << 5) | rd);
+}
+
+/// adrp rd, page(pc) + pages * 4096
+pub func a64Adrp(c: Vec<int>, rd: int, pages: int) -> Vec<int> {
+    let d = aaField(pages, 21);
+    return a64Word(c, 2415919104 | ((d & 3) << 29) | ((d >> 2) << 5) | rd);
+}
+
+// ---- branches (disp is the byte offset from this instruction) ----
+
+pub func a64B(c: Vec<int>, disp: int) -> Vec<int> { return a64Word(c, 335544320 | aaField(disp >> 2, 26)); }
+
+pub func a64Bl(c: Vec<int>, disp: int) -> Vec<int> { return a64Word(c, 2483027968 | aaField(disp >> 2, 26)); }
+
+pub func a64BCond(c: Vec<int>, cond: int, disp: int) -> Vec<int> {
+    return a64Word(c, 1409286144 | (aaField(disp >> 2, 19) << 5) | cond);
+}
+
+/// cbz (nz false) / cbnz rt, disp
+pub func a64Cbz(c: Vec<int>, nz: bool, sf: bool, rt: int, disp: int) -> Vec<int> {
+    return a64Word(c, aaSf(sf) | 872415232 | aaBit(nz, 1 << 24) | (aaField(disp >> 2, 19) << 5) | rt);
+}
+
+/// tbz (nz false) / tbnz rt, #bit, disp
+pub func a64Tbz(c: Vec<int>, nz: bool, rt: int, bit: int, disp: int) -> Vec<int> {
+    return a64Word(c, ((bit >> 5) << 31) | 905969664 | aaBit(nz, 1 << 24) | ((bit & 31) << 19) | (aaField(disp >> 2, 14) << 5) | rt);
+}
+
+pub func a64Br(c: Vec<int>, rn: int) -> Vec<int> { return a64Word(c, 3592355840 | (rn << 5)); }
+
+pub func a64Blr(c: Vec<int>, rn: int) -> Vec<int> { return a64Word(c, 3594452992 | (rn << 5)); }
+
+pub func a64Ret(c: Vec<int>) -> Vec<int> { return a64Word(c, 3596551104); }
+
+pub func a64Brk(c: Vec<int>, imm: int) -> Vec<int> { return a64Word(c, 3558866944 | (imm << 5)); }
+
+pub func a64Svc(c: Vec<int>, imm: int) -> Vec<int> { return a64Word(c, 3556769793 | (imm << 5)); }
+
+pub func a64Nop(c: Vec<int>) -> Vec<int> { return a64Word(c, 3573751839); }
+
+pub func a64DmbIsh(c: Vec<int>) -> Vec<int> { return a64Word(c, 3573758911); }
+
+// ---- floating point (prec = A64_S or A64_D) ----
+
+func aaFp(prec: int, base: int) -> int { return base | (prec << 22); }
+
+/// fadd (op 2), fsub (3), fmul (0), fdiv (1), fmax (4), fmin (5) rd, rn, rm
+pub func a64FArith(c: Vec<int>, op: int, prec: int, rd: int, rn: int, rm: int) -> Vec<int> {
+    return a64Word(c, aaFp(prec, 505415680) | (rm << 16) | (op << 12) | (rn << 5) | rd);
+}
+
+/// fmov (0), fabs (1), fneg (2), fsqrt (3) rd, rn
+pub func a64FUnary(c: Vec<int>, op: int, prec: int, rd: int, rn: int) -> Vec<int> {
+    return a64Word(c, aaFp(prec, 505430016) | (op << 15) | (rn << 5) | rd);
+}
+
+pub func a64Fcmp(c: Vec<int>, prec: int, rn: int, rm: int) -> Vec<int> {
+    return a64Word(c, aaFp(prec, 505421824) | (rm << 16) | (rn << 5));
+}
+
+/// fcvt between single and double: toPrec is the destination precision
+pub func a64Fcvt(c: Vec<int>, toPrec: int, rd: int, rn: int) -> Vec<int> {
+    let fromPrec = 1 - toPrec;
+    return a64Word(c, aaFp(fromPrec, 505561088) | (toPrec << 15) | (rn << 5) | rd);
+}
+
+/// scvtf (signed true) / ucvtf: fp rd <- integer rn
+pub func a64IntToF(c: Vec<int>, signed: bool, sf: bool, prec: int, rd: int, rn: int) -> Vec<int> {
+    let mut base = 505610240;
+    if (signed) { base = 505544704; }
+    return a64Word(c, aaSf(sf) | aaFp(prec, base) | (rn << 5) | rd);
+}
+
+/// fcvtzs (signed true) / fcvtzu: integer rd <- fp rn (truncating)
+pub func a64FToInt(c: Vec<int>, signed: bool, sf: bool, prec: int, rd: int, rn: int) -> Vec<int> {
+    let mut base = 507052032;
+    if (signed) { base = 506986496; }
+    return a64Word(c, aaSf(sf) | aaFp(prec, base) | (rn << 5) | rd);
+}
+
+/// fmov between gpr and fp of the same width (toFp true: fp rd <- gpr rn)
+pub func a64FMovGpr(c: Vec<int>, toFp: bool, sf: bool, rd: int, rn: int) -> Vec<int> {
+    let mut base = 505806848;
+    if (sf) { base = 2657484800; }
+    return a64Word(c, base | aaBit(toFp, 65536) | (rn << 5) | rd);
+}
+
+// ---- atomics ----
+
+/// ldaxr rt, [rn]
+pub func a64Ldaxr(c: Vec<int>, sf: bool, rt: int, rn: int) -> Vec<int> {
+    return a64Word(c, aaBit(sf, 1 << 30) | 2287991808 | (rn << 5) | rt);
+}
+
+/// stlxr ws, rt, [rn]
+pub func a64Stlxr(c: Vec<int>, sf: bool, rs: int, rt: int, rn: int) -> Vec<int> {
+    return a64Word(c, aaBit(sf, 1 << 30) | 2281765888 | (rs << 16) | (rn << 5) | rt);
+}
+
+pub func a64Ldar(c: Vec<int>, sf: bool, rt: int, rn: int) -> Vec<int> {
+    return a64Word(c, aaBit(sf, 1 << 30) | 2296380416 | (rn << 5) | rt);
+}
+
+pub func a64Stlr(c: Vec<int>, sf: bool, rt: int, rn: int) -> Vec<int> {
+    return a64Word(c, aaBit(sf, 1 << 30) | 2292186112 | (rn << 5) | rt);
+}
+
+/// LSE casal rs, rt, [rn]
+pub func a64Casal(c: Vec<int>, sf: bool, rs: int, rt: int, rn: int) -> Vec<int> {
+    return a64Word(c, aaBit(sf, 1 << 30) | 2296445952 | (rs << 16) | (rn << 5) | rt);
+}
+
+/// LSE ldaddal (op 0) / swpal (op 1) rs, rt, [rn]
+pub func a64AtomicOp(c: Vec<int>, op: int, sf: bool, rs: int, rt: int, rn: int) -> Vec<int> {
+    let mut base = 3101720576;
+    if (op == 0) { base = 3101687808; }
+    return a64Word(c, aaBit(sf, 1 << 30) | base | (rs << 16) | (rn << 5) | rt);
+}

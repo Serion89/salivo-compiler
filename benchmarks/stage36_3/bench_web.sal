@@ -1,0 +1,207 @@
+module main;
+
+// Stage 36.3 framework benchmarks (loopback, client and server in one process on one runtime).
+// Each scenario runs 8 keep-alive clients; every number printed is measured here and
+// scripts/stage36_3.py parses the BENCH lines. "raw" is the Stage 36.2 transport without the
+// framework, for the framework's overhead.
+
+><salivo.std.core::{Result, panic};
+><salivo.std.runtime::{
+    Runtime, TcpStream, Buffer, runtimeCreate, runtimeRun, runtimeShutdown, runtimeJoin, runtimeDestroy, runtimeStat,
+    sleep, nowMicros, tcpListen, listenerPort, tcpAccept, listenerClose, bufferNew, bufferFree
+};
+><salivo.std.http::{
+    HttpConn,    HttpStream, httpServer, nextRequest, respondText, freeStream, httpClose, httpConnect, request, addHeader,
+    sendRequest, awaitResponse, readAll, protoAuto, protoHttp1, protoHttp2
+};
+><salivo.std.web::{
+    WebServer, WebCtx, webServer, route, listen, shutdown, useMiddleware, sendText, param, securityHeaders, cors,
+    rateLimiter, rateLimit, identityIp, authenticate, requireAuth, useJwt, jwtVerifier, jwtAddKey, jwtSign,
+    corsAllowOrigin, corsAllowHeaders, corsAllowMethods, setClock
+};
+
+global let g_rt = 0;
+global let g_port = 0;
+global let g_target = "";
+global let g_method = "";
+global let g_headers = "";
+global let g_proto = 0;
+global let g_per_client = 0;
+global let g_expect = 0;
+global let g_done = 0;
+global let g_bad = 0;
+global let g_token = "";
+
+func stat(k: int) -> int { return runtimeStat(Runtime { handle: g_rt }, k); }
+func fixedClock(unused: int) -> int { return 1700000000; }
+
+func hStatic(ctx: WebCtx) -> int { return sendText(ctx, 200, "hello"); }
+func hParam(ctx: WebCtx) -> int { return sendText(ctx, 200, param(ctx, "id")); }
+
+// ---- raw Stage 36.2 server (baseline) ---------------------------------------------------------
+func rawConn(h: int) -> int {
+    let c = httpServer(TcpStream { handle: h }, protoAuto()).value;
+    let mut open = true;
+    while (open) {
+        let r = nextRequest(c);
+        if (r.is_ok) {
+            let x = respondText(r.value, 200, "hello");
+            let f = freeStream(r.value);
+        } else {
+            open = false;
+        }
+    }
+    let q = httpClose(c);
+    return 0;
+}
+
+func rawAccept(lh: int) -> int {
+    let mut running = true;
+    while (running) {
+        let s = rtaiotcpaccept(lh);
+        if (s < 0) { running = false; } else { let t = rtaiorelease(rtaiospawn(rawConn, s)); }
+    }
+    return 0;
+}
+
+// ---- client -----------------------------------------------------------------------------------
+// One exchange on the client's connection. Runs inside its own request heap (see client) so the
+// benchmark's own client-side objects do not show up as server memory growth.
+func exchange(c: HttpConn, b: Buffer) -> int {
+    let s = request(c, g_method, g_target).value;
+    let mut rest = g_headers;
+    while (rest != "") {
+        let mut nl = find(rest, "
+");
+        if (nl < 0) { nl = len(rest); }
+        let line = slice(rest, 0, nl);
+        let colon = find(line, ":");
+        let a = addHeader(s, slice(line, 0, colon), trim(slice(line, colon + 1, len(line))));
+        if (nl >= len(rest)) { rest = ""; } else { rest = slice(rest, nl + 1, len(rest)); }
+    }
+    if (g_token != "") { let a2 = addHeader(s, "authorization", "Bearer " + g_token); }
+    let x = sendRequest(s, 0);
+    let st = awaitResponse(s);
+    let mut bad = 0;
+    if (!st.is_ok || st.value != g_expect) { bad = 1; }
+    let rd = readAll(s, b);
+    let f = freeStream(s);
+    return bad;
+}
+
+func client(i: int) -> int {
+    let c = httpConnect("127.0.0.1", g_port, g_proto).value;
+    let b = bufferNew(4096).value;
+    for (let mut k = 0; k < g_per_client; k = k + 1) {
+        let hp = rtaioheap(0, 0);
+        if (exchange(c, b) != 0) { let e = rtatomicintfetchadd(g_bad, 1); }
+        if (hp > 0) { let r = rtaioheap(3, hp); }
+    }
+    let bf = bufferFree(b);
+    let q = httpClose(c);
+    let d = rtatomicintfetchadd(g_done, 1);
+    return 0;
+}
+
+func run(name: string, port: int, proto: int, method: string, target: string, headers: string, token: string, expect: int, requests: int) {
+    g_port = port;
+    g_proto = proto;
+    g_method = method;
+    g_target = target;
+    g_headers = headers;
+    g_token = token;
+    g_expect = expect;
+    let mut clients = 8;
+    if (requests < 8) { clients = 1; }
+    g_per_client = requests / clients;
+    g_done = rtatomicintcreate(0);
+    g_bad = rtatomicintcreate(0);
+    let allocs0 = rtactiveallocations();
+    let cpu0 = stat(25);
+    let t0 = nowMicros();
+    for (let mut i = 0; i < clients; i = i + 1) { let t = rtaiorelease(rtaiospawn(client, i)); }
+    while (rtatomicintload(g_done) < clients) { let z = sleep(1); }
+    let us = nowMicros() - t0;
+    let cpu = stat(25) - cpu0;
+    let n = g_per_client * clients;
+    if (rtatomicintload(g_bad) != 0) { panic($"benchmark {name}: {rtatomicintload(g_bad)} unexpected responses"); }
+    let mut rps = 0;
+    if (us > 0) { rps = n * 1000000 / us; }
+    let lat = us * clients / n;
+    outln($"BENCH name={name} requests={n} us={us} rps={rps} avg_latency_us={lat} cpu_us_per_req={cpu / n} live_alloc_delta={rtactiveallocations() - allocs0} peak_mem={stat(27)}");
+}
+
+func rootTask(arg: int) -> int {
+    let n = 4000;
+    // baseline transport
+    let l = tcpListen("127.0.0.1", 0, 256).value;
+    let rawPort = listenerPort(l);
+    let acc = rtaiospawn(rawAccept, l.handle);
+    run("raw_h1", rawPort, protoHttp1(), "GET", "/static", "", "", 200, n);
+    run("raw_h2", rawPort, protoHttp2(), "GET", "/static", "", "", 200, n);
+    let lc = listenerClose(l);
+    let ar = rtaiorelease(acc);
+
+    // framework without middleware
+    let bare = webServer();
+    let a = route(bare, "GET", "/static", hStatic);
+    let b = route(bare, "GET", "/users/:id", hParam);
+    let bp = listen(bare, "127.0.0.1", 0).value;
+    run("static_h1", bp, protoHttp1(), "GET", "/static", "", "", 200, n);
+    run("param_h1", bp, protoHttp1(), "GET", "/users/12345", "", "", 200, n);
+    run("static_h2", bp, protoHttp2(), "GET", "/static", "", "", 200, n);
+    run("param_h2", bp, protoHttp2(), "GET", "/users/12345", "", "", 200, n);
+    run("not_found_h1", bp, protoHttp1(), "GET", "/missing", "", "", 404, n);
+    let s1 = shutdown(bare);
+
+    // full chain: security headers, CORS, rate limiting, authentication
+    let full = webServer();
+    let v = jwtVerifier();
+    let k = jwtAddKey(v, "k1", "HS256", "c2FsaXZvLXN0YWdlLTM2LjMtYmVuY2gta2V5LTAxMjM0NTY3ODk");
+    let j = useJwt(full, v);
+    setClock(full, fixedClock);
+    let token = jwtSign(v, "k1", "{\"sub\":\"bench\",\"exp\":1700000600,\"scope\":\"read\"}").value;
+    let co = corsAllowOrigin(full, "https://app.example.com");
+    let ch = corsAllowHeaders(full, "authorization");
+    let rl = rateLimit(full, 1000000000, 60000, identityIp(), "", 0, 1024);
+    let m1 = useMiddleware(full, securityHeaders);
+    let m2 = useMiddleware(full, cors);
+    let m3 = useMiddleware(full, rateLimiter);
+    let m4 = useMiddleware(full, authenticate);
+    let r1 = route(full, "GET", "/public", hStatic);
+    let r2 = route(full, "GET", "/private", hStatic);
+    let ra = requireAuth(full, r2.value);
+    let fp = listen(full, "127.0.0.1", 0).value;
+    run("chain_unauthenticated_h1", fp, protoHttp1(), "GET", "/public", "origin: https://app.example.com", "", 200, n);
+    run("chain_authenticated_h1", fp, protoHttp1(), "GET", "/private", "origin: https://app.example.com", token, 200, n);
+    // Soak: steady-state memory of the full chain (each request's heap is freed when it ends)
+    run("chain_authenticated_h1_soak", fp, protoHttp1(), "GET", "/private", "origin: https://app.example.com", token, 200, 20000);
+    run("chain_authenticated_h2", fp, protoHttp2(), "GET", "/private", "origin: https://app.example.com", token, 200, n);
+    run("chain_rejected_401_h1", fp, protoHttp1(), "GET", "/private", "", "", 401, n);
+    run("cors_preflight_h1", fp, protoHttp1(), "OPTIONS", "/public", "origin: https://app.example.com
+access-control-request-method: GET
+access-control-request-headers: authorization", "", 204, n);
+    let s2 = shutdown(full);
+
+    // rate limiting on the rejection path
+    let lim = webServer();
+    let rl2 = rateLimit(lim, 1, 60000, identityIp(), "", 0, 1024);
+    let m5 = useMiddleware(lim, rateLimiter);
+    let r3 = route(lim, "GET", "/r", hStatic);
+    let lp = listen(lim, "127.0.0.1", 0).value;
+    run("rate_limit_warmup", lp, protoHttp1(), "GET", "/r", "", "", 200, 1);
+    run("rate_limited_429_h1", lp, protoHttp1(), "GET", "/r", "x-warm: 1", "", 429, n);
+    let s3 = shutdown(lim);
+    outln("bench_web ok");
+    return 0;
+}
+
+pub func main() -> int {
+    let rt = runtimeCreate(4).value;
+    g_rt = rt.handle;
+    let r = runtimeRun(rt, rootTask, 0);
+    let s = runtimeShutdown(rt);
+    let j = runtimeJoin(rt, 10000);
+    let d = runtimeDestroy(rt);
+    return 0;
+}

@@ -1,0 +1,251 @@
+module main;
+
+// Stage 36.1 stress: cancellation races, repeated connect/disconnect, file-I/O cancellation,
+// mixed CPU + I/O + timers + channels, then shutdown while I/O, timers and channel waits are
+// pending. The gate runs this program repeatedly; each run must finish, leak nothing and report
+// zero scheduler invariant violations.
+
+><salivo.std.core::{Result, ok, err, panic};
+><salivo.std.runtime::{
+    expectListener, expectStream,
+    AioError, Runtime, Task, Channel, TcpListener, TcpStream, AsyncFile, Buffer,
+    runtimeCreate, runtimeRun, runtimeShutdown, runtimeJoin, runtimeDestroy, runtimeStat,
+    spawn, join, awaitTask, release, cancel, sleep, yieldNow, isCancelled, nowMicros,
+    channel, send, recv, trySend, closeChannel, freeChannel,
+    tcpListen, listenerPort, tcpAccept, listenerClose, tcpConnect, tcpRead, tcpWrite, tcpWriteText, tcpClose,
+    fileOpen, fileWrite, fileClose, modeCreate,
+    bufferNew, bufferFree
+};
+
+func must(r: Result<int, AioError>, what: string) -> int {
+    if (!r.is_ok) { panic("FAIL: " + what); }
+    return r.value;
+}
+
+func mustTask(r: Result<Task, AioError>) -> Task {
+    if (!r.is_ok) { panic("FAIL: spawn"); }
+    return r.value;
+}
+
+global let g_port = 0;
+global let g_chan = 0;
+global let g_done = 0;
+
+func sleeper(ms: int) -> int {
+    let r = sleep(ms);
+    if (r.is_ok) { return 1; }
+    return 0;
+}
+
+func chanWaiter(x: int) -> int {
+    let r = recv(Channel { handle: g_chan });
+    return 0;
+}
+
+func cpuSpin(n: int) -> int {
+    let mut acc = 0;
+    let mut i = 0;
+    while (i < n) {
+        acc = (acc * 31 + i) % 1000003;
+        if (i % 1000 == 0) {
+            if (isCancelled()) { return -1; }
+            let y = yieldNow();
+        }
+        i = i + 1;
+    }
+    rtatomicintfetchadd(g_done, 1);
+    return acc;
+}
+
+func echoConn(h: int) -> int {
+    let s = TcpStream { handle: h };
+    let b = bufferNew(1024).value;
+    let mut open = true;
+    while (open) {
+        let r = tcpRead(s, b, 1024);
+        if (r.is_ok) {
+            let w = tcpWrite(s, b, r.value);
+            if (!w.is_ok) { open = false; }
+        } else {
+            open = false;
+        }
+    }
+    let c = tcpClose(s);
+    must(bufferFree(b), "free");
+    return 0;
+}
+
+func acceptLoop(lh: int) -> int {
+    let l = TcpListener { handle: lh };
+    let mut running = true;
+    while (running) {
+        let r = tcpAccept(l);
+        if (r.is_ok) {
+            let t = spawn(echoConn, r.value.handle);
+            if (t.is_ok) { let x = release(t.value); } else { let y = tcpClose(r.value); }
+        } else {
+            running = false;
+        }
+    }
+    let lc = listenerClose(l);
+    return 0;
+}
+
+// Connect, exchange one message, disconnect - repeatedly.
+func churnClient(rounds: int) -> int {
+    let b = bufferNew(64).value;
+    let mut i = 0;
+    while (i < rounds) {
+        let cr = tcpConnect("127.0.0.1", g_port);
+        if (!cr.is_ok) { panic("FAIL: churn connect"); }
+        let c = cr.value;
+        let n = must(tcpWriteText(c, "ping"), "churn write");
+        let mut got = 0;
+        while (got < n) {
+            got = got + must(tcpRead(c, b, 64), "churn read");
+        }
+        must(tcpClose(c), "churn close");
+        i = i + 1;
+    }
+    must(bufferFree(b), "free");
+    rtatomicintfetchadd(g_done, 1);
+    return rounds;
+}
+
+// Reads from a connection that never sends: parks in I/O until cancelled.
+func idleReader(x: int) -> int {
+    let c = expectStream(tcpConnect("127.0.0.1", g_port), "connect");
+    let b = bufferNew(16).value;
+    let r = tcpRead(c, b, 16);
+    let cl = tcpClose(c);
+    must(bufferFree(b), "free");
+    if (r.is_ok) { return 1; }
+    if (r.error == AioError::Cancelled) { return 2; }
+    return 3;
+}
+
+func fileHog(i: int) -> int {
+    let f = fileOpen($"stage36_1_stress_{i}.tmp", modeCreate());
+    if (!f.is_ok) { return 0; }
+    let b = bufferNew(262144).value;
+    let mut k = 0;
+    let mut ok = true;
+    while (ok && k < 64) {
+        let w = fileWrite(f.value, b, 262144);
+        if (!w.is_ok) { ok = false; }
+        k = k + 1;
+    }
+    let c = fileClose(f.value);
+    must(bufferFree(b), "free");
+    rtcfileremove($"stage36_1_stress_{i}.tmp");
+    return k;
+}
+
+func stressRoot(rtHandle: int) -> int {
+    let rt = Runtime { handle: rtHandle };
+    let l = expectListener(tcpListen("127.0.0.1", 0, 1024), "listen");
+    g_port = listenerPort(l);
+    let server = mustTask(spawn(acceptLoop, l.handle));
+
+    // 1. cancellation races: cancel sleepers at random-ish points relative to their wake-up
+    let mut i = 0;
+    while (i < 500) {
+        let t = mustTask(spawn(sleeper, i % 3));
+        if (i % 2 == 0) { let y = yieldNow(); }
+        let c = cancel(t);
+        let r = awaitTask(t);
+        if (r.is_ok && r.value != 1) { panic("FAIL: sleeper result"); }
+        if (!r.is_ok && r.error != AioError::Cancelled) { panic("FAIL: cancel race outcome"); }
+        must(release(t), "release");
+        i = i + 1;
+    }
+    if (runtimeStat(rt, 5) != 0) { panic("FAIL: cancelled timers left armed"); }
+    outln("PASS cancel-race-timers");
+
+    // 2. cancel tasks parked in socket reads
+    let mut readers = 0;
+    let r1 = mustTask(spawn(idleReader, 0));
+    let r2 = mustTask(spawn(idleReader, 0));
+    let r3 = mustTask(spawn(idleReader, 0));
+    must(sleep(30), "let readers park");
+    must(cancel(r1), "c1");
+    must(cancel(r2), "c2");
+    must(cancel(r3), "c3");
+    let a1 = awaitTask(r1);
+    let a2 = awaitTask(r2);
+    let a3 = awaitTask(r3);
+    if (a1.is_ok || a2.is_ok || a3.is_ok) { panic("FAIL: cancelled readers must finish Cancelled"); }
+    must(release(r1), "rr1");
+    must(release(r2), "rr2");
+    must(release(r3), "rr3");
+    outln("PASS cancel-pending-io");
+
+    // 3. cancel file writers mid-stream: handles are still closed and nothing leaks
+    let f1 = mustTask(spawn(fileHog, 1));
+    let f2 = mustTask(spawn(fileHog, 2));
+    must(sleep(5), "let writers start");
+    let x1 = cancel(f1);
+    let x2 = cancel(f2);
+    let j1 = awaitTask(f1);
+    let j2 = awaitTask(f2);
+    must(release(f1), "rf1");
+    must(release(f2), "rf2");
+    if (runtimeStat(rt, 22) != 0) { panic("FAIL: file handles leaked after cancellation"); }
+    outln("PASS cancel-file-io");
+
+    // 4. mixed workload: CPU tasks + connect/disconnect churn + timers + channels at once
+    g_done = rtatomicintcreate(0);
+    let ch = channel(4).value;
+    g_chan = ch.handle;
+    let mut m = 0;
+    while (m < 8) {
+        must(release(mustTask(spawn(cpuSpin, 200000))), "cpu");
+        must(release(mustTask(spawn(churnClient, 25))), "churn");
+        m = m + 1;
+    }
+    let mut s = 0;
+    while (s < 200) {
+        must(release(mustTask(spawn(sleeper, 1 + s % 7))), "timer");
+        s = s + 1;
+    }
+    let t0 = nowMicros();
+    while (rtatomicintload(g_done) < 16) {
+        must(sleep(10), "wait mixed");
+        if (nowMicros() - t0 > 60000000) { panic("FAIL: mixed workload deadlock"); }
+    }
+    outln("PASS mixed-workload");
+
+    // 5. leave work pending for shutdown: channel waiters, long timers, parked readers, a
+    //    blocked accept - shutdown must unwind all of it
+    let mut w = 0;
+    while (w < 20) {
+        must(release(mustTask(spawn(chanWaiter, 0))), "chan waiter");
+        must(release(mustTask(spawn(sleeper, 60000))), "long timer");
+        w = w + 1;
+    }
+    must(release(mustTask(spawn(idleReader, 0))), "parked reader");
+    must(sleep(20), "let everything park");
+    must(release(server), "detach server");
+    return 0;
+}
+
+pub func main() -> int {
+    let rt = runtimeCreate(0).value;
+    must(runtimeRun(rt, stressRoot, rt.handle), "stress");
+    let t0 = nowMicros();
+    must(runtimeShutdown(rt), "shutdown with pending work");
+    must(runtimeJoin(rt, 20000), "join after shutdown (deadlock check)");
+    must(freeChannel(Channel { handle: g_chan }), "free mixed channel");
+    let shutdownUs = nowMicros() - t0;
+    if (runtimeStat(rt, 13) != 0) { panic("FAIL: invariant violations"); }
+    if (runtimeStat(rt, 4) != 0) { panic("FAIL: I/O left pending"); }
+    if (runtimeStat(rt, 5) != 0) { panic("FAIL: timers left armed"); }
+    if (runtimeStat(rt, 6) != 0) { panic("FAIL: channel waiters left"); }
+    if (runtimeStat(rt, 17) != 0) { panic("FAIL: runtime threads left"); }
+    let created = runtimeStat(rt, 7);
+    must(runtimeDestroy(rt), "destroy: runtime-owned objects must all be freed");
+    if (runtimeStat(Runtime { handle: 0 }, 18) != 0) { panic("FAIL: buffers leaked"); }
+    outln($"tasks={created} shutdown_us={shutdownUs}");
+    outln("STRESS OK");
+    return 0;
+}

@@ -1,0 +1,2970 @@
+module runtime.gfxwin;
+// SPDX-License-Identifier: Apache-2.0
+
+// Runtime module (phase 8, U1): the Windows desktop / game / audio runtime, ported from
+// crates/salivo_backend/src/salivo_gfx_runtime.inc (Stage 38.1 windowing, 38.2 game rendering, 38.3 engine layer).
+// Same exported symbols, same error codes and same order of checks as the C. See that file for the model:
+// one platform thread owns every window, event queue and OpenGL context; objects are generation handles
+// (generation << 16) | (slot + 1); textures, meshes and shaders belong to a window; the window procedure only
+// appends events to a bounded queue.
+//
+// Process-wide state (the C statics) lives in one zeroed block allocated on first use and published with
+// atomicCas (salivo_gfx_cell). Layout, byte offsets:
+//   0       slot table: 4096 slots x 32 bytes {kind, gen, owner, p}
+//   131072  live[8] per kind (1 window, 2 texture, 3 mesh, 4 shader, 5 sound)
+//   131136  platform thread id          131144  window whose context is current (GfxWin*)
+//   131152  queue head                  131160  queue length          131168  dropped events
+//   131176  current event {type, win, a, b, c, x, y} (7 x 8)
+//   131232  key state 256 bytes         131488  mouse x, y, buttons, window (4 x 8)
+//   131520  pending high surrogate      131528  window class registered
+//   131536  draw call counter           131544  GL entry points: 32 x 8 (see salivo_gfx_glset)
+//   131800  shader log 4096 bytes       135896  sound volumes 4096 x i16
+//   144088  free-slot hint: every slot below it is in use  144096  class name (UTF-16, malloc'd once)
+//   144104  GDI+ entry points: 8 x 8 (tried, ok, FromFile, Width, Height, Lock, Unlock, Dispose)
+//   144168  MCI: tried, mciSendStringW  144184  DPI awareness done
+//   144192  event queue: 1024 events x 56 bytes     201536  16 zero bytes (an empty UTF-16 string)
+//   201600  scratch for out parameters: 0..63 the message loop MSG, 64..191 a function's own structs, 192..255 the window
+//           procedure, 256..479 more of a function's own structs, 480..511 f32 rounding of products
+//   202112  float constants: 1e-9, pi, 1.5707963, 6.2831853 (8 bytes each), 202144 0.001, 202152 1000.0, 202160 255.0, 202168 1.0, 202176 -1.0, 202184 2.0, 202192 360.0 (202200 on: spare)
+//   total 202240
+// A window is 144 bytes: hwnd 0, dc 8, rc 16, handle 24, w 32, h 40, shown 48, fullscreen 56, minimized 64,
+// in_frame 72, mode 80, WINDOWPLACEMENT 88 (44 bytes), style 136.
+// A texture is 64 bytes: id 0 (GLuint in the low half), w 8, h 16, dirty 24, px 32, cw 40, ch 48, adv 56.
+// A mesh is 40 bytes: vbo 0, count 8, cap 16, dirty 24, v 32. A vertex is 24 bytes: x y z u v (f32), rgba (4 bytes).
+// A shader is 32 bytes: prog 0, tint 8, tex 16, use_tex 24.
+//
+// Float rule: the C does f32 arithmetic. A single f32 operation on f32 operands, or an int converted exactly,
+// followed by the conversion at the extern call (f32 parameters are narrowed there) equals the f32 result, because
+// a double holds the exact value or rounds it only once more than the f32 conversion would. Where an f32 result
+// feeds another operation it is rounded explicitly (salivo_gfx_r32). No float literal appears in a per-frame
+// path: each literal is parsed at run time (salivo_fmt_parse_f64d); the constants are in the block at 202112.
+
+extern "c" func salivo_rt_smalloc(n: int) -> int;
+
+extern "c" func salivo_gfx_x_malloc(size: int) -> int = "malloc";
+extern "c" func salivo_gfx_x_calloc(count: int, size: int) -> int = "calloc";
+extern "c" func salivo_gfx_x_realloc(p: int, size: int) -> int = "realloc";
+extern "c" func salivo_gfx_x_free(p: int) = "free";
+extern "c" func salivo_gfx_x_wcsicmp(a: int, b: int) -> i32 = "_wcsicmp";
+extern "c" func salivo_gfx_x_wtoi64(s: int) -> int = "_wtoi64";
+extern "c" func salivo_gfx_x_cosf(a: f32) -> f32 = "cosf";
+extern "c" func salivo_gfx_x_sinf(a: f32) -> f32 = "sinf";
+extern "c" func salivo_gfx_x_tan(a: float) -> float = "tan";
+
+extern "kernel32" func salivo_gfx_x_GetCurrentThreadId() -> u32 = "GetCurrentThreadId";
+extern "kernel32" func salivo_gfx_x_GetModuleHandleW(name: int) -> int = "GetModuleHandleW";
+extern "kernel32" func salivo_gfx_x_GetModuleHandleA(name: int) -> int = "GetModuleHandleA";
+extern "kernel32" func salivo_gfx_x_GetProcAddress(m: int, name: int) -> int = "GetProcAddress";
+extern "kernel32" func salivo_gfx_x_LoadLibraryA(name: int) -> int = "LoadLibraryA";
+extern "kernel32" func salivo_gfx_x_MultiByteToWideChar(cp: int, flags: int, src: int, n: int, dst: int, cap: int) -> i32 = "MultiByteToWideChar";
+extern "kernel32" func salivo_gfx_x_QueryPerformanceFrequency(p: int) -> i32 = "QueryPerformanceFrequency";
+extern "kernel32" func salivo_gfx_x_QueryPerformanceCounter(p: int) -> i32 = "QueryPerformanceCounter";
+extern "kernel32" func salivo_gfx_x_GetFileAttributesW(path: int) -> u32 = "GetFileAttributesW";
+extern "kernel32" func salivo_gfx_x_CreateFileW(path: int, access: int, share: int, sec: int, disp: int, flags: int, tmpl: int) -> int = "CreateFileW";
+extern "kernel32" func salivo_gfx_x_GetFileSizeEx(h: int, size: int) -> i32 = "GetFileSizeEx";
+extern "kernel32" func salivo_gfx_x_ReadFile(h: int, buf: int, n: int, got: int, ov: int) -> i32 = "ReadFile";
+extern "kernel32" func salivo_gfx_x_CloseHandle(h: int) -> i32 = "CloseHandle";
+
+extern "user32" func salivo_gfx_x_DefWindowProcW(hwnd: int, msg: int, wp: int, lp: int) -> int = "DefWindowProcW";
+extern "user32" func salivo_gfx_x_GetWindowLongPtrW(hwnd: int, idx: int) -> int = "GetWindowLongPtrW";
+extern "user32" func salivo_gfx_x_SetWindowLongPtrW(hwnd: int, idx: int, v: int) -> int = "SetWindowLongPtrW";
+extern "user32" func salivo_gfx_x_SetWindowLongW(hwnd: int, idx: int, v: int) -> i32 = "SetWindowLongW";
+extern "user32" func salivo_gfx_x_GetWindowLongW(hwnd: int, idx: int) -> i32 = "GetWindowLongW";
+extern "user32" func salivo_gfx_x_SetCapture(hwnd: int) -> int = "SetCapture";
+extern "user32" func salivo_gfx_x_ReleaseCapture() -> i32 = "ReleaseCapture";
+extern "user32" func salivo_gfx_x_ScreenToClient(hwnd: int, pt: int) -> i32 = "ScreenToClient";
+extern "user32" func salivo_gfx_x_SetWindowPos(hwnd: int, after: int, x: int, y: int, cx: int, cy: int, flags: int) -> i32 = "SetWindowPos";
+extern "user32" func salivo_gfx_x_PeekMessageW(msg: int, hwnd: int, lo: int, hi: int, remove: int) -> i32 = "PeekMessageW";
+extern "user32" func salivo_gfx_x_TranslateMessage(msg: int) -> i32 = "TranslateMessage";
+extern "user32" func salivo_gfx_x_DispatchMessageW(msg: int) -> int = "DispatchMessageW";
+extern "user32" func salivo_gfx_x_RegisterClassExW(wc: int) -> i32 = "RegisterClassExW";
+extern "user32" func salivo_gfx_x_LoadCursorW(inst: int, name: int) -> int = "LoadCursorW";
+extern "user32" func salivo_gfx_x_AdjustWindowRectEx(rect: int, style: int, menu: int, ex: int) -> i32 = "AdjustWindowRectEx";
+extern "user32" func salivo_gfx_x_CreateWindowExW(ex: int, cls: int, name: int, style: int, x: int, y: int, w: int, h: int, parent: int, menu: int, inst: int, param: int) -> int = "CreateWindowExW";
+extern "user32" func salivo_gfx_x_DestroyWindow(hwnd: int) -> i32 = "DestroyWindow";
+extern "user32" func salivo_gfx_x_GetDC(hwnd: int) -> int = "GetDC";
+extern "user32" func salivo_gfx_x_ReleaseDC(hwnd: int, dc: int) -> i32 = "ReleaseDC";
+extern "user32" func salivo_gfx_x_GetClientRect(hwnd: int, rect: int) -> i32 = "GetClientRect";
+extern "user32" func salivo_gfx_x_GetWindowRect(hwnd: int, rect: int) -> i32 = "GetWindowRect";
+extern "user32" func salivo_gfx_x_ShowWindow(hwnd: int, cmd: int) -> i32 = "ShowWindow";
+extern "user32" func salivo_gfx_x_UpdateWindow(hwnd: int) -> i32 = "UpdateWindow";
+extern "user32" func salivo_gfx_x_SetForegroundWindow(hwnd: int) -> i32 = "SetForegroundWindow";
+extern "user32" func salivo_gfx_x_SetFocus(hwnd: int) -> int = "SetFocus";
+extern "user32" func salivo_gfx_x_GetForegroundWindow() -> int = "GetForegroundWindow";
+extern "user32" func salivo_gfx_x_SetWindowTextW(hwnd: int, text: int) -> i32 = "SetWindowTextW";
+extern "user32" func salivo_gfx_x_IsIconic(hwnd: int) -> i32 = "IsIconic";
+extern "user32" func salivo_gfx_x_GetWindowPlacement(hwnd: int, wp: int) -> i32 = "GetWindowPlacement";
+extern "user32" func salivo_gfx_x_SetWindowPlacement(hwnd: int, wp: int) -> i32 = "SetWindowPlacement";
+extern "user32" func salivo_gfx_x_MonitorFromWindow(hwnd: int, flags: int) -> int = "MonitorFromWindow";
+extern "user32" func salivo_gfx_x_GetMonitorInfoW(mon: int, mi: int) -> i32 = "GetMonitorInfoW";
+extern "user32" func salivo_gfx_x_MsgWaitForMultipleObjects(n: int, handles: int, all: int, ms: int, mask: int) -> u32 = "MsgWaitForMultipleObjects";
+
+extern "gdi32" func salivo_gfx_x_ChoosePixelFormat(dc: int, pfd: int) -> i32 = "ChoosePixelFormat";
+extern "gdi32" func salivo_gfx_x_SetPixelFormat(dc: int, pf: int, pfd: int) -> i32 = "SetPixelFormat";
+extern "gdi32" func salivo_gfx_x_SwapBuffers(dc: int) -> i32 = "SwapBuffers";
+extern "gdi32" func salivo_gfx_x_CreateCompatibleDC(dc: int) -> int = "CreateCompatibleDC";
+extern "gdi32" func salivo_gfx_x_DeleteDC(dc: int) -> i32 = "DeleteDC";
+extern "gdi32" func salivo_gfx_x_CreateFontW(h: int, w: int, esc: int, orient: int, weight: int, italic: int, underline: int, strike: int, charset: int, outprec: int, clipprec: int, quality: int, pitch: int, face: int) -> int = "CreateFontW";
+extern "gdi32" func salivo_gfx_x_SelectObject(dc: int, obj: int) -> int = "SelectObject";
+extern "gdi32" func salivo_gfx_x_DeleteObject(obj: int) -> i32 = "DeleteObject";
+extern "gdi32" func salivo_gfx_x_GetTextFaceW(dc: int, cap: int, face: int) -> i32 = "GetTextFaceW";
+extern "gdi32" func salivo_gfx_x_GetTextMetricsW(dc: int, tm: int) -> i32 = "GetTextMetricsW";
+extern "gdi32" func salivo_gfx_x_GetTextExtentPoint32W(dc: int, text: int, n: int, size: int) -> i32 = "GetTextExtentPoint32W";
+extern "gdi32" func salivo_gfx_x_CreateDIBSection(dc: int, bi: int, usage: int, bits: int, section: int, offset: int) -> int = "CreateDIBSection";
+extern "gdi32" func salivo_gfx_x_SetTextColor(dc: int, color: int) -> int = "SetTextColor";
+extern "gdi32" func salivo_gfx_x_SetBkMode(dc: int, mode: int) -> i32 = "SetBkMode";
+extern "gdi32" func salivo_gfx_x_TextOutW(dc: int, x: int, y: int, text: int, n: int) -> i32 = "TextOutW";
+extern "gdi32" func salivo_gfx_x_GdiFlush() -> i32 = "GdiFlush";
+extern "gdi32" func salivo_gfx_x_AddFontResourceExW(path: int, flags: int, res: int) -> i32 = "AddFontResourceExW";
+
+extern "opengl32" func salivo_gfx_x_wglGetProcAddress(name: int) -> int = "wglGetProcAddress";
+extern "opengl32" func salivo_gfx_x_wglMakeCurrent(dc: int, rc: int) -> i32 = "wglMakeCurrent";
+extern "opengl32" func salivo_gfx_x_wglCreateContext(dc: int) -> int = "wglCreateContext";
+extern "opengl32" func salivo_gfx_x_wglDeleteContext(rc: int) -> i32 = "wglDeleteContext";
+extern "opengl32" func salivo_gfx_x_glGetIntegerv(name: int, p: int) = "glGetIntegerv";
+extern "opengl32" func salivo_gfx_x_glGetError() -> u32 = "glGetError";
+extern "opengl32" func salivo_gfx_x_glGetString(name: int) -> int = "glGetString";
+extern "opengl32" func salivo_gfx_x_glColor4ub(r: u8, g: u8, b: u8, a: u8) = "glColor4ub";
+extern "opengl32" func salivo_gfx_x_glMatrixMode(mode: int) = "glMatrixMode";
+extern "opengl32" func salivo_gfx_x_glLoadIdentity() = "glLoadIdentity";
+extern "opengl32" func salivo_gfx_x_glLoadMatrixf(m: int) = "glLoadMatrixf";
+extern "opengl32" func salivo_gfx_x_glOrtho(l: float, r: float, b: float, t: float, n: float, f: float) = "glOrtho";
+extern "opengl32" func salivo_gfx_x_glEnable(cap: int) = "glEnable";
+extern "opengl32" func salivo_gfx_x_glDisable(cap: int) = "glDisable";
+extern "opengl32" func salivo_gfx_x_glViewport(x: int, y: int, w: int, h: int) = "glViewport";
+extern "opengl32" func salivo_gfx_x_glScissor(x: int, y: int, w: int, h: int) = "glScissor";
+extern "opengl32" func salivo_gfx_x_glBlendFunc(s: int, d: int) = "glBlendFunc";
+extern "opengl32" func salivo_gfx_x_glClearColor(r: f32, g: f32, b: f32, a: f32) = "glClearColor";
+extern "opengl32" func salivo_gfx_x_glClearDepth(d: float) = "glClearDepth";
+extern "opengl32" func salivo_gfx_x_glClear(mask: int) = "glClear";
+extern "opengl32" func salivo_gfx_x_glDepthFunc(f: int) = "glDepthFunc";
+extern "opengl32" func salivo_gfx_x_glBegin(mode: int) = "glBegin";
+extern "opengl32" func salivo_gfx_x_glEnd() = "glEnd";
+extern "opengl32" func salivo_gfx_x_glVertex2f(x: f32, y: f32) = "glVertex2f";
+extern "opengl32" func salivo_gfx_x_glTexCoord2f(s: f32, t: f32) = "glTexCoord2f";
+extern "opengl32" func salivo_gfx_x_glTranslatef(x: f32, y: f32, z: f32) = "glTranslatef";
+extern "opengl32" func salivo_gfx_x_glScalef(x: f32, y: f32, z: f32) = "glScalef";
+extern "opengl32" func salivo_gfx_x_glRotatef(a: f32, x: f32, y: f32, z: f32) = "glRotatef";
+extern "opengl32" func salivo_gfx_x_glPushMatrix() = "glPushMatrix";
+extern "opengl32" func salivo_gfx_x_glPopMatrix() = "glPopMatrix";
+extern "opengl32" func salivo_gfx_x_glFinish() = "glFinish";
+extern "opengl32" func salivo_gfx_x_glReadBuffer(mode: int) = "glReadBuffer";
+extern "opengl32" func salivo_gfx_x_glReadPixels(x: int, y: int, w: int, h: int, fmt: int, ty: int, px: int) = "glReadPixels";
+extern "opengl32" func salivo_gfx_x_glGenTextures(n: int, p: int) = "glGenTextures";
+extern "opengl32" func salivo_gfx_x_glDeleteTextures(n: int, p: int) = "glDeleteTextures";
+extern "opengl32" func salivo_gfx_x_glBindTexture(target: int, id: int) = "glBindTexture";
+extern "opengl32" func salivo_gfx_x_glTexParameteri(target: int, name: int, v: int) = "glTexParameteri";
+extern "opengl32" func salivo_gfx_x_glTexEnvi(target: int, name: int, v: int) = "glTexEnvi";
+extern "opengl32" func salivo_gfx_x_glPixelStorei(name: int, v: int) = "glPixelStorei";
+extern "opengl32" func salivo_gfx_x_glTexImage2D(target: int, level: int, ifmt: int, w: int, h: int, border: int, fmt: int, ty: int, px: int) = "glTexImage2D";
+extern "opengl32" func salivo_gfx_x_glTexSubImage2D(target: int, level: int, x: int, y: int, w: int, h: int, fmt: int, ty: int, px: int) = "glTexSubImage2D";
+extern "opengl32" func salivo_gfx_x_glEnableClientState(a: int) = "glEnableClientState";
+extern "opengl32" func salivo_gfx_x_glDisableClientState(a: int) = "glDisableClientState";
+extern "opengl32" func salivo_gfx_x_glVertexPointer(n: int, ty: int, stride: int, p: int) = "glVertexPointer";
+extern "opengl32" func salivo_gfx_x_glTexCoordPointer(n: int, ty: int, stride: int, p: int) = "glTexCoordPointer";
+extern "opengl32" func salivo_gfx_x_glColorPointer(n: int, ty: int, stride: int, p: int) = "glColorPointer";
+extern "opengl32" func salivo_gfx_x_glDrawArrays(mode: int, first: int, count: int) = "glDrawArrays";
+
+/// Length of a NUL-terminated C string.
+func salivo_gfx_len(s: int) -> int {
+    let mut n = 0;
+    while (rtmemreadbyte(s, n) != 0) { n = n + 1; }
+    return n;
+}
+
+shared let mut salivo_gfx_cell: [int; 1];
+// The state block address again, as a plain variable for the per-frame getters (set after the cell is published)
+shared let mut salivo_gfx_state: int = 0;
+// QueryPerformanceFrequency, read once (time_us works on any thread; a racing first read stores the same value)
+shared let mut salivo_gfx_qpfv: int = 0;
+// Per-thread scratch for time_us (any thread), salivo_gfx_r32; every platform-thread call uses
+// the scratch of the state block instead. 256..: time_us, 504: salivo_gfx_r32.
+threadlocal let mut salivo_gfx_tls: [int; 64];
+// The id of this thread, read once from the OS (the platform-thread check of every getter compares it)
+threadlocal let mut salivo_gfx_tid: int = 0;
+
+// ---------------------------------------------------------------------------------------------
+// helpers
+// ---------------------------------------------------------------------------------------------
+
+/// The state block, allocated on first use; 0 when the allocation failed.
+func salivo_gfx_st() -> int {
+    let cur = atomicLoad(salivo_gfx_cell);
+    if (cur != 0) { return cur; }
+    return salivo_gfx_st_new();
+}
+
+func salivo_gfx_st_new() -> int {
+    let cell = salivo_gfx_cell;
+    let fresh = salivo_gfx_x_calloc(1, 202240);
+    if (fresh == 0) { return 0; }
+    // float constants (literals would be parsed at run time on every call): 1e-9, pi, 1.5707963, 6.2831853
+    rtmemwritei64(fresh, 202112, 4472406533629990549);
+    rtmemwritei64(fresh, 202120, 4614256656552045848);
+    rtmemwritei64(fresh, 202128, 4609753056804001866);
+    rtmemwritei64(fresh, 202136, 4618760256171332849);
+    rtmemwritei64(fresh, 202144, 4562254508917369340); // 0.001
+    rtmemwritei64(fresh, 202152, 4652007308841189376); // 1000.0
+    rtmemwritei64(fresh, 202160, 4643176031446892544); // 255.0
+    rtmemwritei64(fresh, 202168, 4607182418800017408); // 1.0
+    rtmemwritei64(fresh, 202176, -4616189618054758400); // -1.0
+    rtmemwritei64(fresh, 202184, 4611686018427387904); // 2.0
+    rtmemwritei64(fresh, 202192, 4645040803167600640); // 360.0
+    let prev = atomicCas(cell, 0, fresh);
+    if (prev != 0) {
+        salivo_gfx_x_free(fresh);
+        return prev;
+    }
+    salivo_gfx_state = fresh;
+    return fresh;
+}
+
+func salivo_gfx_s16(v: int) -> int {
+    let x = v & 65535;
+    if (x >= 32768) { return x - 65536; }
+    return x;
+}
+
+/// New string from a NUL-terminated C string ("" for null), like the C out_cstr.
+func salivo_gfx_out_cstr(src: int) -> string {
+    if (src == 0) { return ""; }
+    let n = salivo_gfx_len(src);
+    let r = salivo_rt_smalloc(n + 1);
+    if (r == 0) { return ""; }
+    if (n > 0) { rtmemcopy(src, r, n); }
+    rtmemwritebyte(r, n, 0);
+    return rtptrtostr(r);
+}
+
+/// UTF-8 to a new malloc'd UTF-16 string (0 when out of memory), like the C widen.
+func salivo_gfx_widen(s: int) -> int {
+    let mut p = s;
+    if (p == 0) { p = rtstrtoptr(""); }
+    let n = salivo_gfx_x_MultiByteToWideChar(65001, 0, p, -1, 0, 0);
+    let mut cnt = 1;
+    if (n > 0) { cnt = n; }
+    let w = salivo_gfx_x_malloc(2 * cnt);
+    if (w == 0) { return 0; }
+    if (n <= 0) {
+        rtmemwritei16(w, 0, 0);
+        return w;
+    }
+    salivo_gfx_x_MultiByteToWideChar(65001, 0, p, -1, w, n);
+    return w;
+}
+
+/// An integer as the f32 the C conversion `(float)i` gives, held in a double and narrowed at the extern call.
+/// Beyond 2^53 the double conversion would round once and the f32 conversion again; the low 11 bits are
+/// folded into one sticky bit (bit 10, below the f32 rounding bit and still exact in a double) first.
+func salivo_gfx_fi(i: int) -> float {
+    if (i > 9007199254740992 || i < -9007199254740992) {
+        if (i == -9223372036854775807 - 1) { return rtinttofloat(i); }
+        let mut m = i;
+        if (i < 0) { m = 0 - i; }
+        let mut sticky = 0;
+        if ((m & 2047) != 0) { sticky = 1024; }
+        let r = rtinttofloat((m & -2048) | sticky);
+        if (i < 0) { return -r; }
+        return r;
+    }
+    return rtinttofloat(i);
+}
+
+/// A double rounded to f32 precision (the C stores an f32 result back into a float variable).
+func salivo_gfx_r32(v: float) -> float {
+    let t = salivo_gfx_tls;
+    rtmemwritef32(t, 504, v);
+    return rtmemreadf32(t, 504);
+}
+
+/// `(float)i` as an f32-exact double, for values that feed further f32 arithmetic.
+func salivo_gfx_i2f(i: int) -> float {
+    if (i >= -16777216 && i <= 16777216) { return rtinttofloat(i); }
+    return salivo_gfx_r32(salivo_gfx_fi(i));
+}
+
+/// The state block for a platform-thread call: the thread check of the C (-13 off the owning thread), or -8 when
+/// the state could not be allocated.
+func salivo_gfx_plat() -> int {
+    let mut st = atomicLoad(salivo_gfx_cell);
+    if (st == 0) {
+        st = salivo_gfx_st_new();
+        if (st == 0) { return -8; }
+    }
+    let g = rtmemreadi64(st, 131136);
+    if (g != 0 && g != salivo_gfx_me()) { return -13; }
+    return st;
+}
+
+func salivo_gfx_me() -> int {
+    let me = salivo_gfx_tid;
+    if (me != 0) { return me; }
+    let t = salivo_gfx_x_GetCurrentThreadId();
+    salivo_gfx_tid = t;
+    return t;
+}
+
+func salivo_gfx_thread_ok(st: int) -> int {
+    let g = rtmemreadi64(st, 131136);
+    if (g == 0 || g == salivo_gfx_me()) { return 1; }
+    return 0;
+}
+
+// ---------------------------------------------------------------------------------------------
+// generation handle table
+// ---------------------------------------------------------------------------------------------
+
+func salivo_gfx_slot_new(st: int, kind: int, p: int, owner: int) -> int {
+    // the lowest free slot, as in the C: the scan starts at the hint (no slot below it is free)
+    let mut s = rtmemreadi64(st, 144088) * 32;
+    for (let mut i = rtmemreadi64(st, 144088); i < 4096; i = i + 1) {
+        if (rtmemreadi64(st, s) != 0) {
+            s = s + 32;
+            continue;
+        }
+        rtmemwritei64(st, 144088, i + 1);
+        let mut gen = rtmemreadi64(st, s + 8);
+        if (gen == 0 || gen >= 2147483647) { gen = 1; }
+        rtmemwritei64(st, s + 8, gen);
+        rtmemwritei64(st, s, kind);
+        rtmemwritei64(st, s + 24, p);
+        rtmemwritei64(st, s + 16, owner);
+        rtmemwritei64(st, 131072 + kind * 8, rtmemreadi64(st, 131072 + kind * 8) + 1);
+        return (gen << 16) | (i + 1);
+    }
+    rtmemwritei64(st, 144088, 4096);
+    return -11;
+}
+
+/// The slot's offset in the state block, or -1 when the handle is not a live object of that kind.
+func salivo_gfx_slot_get(st: int, h: int, kind: int) -> int {
+    // (h <= 0 needs no test of its own: a live slot has generation >= 1, which h >> 16 <= 0 never equals)
+    let idx = (h & 65535) - 1;
+    if (idx < 0 || idx >= 4096) { return -1; }
+    let s = idx * 32;
+    if (rtmemreadi64(st, s) != kind || rtmemreadi64(st, s + 8) != (h >> 16)) { return -1; }
+    return s;
+}
+
+func salivo_gfx_slot_release(st: int, s: int) {
+    if (s < rtmemreadi64(st, 144088) * 32) { rtmemwritei64(st, 144088, s >> 5); }
+    let kind = rtmemreadi64(st, s);
+    rtmemwritei64(st, 131072 + kind * 8, rtmemreadi64(st, 131072 + kind * 8) - 1);
+    rtmemwritei64(st, s, 0);
+    rtmemwritei64(st, s + 24, 0);
+    rtmemwritei64(st, s + 16, 0);
+    rtmemwritei64(st, s + 8, rtmemreadi64(st, s + 8) + 1);
+}
+
+/// The window of a handle: its address, or a negative error code. The owner check and the slot lookup are written
+/// out (no call): every window call starts here.
+func salivo_gfx_win(st: int, h: int) -> int {
+    let gt = rtmemreadi64(st, 131136);
+    if (gt != 0 && gt != salivo_gfx_tid) {
+        if (gt != salivo_gfx_me()) { return -13; }
+    }
+    let idx = (h & 65535) - 1;
+    if (h <= 0 || idx < 0 || idx >= 4096) { return -10; }
+    let sl = idx * 32;
+    if (rtmemreadi64(st, sl) != 1 || rtmemreadi64(st, sl + 8) != (h >> 16)) { return -10; }
+    return rtmemreadi64(st, sl + 24);
+}
+
+func salivo_gfx_make_current(st: int, w: int) -> int {
+    if (rtmemreadi64(st, 131144) == w) { return 1; }
+    if (salivo_gfx_x_wglMakeCurrent(rtmemreadi64(w, 8), rtmemreadi64(w, 16)) == 0) { return 0; }
+    rtmemwritei64(st, 131144, w);
+    return 1;
+}
+
+// ---------------------------------------------------------------------------------------------
+// OpenGL 1.5 / 2.0 entry points (wglGetProcAddress)
+// ---------------------------------------------------------------------------------------------
+
+func salivo_gfx_glset(st: int, k: int, name: string) {
+    let p = salivo_gfx_x_wglGetProcAddress(rtstrtoptr(name));
+    // some drivers return small sentinels instead of NULL for missing functions
+    if (p == 1 || p == 2 || p == 3 || p == -1) {
+        rtmemwritei64(st, 131544 + k * 8, 0);
+        return;
+    }
+    rtmemwritei64(st, 131544 + k * 8, p);
+}
+
+func salivo_gfx_gl(st: int, k: int) -> int {
+    return rtmemreadi64(st, 131544 + k * 8);
+}
+
+func salivo_gfx_gl_load(st: int) {
+    if (salivo_gfx_gl(st, 0) != 0) { return; }
+    rtmemwritei64(st, 131544, 1);
+    salivo_gfx_glset(st, 1, "glGenBuffers");
+    salivo_gfx_glset(st, 2, "glDeleteBuffers");
+    salivo_gfx_glset(st, 3, "glBindBuffer");
+    salivo_gfx_glset(st, 4, "glBufferData");
+    salivo_gfx_glset(st, 5, "glCreateShader");
+    salivo_gfx_glset(st, 6, "glShaderSource");
+    salivo_gfx_glset(st, 7, "glCompileShader");
+    salivo_gfx_glset(st, 8, "glGetShaderiv");
+    salivo_gfx_glset(st, 9, "glGetShaderInfoLog");
+    salivo_gfx_glset(st, 10, "glDeleteShader");
+    salivo_gfx_glset(st, 11, "glCreateProgram");
+    salivo_gfx_glset(st, 12, "glAttachShader");
+    salivo_gfx_glset(st, 13, "glLinkProgram");
+    salivo_gfx_glset(st, 14, "glGetProgramiv");
+    salivo_gfx_glset(st, 15, "glGetProgramInfoLog");
+    salivo_gfx_glset(st, 16, "glDeleteProgram");
+    salivo_gfx_glset(st, 17, "glUseProgram");
+    salivo_gfx_glset(st, 18, "glGetUniformLocation");
+    // the C calls glUniform4f; its four float arguments cannot go through an integer-only call, and
+    // glUniform4fv (core since GL 2.0, like glUniform4f) takes them from memory
+    salivo_gfx_glset(st, 19, "glUniform4fv");
+    salivo_gfx_glset(st, 20, "glUniform1i");
+    salivo_gfx_glset(st, 21, "wglSwapIntervalEXT");
+    rtmemwritei64(st, 131544 + 22 * 8, 0);
+    salivo_gfx_x_glGetIntegerv(3379, st + 131544 + 22 * 8);
+}
+
+func salivo_gfx_has_glsl(st: int) -> int {
+    for (let mut k = 5; k <= 20; k = k + 1) {
+        if (salivo_gfx_gl(st, k) == 0) { return 0; }
+    }
+    return 1;
+}
+
+// ---------------------------------------------------------------------------------------------
+// event queue
+// ---------------------------------------------------------------------------------------------
+
+func salivo_gfx_ev_critical(t: int) -> int {
+    if (t == 1 || t == 4 || t == 6 || t == 10) { return 1; }
+    return 0;
+}
+
+func salivo_gfx_ev_push(st: int, ety: int, win: int, a: int, b: int, c: int, x: int, y: int) {
+    let qhead = rtmemreadi64(st, 131152);
+    let mut qlen = rtmemreadi64(st, 131160);
+    if (qlen > 0) {
+        // coalesce consecutive mouse moves of one window
+        let last = 144192 + ((qhead + qlen - 1) % 1024) * 56;
+        if (ety == 8 && rtmemreadi64(st, last) == 8 && rtmemreadi64(st, last + 8) == win) {
+            rtmemwritei64(st, last + 40, x);
+            rtmemwritei64(st, last + 48, y);
+            return;
+        }
+    }
+    if (qlen == 1024) {
+        // Full: ordinary traffic is dropped. A close, focus change, key-up or button-up evicts the oldest
+        // ordinary event instead (a close evicts any non-close one), so a stalled program still sees every
+        // release and close.
+        let critical = salivo_gfx_ev_critical(ety);
+        let mut victim = -1;
+        if (critical != 0) {
+            for (let mut i = 0; i < qlen; i = i + 1) {
+                let t = rtmemreadi64(st, 144192 + ((qhead + i) % 1024) * 56);
+                if (salivo_gfx_ev_critical(t) == 0) { victim = i; break; }
+            }
+        }
+        if (ety == 1 && victim < 0) {
+            for (let mut i = 0; i < qlen; i = i + 1) {
+                if (rtmemreadi64(st, 144192 + ((qhead + i) % 1024) * 56) != 1) { victim = i; break; }
+            }
+        }
+        rtmemwritei64(st, 131168, rtmemreadi64(st, 131168) + 1);
+        if (victim < 0) { return; } // only possible for a duplicate close: one is already queued
+        for (let mut i = victim; i < qlen - 1; i = i + 1) {
+            rtmemcopy(st + 144192 + ((qhead + i + 1) % 1024) * 56, st + 144192 + ((qhead + i) % 1024) * 56, 56);
+        }
+        qlen = qlen - 1;
+    }
+    let e = 144192 + ((qhead + qlen) % 1024) * 56;
+    rtmemwritei64(st, e, ety);
+    rtmemwritei64(st, e + 8, win);
+    rtmemwritei64(st, e + 16, a);
+    rtmemwritei64(st, e + 24, b);
+    rtmemwritei64(st, e + 32, c);
+    rtmemwritei64(st, e + 40, x);
+    rtmemwritei64(st, e + 48, y);
+    rtmemwritei64(st, 131160, qlen + 1);
+}
+
+/// Removes every queued event of a window (it is being destroyed).
+func salivo_gfx_ev_purge(st: int, win: int) {
+    let qhead = rtmemreadi64(st, 131152);
+    let n = rtmemreadi64(st, 131160);
+    let mut ob = 0;
+    for (let mut i = 0; i < n; i = i + 1) {
+        let src = 144192 + ((qhead + i) % 1024) * 56;
+        if (rtmemreadi64(st, src + 8) != win) {
+            let dst = 144192 + ((qhead + ob) % 1024) * 56;
+            if (dst != src) { rtmemcopy(st + src, st + dst, 56); }
+            ob = ob + 1;
+        }
+    }
+    rtmemwritei64(st, 131160, ob);
+    if (rtmemreadi64(st, 131176 + 8) == win) { rtmemfill(st + 131176, 0, 56); }
+}
+
+/// Focus loss: release every held key and mouse button so nothing stays stuck.
+func salivo_gfx_release_input(st: int, win: int) {
+    for (let mut k = 0; k < 256; k = k + 1) {
+        if (rtmemreadbyte(st, 131232 + k) != 0) {
+            rtmemwritebyte(st, 131232 + k, 0);
+            salivo_gfx_ev_push(st, 6, win, k, 0, 0, 0, 0);
+        }
+    }
+    for (let mut b = 1; b <= 3; b = b + 1) {
+        if ((rtmemreadi64(st, 131504) & (1 << b)) != 0) {
+            salivo_gfx_ev_push(st, 10, win, b, 0, 0, rtmemreadi64(st, 131488), rtmemreadi64(st, 131496));
+        }
+    }
+    rtmemwritei64(st, 131504, 0);
+    rtmemwritei64(st, 131520, 0);
+}
+
+/// The window procedure. Windows calls it with a 32-bit message in the low half of the second argument.
+func salivo_gfx_wndproc(hwnd: int, msg0: int, wp: int, lp: int) -> int {
+    let msg = msg0 & 4294967295;
+    let st = salivo_gfx_st();
+    if (st == 0) { return salivo_gfx_x_DefWindowProcW(hwnd, msg, wp, lp); }
+    let w = salivo_gfx_x_GetWindowLongPtrW(hwnd, -21);
+    if (w == 0) { return salivo_gfx_x_DefWindowProcW(hwnd, msg, wp, lp); }
+    let h = rtmemreadi64(w, 24);
+    if (msg == 16) { // WM_CLOSE: the program decides; nothing is destroyed here
+        salivo_gfx_ev_push(st, 1, h, 0, 0, 0, 0, 0);
+        return 0;
+    }
+    if (msg == 20) { return 1; } // WM_ERASEBKGND
+    if (msg == 274) { // WM_SYSCOMMAND: a lone Alt / F10 must not enter the modal menu loop (it would stall the frame loop)
+        if ((wp & 65520) == 61696) { return 0; }
+        return salivo_gfx_x_DefWindowProcW(hwnd, msg, wp, lp);
+    }
+    if (msg == 5) { // WM_SIZE
+        let mut mini = 0;
+        if (wp == 1) { mini = 1; }
+        rtmemwritei64(w, 64, mini);
+        if (mini == 0) {
+            rtmemwritei64(w, 32, lp & 65535);
+            rtmemwritei64(w, 40, (lp >> 16) & 65535);
+        }
+        let mut state = 0;
+        if (wp == 1) { state = 1; } else if (wp == 2) { state = 2; }
+        salivo_gfx_ev_push(st, 2, h, rtmemreadi64(w, 32), rtmemreadi64(w, 40), state, 0, 0);
+        return 0;
+    }
+    if (msg == 3) { // WM_MOVE
+        salivo_gfx_ev_push(st, 3, h, 0, 0, 0, salivo_gfx_s16(lp), salivo_gfx_s16(lp >> 16));
+        return 0;
+    }
+    if (msg == 7) { // WM_SETFOCUS
+        salivo_gfx_ev_push(st, 4, h, 1, 0, 0, 0, 0);
+        return 0;
+    }
+    if (msg == 8) { // WM_KILLFOCUS
+        salivo_gfx_release_input(st, h);
+        salivo_gfx_ev_push(st, 4, h, 0, 0, 0, 0, 0);
+        return 0;
+    }
+    if (msg == 256 || msg == 260) { // WM_KEYDOWN, WM_SYSKEYDOWN
+        let vk = wp & 255;
+        rtmemwritebyte(st, 131232 + vk, 1);
+        salivo_gfx_ev_push(st, 5, h, vk, (lp >> 16) & 511, (lp >> 30) & 1, 0, 0);
+        if (msg == 260) { return salivo_gfx_x_DefWindowProcW(hwnd, msg, wp, lp); } // Alt+F4 and the system menu still work
+        return 0;
+    }
+    if (msg == 257 || msg == 261) { // WM_KEYUP, WM_SYSKEYUP
+        let vk = wp & 255;
+        rtmemwritebyte(st, 131232 + vk, 0);
+        salivo_gfx_ev_push(st, 6, h, vk, (lp >> 16) & 511, 0, 0, 0);
+        if (msg == 261) { return salivo_gfx_x_DefWindowProcW(hwnd, msg, wp, lp); }
+        return 0;
+    }
+    if (msg == 258) { // WM_CHAR
+        let c = wp & 65535;
+        if (c >= 55296 && c <= 56319) {
+            rtmemwritei64(st, 131520, c);
+            return 0;
+        }
+        let mut cp = c;
+        if (c >= 56320 && c <= 57343) {
+            let hs = rtmemreadi64(st, 131520);
+            if (hs == 0) { return 0; }
+            cp = 65536 + ((hs - 55296) << 10) + (c - 56320);
+        }
+        rtmemwritei64(st, 131520, 0);
+        salivo_gfx_ev_push(st, 7, h, cp, 0, 0, 0, 0);
+        return 0;
+    }
+    if (msg == 512) { // WM_MOUSEMOVE
+        let mx = salivo_gfx_s16(lp);
+        let my = salivo_gfx_s16(lp >> 16);
+        rtmemwritei64(st, 131488, mx);
+        rtmemwritei64(st, 131496, my);
+        rtmemwritei64(st, 131512, h);
+        salivo_gfx_ev_push(st, 8, h, 0, 0, 0, mx, my);
+        return 0;
+    }
+    if (msg == 513 || msg == 516 || msg == 519 || msg == 514 || msg == 517 || msg == 520) {
+        let mut b = 3;
+        if (msg == 513 || msg == 514) { b = 1; } else if (msg == 516 || msg == 517) { b = 2; }
+        let mut down = 0;
+        if (msg == 513 || msg == 516 || msg == 519) { down = 1; }
+        let mx = salivo_gfx_s16(lp);
+        let my = salivo_gfx_s16(lp >> 16);
+        rtmemwritei64(st, 131488, mx);
+        rtmemwritei64(st, 131496, my);
+        rtmemwritei64(st, 131512, h);
+        let mut buttons = rtmemreadi64(st, 131504);
+        if (down != 0) {
+            buttons = buttons | (1 << b);
+            rtmemwritei64(st, 131504, buttons);
+            salivo_gfx_x_SetCapture(hwnd);
+        } else {
+            buttons = buttons & (0 - 1 - (1 << b));
+            rtmemwritei64(st, 131504, buttons);
+            if (buttons == 0) { salivo_gfx_x_ReleaseCapture(); }
+        }
+        let mut ety = 10;
+        if (down != 0) { ety = 9; }
+        salivo_gfx_ev_push(st, ety, h, b, 0, 0, mx, my);
+        return 0;
+    }
+    if (msg == 522) { // WM_MOUSEWHEEL
+        let sc = st + 201600;
+        rtmemwritei32(sc, 192, salivo_gfx_s16(lp));
+        rtmemwritei32(sc, 196, salivo_gfx_s16(lp >> 16));
+        salivo_gfx_x_ScreenToClient(hwnd, sc + 192);
+        salivo_gfx_ev_push(st, 11, h, salivo_gfx_s16(wp >> 16), 0, 0, rtmemreadi32(sc, 192), rtmemreadi32(sc, 196));
+        return 0;
+    }
+    if (msg == 736) { // WM_DPICHANGED: take the suggested rectangle
+        let l = rtmemreadi32(lp, 0);
+        let t = rtmemreadi32(lp, 4);
+        let r = rtmemreadi32(lp, 8);
+        let b = rtmemreadi32(lp, 12);
+        salivo_gfx_x_SetWindowPos(hwnd, 0, l, t, r - l, b - t, 20);
+        return 0;
+    }
+    return salivo_gfx_x_DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+func salivo_gfx_pump(st: int) {
+    let m = st + 201600;
+    while (salivo_gfx_x_PeekMessageW(m, 0, 0, 0, 1) != 0) {
+        salivo_gfx_x_TranslateMessage(m);
+        salivo_gfx_x_DispatchMessageW(m);
+    }
+}
+
+func salivo_gfx_dpi_aware(st: int) {
+    if (rtmemreadi64(st, 144184) != 0) { return; }
+    rtmemwritei64(st, 144184, 1);
+    let f = salivo_gfx_x_GetProcAddress(salivo_gfx_x_GetModuleHandleA(rtstrtoptr("user32.dll")), rtstrtoptr("SetProcessDpiAwarenessContext"));
+    if (f != 0) { rtcallptr1(f, -4); } // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2
+}
+
+// ---------------------------------------------------------------------------------------------
+// windows
+// ---------------------------------------------------------------------------------------------
+
+func salivo_gfx_win_free(st: int, w: int) {
+    let rc = rtmemreadi64(w, 16);
+    let dc = rtmemreadi64(w, 8);
+    let hwnd = rtmemreadi64(w, 0);
+    if (rc != 0) {
+        if (rtmemreadi64(st, 131144) == w) {
+            salivo_gfx_x_wglMakeCurrent(0, 0);
+            rtmemwritei64(st, 131144, 0);
+        }
+        salivo_gfx_x_wglDeleteContext(rc);
+    }
+    if (dc != 0) { salivo_gfx_x_ReleaseDC(hwnd, dc); }
+    if (hwnd != 0) {
+        salivo_gfx_x_SetWindowLongPtrW(hwnd, -21, 0);
+        salivo_gfx_x_DestroyWindow(hwnd);
+    }
+    salivo_gfx_x_free(w);
+}
+
+pub func salivo_sys_win_create(title: string, width: int, height: int) -> int {
+    let st = salivo_gfx_plat();
+    if (st < 0) { return st; }
+    let tp = rtstrtoptr(title);
+    if (tp == 0 || salivo_gfx_len(tp) > 4096 || width < 1 || height < 1 || width > 16384 || height > 16384) { return -7; }
+    salivo_gfx_dpi_aware(st);
+    let inst = salivo_gfx_x_GetModuleHandleW(0);
+    if (rtmemreadi64(st, 131528) == 0) {
+        let cn = salivo_gfx_widen(rtstrtoptr("SalivoDesktopWindow"));
+        if (cn == 0) { return -8; }
+        let wc = salivo_gfx_x_calloc(1, 80);
+        if (wc == 0) {
+            salivo_gfx_x_free(cn);
+            return -8;
+        }
+        rtmemwritei32(wc, 0, 80);
+        rtmemwritei32(wc, 4, 35); // CS_OWNDC | CS_HREDRAW | CS_VREDRAW
+        rtmemwritei64(wc, 8, fnaddr_salivo_gfx_wndproc());
+        rtmemwritei64(wc, 24, inst);
+        rtmemwritei64(wc, 40, salivo_gfx_x_LoadCursorW(0, 32512));
+        rtmemwritei64(wc, 64, cn);
+        let ok = salivo_gfx_x_RegisterClassExW(wc);
+        salivo_gfx_x_free(wc);
+        if (ok == 0) {
+            salivo_gfx_x_free(cn);
+            return -8;
+        }
+        rtmemwritei64(st, 144096, cn);
+        rtmemwritei64(st, 131528, 1);
+    }
+    let w = salivo_gfx_x_calloc(1, 144);
+    if (w == 0) { return -8; }
+    rtmemwritei64(w, 136, 13565952); // WS_OVERLAPPEDWINDOW
+    let sc = st + 201600;
+    rtmemwritei32(sc, 64, 0);
+    rtmemwritei32(sc, 68, 0);
+    rtmemwritei32(sc, 72, width);
+    rtmemwritei32(sc, 76, height);
+    salivo_gfx_x_AdjustWindowRectEx(sc + 64, 13565952, 0, 0);
+    let rw = rtmemreadi32(sc, 72) - rtmemreadi32(sc, 64);
+    let rh = rtmemreadi32(sc, 76) - rtmemreadi32(sc, 68);
+    let wt = salivo_gfx_widen(tp);
+    let mut name = wt;
+    if (wt == 0) { name = st + 201536; }
+    let hwnd = salivo_gfx_x_CreateWindowExW(0, rtmemreadi64(st, 144096), name, 13565952, -2147483648, -2147483648, rw, rh, 0, 0, inst, 0);
+    if (wt != 0) { salivo_gfx_x_free(wt); }
+    if (hwnd == 0) {
+        salivo_gfx_x_free(w);
+        return -8;
+    }
+    rtmemwritei64(w, 0, hwnd);
+    let dc = salivo_gfx_x_GetDC(hwnd);
+    rtmemwritei64(w, 8, dc);
+    let pfd = salivo_gfx_x_calloc(1, 40);
+    if (pfd == 0) {
+        salivo_gfx_win_free(st, w);
+        return -19;
+    }
+    rtmemwritei16(pfd, 0, 40);
+    rtmemwritei16(pfd, 2, 1);
+    rtmemwritei32(pfd, 4, 37); // PFD_DRAW_TO_WINDOW | PFD_SUPPORT_OPENGL | PFD_DOUBLEBUFFER
+    rtmemwritebyte(pfd, 8, 0); // PFD_TYPE_RGBA
+    rtmemwritebyte(pfd, 9, 32);
+    rtmemwritebyte(pfd, 16, 8);
+    rtmemwritebyte(pfd, 23, 24);
+    rtmemwritebyte(pfd, 24, 8);
+    let mut pf = 0;
+    if (dc != 0) { pf = salivo_gfx_x_ChoosePixelFormat(dc, pfd); }
+    let mut good = 0;
+    if (pf != 0 && salivo_gfx_x_SetPixelFormat(dc, pf, pfd) != 0) {
+        let rc = salivo_gfx_x_wglCreateContext(dc);
+        rtmemwritei64(w, 16, rc);
+        if (rc != 0) { good = 1; }
+    }
+    salivo_gfx_x_free(pfd);
+    if (good == 0) {
+        salivo_gfx_win_free(st, w);
+        return -19;
+    }
+    let h = salivo_gfx_slot_new(st, 1, w, 0);
+    if (h < 0) {
+        salivo_gfx_win_free(st, w);
+        return h;
+    }
+    rtmemwritei64(w, 24, h);
+    rtmemwritei64(st, ((h & 65535) - 1) * 32 + 16, h);
+    salivo_gfx_x_SetWindowLongPtrW(hwnd, -21, w);
+    if ((rtmemreadi64(st, 131144) != w && salivo_gfx_make_current(st, w) == 0)) {
+        salivo_gfx_slot_release(st, ((h & 65535) - 1) * 32);
+        salivo_gfx_win_free(st, w);
+        return -19;
+    }
+    salivo_gfx_gl_load(st);
+    let sw = salivo_gfx_gl(st, 21);
+    if (sw != 0) { rtcallptr1(sw, 1); } // vsync on by default
+    salivo_gfx_x_GetClientRect(hwnd, sc + 64);
+    rtmemwritei64(w, 32, rtmemreadi32(sc, 72));
+    rtmemwritei64(w, 40, rtmemreadi32(sc, 76));
+    rtmemwritei64(st, 131136, salivo_gfx_me());
+    return h;
+}
+
+pub func salivo_sys_win_destroy(win: int) -> int {
+    let st = salivo_gfx_st();
+    if (st == 0) { return -8; }
+    let w = salivo_gfx_win(st, win);
+    if (w < 0) { return w; }
+    salivo_gfx_destroy_resources_of(st, win); // textures, meshes, shaders first: they need the context
+    salivo_gfx_ev_purge(st, win);
+    if (rtmemreadi64(st, 131512) == win) {
+        rtmemwritei64(st, 131512, 0);
+        rtmemwritei64(st, 131504, 0);
+    }
+    salivo_gfx_slot_release(st, ((win & 65535) - 1) * 32);
+    salivo_gfx_win_free(st, w);
+    salivo_gfx_pump(st); // deliver WM_DESTROY-time messages now; the window no longer maps to a handle
+    return 0;
+}
+
+/// mode: 0 hide, 1 show, 2 minimize, 3 maximize, 4 restore, 5 focus
+pub func salivo_sys_win_show(win: int, mode: int) -> int {
+    let st = salivo_gfx_st();
+    if (st == 0) { return -8; }
+    let w = salivo_gfx_win(st, win);
+    if (w < 0) { return w; }
+    if (mode < 0 || mode > 5) { return -7; }
+    let hwnd = rtmemreadi64(w, 0);
+    if (mode == 5) {
+        if (rtmemreadi64(w, 48) == 0) { return -15; }
+        salivo_gfx_x_SetForegroundWindow(hwnd);
+        salivo_gfx_x_SetFocus(hwnd);
+        return 0;
+    }
+    let mut cmd = 0; // SW_HIDE
+    if (mode == 1) { cmd = 5; } else if (mode == 2) { cmd = 6; } else if (mode == 3) { cmd = 3; } else if (mode == 4) { cmd = 9; }
+    salivo_gfx_x_ShowWindow(hwnd, cmd);
+    if (mode != 0) { rtmemwritei64(w, 48, 1); } else { rtmemwritei64(w, 48, 0); }
+    if (mode == 1) {
+        salivo_gfx_x_UpdateWindow(hwnd);
+        salivo_gfx_x_SetForegroundWindow(hwnd);
+    }
+    salivo_gfx_pump(st);
+    return 0;
+}
+
+pub func salivo_sys_win_title(win: int, title: string) -> int {
+    let st = salivo_gfx_st();
+    if (st == 0) { return -8; }
+    let w = salivo_gfx_win(st, win);
+    if (w < 0) { return w; }
+    let tp = rtstrtoptr(title);
+    if (tp == 0 || salivo_gfx_len(tp) > 4096) { return -7; }
+    let wt = salivo_gfx_widen(tp);
+    let mut ok = 0;
+    if (wt != 0 && salivo_gfx_x_SetWindowTextW(rtmemreadi64(w, 0), wt) != 0) { ok = 1; }
+    if (wt != 0) { salivo_gfx_x_free(wt); }
+    if (ok != 0) { return 0; }
+    return -8;
+}
+
+/// Client-area size in physical pixels.
+pub func salivo_sys_win_resize(win: int, width: int, height: int) -> int {
+    let st = salivo_gfx_st();
+    if (st == 0) { return -8; }
+    let w = salivo_gfx_win(st, win);
+    if (w < 0) { return w; }
+    if (width < 1 || height < 1 || width > 16384 || height > 16384) { return -7; }
+    if (rtmemreadi64(w, 56) != 0) { return -15; }
+    let hwnd = rtmemreadi64(w, 0);
+    let sc = st + 201600;
+    rtmemwritei32(sc, 64, 0);
+    rtmemwritei32(sc, 68, 0);
+    rtmemwritei32(sc, 72, width);
+    rtmemwritei32(sc, 76, height);
+    salivo_gfx_x_AdjustWindowRectEx(sc + 64, salivo_gfx_x_GetWindowLongW(hwnd, -16), 0, 0);
+    let rw = rtmemreadi32(sc, 72) - rtmemreadi32(sc, 64);
+    let rh = rtmemreadi32(sc, 76) - rtmemreadi32(sc, 68);
+    if (salivo_gfx_x_SetWindowPos(hwnd, 0, 0, 0, rw, rh, 22) == 0) { return -8; } // SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE
+    salivo_gfx_pump(st); // WM_SIZE updates w and h and queues the resize event
+    return 0;
+}
+
+pub func salivo_sys_win_move(win: int, x: int, y: int) -> int {
+    let st = salivo_gfx_st();
+    if (st == 0) { return -8; }
+    let w = salivo_gfx_win(st, win);
+    if (w < 0) { return w; }
+    if (rtmemreadi64(w, 56) != 0) { return -15; }
+    if (x < -32768 || x > 32767 || y < -32768 || y > 32767) { return -7; }
+    if (salivo_gfx_x_SetWindowPos(rtmemreadi64(w, 0), 0, x, y, 0, 0, 21) == 0) { return -8; } // SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE
+    salivo_gfx_pump(st);
+    return 0;
+}
+
+/// which: 0 client width, 1 client height, 2 x, 3 y (outer, screen), 4 shown, 5 fullscreen,
+/// 6 minimized, 7 focused, 8 DPI scale x1000, 9 in frame
+pub func salivo_sys_win_int(win: int, which: int) -> int {
+    let st = salivo_gfx_state;
+    if (st == 0) { return -10; }
+    let gt = rtmemreadi64(st, 131136);
+    if (gt != 0 && gt != salivo_gfx_tid) { return -13; }
+    let idx = (win & 65535) - 1;
+    if (win <= 0 || idx < 0 || idx >= 4096) { return -10; }
+    let sl = idx * 32;
+    if (rtmemreadi64(st, sl) != 1 || rtmemreadi64(st, sl + 8) != (win >> 16)) { return -10; }
+    let w = rtmemreadi64(st, sl + 24);
+    let hwnd = rtmemreadi64(w, 0);
+    let sc = st + 201600;
+    if (which == 0) { return rtmemreadi64(w, 32); }
+    if (which == 1) { return rtmemreadi64(w, 40); }
+    if (which == 2) {
+        salivo_gfx_x_GetWindowRect(hwnd, sc + 64);
+        return rtmemreadi32(sc, 64);
+    }
+    if (which == 3) {
+        salivo_gfx_x_GetWindowRect(hwnd, sc + 64);
+        return rtmemreadi32(sc, 68);
+    }
+    if (which == 4) { return rtmemreadi64(w, 48); }
+    if (which == 5) { return rtmemreadi64(w, 56); }
+    if (which == 6) {
+        if (salivo_gfx_x_IsIconic(hwnd) != 0) { return 1; }
+        return 0;
+    }
+    if (which == 7) {
+        if (salivo_gfx_x_GetForegroundWindow() == hwnd) { return 1; }
+        return 0;
+    }
+    if (which == 8) {
+        let f = salivo_gfx_x_GetProcAddress(salivo_gfx_x_GetModuleHandleA(rtstrtoptr("user32.dll")), rtstrtoptr("GetDpiForWindow"));
+        if (f == 0) { return 1000; }
+        return (rtcallptr1(f, hwnd) & 4294967295) * 1000 / 96;
+    }
+    if (which == 9) { return rtmemreadi64(w, 72); }
+    return -7;
+}
+
+/// Borderless fullscreen on the window's monitor (no display mode change); 0 restores.
+pub func salivo_sys_win_fullscreen(win: int, on: int) -> int {
+    let st = salivo_gfx_st();
+    if (st == 0) { return -8; }
+    let w = salivo_gfx_win(st, win);
+    if (w < 0) { return w; }
+    if (on != 0 && on != 1) { return -7; }
+    if (on == rtmemreadi64(w, 56)) { return 0; }
+    let hwnd = rtmemreadi64(w, 0);
+    let style = rtmemreadi64(w, 136);
+    let mut vis = 0;
+    if (rtmemreadi64(w, 48) != 0) { vis = 268435456; } // WS_VISIBLE
+    if (on != 0) {
+        let sc = st + 201600;
+        rtmemfill(sc + 256, 0, 40);
+        rtmemwritei32(sc, 256, 40); // MONITORINFO.cbSize
+        rtmemwritei32(w, 88, 44); // WINDOWPLACEMENT.length
+        if (salivo_gfx_x_GetWindowPlacement(hwnd, w + 88) == 0) { return -8; }
+        if (salivo_gfx_x_GetMonitorInfoW(salivo_gfx_x_MonitorFromWindow(hwnd, 2), sc + 256) == 0) { return -8; }
+        salivo_gfx_x_SetWindowLongW(hwnd, -16, 2147483648 | vis); // (style & ~WS_OVERLAPPEDWINDOW) | WS_POPUP | visible
+        let ml = rtmemreadi32(sc, 260);
+        let mt = rtmemreadi32(sc, 264);
+        let mr = rtmemreadi32(sc, 268);
+        let mb = rtmemreadi32(sc, 272);
+        salivo_gfx_x_SetWindowPos(hwnd, 0, ml, mt, mr - ml, mb - mt, 544); // SWP_NOOWNERZORDER | SWP_FRAMECHANGED
+    } else {
+        salivo_gfx_x_SetWindowLongW(hwnd, -16, style | vis);
+        salivo_gfx_x_SetWindowPlacement(hwnd, w + 88);
+        salivo_gfx_x_SetWindowPos(hwnd, 0, 0, 0, 0, 0, 551); // NOMOVE | NOSIZE | NOZORDER | NOOWNERZORDER | FRAMECHANGED
+    }
+    rtmemwritei64(w, 56, on);
+    salivo_gfx_pump(st);
+    return 0;
+}
+
+pub func salivo_sys_win_vsync(win: int, on: int) -> int {
+    let st = salivo_gfx_st();
+    if (st == 0) { return -8; }
+    let w = salivo_gfx_win(st, win);
+    if (w < 0) { return w; }
+    if (on != 0 && on != 1) { return -7; }
+    if ((rtmemreadi64(st, 131144) != w && salivo_gfx_make_current(st, w) == 0)) { return -19; }
+    let sw = salivo_gfx_gl(st, 21);
+    if (sw == 0) { return -12; }
+    if ((rtcallptr1(sw, on) & 4294967295) != 0) { return 0; }
+    return -19;
+}
+
+// ---------------------------------------------------------------------------------------------
+// events and input
+// ---------------------------------------------------------------------------------------------
+
+/// Next event type (0 when the queue is empty). Pumps the OS queue first.
+pub func salivo_sys_ev_poll() -> int {
+    let mut st = atomicLoad(salivo_gfx_cell);
+    if (st == 0) {
+        st = salivo_gfx_st_new();
+        if (st == 0) { return -8; }
+    }
+    let gt = rtmemreadi64(st, 131136);
+    if (gt != 0) {
+        let mut me = salivo_gfx_tid;
+        if (me == 0) {
+            me = salivo_gfx_x_GetCurrentThreadId();
+            salivo_gfx_tid = me;
+        }
+        if (gt != me) { return -13; }
+    }
+    let msg = st + 201600;
+    while (salivo_gfx_x_PeekMessageW(msg, 0, 0, 0, 1) != 0) {
+        salivo_gfx_x_TranslateMessage(msg);
+        salivo_gfx_x_DispatchMessageW(msg);
+    }
+    let qlen = rtmemreadi64(st, 131160);
+    if (qlen == 0) {
+        rtmemwritei64(st, 131176, 0);
+        rtmemwritei64(st, 131184, 0);
+        rtmemwritei64(st, 131192, 0);
+        rtmemwritei64(st, 131200, 0);
+        rtmemwritei64(st, 131208, 0);
+        rtmemwritei64(st, 131216, 0);
+        rtmemwritei64(st, 131224, 0);
+        return 0;
+    }
+    let qhead = rtmemreadi64(st, 131152);
+    rtmemcopy(st + 144192 + qhead * 56, st + 131176, 56);
+    rtmemwritei64(st, 131152, (qhead + 1) % 1024);
+    rtmemwritei64(st, 131160, qlen - 1);
+    return rtmemreadi64(st, 131176);
+}
+
+/// Blocks up to timeout ms (no CPU spin) for an OS message or a queued event, then polls.
+pub func salivo_sys_ev_wait(timeout_ms: int) -> int {
+    let st = salivo_gfx_plat();
+    if (st < 0) { return st; }
+    if (timeout_ms < 0 || timeout_ms > 86400000) { return -7; }
+    if (rtmemreadi64(st, 131160) == 0) {
+        salivo_gfx_pump(st);
+        if (rtmemreadi64(st, 131160) == 0) { salivo_gfx_x_MsgWaitForMultipleObjects(0, 0, 0, timeout_ms, 7423); }
+    }
+    return salivo_sys_ev_poll();
+}
+
+// Per-frame getters (this one and its neighbours) are written to have no call at all: Kiln gives a function with a
+// call a frame and a save of every argument. Before the first window the state does not exist and every table is
+// empty, which these answer as the C does (0 or -10) without allocating; the owner check compares the cached id of
+// this thread, which only the platform thread (it caches its id when it creates a window) can match.
+pub func salivo_sys_ev_field(field: int) -> int {
+    let st = salivo_gfx_state;
+    if (st != 0) {
+        let gt = rtmemreadi64(st, 131136);
+        if (gt != 0 && gt != salivo_gfx_tid) { return -13; }
+    }
+    if (field < 0 || field > 5) { return -7; }
+    if (st == 0) { return 0; }
+    return rtmemreadi64(st, 131184 + field * 8);
+}
+
+pub func salivo_sys_key_down(vk: int) -> int {
+    let st = salivo_gfx_state;
+    if (st != 0) {
+        let gt = rtmemreadi64(st, 131136);
+        if (gt != 0 && gt != salivo_gfx_tid) { return -13; }
+    }
+    if (vk < 0 || vk > 255) { return -7; }
+    if (st == 0) { return 0; }
+    return rtmemreadbyte(st, 131232 + vk);
+}
+
+/// which: 0 x, 1 y, 2 button bitmask (bit 1 left, 2 right, 3 middle), 3 window under the mouse
+pub func salivo_sys_mouse(which: int) -> int {
+    let st = salivo_gfx_state;
+    if (st != 0) {
+        let gt = rtmemreadi64(st, 131136);
+        if (gt != 0 && gt != salivo_gfx_tid) { return -13; }
+    }
+    if (which < 0 || which > 3) { return -7; }
+    if (st == 0) { return 0; }
+    return rtmemreadi64(st, 131488 + which * 8);
+}
+
+// ---------------------------------------------------------------------------------------------
+// frames and the 2D canvas
+// ---------------------------------------------------------------------------------------------
+
+func salivo_gfx_set_color(rgba: int) {
+    salivo_gfx_x_glColor4ub(rgba >> 24, rgba >> 16, rgba >> 8, rgba);
+}
+
+func salivo_gfx_pixel_projection(st: int, w: int) {
+    let z = rtmemreadvalfloat(st, 202208); // 0.0 (zeroed spare bytes)
+    salivo_gfx_x_glMatrixMode(5889);
+    salivo_gfx_x_glLoadIdentity();
+    salivo_gfx_x_glOrtho(z, rtinttofloat(rtmemreadi64(w, 32)), rtinttofloat(rtmemreadi64(w, 40)), z, rtmemreadvalfloat(st, 202176), rtmemreadvalfloat(st, 202168));
+    salivo_gfx_x_glMatrixMode(5888);
+    salivo_gfx_x_glLoadIdentity();
+    salivo_gfx_x_glDisable(2929);
+    rtmemwritei64(w, 80, 1);
+}
+
+/// The window of a frame call (in a frame, context current): its address, or a negative error code.
+func salivo_gfx_frame_win(st: int, win: int) -> int {
+    let w = salivo_gfx_win(st, win);
+    if (w < 0) { return w; }
+    if (rtmemreadi64(w, 72) == 0) { return -15; }
+    if (rtmemreadi64(st, 131144) != w) {
+        if (salivo_gfx_make_current(st, w) == 0) { return -19; }
+    }
+    return w;
+}
+
+func salivo_gfx_gl_status() -> int {
+    if (salivo_gfx_x_glGetError() == 0) { return 0; }
+    return -19;
+}
+
+pub func salivo_sys_frame_begin(win: int) -> int {
+    let st = salivo_gfx_st();
+    if (st == 0) { return -8; }
+    let w = salivo_gfx_win(st, win);
+    if (w < 0) { return w; }
+    if (rtmemreadi64(w, 72) != 0) { return -15; }
+    if ((rtmemreadi64(st, 131144) != w && salivo_gfx_make_current(st, w) == 0)) { return -19; }
+    let sc = st + 201600;
+    // the viewport always matches the current client area
+    salivo_gfx_x_GetClientRect(rtmemreadi64(w, 0), sc + 64);
+    let cr = rtmemreadi32(sc, 72);
+    let cb = rtmemreadi32(sc, 76);
+    if (cr > 0 && cb > 0) {
+        rtmemwritei64(w, 32, cr);
+        rtmemwritei64(w, 40, cb);
+    }
+    salivo_gfx_x_glViewport(0, 0, rtmemreadi64(w, 32), rtmemreadi64(w, 40));
+    salivo_gfx_x_glEnable(3042);
+    salivo_gfx_x_glBlendFunc(770, 771);
+    salivo_gfx_x_glDisable(2884);
+    salivo_gfx_x_glDisable(3089);
+    salivo_gfx_pixel_projection(st, w);
+    rtmemwritei64(w, 72, 1);
+    return 0;
+}
+
+pub func salivo_sys_frame_clear(win: int, rgba: int) -> int {
+    let st = salivo_gfx_st();
+    if (st == 0) { return -8; }
+    let w = salivo_gfx_frame_win(st, win);
+    if (w < 0) { return w; }
+    let k = rtmemreadvalfloat(st, 202160);
+    salivo_gfx_x_glClearColor(rtinttofloat((rgba >> 24) & 255) / k, rtinttofloat((rgba >> 16) & 255) / k, rtinttofloat((rgba >> 8) & 255) / k, rtinttofloat(rgba & 255) / k);
+    salivo_gfx_x_glClearDepth(rtmemreadvalfloat(st, 202168));
+    salivo_gfx_x_glClear(16640);
+    return salivo_gfx_gl_status();
+}
+
+pub func salivo_sys_frame_rect(win: int, x: int, y: int, wd: int, ht: int, rgba: int) -> int {
+    let st = salivo_gfx_st();
+    if (st == 0) { return -8; }
+    let w = salivo_gfx_frame_win(st, win);
+    if (w < 0) { return w; }
+    if (wd < 0 || ht < 0 || wd > 1048576 || ht > 1048576) { return -7; }
+    if (rtmemreadi64(w, 80) != 1) { salivo_gfx_pixel_projection(st, w); }
+    salivo_gfx_x_glDisable(3553);
+    salivo_gfx_set_color(rgba);
+    salivo_gfx_x_glBegin(7);
+    salivo_gfx_x_glVertex2f(salivo_gfx_fi(x), salivo_gfx_fi(y));
+    salivo_gfx_x_glVertex2f(salivo_gfx_fi(x + wd), salivo_gfx_fi(y));
+    salivo_gfx_x_glVertex2f(salivo_gfx_fi(x + wd), salivo_gfx_fi(y + ht));
+    salivo_gfx_x_glVertex2f(salivo_gfx_fi(x), salivo_gfx_fi(y + ht));
+    salivo_gfx_x_glEnd();
+    rtmemwritei64(st, 131536, rtmemreadi64(st, 131536) + 1);
+    return salivo_gfx_gl_status();
+}
+
+/// Filled rounded rectangle in screen pixels: a center cross plus four corner fans.
+pub func salivo_sys_frame_round(win: int, x: int, y: int, wd: int, ht: int, radius: int, rgba: int) -> int {
+    let st = salivo_gfx_st();
+    if (st == 0) { return -8; }
+    let w = salivo_gfx_frame_win(st, win);
+    if (w < 0) { return w; }
+    if (wd < 0 || ht < 0 || radius < 0 || wd > 1048576 || ht > 1048576) { return -7; }
+    let two = rtmemreadvalfloat(st, 202184);
+    let mut r = salivo_gfx_i2f(radius);
+    if (r > rtinttofloat(wd) / two) { r = rtinttofloat(wd) / two; }
+    if (r > rtinttofloat(ht) / two) { r = rtinttofloat(ht) / two; }
+    salivo_gfx_pixel_projection(st, w);
+    salivo_gfx_x_glDisable(3553);
+    salivo_gfx_set_color(rgba);
+    let x0 = salivo_gfx_i2f(x);
+    let y0 = salivo_gfx_i2f(y);
+    let x1 = salivo_gfx_i2f(x + wd);
+    let y1 = salivo_gfx_i2f(y + ht);
+    salivo_gfx_x_glBegin(7);
+    salivo_gfx_x_glVertex2f(x0, y0 + r);
+    salivo_gfx_x_glVertex2f(x1, y0 + r);
+    salivo_gfx_x_glVertex2f(x1, y1 - r);
+    salivo_gfx_x_glVertex2f(x0, y1 - r);
+    salivo_gfx_x_glVertex2f(x0 + r, y0);
+    salivo_gfx_x_glVertex2f(x1 - r, y0);
+    salivo_gfx_x_glVertex2f(x1 - r, y0 + r);
+    salivo_gfx_x_glVertex2f(x0 + r, y0 + r);
+    salivo_gfx_x_glVertex2f(x0 + r, y1 - r);
+    salivo_gfx_x_glVertex2f(x1 - r, y1 - r);
+    salivo_gfx_x_glVertex2f(x1 - r, y1);
+    salivo_gfx_x_glVertex2f(x0 + r, y1);
+    salivo_gfx_x_glEnd();
+    let cxl = salivo_gfx_r32(x0 + r);
+    let cxr = salivo_gfx_r32(x1 - r);
+    let cyt = salivo_gfx_r32(y0 + r);
+    let cyb = salivo_gfx_r32(y1 - r);
+    let quarter = rtmemreadvalfloat(st, 202128);
+    let rs = st + 202080; // scratch to round an f32 product before the add (f32 arithmetic of the C)
+    // quarter / 8 is exact (a power of two), so i * q8 is the double (i * quarter) / 8 of the C bit for bit
+    let q8 = quarter / rtinttofloat(8);
+    for (let mut c = 0; c < 4 && r > rtmemreadvalfloat(st, 202208); c = c + 1) {
+        let mut cxc = cxl;
+        let mut cyc = cyt;
+        if (c == 1) { cxc = cxr; cyc = cyt; }
+        if (c == 2) { cxc = cxr; cyc = cyb; }
+        if (c == 3) { cxc = cxl; cyc = cyb; }
+        salivo_gfx_x_glBegin(6);
+        salivo_gfx_x_glVertex2f(cxc, cyc);
+        for (let mut i = 0; i <= 8; i = i + 1) {
+            // a is narrowed to f32 by the cosf / sinf calls, as the C stores it in a float
+            let a = rtinttofloat(c + 2) * quarter + rtinttofloat(i) * q8;
+            rtmemwritef32(rs, 0, salivo_gfx_x_cosf(a) * r);
+            rtmemwritef32(rs, 4, salivo_gfx_x_sinf(a) * r);
+            salivo_gfx_x_glVertex2f(cxc + rtmemreadf32(rs, 0), cyc + rtmemreadf32(rs, 4));
+        }
+        salivo_gfx_x_glEnd();
+    }
+    rtmemwritei64(st, 131536, rtmemreadi64(st, 131536) + 1);
+    return salivo_gfx_gl_status();
+}
+
+/// Circle outline as a 48-segment triangle strip; thickness >= radius fills the disc.
+pub func salivo_sys_frame_ring(win: int, cx: int, cy: int, radius: int, thick: int, rgba: int) -> int {
+    let st = salivo_gfx_st();
+    if (st == 0) { return -8; }
+    let w = salivo_gfx_frame_win(st, win);
+    if (w < 0) { return w; }
+    if (radius < 0 || thick < 1 || radius > 65536) { return -7; }
+    let ro = salivo_gfx_i2f(radius);
+    let mut ri = rtmemreadvalfloat(st, 202208);
+    if (thick < radius) { ri = salivo_gfx_i2f(radius - thick); }
+    salivo_gfx_pixel_projection(st, w);
+    salivo_gfx_x_glDisable(3553);
+    salivo_gfx_set_color(rgba);
+    let fcx = salivo_gfx_i2f(cx);
+    let fcy = salivo_gfx_i2f(cy);
+    let full = rtmemreadvalfloat(st, 202136);
+    let rs = st + 202080; // scratch to round an f32 product before the add (f32 arithmetic of the C)
+    salivo_gfx_x_glBegin(5);
+    for (let mut i = 0; i <= 48; i = i + 1) {
+        let a = rtinttofloat(i) * full / rtinttofloat(48);
+        let co = salivo_gfx_x_cosf(a);
+        let si = salivo_gfx_x_sinf(a);
+        rtmemwritef32(rs, 0, co * ro);
+        rtmemwritef32(rs, 4, si * ro);
+        rtmemwritef32(rs, 8, co * ri);
+        rtmemwritef32(rs, 12, si * ri);
+        salivo_gfx_x_glVertex2f(fcx + rtmemreadf32(rs, 0), fcy + rtmemreadf32(rs, 4));
+        salivo_gfx_x_glVertex2f(fcx + rtmemreadf32(rs, 8), fcy + rtmemreadf32(rs, 12));
+    }
+    salivo_gfx_x_glEnd();
+    rtmemwritei64(st, 131536, rtmemreadi64(st, 131536) + 1);
+    return salivo_gfx_gl_status();
+}
+
+/// Clip rectangle in screen pixels for the rest of the frame; a negative width or height clears it.
+pub func salivo_sys_frame_clip(win: int, x: int, y: int, wd: int, ht: int) -> int {
+    let st = salivo_gfx_st();
+    if (st == 0) { return -8; }
+    let w = salivo_gfx_frame_win(st, win);
+    if (w < 0) { return w; }
+    if (wd < 0 || ht < 0) {
+        salivo_gfx_x_glDisable(3089);
+        return 0;
+    }
+    salivo_gfx_x_glEnable(3089);
+    salivo_gfx_x_glScissor(x, rtmemreadi64(w, 40) - y - ht, wd, ht);
+    return salivo_gfx_gl_status();
+}
+
+/// Reads one pixel of the frame being drawn (back buffer) as 0xRRGGBBAA.
+pub func salivo_sys_frame_pixel(win: int, x: int, y: int) -> int {
+    let st = salivo_gfx_st();
+    if (st == 0) { return -8; }
+    let w = salivo_gfx_frame_win(st, win);
+    if (w < 0) { return w; }
+    if (x < 0 || y < 0 || x >= rtmemreadi64(w, 32) || y >= rtmemreadi64(w, 40)) { return -7; }
+    let p = st + 201664;
+    rtmemwritei32(p, 0, 0);
+    salivo_gfx_x_glFinish();
+    salivo_gfx_x_glReadBuffer(1029);
+    salivo_gfx_x_glReadPixels(x, rtmemreadi64(w, 40) - 1 - y, 1, 1, 6408, 5121, p);
+    if (salivo_gfx_x_glGetError() != 0) { return -19; }
+    return (rtmemreadbyte(p, 0) << 24) | (rtmemreadbyte(p, 1) << 16) | (rtmemreadbyte(p, 2) << 8) | 255;
+}
+
+pub func salivo_sys_frame_present(win: int) -> int {
+    let st = salivo_gfx_st();
+    if (st == 0) { return -8; }
+    let w = salivo_gfx_frame_win(st, win);
+    if (w < 0) { return w; }
+    rtmemwritei64(w, 72, 0);
+    if (salivo_gfx_x_SwapBuffers(rtmemreadi64(w, 8)) != 0) { return 0; }
+    return -19;
+}
+
+// ---------------------------------------------------------------------------------------------
+// 38.2: time, cameras, textures, meshes, shaders
+// ---------------------------------------------------------------------------------------------
+
+pub func salivo_sys_time_us() -> int {
+    let tl = salivo_gfx_tls + 256;
+    let mut f = salivo_gfx_qpfv;
+    if (f == 0) {
+        salivo_gfx_x_QueryPerformanceFrequency(tl);
+        f = rtmemreadi64(tl, 0);
+        salivo_gfx_qpfv = f;
+    }
+    salivo_gfx_x_QueryPerformanceCounter(tl);
+    let c = rtmemreadi64(tl, 0);
+    // c = q * f + r, so c * 1000000 / f = q * 1000000 + r * 1000000 / f: one division while the product fits
+    if (f > 0 && c >= 0 && c <= 9223372036854) { return c * 1000000 / f; }
+    let q = c / f;
+    return q * 1000000 + (c - q * f) * 1000000 / f;
+}
+
+/// 2D camera: (cx, cy) world point at the window center, zoom x1000, rotation degrees.
+pub func salivo_sys_cam2d(win: int, cx: int, cy: int, zoom: int, rot: int) -> int {
+    let st = salivo_gfx_st();
+    if (st == 0) { return -8; }
+    let w = salivo_gfx_frame_win(st, win);
+    if (w < 0) { return w; }
+    if (zoom <= 0 || zoom > 1000000) { return -7; }
+    salivo_gfx_pixel_projection(st, w);
+    let z = rtmemreadvalfloat(st, 202208);
+    let one = rtmemreadvalfloat(st, 202168);
+    let two = rtmemreadvalfloat(st, 202184);
+    let k = rtmemreadvalfloat(st, 202152);
+    salivo_gfx_x_glTranslatef(rtinttofloat(rtmemreadi64(w, 32)) / two, rtinttofloat(rtmemreadi64(w, 40)) / two, z);
+    salivo_gfx_x_glScalef(rtinttofloat(zoom) / k, rtinttofloat(zoom) / k, one);
+    // (float)-v: the double conversion is exact up to 2^53 (salivo_gfx_fi only beyond), without a call
+    let nr = 0 - rot;
+    let nx = 0 - cx;
+    let ny = 0 - cy;
+    let mut fr = rtinttofloat(nr);
+    let mut fx = rtinttofloat(nx);
+    let mut fy = rtinttofloat(ny);
+    if (nr > 9007199254740992 || nr < -9007199254740992) { fr = salivo_gfx_fi(nr); }
+    if (nx > 9007199254740992 || nx < -9007199254740992) { fx = salivo_gfx_fi(nx); }
+    if (ny > 9007199254740992 || ny < -9007199254740992) { fy = salivo_gfx_fi(ny); }
+    salivo_gfx_x_glRotatef(fr, z, z, one);
+    salivo_gfx_x_glTranslatef(fx, fy, z);
+    return 0;
+}
+
+/// Screen pixels again (origin top-left) for the rest of the frame: drops a 2D or 3D camera (HUD, GUI).
+pub func salivo_sys_cam_screen(win: int) -> int {
+    let st = salivo_gfx_st();
+    if (st == 0) { return -8; }
+    let w = salivo_gfx_frame_win(st, win);
+    if (w < 0) { return w; }
+    salivo_gfx_pixel_projection(st, w);
+    return 0;
+}
+
+/// A resource of a handle (texture, mesh, shader) with its window's context made current:
+/// the slot offset, or a negative error code.
+func salivo_gfx_res_get(st: int, h: int, kind: int) -> int {
+    if (salivo_gfx_thread_ok(st) == 0) { return -13; }
+    let s = salivo_gfx_slot_get(st, h, kind);
+    if (s < 0) { return -10; }
+    let ws = salivo_gfx_slot_get(st, rtmemreadi64(st, s + 16), 1);
+    if (ws < 0 || (rtmemreadi64(st, 131144) != rtmemreadi64(st, ws + 24) && salivo_gfx_make_current(st, rtmemreadi64(st, ws + 24)) == 0)) { return -19; }
+    return s;
+}
+
+/// A resource argument of a draw call: 0 means none; otherwise it must belong to the window. The object
+/// pointer goes to *dst; the result is 0 or an error code.
+func salivo_gfx_check_res(st: int, h: int, kind: int, win: int, ob: int) -> int {
+    rtmemwritei64(ob, 0, 0);
+    if (h == 0) { return 0; }
+    let s = salivo_gfx_slot_get(st, h, kind);
+    if (s < 0) { return -10; }
+    if (rtmemreadi64(st, s + 16) != win) { return -14; }
+    rtmemwritei64(ob, 0, rtmemreadi64(st, s + 24));
+    return 0;
+}
+
+func salivo_gfx_tex_free(t: int) {
+    salivo_gfx_x_glDeleteTextures(1, t);
+    salivo_gfx_x_free(rtmemreadi64(t, 32));
+    salivo_gfx_x_free(rtmemreadi64(t, 56));
+    salivo_gfx_x_free(t);
+}
+
+func salivo_gfx_mesh_free(st: int, m: int) {
+    let vbo = rtmemreadi64(m, 0);
+    if (vbo != 0) { rtcallptr2(salivo_gfx_gl(st, 2), 1, m); }
+    salivo_gfx_x_free(rtmemreadi64(m, 32));
+    salivo_gfx_x_free(m);
+}
+
+func salivo_gfx_shader_free(st: int, s: int) {
+    rtcallptr1(salivo_gfx_gl(st, 16), rtmemreadi64(s, 0));
+    salivo_gfx_x_free(s);
+}
+
+func salivo_gfx_destroy_resources_of(st: int, win: int) {
+    let ws = salivo_gfx_slot_get(st, win, 1);
+    if (ws < 0) { return; }
+    if ((rtmemreadi64(st, 131144) != rtmemreadi64(st, ws + 24) && salivo_gfx_make_current(st, rtmemreadi64(st, ws + 24)) == 0)) { return; }
+    for (let mut i = 0; i < 4096; i = i + 1) {
+        let s = i * 32;
+        let kind = rtmemreadi64(st, s);
+        if (kind == 0 || kind == 1 || rtmemreadi64(st, s + 16) != win) { continue; }
+        let p = rtmemreadi64(st, s + 24);
+        if (kind == 2) { salivo_gfx_tex_free(p); }
+        else if (kind == 3) { salivo_gfx_mesh_free(st, p); }
+        else { salivo_gfx_shader_free(st, p); }
+        salivo_gfx_slot_release(st, s);
+    }
+}
+
+/// Takes ownership of px (freed on failure).
+func salivo_gfx_tex_new(st: int, win: int, wd: int, ht: int, px: int) -> int {
+    let w = salivo_gfx_win(st, win);
+    if (w < 0) {
+        salivo_gfx_x_free(px);
+        return w;
+    }
+    if ((rtmemreadi64(st, 131144) != w && salivo_gfx_make_current(st, w) == 0)) {
+        salivo_gfx_x_free(px);
+        return -19;
+    }
+    let t = salivo_gfx_x_calloc(1, 64);
+    if (t == 0) {
+        salivo_gfx_x_free(px);
+        return -8;
+    }
+    rtmemwritei64(t, 8, wd);
+    rtmemwritei64(t, 16, ht);
+    rtmemwritei64(t, 32, px);
+    while (salivo_gfx_x_glGetError() != 0) { }
+    salivo_gfx_x_glGenTextures(1, t);
+    salivo_gfx_x_glBindTexture(3553, rtmemreadi32(t, 0));
+    salivo_gfx_x_glTexParameteri(3553, 10241, 9728);
+    salivo_gfx_x_glTexParameteri(3553, 10240, 9728);
+    salivo_gfx_x_glTexParameteri(3553, 10242, 33071);
+    salivo_gfx_x_glTexParameteri(3553, 10243, 33071);
+    salivo_gfx_x_glPixelStorei(3317, 1);
+    salivo_gfx_x_glTexImage2D(3553, 0, 32856, wd, ht, 0, 6408, 5121, px);
+    if (salivo_gfx_x_glGetError() != 0) { // e.g. out of video memory
+        salivo_gfx_tex_free(t);
+        return -19;
+    }
+    let h = salivo_gfx_slot_new(st, 2, t, win);
+    if (h < 0) { salivo_gfx_tex_free(t); }
+    return h;
+}
+
+func salivo_gfx_tex_dims_ok(st: int, wd: int, ht: int) -> int {
+    let mx = rtmemreadi32(st, 131544 + 22 * 8);
+    if (wd >= 1 && ht >= 1 && wd <= mx && ht <= mx && wd * ht <= 67108864) { return 1; }
+    return 0;
+}
+
+/// Blank (transparent black) texture; fill it with texPixel.
+pub func salivo_sys_tex_create(win: int, wd: int, ht: int) -> int {
+    let st = salivo_gfx_st();
+    if (st == 0) { return -8; }
+    let w = salivo_gfx_win(st, win);
+    if (w < 0) { return w; }
+    if (salivo_gfx_tex_dims_ok(st, wd, ht) == 0) { return -7; }
+    let px = salivo_gfx_x_calloc(wd * ht, 4);
+    if (px == 0) { return -8; }
+    return salivo_gfx_tex_new(st, win, wd, ht, px);
+}
+
+// ---- 38.3: PNG / JPEG / GIF / TIFF through GDI+ (part of Windows; loaded on first use) ----
+
+/// Limit: GDI+ stays started for the life of the process (one token, freed by the OS at exit).
+func salivo_gfx_gp_load(st: int) -> int {
+    if (rtmemreadi64(st, 144104) != 0) { return rtmemreadi64(st, 144112); }
+    rtmemwritei64(st, 144104, 1);
+    let m = salivo_gfx_x_LoadLibraryA(rtstrtoptr("gdiplus.dll"));
+    if (m == 0) { return 0; }
+    let startup = salivo_gfx_x_GetProcAddress(m, rtstrtoptr("GdiplusStartup"));
+    let from_file = salivo_gfx_x_GetProcAddress(m, rtstrtoptr("GdipCreateBitmapFromFile"));
+    let width = salivo_gfx_x_GetProcAddress(m, rtstrtoptr("GdipGetImageWidth"));
+    let height = salivo_gfx_x_GetProcAddress(m, rtstrtoptr("GdipGetImageHeight"));
+    let lock = salivo_gfx_x_GetProcAddress(m, rtstrtoptr("GdipBitmapLockBits"));
+    let unlock = salivo_gfx_x_GetProcAddress(m, rtstrtoptr("GdipBitmapUnlockBits"));
+    let dispose = salivo_gfx_x_GetProcAddress(m, rtstrtoptr("GdipDisposeImage"));
+    rtmemwritei64(st, 144120, from_file);
+    rtmemwritei64(st, 144128, width);
+    rtmemwritei64(st, 144136, height);
+    rtmemwritei64(st, 144144, lock);
+    rtmemwritei64(st, 144152, unlock);
+    rtmemwritei64(st, 144160, dispose);
+    if (startup == 0 || from_file == 0 || width == 0 || height == 0 || lock == 0 || unlock == 0 || dispose == 0) { return 0; }
+    let sc = st + 201600;
+    rtmemfill(sc + 64, 0, 40);
+    rtmemwritei64(sc, 64, 0); // token
+    rtmemwritei32(sc, 72, 1); // GdiplusStartupInput.GdiplusVersion
+    if ((rtcallptr3(startup, sc + 64, sc + 72, 0) & 4294967295) == 0) {
+        rtmemwritei64(st, 144112, 1);
+        return 1;
+    }
+    return 0;
+}
+
+/// First frame of any image GDI+ decodes, as straight RGBA.
+func salivo_gfx_tex_load_gdiplus(st: int, win: int, path: int) -> int {
+    if (salivo_gfx_gp_load(st) == 0) { return -17; }
+    let wp = salivo_gfx_widen(path);
+    let sc = st + 201600;
+    rtmemwritei64(sc, 320, 0); // bmp
+    let mut stat = 1;
+    if (wp != 0) { stat = rtcallptr2(rtmemreadi64(st, 144120), wp, sc + 320) & 4294967295; }
+    salivo_gfx_x_free(wp);
+    let bmp = rtmemreadi64(sc, 320);
+    if (stat != 0 || bmp == 0) { return -17; }
+    rtmemwritei32(sc, 328, 0); // wd
+    rtmemwritei32(sc, 332, 0); // ht
+    let mut rc = -17;
+    let ok1 = rtcallptr2(rtmemreadi64(st, 144128), bmp, sc + 328) & 4294967295;
+    let mut ok2 = 1;
+    if (ok1 == 0) { ok2 = rtcallptr2(rtmemreadi64(st, 144136), bmp, sc + 332) & 4294967295; }
+    let wd = rtmemreadu32(sc, 328);
+    let ht = rtmemreadu32(sc, 332);
+    if (ok1 == 0 && ok2 == 0 && salivo_gfx_tex_dims_ok(st, wd, ht) != 0) {
+        // GpRect {0, 0, wd, ht} at 344, GpData at 360 (32 bytes)
+        rtmemwritei32(sc, 344, 0);
+        rtmemwritei32(sc, 348, 0);
+        rtmemwritei32(sc, 352, wd);
+        rtmemwritei32(sc, 356, ht);
+        rtmemfill(sc + 360, 0, 32);
+        // read, 32bpp ARGB
+        if ((rtcallptr5(rtmemreadi64(st, 144144), bmp, sc + 344, 1, 2498570, sc + 360) & 4294967295) == 0) {
+            let px = salivo_gfx_x_malloc(wd * ht * 4);
+            let scan0 = rtmemreadi64(sc, 376);
+            let stride = rtmemreadi32(sc, 368);
+            if (px != 0) {
+                for (let mut y = 0; y < ht; y = y + 1) {
+                    let row = scan0 + y * stride;
+                    let mut o = px + y * wd * 4;
+                    let mut x = 0;
+                    // BGRA bytes to RGBA bytes, two pixels per 8-byte word: each 32-bit half is the single-pixel formula
+                    // (bytes 1 and 3 stay, bytes 0 and 2 swap), the masks name the same byte of both halves
+                    while (x + 1 < wd) {
+                        let w2 = rtmemreadi64(row, x * 4);
+                        rtmemwritei64(o, 0, (w2 & -71777214294589696) | ((w2 >> 16) & 1095216660735) | ((w2 & 1095216660735) << 16));
+                        o = o + 8;
+                        x = x + 2;
+                    }
+                    if (x < wd) {
+                        let v = rtmemreadu32(row, x * 4);
+                        rtmemwritei32(o, 0, (v & 4278255360) | ((v >> 16) & 255) | ((v & 255) << 16));
+                    }
+                }
+            }
+            rtcallptr2(rtmemreadi64(st, 144152), bmp, sc + 360);
+            if (px != 0) { rc = salivo_gfx_tex_new(st, win, wd, ht, px); } else { rc = -8; }
+        }
+    }
+    rtcallptr1(rtmemreadi64(st, 144160), bmp);
+    return rc;
+}
+
+/// Opens a file for reading like fopen(path, "rb") (read access, shared with readers and writers); 0 when it cannot be opened.
+func salivo_gfx_open_read(wp: int) -> int {
+    let h = salivo_gfx_x_CreateFileW(wp, 2147483648, 3, 0, 3, 128, 0);
+    if (h == -1) { return 0; }
+    return h;
+}
+
+/// The file size as fseek(SEEK_END) + ftell give it: -1 when it does not fit a 32-bit long.
+func salivo_gfx_file_size(h: int) -> int {
+    let sc = salivo_gfx_tls;
+    if (salivo_gfx_x_GetFileSizeEx(h, sc + 64) == 0) { return -1; }
+    let n = rtmemreadi64(sc, 64);
+    if (n < 0 || n > 2147483647) { return -1; }
+    return n;
+}
+
+/// True when exactly n bytes were read into buf (fread(buf, 1, n, f) == n).
+func salivo_gfx_read_all(h: int, buf: int, n: int) -> int {
+    let sc = salivo_gfx_tls;
+    let mut done = 0;
+    while (done < n) {
+        let mut chunk = n - done;
+        if (chunk > 1073741824) { chunk = 1073741824; }
+        if (salivo_gfx_x_ReadFile(h, buf + done, chunk, sc + 72, 0) == 0) { return 0; }
+        let got = rtmemreadu32(sc, 72);
+        if (got == 0) { return 0; }
+        done = done + got;
+    }
+    return 1;
+}
+
+/// Uncompressed 24- or 32-bit BMP file; any other format goes to GDI+ (PNG, JPEG, GIF, TIFF).
+pub func salivo_sys_tex_load(win: int, path: string) -> int {
+    let st = salivo_gfx_st();
+    if (st == 0) { return -8; }
+    let w = salivo_gfx_win(st, win);
+    if (w < 0) { return w; }
+    let pp = rtstrtoptr(path);
+    if (pp == 0 || rtmemreadbyte(pp, 0) == 0) { return -7; }
+    let wp = salivo_gfx_widen(pp);
+    let mut f = 0;
+    if (wp != 0) { f = salivo_gfx_open_read(wp); }
+    salivo_gfx_x_free(wp);
+    if (f == 0) { return -16; }
+    let size = salivo_gfx_file_size(f);
+    if (size < 2 || size > 268435456) {
+        salivo_gfx_x_CloseHandle(f);
+        return -17;
+    }
+    let b = salivo_gfx_x_malloc(size);
+    if (b == 0) {
+        salivo_gfx_x_CloseHandle(f);
+        return -8;
+    }
+    let got = salivo_gfx_read_all(f, b, size);
+    salivo_gfx_x_CloseHandle(f);
+    let mut rc = -17;
+    if (got != 0 && !(rtmemreadbyte(b, 0) == 66 && rtmemreadbyte(b, 1) == 77)) {
+        salivo_gfx_x_free(b);
+        return salivo_gfx_tex_load_gdiplus(st, win, pp);
+    }
+    if (got != 0 && size >= 54) {
+        let off = rtmemreadu32(b, 10);
+        let hdr = rtmemreadu32(b, 14);
+        let comp = rtmemreadu32(b, 30);
+        let bpp = rtmemreadu16(b, 28);
+        let wd = rtmemreadi32(b, 18);
+        let mut ht = rtmemreadi32(b, 22);
+        let mut bottom_up = 0;
+        if (ht > 0) { bottom_up = 1; }
+        if (ht < 0) { ht = 0 - ht; }
+        let stride = ((wd * bpp + 31) / 32) * 4;
+        if (hdr >= 40 && (bpp == 24 || bpp == 32) && (comp == 0 || (comp == 3 && bpp == 32)) && salivo_gfx_tex_dims_ok(st, wd, ht) != 0 && off <= size && stride * ht <= size - off) {
+            let px = salivo_gfx_x_malloc(wd * ht * 4);
+            if (px == 0) {
+                salivo_gfx_x_free(b);
+                return -8;
+            }
+            let step = bpp / 8;
+            let mut o = px;
+            for (let mut y = 0; y < ht; y = y + 1) {
+                let mut sy = y;
+                if (bottom_up != 0) { sy = ht - 1 - y; }
+                let mut s = b + off + sy * stride;
+                if (step == 4) {
+                    for (let mut x = 0; x < wd; x = x + 1) {
+                        let v = rtmemreadu32(s, 0);
+                        // BGRA bytes to RGBA bytes
+                        rtmemwritei32(o, 0, (v & 4278255360) | ((v >> 16) & 255) | ((v & 255) << 16));
+                        s = s + 4;
+                        o = o + 4;
+                    }
+                } else {
+                    for (let mut x = 0; x < wd; x = x + 1) {
+                        rtmemwritebyte(o, 0, rtmemreadbyte(s, 2));
+                        rtmemwritebyte(o, 1, rtmemreadbyte(s, 1));
+                        rtmemwritebyte(o, 2, rtmemreadbyte(s, 0));
+                        rtmemwritebyte(o, 3, 255);
+                        s = s + 3;
+                        o = o + 4;
+                    }
+                }
+            }
+            rc = salivo_gfx_tex_new(st, win, wd, ht, px);
+        }
+    }
+    salivo_gfx_x_free(b);
+    return rc;
+}
+
+pub func salivo_sys_tex_pixel(tex: int, x: int, y: int, rgba: int) -> int {
+    let st = salivo_gfx_state;
+    if (st == 0) { return -10; }
+    let gt = rtmemreadi64(st, 131136);
+    if (gt != 0 && gt != salivo_gfx_tid) { return -13; }
+    // (tex <= 0 needs no test: a live slot has generation >= 1, which tex >> 16 <= 0 never equals)
+    let idx = (tex & 65535) - 1;
+    if (idx < 0 || idx >= 4096) { return -10; }
+    let sl = idx * 32;
+    if (rtmemreadi64(st, sl) != 2 || rtmemreadi64(st, sl + 8) != (tex >> 16)) { return -10; }
+    let t = rtmemreadi64(st, sl + 24);
+    let tw = rtmemreadi64(t, 8);
+    if ((x | y) < 0 || x >= tw || y >= rtmemreadi64(t, 16)) { return -7; }
+    let d = rtmemreadi64(t, 32) + (y * tw + x) * 4;
+    rtmemwritebyte(d, 0, rgba >> 24);
+    rtmemwritebyte(d, 1, rgba >> 16);
+    rtmemwritebyte(d, 2, rgba >> 8);
+    rtmemwritebyte(d, 3, rgba);
+    rtmemwritei64(t, 24, 1);
+    return 0;
+}
+
+/// Shared-memory textures are Linux only (salivo_gfx_linux.inc).
+pub func salivo_sys_tex_shm(w: int, p: string, a: int, b: int) -> int {
+    return -12;
+}
+
+/// New texture holding tex resized to wd x ht: area average when shrinking, nearest when growing.
+pub func salivo_sys_tex_scale(tex: int, wd: int, ht: int) -> int {
+    let st = salivo_gfx_plat();
+    if (st < 0) { return st; }
+    let s = salivo_gfx_slot_get(st, tex, 2);
+    if (s < 0) { return -10; }
+    let t = rtmemreadi64(st, s + 24);
+    if (rtmemreadi64(t, 56) != 0 || salivo_gfx_tex_dims_ok(st, wd, ht) == 0) { return -7; }
+    let px = salivo_gfx_x_calloc(wd * ht, 4);
+    if (px == 0) { return -8; }
+    let tw = rtmemreadi64(t, 8);
+    let th = rtmemreadi64(t, 16);
+    let src = rtmemreadi64(t, 32);
+    let mut d = px;
+    for (let mut y = 0; y < ht; y = y + 1) {
+        let y0 = y * th / ht;
+        let mut y1 = (y + 1) * th / ht;
+        if (y1 <= y0) { y1 = y0 + 1; }
+        let mut yend = y1;
+        if (yend > th) { yend = th; }
+        for (let mut x = 0; x < wd; x = x + 1) {
+            let x0 = x * tw / wd;
+            let mut x1 = (x + 1) * tw / wd;
+            if (x1 <= x0) { x1 = x0 + 1; }
+            let mut xend = x1;
+            if (xend > tw) { xend = tw; }
+            let mut a0 = 0;
+            let mut a1 = 0;
+            let mut a2 = 0;
+            let mut a3 = 0;
+            let mut n = 0;
+            for (let mut sy = y0; sy < yend; sy = sy + 1) {
+                let mut q = src + (sy * tw + x0) * 4;
+                for (let mut sx = x0; sx < xend; sx = sx + 1) {
+                    let v = rtmemreadu32(q, 0);
+                    let al = (v >> 24) & 255;
+                    a0 = a0 + (v & 255) * al;
+                    a1 = a1 + ((v >> 8) & 255) * al;
+                    a2 = a2 + ((v >> 16) & 255) * al;
+                    a3 = a3 + al;
+                    n = n + 1;
+                    q = q + 4;
+                }
+            }
+            if (a3 != 0) {
+                rtmemwritebyte(d, 0, a0 / a3);
+                rtmemwritebyte(d, 1, a1 / a3);
+                rtmemwritebyte(d, 2, a2 / a3);
+            }
+            if (n != 0) { rtmemwritebyte(d, 3, a3 / n); }
+            d = d + 4;
+        }
+    }
+    return salivo_gfx_tex_new(st, rtmemreadi64(st, s + 16), wd, ht, px);
+}
+
+/// which: 0 width, 1 height
+pub func salivo_sys_tex_size(tex: int, which: int) -> int {
+    let st = salivo_gfx_state;
+    if (st == 0) { return -10; }
+    let gt = rtmemreadi64(st, 131136);
+    if (gt != 0 && gt != salivo_gfx_tid) { return -13; }
+    let idx = (tex & 65535) - 1;
+    if (tex <= 0 || idx < 0 || idx >= 4096) { return -10; }
+    let sl = idx * 32;
+    if (rtmemreadi64(st, sl) != 2 || rtmemreadi64(st, sl + 8) != (tex >> 16)) { return -10; }
+    if (which != 0 && which != 1) { return -7; }
+    return rtmemreadi64(rtmemreadi64(st, sl + 24), 8 + which * 8);
+}
+
+pub func salivo_sys_tex_destroy(tex: int) -> int {
+    let st = salivo_gfx_st();
+    if (st == 0) { return -8; }
+    let s = salivo_gfx_res_get(st, tex, 2);
+    if (s < 0) { return s; }
+    salivo_gfx_tex_free(rtmemreadi64(st, s + 24));
+    salivo_gfx_slot_release(st, s);
+    return 0;
+}
+
+func salivo_gfx_bind_tex(t: int) {
+    if (t == 0) {
+        salivo_gfx_x_glDisable(3553);
+        return;
+    }
+    salivo_gfx_x_glEnable(3553);
+    salivo_gfx_x_glBindTexture(3553, rtmemreadi32(t, 0));
+    if (rtmemreadi64(t, 24) != 0) {
+        salivo_gfx_x_glPixelStorei(3317, 1);
+        salivo_gfx_x_glTexSubImage2D(3553, 0, 0, 0, rtmemreadi64(t, 8), rtmemreadi64(t, 16), 6408, 5121, rtmemreadi64(t, 32));
+        rtmemwritei64(t, 24, 0);
+    }
+    salivo_gfx_x_glTexEnvi(8960, 8704, 8448);
+}
+
+/// Textured quad centered on (x, y), w x h, rotated rot degrees clockwise (y down), tinted rgba,
+/// showing texture coordinates (u0, v0)..(u1, v1). Model transform = translate(x, y) * rotate(rot) *
+/// scale(w, h) on the unit quad [-0.5, 0.5]; a negative w or h mirrors.
+func salivo_gfx_quad(st: int, win: int, x: int, y: int, wd: int, ht: int, rot: int, rgba: int, tex: int, need_tex: int, sx: int, sy: int, sw: int, sh: int) -> int {
+    let w = salivo_gfx_frame_win(st, win);
+    if (w < 0) { return w; }
+    if (rtmemreadi64(w, 80) != 1) { return -15; } // a 3D camera is active: switch back with frameBegin/camera2d
+    if (wd < -1048576 || ht < -1048576 || wd > 1048576 || ht > 1048576) { return -7; }
+    let ob = st + 201664;
+    let rc = salivo_gfx_check_res(st, tex, 2, win, ob);
+    if (rc != 0) { return rc; }
+    let t = rtmemreadi64(ob, 0);
+    let mut u0 = rtmemreadvalfloat(st, 202208);
+    let mut v0 = rtmemreadvalfloat(st, 202208);
+    let mut u1 = rtmemreadvalfloat(st, 202168);
+    let mut v1 = rtmemreadvalfloat(st, 202168);
+    if (need_tex != 0) {
+        if (t == 0) { return -10; }
+        let tw = rtmemreadi64(t, 8);
+        let th = rtmemreadi64(t, 16);
+        if (sx < 0 || sy < 0 || sw < 1 || sh < 1 || sx + sw > tw || sy + sh > th) { return -7; }
+        let ftw = rtinttofloat(tw);
+        let fth = rtinttofloat(th);
+        u0 = salivo_gfx_i2f(sx) / ftw;
+        v0 = salivo_gfx_i2f(sy) / fth;
+        u1 = salivo_gfx_i2f(sx + sw) / ftw;
+        v1 = salivo_gfx_i2f(sy + sh) / fth;
+    }
+    let z = rtmemreadvalfloat(st, 202208);
+    let one = rtmemreadvalfloat(st, 202168);
+    let half = rtmemreadvalfloat(st, 202168) / rtmemreadvalfloat(st, 202184);
+    let nhalf = -half;
+    salivo_gfx_x_glPushMatrix();
+    salivo_gfx_x_glTranslatef(salivo_gfx_fi(x), salivo_gfx_fi(y), z);
+    salivo_gfx_x_glRotatef(salivo_gfx_fi(rot), z, z, one);
+    salivo_gfx_x_glScalef(salivo_gfx_fi(wd), salivo_gfx_fi(ht), one);
+    salivo_gfx_bind_tex(t);
+    salivo_gfx_set_color(rgba);
+    salivo_gfx_x_glBegin(7);
+    salivo_gfx_x_glTexCoord2f(u0, v0);
+    salivo_gfx_x_glVertex2f(nhalf, nhalf);
+    salivo_gfx_x_glTexCoord2f(u1, v0);
+    salivo_gfx_x_glVertex2f(half, nhalf);
+    salivo_gfx_x_glTexCoord2f(u1, v1);
+    salivo_gfx_x_glVertex2f(half, half);
+    salivo_gfx_x_glTexCoord2f(u0, v1);
+    salivo_gfx_x_glVertex2f(nhalf, half);
+    salivo_gfx_x_glEnd();
+    salivo_gfx_x_glPopMatrix();
+    salivo_gfx_x_glDisable(3553);
+    rtmemwritei64(st, 131536, rtmemreadi64(st, 131536) + 1);
+    return salivo_gfx_gl_status();
+}
+
+pub func salivo_sys_draw_quad(win: int, x: int, y: int, wd: int, ht: int, rot: int, rgba: int, tex: int) -> int {
+    let st = salivo_gfx_st();
+    if (st == 0) { return -8; }
+    if (wd < 0 || ht < 0) { return -7; }
+    return salivo_gfx_quad(st, win, x, y, wd, ht, rot, rgba, tex, 0, 0, 0, 0, 0);
+}
+
+/// Sub-rectangle (sx, sy, sw, sh) of a texture (sprite-sheet frame, tile, glyph); negative wd/ht mirror.
+pub func salivo_sys_draw_region(win: int, x: int, y: int, wd: int, ht: int, rot: int, rgba: int, tex: int, sx: int, sy: int, sw: int, sh: int) -> int {
+    let st = salivo_gfx_st();
+    if (st == 0) { return -8; }
+    return salivo_gfx_quad(st, win, x, y, wd, ht, rot, rgba, tex, 1, sx, sy, sw, sh);
+}
+
+/// Mesh creation in the common case (state ready, platform thread, live window whose context is current, GL
+/// entry points loaded, a free slot at the hint), written out without helper calls; every other case runs the
+/// general path (salivo_gfx_mesh_create_gen), which redoes the checks from the start.
+pub func salivo_sys_mesh_create(win: int) -> int {
+    let st = salivo_gfx_state;
+    if (st == 0) { return salivo_gfx_mesh_create_gen(win); }
+    let gt = rtmemreadi64(st, 131136);
+    if (gt != 0 && gt != salivo_gfx_tid) { return salivo_gfx_mesh_create_gen(win); }
+    let idx = (win & 65535) - 1;
+    if (win <= 0 || idx < 0 || idx >= 4096) { return salivo_gfx_mesh_create_gen(win); }
+    let sl = idx * 32;
+    if (rtmemreadi64(st, sl) != 1 || rtmemreadi64(st, sl + 8) != (win >> 16)) { return salivo_gfx_mesh_create_gen(win); }
+    if (rtmemreadi64(st, 131144) != rtmemreadi64(st, sl + 24)) { return salivo_gfx_mesh_create_gen(win); }
+    if (rtmemreadi64(st, 131552) == 0 || rtmemreadi64(st, 131560) == 0 || rtmemreadi64(st, 131568) == 0 || rtmemreadi64(st, 131576) == 0) { return salivo_gfx_mesh_create_gen(win); }
+    let hi = rtmemreadi64(st, 144088);
+    if (hi >= 4096 || rtmemreadi64(st, hi * 32) != 0) { return salivo_gfx_mesh_create_gen(win); }
+    let m = salivo_gfx_x_calloc(1, 40);
+    if (m == 0) { return -8; }
+    // salivo_gfx_slot_new at the hint (the lowest free slot)
+    let s = hi * 32;
+    let mut gen = rtmemreadi64(st, s + 8);
+    if (gen == 0 || gen >= 2147483647) { gen = 1; }
+    rtmemwritei64(st, 144088, hi + 1);
+    rtmemwritei64(st, s + 8, gen);
+    rtmemwritei64(st, s, 3);
+    rtmemwritei64(st, s + 24, m);
+    rtmemwritei64(st, s + 16, win);
+    rtmemwritei64(st, 131096, rtmemreadi64(st, 131096) + 1);
+    return (gen << 16) | (hi + 1);
+}
+
+func salivo_gfx_mesh_create_gen(win: int) -> int {
+    let st = salivo_gfx_st();
+    if (st == 0) { return -8; }
+    let w = salivo_gfx_win(st, win);
+    if (w < 0) { return w; }
+    if ((rtmemreadi64(st, 131144) != w && salivo_gfx_make_current(st, w) == 0)) { return -19; }
+    if (salivo_gfx_gl(st, 1) == 0 || salivo_gfx_gl(st, 2) == 0 || salivo_gfx_gl(st, 3) == 0 || salivo_gfx_gl(st, 4) == 0) { return -12; }
+    let m = salivo_gfx_x_calloc(1, 40);
+    if (m == 0) { return -8; }
+    let h = salivo_gfx_slot_new(st, 3, m, win);
+    if (h < 0) { salivo_gfx_x_free(m); }
+    return h;
+}
+
+/// Doubles the vertex array of a mesh that is full (its count is len): 1, or 0 when out of memory.
+func salivo_gfx_mesh_grow(m: int, len: int) -> int {
+    let mut ncap = 64;
+    if (len != 0) { ncap = len * 2; }
+    let nv = salivo_gfx_x_realloc(rtmemreadi64(m, 32), 24 * ncap);
+    if (nv == 0) { return 0; }
+    rtmemwritei64(m, 32, nv);
+    rtmemwritei64(m, 16, ncap);
+    return 1;
+}
+
+/// A vertex with a coordinate beyond 2^24: each such integer is rounded to f32 before the division, as `(float)x / 1000.0f`.
+func salivo_gfx_mesh_vertex_big(m: int, count: int, x: int, y: int, z: int, rgba: int, u: int, v: int) -> int {
+    let d = rtmemreadi64(m, 32) + count * 24;
+    let k = rtinttofloat(1000);
+    rtmemwritef32(d, 0, salivo_gfx_i2f(x) / k);
+    rtmemwritef32(d, 4, salivo_gfx_i2f(y) / k);
+    rtmemwritef32(d, 8, salivo_gfx_i2f(z) / k);
+    rtmemwritef32(d, 12, salivo_gfx_i2f(u) / k);
+    rtmemwritef32(d, 16, salivo_gfx_i2f(v) / k);
+    rtmemwritebyte(d, 20, rgba >> 24);
+    rtmemwritebyte(d, 21, rgba >> 16);
+    rtmemwritebyte(d, 22, rgba >> 8);
+    rtmemwritebyte(d, 23, rgba);
+    rtmemwritei64(m, 8, count + 1);
+    rtmemwritei64(m, 24, 1);
+    return count + 1;
+}
+
+/// The general path of salivo_sys_mesh_vertex (a full vertex array, coordinates beyond 2^24, every error).
+func salivo_gfx_mesh_vertex_gen(mesh: int, x: int, y: int, z: int, rgba: int, u: int, v: int) -> int {
+    let st = salivo_gfx_state;
+    if (st == 0) { return -10; }
+    let gt = rtmemreadi64(st, 131136);
+    if (gt != 0 && gt != salivo_gfx_tid) { return -13; }
+    let idx = (mesh & 65535) - 1;
+    if (mesh <= 0 || idx < 0 || idx >= 4096) { return -10; }
+    let sl = idx * 32;
+    if (rtmemreadi64(st, sl) != 3 || rtmemreadi64(st, sl + 8) != (mesh >> 16)) { return -10; }
+    let m = rtmemreadi64(st, sl + 24);
+    let count = rtmemreadi64(m, 8);
+    if (count >= 4194304) { return -7; }
+    if (count == rtmemreadi64(m, 16)) {
+        if (salivo_gfx_mesh_grow(m, count) == 0) { return -8; }
+    }
+    if (x > 16777216 || x < -16777216 || y > 16777216 || y < -16777216 || z > 16777216 || z < -16777216 || u > 16777216 || u < -16777216 || v > 16777216 || v < -16777216) {
+        return salivo_gfx_mesh_vertex_big(m, count, x, y, z, rgba, u, v);
+    }
+    // (float)i / 1000.0f: the f32 value of i is exact up to 2^24. Here the f32 of i * 0.001 (a double) is the same
+    // f32 as the one of i / 1000.0 for every |i| <= 2^24 (checked for all 33554433 values), and a multiplication
+    // is several times cheaper than a division.
+    let d = rtmemreadi64(m, 32) + count * 24;
+    let k = rtmemreadvalfloat(st, 202144);
+    rtmemwritef32(d, 0, rtinttofloat(x) * k);
+    rtmemwritef32(d, 4, rtinttofloat(y) * k);
+    rtmemwritef32(d, 8, rtinttofloat(z) * k);
+    rtmemwritef32(d, 12, rtinttofloat(u) * k);
+    rtmemwritef32(d, 16, rtinttofloat(v) * k);
+    rtmemwritebyte(d, 20, rgba >> 24);
+    rtmemwritebyte(d, 21, rgba >> 16);
+    rtmemwritebyte(d, 22, rgba >> 8);
+    rtmemwritebyte(d, 23, rgba);
+    rtmemwritei64(m, 8, count + 1);
+    rtmemwritei64(m, 24, 1);
+    return count + 1;
+}
+
+/// Appends one vertex (triangle list): position milli-units, color, texture coordinates x1000. The common case (room
+/// in the array, small coordinates) has no call; the others tail-call salivo_gfx_mesh_vertex_gen, which redoes
+/// the checks.
+pub func salivo_sys_mesh_vertex(mesh: int, x: int, y: int, z: int, rgba: int, u: int, v: int) -> int {
+    let st = salivo_gfx_state;
+    if (st == 0) { return -10; }
+    let gt = rtmemreadi64(st, 131136);
+    if (gt != 0 && gt != salivo_gfx_tid) { return -13; }
+    let idx = (mesh & 65535) - 1;
+    if (idx < 0 || idx >= 4096) { return -10; }
+    let sl = idx * 32;
+    if (rtmemreadi64(st, sl) != 3 || rtmemreadi64(st, sl + 8) != (mesh >> 16)) { return -10; }
+    let m = rtmemreadi64(st, sl + 24);
+    let count = rtmemreadi64(m, 8);
+    if (count >= 4194304) { return -7; }
+    if (count == rtmemreadi64(m, 16)) { return salivo_gfx_mesh_vertex_gen(mesh, x, y, z, rgba, u, v); }
+    if (x > 16777216 || x < -16777216 || y > 16777216 || y < -16777216 || z > 16777216 || z < -16777216 || u > 16777216 || u < -16777216 || v > 16777216 || v < -16777216) {
+        return salivo_gfx_mesh_vertex_gen(mesh, x, y, z, rgba, u, v);
+    }
+    // (float)i / 1000.0f: the f32 value of i is exact up to 2^24. Here the f32 of i * 0.001 (a double) is the same
+    // f32 as the one of i / 1000.0 for every |i| <= 2^24 (checked for all 33554433 values), and a multiplication
+    // is several times cheaper than a division.
+    let d = rtmemreadi64(m, 32) + count * 24;
+    let k = rtmemreadvalfloat(st, 202144);
+    rtmemwritef32(d, 0, rtinttofloat(x) * k);
+    rtmemwritef32(d, 4, rtinttofloat(y) * k);
+    rtmemwritef32(d, 8, rtinttofloat(z) * k);
+    rtmemwritef32(d, 12, rtinttofloat(u) * k);
+    rtmemwritef32(d, 16, rtinttofloat(v) * k);
+    rtmemwritebyte(d, 20, rgba >> 24);
+    rtmemwritebyte(d, 21, rgba >> 16);
+    rtmemwritebyte(d, 22, rgba >> 8);
+    rtmemwritebyte(d, 23, rgba);
+    rtmemwritei64(m, 8, count + 1);
+    rtmemwritei64(m, 24, 1);
+    return count + 1;
+}
+
+pub func salivo_sys_mesh_count(mesh: int) -> int {
+    let st = salivo_gfx_state;
+    if (st == 0) { return -10; }
+    let gt = rtmemreadi64(st, 131136);
+    if (gt != 0 && gt != salivo_gfx_tid) { return -13; }
+    let idx = (mesh & 65535) - 1;
+    if (mesh <= 0 || idx < 0 || idx >= 4096) { return -10; }
+    let sl = idx * 32;
+    if (rtmemreadi64(st, sl) != 3 || rtmemreadi64(st, sl + 8) != (mesh >> 16)) { return -10; }
+    return rtmemreadi64(rtmemreadi64(st, sl + 24), 8);
+}
+
+/// Mesh destruction in the common case (platform thread, live mesh whose window's context is current and that
+/// has no buffer object), without helper calls; every other case runs salivo_gfx_mesh_destroy_gen.
+pub func salivo_sys_mesh_destroy(mesh: int) -> int {
+    let st = salivo_gfx_state;
+    if (st == 0) { return salivo_gfx_mesh_destroy_gen(mesh); }
+    let gt = rtmemreadi64(st, 131136);
+    if (gt != 0 && gt != salivo_gfx_tid) { return salivo_gfx_mesh_destroy_gen(mesh); }
+    let idx = (mesh & 65535) - 1;
+    if (mesh <= 0 || idx < 0 || idx >= 4096) { return salivo_gfx_mesh_destroy_gen(mesh); }
+    let s = idx * 32;
+    if (rtmemreadi64(st, s) != 3 || rtmemreadi64(st, s + 8) != (mesh >> 16)) { return salivo_gfx_mesh_destroy_gen(mesh); }
+    // the owner window must be live with its context current (salivo_gfx_res_get)
+    let widx = (rtmemreadi64(st, s + 16) & 65535) - 1;
+    if (rtmemreadi64(st, s + 16) <= 0 || widx < 0 || widx >= 4096) { return salivo_gfx_mesh_destroy_gen(mesh); }
+    let ws = widx * 32;
+    if (rtmemreadi64(st, ws) != 1 || rtmemreadi64(st, ws + 8) != (rtmemreadi64(st, s + 16) >> 16)) { return salivo_gfx_mesh_destroy_gen(mesh); }
+    if (rtmemreadi64(st, 131144) != rtmemreadi64(st, ws + 24)) { return salivo_gfx_mesh_destroy_gen(mesh); }
+    let m = rtmemreadi64(st, s + 24);
+    if (rtmemreadi64(m, 0) != 0) { return salivo_gfx_mesh_destroy_gen(mesh); }
+    salivo_gfx_x_free(rtmemreadi64(m, 32));
+    salivo_gfx_x_free(m);
+    // salivo_gfx_slot_release, kind 3
+    if (s < rtmemreadi64(st, 144088) * 32) { rtmemwritei64(st, 144088, idx); }
+    rtmemwritei64(st, 131096, rtmemreadi64(st, 131096) - 1);
+    rtmemwritei64(st, s, 0);
+    rtmemwritei64(st, s + 24, 0);
+    rtmemwritei64(st, s + 16, 0);
+    rtmemwritei64(st, s + 8, rtmemreadi64(st, s + 8) + 1);
+    return 0;
+}
+
+func salivo_gfx_mesh_destroy_gen(mesh: int) -> int {
+    let st = salivo_gfx_st();
+    if (st == 0) { return -8; }
+    let s = salivo_gfx_res_get(st, mesh, 3);
+    if (s < 0) { return s; }
+    salivo_gfx_mesh_free(st, rtmemreadi64(st, s + 24));
+    salivo_gfx_slot_release(st, s);
+    return 0;
+}
+
+/// snprintf of a literal into dst (room bytes): writes at most room - 1 characters and a NUL when room > 0;
+/// returns the length the literal has (what snprintf returns).
+func salivo_gfx_put(dst: int, room: int, text: string) -> int {
+    let p = rtstrtoptr(text);
+    let n = salivo_gfx_len(p);
+    if (room > 0) {
+        let mut k = n;
+        if (k > room - 1) { k = room - 1; }
+        if (k > 0) { rtmemcopy(p, dst, k); }
+        rtmemwritebyte(dst, k, 0);
+    }
+    return n;
+}
+
+func salivo_gfx_compile_stage(st: int, stype: int, src: int) -> int {
+    let log = st + 131800;
+    let sh = rtcallptr1(salivo_gfx_gl(st, 5), stype) & 4294967295;
+    if (sh == 0) {
+        salivo_gfx_put(log, 4096, "glCreateShader failed");
+        return 0;
+    }
+    let sc = st + 201600;
+    rtmemwritei64(sc, 320, src);
+    rtcallptr4(salivo_gfx_gl(st, 6), sh, 1, sc + 320, 0);
+    rtcallptr1(salivo_gfx_gl(st, 7), sh);
+    rtmemwritei32(sc, 328, 0);
+    rtcallptr3(salivo_gfx_gl(st, 8), sh, 35713, sc + 328);
+    if (rtmemreadi32(sc, 328) == 0) {
+        let mut n = salivo_gfx_len(log);
+        if (stype == 35633) { n = n + salivo_gfx_put(log + n, 4096 - n, "vertex: "); } else { n = n + salivo_gfx_put(log + n, 4096 - n, "fragment: "); }
+        rtcallptr4(salivo_gfx_gl(st, 9), sh, 4096 - n, 0, log + n);
+        rtcallptr1(salivo_gfx_gl(st, 10), sh);
+        return 0;
+    }
+    return sh;
+}
+
+/// GLSL program; vertex inputs gl_Vertex / gl_Color / gl_MultiTexCoord0 and the fixed-function
+/// matrices (GLSL 1.10/1.20 compatibility). Optional uniforms: vec4 tint, sampler2D tex, int useTex.
+pub func salivo_sys_shader_create(win: int, vs: string, fs: string) -> int {
+    let st = salivo_gfx_st();
+    if (st == 0) { return -8; }
+    let w = salivo_gfx_win(st, win);
+    if (w < 0) { return w; }
+    let vp = rtstrtoptr(vs);
+    let fp = rtstrtoptr(fs);
+    if (vp == 0 || fp == 0 || rtmemreadbyte(vp, 0) == 0 || rtmemreadbyte(fp, 0) == 0 || salivo_gfx_len(vp) > 1048576 || salivo_gfx_len(fp) > 1048576) { return -7; }
+    if ((rtmemreadi64(st, 131144) != w && salivo_gfx_make_current(st, w) == 0)) { return -19; }
+    if (salivo_gfx_has_glsl(st) == 0) { return -12; }
+    let log = st + 131800;
+    rtmemwritebyte(log, 0, 0);
+    let v = salivo_gfx_compile_stage(st, 35633, vp);
+    let f = salivo_gfx_compile_stage(st, 35632, fp);
+    if (v == 0 || f == 0) {
+        if (v != 0) { rtcallptr1(salivo_gfx_gl(st, 10), v); }
+        if (f != 0) { rtcallptr1(salivo_gfx_gl(st, 10), f); }
+        return -18;
+    }
+    let p = rtcallptr0(salivo_gfx_gl(st, 11)) & 4294967295;
+    rtcallptr2(salivo_gfx_gl(st, 12), p, v);
+    rtcallptr2(salivo_gfx_gl(st, 12), p, f);
+    rtcallptr1(salivo_gfx_gl(st, 13), p);
+    rtcallptr1(salivo_gfx_gl(st, 10), v); // flagged; freed with the program
+    rtcallptr1(salivo_gfx_gl(st, 10), f);
+    let sc = st + 201600;
+    rtmemwritei32(sc, 328, 0);
+    rtcallptr3(salivo_gfx_gl(st, 14), p, 35714, sc + 328);
+    if (rtmemreadi32(sc, 328) == 0) {
+        let n = salivo_gfx_put(log, 4096, "link: ");
+        rtcallptr4(salivo_gfx_gl(st, 15), p, 4096 - n, 0, log + n);
+        rtcallptr1(salivo_gfx_gl(st, 16), p);
+        return -18;
+    }
+    let s = salivo_gfx_x_calloc(1, 32);
+    if (s == 0) {
+        rtcallptr1(salivo_gfx_gl(st, 16), p);
+        return -8;
+    }
+    rtmemwritei64(s, 0, p);
+    rtmemwritei64(s, 8, salivo_gfx_s32(rtcallptr2(salivo_gfx_gl(st, 18), p, rtstrtoptr("tint"))));
+    rtmemwritei64(s, 16, salivo_gfx_s32(rtcallptr2(salivo_gfx_gl(st, 18), p, rtstrtoptr("tex"))));
+    rtmemwritei64(s, 24, salivo_gfx_s32(rtcallptr2(salivo_gfx_gl(st, 18), p, rtstrtoptr("useTex"))));
+    let h = salivo_gfx_slot_new(st, 4, s, win);
+    if (h < 0) { salivo_gfx_shader_free(st, s); }
+    return h;
+}
+
+func salivo_gfx_s32(v: int) -> int {
+    let x = v & 4294967295;
+    if (x >= 2147483648) { return x - 4294967296; }
+    return x;
+}
+
+pub func salivo_sys_shader_log() -> string {
+    let st = salivo_gfx_st();
+    if (st == 0) { return ""; }
+    return salivo_gfx_out_cstr(st + 131800);
+}
+
+pub func salivo_sys_shader_destroy(sh: int) -> int {
+    let st = salivo_gfx_st();
+    if (st == 0) { return -8; }
+    let s = salivo_gfx_res_get(st, sh, 4);
+    if (s < 0) { return s; }
+    salivo_gfx_shader_free(st, rtmemreadi64(st, s + 24));
+    salivo_gfx_slot_release(st, s);
+    return 0;
+}
+
+/// 3D camera: eye and target in milli-units (up = +Y), vertical field of view in degrees,
+/// near/far planes in milli-units. Enables depth testing until the next frameBegin/camera2d.
+pub func salivo_sys_cam3d(win: int, ex: int, ey: int, ez: int, tx: int, ty: int, tz: int, fov: int, znear: int, zfar: int) -> int {
+    let st = salivo_gfx_st();
+    if (st == 0) { return -8; }
+    let w = salivo_gfx_frame_win(st, win);
+    if (w < 0) { return w; }
+    if (fov < 1 || fov > 179 || znear <= 0 || zfar <= znear) { return -7; }
+    let zero = rtmemreadvalfloat(st, 202208);
+    let one = rtmemreadvalfloat(st, 202168);
+    let k = rtmemreadvalfloat(st, 202152);
+    let e0 = rtinttofloat(ex) / k;
+    let e1 = rtinttofloat(ey) / k;
+    let e2 = rtinttofloat(ez) / k;
+    let mut f0 = rtinttofloat(tx) / k - e0;
+    let mut f1 = rtinttofloat(ty) / k - e1;
+    let mut f2 = rtinttofloat(tz) / k - e2;
+    let eps = rtmemreadvalfloat(st, 202112);
+    let fl = rtsqrt(f0 * f0 + f1 * f1 + f2 * f2);
+    if (fl < eps) { return -7; }
+    f0 = f0 / fl;
+    f1 = f1 / fl;
+    f2 = f2 / fl;
+    // s = f x up(0, 1, 0)
+    let mut s0 = f1 * zero - f2 * one;
+    let mut s1 = f2 * zero - f0 * zero;
+    let mut s2 = f0 * one - f1 * zero;
+    let sl = rtsqrt(s0 * s0 + s1 * s1 + s2 * s2);
+    if (sl < eps) { return -7; } // looking straight up or down
+    s0 = s0 / sl;
+    s1 = s1 / sl;
+    s2 = s2 / sl;
+    let u0 = s1 * f2 - s2 * f1;
+    let u1 = s2 * f0 - s0 * f2;
+    let u2 = s0 * f1 - s1 * f0;
+    let sc = st + 201600;
+    // view matrix (column major) at 256, projection at 320
+    rtmemwritef32(sc, 256, s0);
+    rtmemwritef32(sc, 260, u0);
+    rtmemwritef32(sc, 264, -f0);
+    rtmemwritef32(sc, 268, zero);
+    rtmemwritef32(sc, 272, s1);
+    rtmemwritef32(sc, 276, u1);
+    rtmemwritef32(sc, 280, -f1);
+    rtmemwritef32(sc, 284, zero);
+    rtmemwritef32(sc, 288, s2);
+    rtmemwritef32(sc, 292, u2);
+    rtmemwritef32(sc, 296, -f2);
+    rtmemwritef32(sc, 300, zero);
+    rtmemwritef32(sc, 304, -(s0 * e0 + s1 * e1 + s2 * e2));
+    rtmemwritef32(sc, 308, -(u0 * e0 + u1 * e1 + u2 * e2));
+    rtmemwritef32(sc, 312, f0 * e0 + f1 * e1 + f2 * e2);
+    rtmemwritef32(sc, 316, one);
+    let n = rtinttofloat(znear) / k;
+    let fa = rtinttofloat(zfar) / k;
+    let mut aspect = one;
+    if (rtmemreadi64(w, 40) > 0) { aspect = rtinttofloat(rtmemreadi64(w, 32)) / rtinttofloat(rtmemreadi64(w, 40)); }
+    let pi = rtmemreadvalfloat(st, 202120);
+    let c = one / salivo_gfx_x_tan(rtinttofloat(fov) * pi / rtmemreadvalfloat(st, 202192));
+    rtmemwritef32(sc, 320, c / aspect);
+    // the zero entries of the projection matrix: f32 +0.0 is four zero bytes, two of them per store
+    rtmemwritei64(sc, 324, 0);
+    rtmemwritei64(sc, 332, 0);
+    rtmemwritef32(sc, 340, c);
+    rtmemwritei64(sc, 344, 0);
+    rtmemwritei64(sc, 352, 0);
+    rtmemwritef32(sc, 360, (fa + n) / (n - fa));
+    rtmemwritef32(sc, 364, rtmemreadvalfloat(st, 202176));
+    rtmemwritei64(sc, 368, 0);
+    rtmemwritef32(sc, 376, rtmemreadvalfloat(st, 202184) * fa * n / (n - fa));
+    rtmemwritef32(sc, 380, zero);
+    salivo_gfx_x_glMatrixMode(5889);
+    salivo_gfx_x_glLoadMatrixf(sc + 320);
+    salivo_gfx_x_glMatrixMode(5888);
+    salivo_gfx_x_glLoadMatrixf(sc + 256);
+    salivo_gfx_x_glEnable(2929);
+    salivo_gfx_x_glDepthFunc(513);
+    rtmemwritei64(w, 80, 2);
+    return 0;
+}
+
+/// Draws a mesh under the 3D camera. Model = translate(x, y, z) * rotY * rotX * rotZ * scale,
+/// position and scale milli-units, rotations degrees. shader 0 = fixed function (vertex colors x
+/// texture); otherwise the program gets tint (rgba), tex (unit 0) and useTex.
+pub func salivo_sys_draw_mesh(win: int, mesh: int, shader: int, x: int, y: int, z: int, rx: int, ry: int, rz: int, scale: int, rgba: int, tex: int) -> int {
+    let st = salivo_gfx_st();
+    if (st == 0) { return -8; }
+    let w = salivo_gfx_frame_win(st, win);
+    if (w < 0) { return w; }
+    if (rtmemreadi64(w, 80) != 2) { return -15; } // camera3d first
+    if (scale <= 0 || scale > 1000000000) { return -7; }
+    let ob = st + 201664;
+    let mut rc = salivo_gfx_check_res(st, mesh, 3, win, ob);
+    let m = rtmemreadi64(ob, 0);
+    if (rc == 0 && m == 0) { rc = -10; }
+    if (rc == 0) { rc = salivo_gfx_check_res(st, shader, 4, win, ob + 8); }
+    if (rc == 0) { rc = salivo_gfx_check_res(st, tex, 2, win, ob + 16); }
+    if (rc != 0) { return rc; }
+    let s = rtmemreadi64(ob, 8);
+    let t = rtmemreadi64(ob, 16);
+    let count = rtmemreadi64(m, 8);
+    if (count < 3 || count % 3 != 0) { return -15; } // a triangle list: whole triangles only
+    if (rtmemreadi64(m, 0) == 0) { rtcallptr2(salivo_gfx_gl(st, 1), 1, m); }
+    rtcallptr2(salivo_gfx_gl(st, 3), 34962, rtmemreadu32(m, 0));
+    if (rtmemreadi64(m, 24) != 0) {
+        rtcallptr4(salivo_gfx_gl(st, 4), 34962, 24 * count, rtmemreadi64(m, 32), 35044);
+        rtmemwritei64(m, 24, 0);
+    }
+    let zero = rtmemreadvalfloat(st, 202208);
+    let one = rtmemreadvalfloat(st, 202168);
+    let k = rtmemreadvalfloat(st, 202152);
+    salivo_gfx_x_glPushMatrix();
+    salivo_gfx_x_glTranslatef(salivo_gfx_i2f(x) / k, salivo_gfx_i2f(y) / k, salivo_gfx_i2f(z) / k);
+    salivo_gfx_x_glRotatef(salivo_gfx_fi(ry), zero, one, zero);
+    salivo_gfx_x_glRotatef(salivo_gfx_fi(rx), one, zero, zero);
+    salivo_gfx_x_glRotatef(salivo_gfx_fi(rz), zero, zero, one);
+    let sk = salivo_gfx_i2f(scale) / k;
+    salivo_gfx_x_glScalef(sk, sk, sk);
+    salivo_gfx_bind_tex(t);
+    if (s != 0) {
+        rtcallptr1(salivo_gfx_gl(st, 17), rtmemreadu32(s, 0));
+        let tint = rtmemreadi64(s, 8);
+        if (tint >= 0) {
+            let sc = st + 201600;
+            let k255 = rtmemreadvalfloat(st, 202160);
+            rtmemwritef32(sc, 256, rtinttofloat((rgba >> 24) & 255) / k255);
+            rtmemwritef32(sc, 260, rtinttofloat((rgba >> 16) & 255) / k255);
+            rtmemwritef32(sc, 264, rtinttofloat((rgba >> 8) & 255) / k255);
+            rtmemwritef32(sc, 268, rtinttofloat(rgba & 255) / k255);
+            rtcallptr3(salivo_gfx_gl(st, 19), tint, 1, sc + 256);
+        }
+        if (rtmemreadi64(s, 16) >= 0) { rtcallptr2(salivo_gfx_gl(st, 20), rtmemreadi64(s, 16), 0); }
+        if (rtmemreadi64(s, 24) >= 0) {
+            let mut use_tex = 0;
+            if (t != 0) { use_tex = 1; }
+            rtcallptr2(salivo_gfx_gl(st, 20), rtmemreadi64(s, 24), use_tex);
+        }
+    }
+    salivo_gfx_x_glEnableClientState(32884);
+    salivo_gfx_x_glEnableClientState(32886);
+    salivo_gfx_x_glEnableClientState(32888);
+    salivo_gfx_x_glVertexPointer(3, 5126, 24, 0);
+    salivo_gfx_x_glTexCoordPointer(2, 5126, 24, 12);
+    salivo_gfx_x_glColorPointer(4, 5121, 24, 20);
+    salivo_gfx_x_glDrawArrays(4, 0, count);
+    salivo_gfx_x_glDisableClientState(32884);
+    salivo_gfx_x_glDisableClientState(32886);
+    salivo_gfx_x_glDisableClientState(32888);
+    rtcallptr2(salivo_gfx_gl(st, 3), 34962, 0);
+    if (s != 0) { rtcallptr1(salivo_gfx_gl(st, 17), 0); }
+    salivo_gfx_x_glDisable(3553);
+    salivo_gfx_x_glPopMatrix();
+    rtmemwritei64(st, 131536, rtmemreadi64(st, 131536) + 1);
+    return salivo_gfx_gl_status();
+}
+
+/// OpenGL driver strings of the window's context: 0 vendor, 1 renderer, 2 version
+pub func salivo_sys_gfx_info(win: int, which: int) -> string {
+    let st = salivo_gfx_st();
+    if (st == 0) { return ""; }
+    let w = salivo_gfx_win(st, win);
+    if (w < 0 || which < 0 || which > 2 || (rtmemreadi64(st, 131144) != w && salivo_gfx_make_current(st, w) == 0)) { return ""; }
+    return salivo_gfx_out_cstr(salivo_gfx_x_glGetString(7936 + which));
+}
+
+/// which: 0 live windows, 1 textures, 2 meshes, 3 shaders, 4 draw calls so far, 5 dropped events,
+/// 6 queued events, 7 sounds
+pub func salivo_sys_gfx_stat(which: int) -> int {
+    let st = salivo_gfx_state;
+    if (st != 0) {
+        let gt = rtmemreadi64(st, 131136);
+        if (gt != 0 && gt != salivo_gfx_tid) { return -13; }
+    }
+    if (which < 0 || which > 7) { return -7; }
+    if (st == 0) { return 0; }
+    if (which <= 3) { return rtmemreadi64(st, 131072 + (which + 1) * 8); }
+    if (which == 4) { return rtmemreadi64(st, 131536); }
+    if (which == 5) { return rtmemreadi64(st, 131168); }
+    if (which == 6) { return rtmemreadi64(st, 131160); }
+    return rtmemreadi64(st, 131072 + 40);
+}
+
+// ---------------------------------------------------------------------------------------------
+// 38.3: fonts (GDI glyph atlas held in a window-owned texture)
+// ---------------------------------------------------------------------------------------------
+
+func salivo_gfx_be16(b: int, off: int) -> int {
+    return (rtmemreadbyte(b, off) << 8) | rtmemreadbyte(b, off + 1);
+}
+
+func salivo_gfx_be32(b: int, off: int) -> int {
+    return (rtmemreadbyte(b, off) << 24) | (rtmemreadbyte(b, off + 1) << 16) | (rtmemreadbyte(b, off + 2) << 8) | rtmemreadbyte(b, off + 3);
+}
+
+/// Family name (name id 1, Windows platform, US English preferred) of the first face of a TrueType /
+/// OpenType file or collection, as NUL-terminated UTF-16 in out (cap wide characters).
+func salivo_gfx_ttf_family(b: int, n: int, ob: int, cap: int) -> int {
+    let mut base = 0;
+    if (n >= 16 && rtmemreadbyte(b, 0) == 116 && rtmemreadbyte(b, 1) == 116 && rtmemreadbyte(b, 2) == 99 && rtmemreadbyte(b, 3) == 102) { base = salivo_gfx_be32(b, 12); }
+    if (base + 12 > n) { return 0; }
+    let tables = salivo_gfx_be16(b, base + 4);
+    for (let mut i = 0; i < tables; i = i + 1) {
+        let rec = base + 12 + 16 * i;
+        if (rec + 16 > n) { return 0; }
+        if (!(rtmemreadbyte(b, rec) == 110 && rtmemreadbyte(b, rec + 1) == 97 && rtmemreadbyte(b, rec + 2) == 109 && rtmemreadbyte(b, rec + 3) == 101)) { continue; }
+        let off = salivo_gfx_be32(b, rec + 8);
+        let len = salivo_gfx_be32(b, rec + 12);
+        if (off + 6 > n || off + len > n) { return 0; }
+        let count = salivo_gfx_be16(b, off + 2);
+        let strs = salivo_gfx_be16(b, off + 4);
+        let mut best = 0;
+        let mut at = 0;
+        let mut bytes = 0;
+        for (let mut k = 0; k < count; k = k + 1) {
+            let r = off + 6 + 12 * k;
+            if (r + 12 > off + len) { break; }
+            if (salivo_gfx_be16(b, r) != 3 || salivo_gfx_be16(b, r + 6) != 1) { continue; }
+            let mut score = 1;
+            if (salivo_gfx_be16(b, r + 4) == 1033) { score = 2; }
+            if (score > best) {
+                best = score;
+                at = off + strs + salivo_gfx_be16(b, r + 10);
+                bytes = salivo_gfx_be16(b, r + 8);
+            }
+        }
+        if (best == 0 || bytes < 2 || at + bytes > n || bytes / 2 >= cap) { return 0; }
+        for (let mut k = 0; k < bytes / 2; k = k + 1) { rtmemwritei16(ob, 2 * k, salivo_gfx_be16(b, at + 2 * k)); }
+        rtmemwritei16(ob, 2 * (bytes / 2), 0); // out[bytes / 2] = 0: an odd byte count must not write past cap
+        return 1;
+    }
+    return 0;
+}
+
+/// True when s ends with the 4-character ASCII suffix (letters given in lower case), ignoring case.
+func salivo_gfx_ends_with_ci(s: int, suffix: string) -> int {
+    let n = salivo_gfx_len(s);
+    let sp = rtstrtoptr(suffix);
+    let k = salivo_gfx_len(sp);
+    if (n < k) { return 0; }
+    for (let mut i = 0; i < k; i = i + 1) {
+        let mut a = rtmemreadbyte(s, n - k + i);
+        if (a >= 65 && a <= 90) { a = a + 32; }
+        if (a != rtmemreadbyte(sp, i)) { return 0; }
+    }
+    return 1;
+}
+
+/// Font from a .ttf/.otf/.ttc file or an installed family name, size = em height in pixels (4..256).
+/// Rasterizes code points 32..255 (antialiased) into a texture owned by the window.
+pub func salivo_sys_font_load(win: int, src: string, size: int) -> int {
+    let st = salivo_gfx_st();
+    if (st == 0) { return -8; }
+    let w = salivo_gfx_win(st, win);
+    if (w < 0) { return w; }
+    let sp = rtstrtoptr(src);
+    if (sp == 0 || rtmemreadbyte(sp, 0) == 0 || salivo_gfx_len(sp) > 4096 || size < 4 || size > 256) { return -7; }
+    // family: LF_FACESIZE (32) UTF-16 units; face the same; adv 224 advance widths (i16)
+    let family = salivo_gfx_x_calloc(1, 64);
+    let face = salivo_gfx_x_calloc(1, 64);
+    let adv = salivo_gfx_x_calloc(1, 448);
+    if (family == 0 || face == 0 || adv == 0) {
+        salivo_gfx_x_free(family);
+        salivo_gfx_x_free(face);
+        salivo_gfx_x_free(adv);
+        return -8;
+    }
+    let mut is_file = 0;
+    if (salivo_gfx_ends_with_ci(sp, ".ttf") != 0 || salivo_gfx_ends_with_ci(sp, ".otf") != 0 || salivo_gfx_ends_with_ci(sp, ".ttc") != 0) { is_file = 1; }
+    let ws = salivo_gfx_widen(sp);
+    if (ws == 0) {
+        salivo_gfx_x_free(family);
+        salivo_gfx_x_free(face);
+        salivo_gfx_x_free(adv);
+        return -8;
+    }
+    if (is_file != 0) {
+        let f = salivo_gfx_open_read(ws);
+        if (f == 0) {
+            salivo_gfx_x_free(ws);
+            salivo_gfx_x_free(family);
+            salivo_gfx_x_free(face);
+            salivo_gfx_x_free(adv);
+            return -16;
+        }
+        let n = salivo_gfx_file_size(f);
+        let mut b = 0;
+        if (n >= 12 && n <= 268435456) { b = salivo_gfx_x_malloc(n); }
+        let mut ok = 0;
+        if (b != 0 && salivo_gfx_read_all(f, b, n) != 0 && salivo_gfx_ttf_family(b, n, family, 32) != 0) { ok = 1; }
+        salivo_gfx_x_CloseHandle(f);
+        salivo_gfx_x_free(b);
+        // Limit: a private font stays registered for the life of the process (repeat loads only bump its count)
+        if (ok != 0) {
+            ok = 0;
+            if (salivo_gfx_x_AddFontResourceExW(ws, 16, 0) > 0) { ok = 1; }
+        }
+        salivo_gfx_x_free(ws);
+        if (ok == 0) {
+            salivo_gfx_x_free(family);
+            salivo_gfx_x_free(face);
+            salivo_gfx_x_free(adv);
+            return -17;
+        }
+    } else {
+        let mut n = 0;
+        while (rtmemreadu16(ws, n * 2) != 0) { n = n + 1; }
+        if (n >= 32) {
+            salivo_gfx_x_free(ws);
+            salivo_gfx_x_free(family);
+            salivo_gfx_x_free(face);
+            salivo_gfx_x_free(adv);
+            return -7;
+        }
+        rtmemcopy(ws, family, (n + 1) * 2);
+        salivo_gfx_x_free(ws);
+    }
+    let dc = salivo_gfx_x_CreateCompatibleDC(0);
+    let mut font = 0;
+    if (dc != 0) { font = salivo_gfx_x_CreateFontW(0 - size, 0, 0, 0, 400, 0, 0, 0, 1, 4, 0, 4, 0, family); }
+    if (font == 0) {
+        if (dc != 0) { salivo_gfx_x_DeleteDC(dc); }
+        salivo_gfx_x_free(family);
+        salivo_gfx_x_free(face);
+        salivo_gfx_x_free(adv);
+        return -8;
+    }
+    let old_font = salivo_gfx_x_SelectObject(dc, font);
+    salivo_gfx_x_GetTextFaceW(dc, 32, face);
+    let mut rc = 0;
+    if (salivo_gfx_x_wcsicmp(face, family) != 0) {
+        if (is_file != 0) { rc = -17; } else { rc = -16; } // GDI substituted another face
+    }
+    let mut cw = 1;
+    let mut ch = 0;
+    if (rc == 0) {
+        let sc = st + 201600;
+        salivo_gfx_x_GetTextMetricsW(dc, sc + 256); // TEXTMETRICW (60 bytes): tmHeight 0, tmOverhang 32
+        ch = rtmemreadi32(sc, 256);
+        let overhang = rtmemreadi32(sc, 288);
+        for (let mut i = 0; i < 224; i = i + 1) {
+            rtmemwritei16(sc, 320, 32 + i);
+            let mut a = 0;
+            if (salivo_gfx_x_GetTextExtentPoint32W(dc, sc + 320, 1, sc + 328) != 0) { a = salivo_gfx_s16(rtmemreadi32(sc, 328)); }
+            rtmemwritei16(adv, i * 2, a);
+            if (a > cw) { cw = a; }
+        }
+        cw = cw + 2 + overhang; // room for overhang, so neighbouring cells do not bleed
+        if (ch < 1 || salivo_gfx_tex_dims_ok(st, 16 * cw, 14 * ch) == 0) { rc = -7; }
+    }
+    let mut px = 0;
+    if (rc == 0) {
+        let wdt = 16 * cw;
+        let hgt = 14 * ch;
+        let bi = salivo_gfx_x_calloc(1, 48);
+        let sc = st + 201600;
+        rtmemwritei64(sc, 336, 0); // bits
+        let mut bm = 0;
+        if (bi != 0) {
+            rtmemwritei32(bi, 0, 40); // BITMAPINFOHEADER
+            rtmemwritei32(bi, 4, wdt);
+            rtmemwritei32(bi, 8, 0 - hgt); // top-down rows, like every texture
+            rtmemwritei16(bi, 12, 1);
+            rtmemwritei16(bi, 14, 32);
+            bm = salivo_gfx_x_CreateDIBSection(dc, bi, 0, sc + 336, 0, 0);
+            salivo_gfx_x_free(bi);
+        }
+        let bits = rtmemreadi64(sc, 336);
+        if (bm != 0 && bits != 0) { px = salivo_gfx_x_malloc(wdt * hgt * 4); }
+        if (px == 0) {
+            rc = -8;
+        } else {
+            let old_bm = salivo_gfx_x_SelectObject(dc, bm);
+            rtmemfill(bits, 0, wdt * hgt * 4);
+            salivo_gfx_x_SetTextColor(dc, 16777215);
+            salivo_gfx_x_SetBkMode(dc, 1);
+            for (let mut i = 0; i < 224; i = i + 1) {
+                rtmemwritei16(sc, 320, 32 + i);
+                salivo_gfx_x_TextOutW(dc, (i % 16) * cw + 1, (i / 16) * ch, sc + 320, 1);
+            }
+            salivo_gfx_x_GdiFlush();
+            // white glyphs; coverage becomes alpha
+            let total = wdt * hgt;
+            for (let mut k = 0; k < total; k = k + 1) {
+                let v = rtmemreadu32(bits, k * 4);
+                let mut a = v & 255;
+                let g = (v >> 8) & 255;
+                let r = (v >> 16) & 255;
+                if (g > a) { a = g; }
+                if (r > a) { a = r; }
+                rtmemwritei32(px, k * 4, 16777215 | (a << 24));
+            }
+            salivo_gfx_x_SelectObject(dc, old_bm);
+        }
+        if (bm != 0) { salivo_gfx_x_DeleteObject(bm); }
+    }
+    salivo_gfx_x_SelectObject(dc, old_font);
+    salivo_gfx_x_DeleteObject(font);
+    salivo_gfx_x_DeleteDC(dc);
+    salivo_gfx_x_free(family);
+    salivo_gfx_x_free(face);
+    if (rc != 0) {
+        salivo_gfx_x_free(px);
+        salivo_gfx_x_free(adv);
+        return rc;
+    }
+    let h = salivo_gfx_tex_new(st, win, 16 * cw, 14 * ch, px); // frees px on failure
+    if (h < 0) {
+        salivo_gfx_x_free(adv);
+        return h;
+    }
+    let t = rtmemreadi64(st, salivo_gfx_slot_get(st, h, 2) + 24);
+    rtmemwritei64(t, 56, adv);
+    rtmemwritei64(t, 40, cw);
+    rtmemwritei64(t, 48, ch);
+    return h;
+}
+
+/// One UTF-8 code point at p (the byte is not NUL): (bytes consumed << 32) | code point. A malformed
+/// sequence reads as '?' and consumes the bytes before the offending one (at least one).
+func salivo_gfx_u8(p: int) -> int {
+    let c0 = rtmemreadbyte(p, 0);
+    if (c0 >= 128 && c0 < 192) { return 4294967296 | 63; }
+    let mut extra = 0;
+    if (c0 >= 240) { extra = 3; } else if (c0 >= 224) { extra = 2; } else if (c0 >= 192) { extra = 1; }
+    let mut c = c0;
+    let mut used = 1;
+    if (extra > 0) {
+        c = c & (63 >> extra);
+        for (let mut i = 0; i < extra; i = i + 1) {
+            let b = rtmemreadbyte(p, used);
+            if ((b & 192) != 128) { return (used << 32) | 63; }
+            c = (c << 6) | (b & 63);
+            used = used + 1;
+        }
+    }
+    return (used << 32) | c;
+}
+
+/// Draws UTF-8 text with its top-left at (x, y) ('\n' starts a new line; code points outside
+/// 32..255 draw as '?'). Returns the width of the widest line in pixels.
+pub func salivo_sys_draw_text(win: int, font: int, text: string, x: int, y: int, rgba: int) -> int {
+    let st = salivo_gfx_st();
+    if (st == 0) { return -8; }
+    let w = salivo_gfx_frame_win(st, win);
+    if (w < 0) { return w; }
+    if (rtmemreadi64(w, 80) != 1) { return -15; }
+    let tpp = rtstrtoptr(text);
+    if (tpp == 0) { return -7; }
+    let ob = st + 201664;
+    let rc = salivo_gfx_check_res(st, font, 2, win, ob);
+    if (rc != 0) { return rc; }
+    let t = rtmemreadi64(ob, 0);
+    if (t == 0) { return -10; }
+    let adv = rtmemreadi64(t, 56);
+    if (adv == 0) { return -7; } // a plain texture, not a font
+    salivo_gfx_bind_tex(t);
+    salivo_gfx_set_color(rgba);
+    let tcw = rtmemreadi64(t, 40);
+    let tch = rtmemreadi64(t, 48);
+    let ftw = rtinttofloat(rtmemreadi64(t, 8));
+    let fth = rtinttofloat(rtmemreadi64(t, 16));
+    let cwf = rtinttofloat(tcw);
+    let chf = rtinttofloat(tch);
+    let qcw = salivo_gfx_r32(cwf / ftw);
+    let qch = salivo_gfx_r32(chf / fth);
+    let one = rtmemreadvalfloat(st, 202168);
+    let fx = salivo_gfx_i2f(x);
+    let mut cx = fx;
+    let mut cy = salivo_gfx_i2f(y);
+    let rs = st + 202080;
+    let mut widest = 0;
+    let mut p = tpp;
+    salivo_gfx_x_glBegin(7);
+    while (rtmemreadbyte(p, 0) != 0) {
+        let c0 = rtmemreadbyte(p, 0);
+        let mut c = c0;
+        if (c0 < 128) {
+            p = p + 1;
+        } else {
+            let packed = salivo_gfx_u8(p);
+            c = packed & 4294967295;
+            p = p + (packed >> 32);
+        }
+        if (c == 13) { continue; }
+        if (c == 10) {
+            let d = salivo_gfx_r32(cx - fx);
+            if (d > salivo_gfx_i2f(widest)) { widest = rtfloattoint(d); }
+            cx = fx;
+            cy = salivo_gfx_r32(cy + chf);
+            continue;
+        }
+        let mut i = c - 32;
+        if (c < 32 || c > 255) { i = 31; }
+        // f32 values that feed further arithmetic are rounded through the scratch
+        rtmemwritef32(rs, 0, rtinttofloat((i % 16) * tcw) / ftw);
+        rtmemwritef32(rs, 4, rtinttofloat((i / 16) * tch) / fth);
+        rtmemwritef32(rs, 8, cx - one); // glyphs sit 1 px into their cell
+        let u0 = rtmemreadf32(rs, 0);
+        let v0 = rtmemreadf32(rs, 4);
+        let qx = rtmemreadf32(rs, 8);
+        let u1 = u0 + qcw;
+        let v1 = v0 + qch;
+        salivo_gfx_x_glTexCoord2f(u0, v0);
+        salivo_gfx_x_glVertex2f(qx, cy);
+        salivo_gfx_x_glTexCoord2f(u1, v0);
+        salivo_gfx_x_glVertex2f(qx + cwf, cy);
+        salivo_gfx_x_glTexCoord2f(u1, v1);
+        salivo_gfx_x_glVertex2f(qx + cwf, cy + chf);
+        salivo_gfx_x_glTexCoord2f(u0, v1);
+        salivo_gfx_x_glVertex2f(qx, cy + chf);
+        rtmemwritef32(rs, 12, cx + rtinttofloat(rtmemreadi16(adv, i * 2)));
+        cx = rtmemreadf32(rs, 12);
+    }
+    salivo_gfx_x_glEnd();
+    salivo_gfx_x_glDisable(3553);
+    let dl = salivo_gfx_r32(cx - fx);
+    if (dl > salivo_gfx_i2f(widest)) { widest = rtfloattoint(dl); }
+    rtmemwritei64(st, 131536, rtmemreadi64(st, 131536) + 1);
+    if (salivo_gfx_x_glGetError() == 0) { return widest; }
+    return -19;
+}
+
+/// which: 0 width of the widest line, 1 height (lines x line height; "" is one line)
+pub func salivo_sys_text_size(font: int, text: string, which: int) -> int {
+    let st = salivo_gfx_state;
+    if (st == 0) { return -10; }
+    let gt = rtmemreadi64(st, 131136);
+    if (gt != 0 && gt != salivo_gfx_tid) { return -13; }
+    let idx = (font & 65535) - 1;
+    if (font <= 0 || idx < 0 || idx >= 4096) { return -10; }
+    let sl = idx * 32;
+    if (rtmemreadi64(st, sl) != 2 || rtmemreadi64(st, sl + 8) != (font >> 16)) { return -10; }
+    let t = rtmemreadi64(st, sl + 24);
+    let adv = rtmemreadi64(t, 56);
+    let tp = rtstrtoptr(text);
+    if (adv == 0 || tp == 0 || (which != 0 && which != 1)) { return -7; }
+    let mut cur = 0;
+    let mut widest = 0;
+    let mut lines = 1;
+    let mut p = tp;
+    while (rtmemreadbyte(p, 0) != 0) {
+        let c0 = rtmemreadbyte(p, 0);
+        let mut c = c0;
+        if (c0 < 128) {
+            p = p + 1;
+        } else {
+            let packed = salivo_gfx_u8(p);
+            c = packed & 4294967295;
+            p = p + (packed >> 32);
+        }
+        if (c == 13) { continue; }
+        if (c == 10) {
+            if (cur > widest) { widest = cur; }
+            cur = 0;
+            lines = lines + 1;
+            continue;
+        }
+        let mut gi = c - 32;
+        if (c < 32 || c > 255) { gi = 31; }
+        cur = cur + rtmemreadi16(adv, gi * 2);
+    }
+    if (cur > widest) { widest = cur; }
+    if (which != 0) { return lines * rtmemreadi64(t, 48); }
+    return widest;
+}
+
+// ---------------------------------------------------------------------------------------------
+// 38.3: audio through MCI (winmm, part of Windows; loaded on first use)
+// ---------------------------------------------------------------------------------------------
+// Limit: MCI mpegvideo (DirectShow) mixes any number of open sounds; latency is tens of ms and one
+// sound plays one instance at a time (load a sound twice to overlap it). XAudio2 if that ever matters.
+
+func salivo_gfx_mci_load(st: int) -> int {
+    if (rtmemreadi64(st, 144168) == 0) {
+        rtmemwritei64(st, 144168, 1);
+        let m = salivo_gfx_x_LoadLibraryA(rtstrtoptr("winmm.dll"));
+        if (m != 0) { rtmemwritei64(st, 144176, salivo_gfx_x_GetProcAddress(m, rtstrtoptr("mciSendStringW"))); }
+    }
+    if (rtmemreadi64(st, 144176) != 0) { return 1; }
+    return 0;
+}
+
+/// Appends an ASCII literal to a UTF-16 buffer; returns the new length in units.
+func salivo_gfx_wa(buf: int, pos: int, text: string) -> int {
+    let p = rtstrtoptr(text);
+    let mut i = 0;
+    while (rtmemreadbyte(p, i) != 0) {
+        rtmemwritei16(buf, (pos + i) * 2, rtmemreadbyte(p, i));
+        i = i + 1;
+    }
+    return pos + i;
+}
+
+/// Appends a decimal integer (%d).
+func salivo_gfx_wi(buf: int, pos: int, n: int) -> int {
+    let mut v = n;
+    let mut at = pos;
+    if (v < 0) {
+        rtmemwritei16(buf, at * 2, 45);
+        at = at + 1;
+        v = 0 - v;
+    }
+    let mut digits = 1;
+    let mut probe = v;
+    while (probe >= 10) {
+        probe = probe / 10;
+        digits = digits + 1;
+    }
+    for (let mut i = digits - 1; i >= 0; i = i - 1) {
+        rtmemwritei16(buf, (at + i) * 2, 48 + v % 10);
+        v = v / 10;
+    }
+    return at + digits;
+}
+
+/// "<verb> salivo<idx><tail>" as a new UTF-16 string (0 when out of memory).
+func salivo_gfx_cmd(verb: string, idx: int, tail: string) -> int {
+    let buf = salivo_gfx_x_malloc(256);
+    if (buf == 0) { return 0; }
+    let mut n = salivo_gfx_wa(buf, 0, verb);
+    n = salivo_gfx_wa(buf, n, "salivo");
+    n = salivo_gfx_wi(buf, n, idx);
+    n = salivo_gfx_wa(buf, n, tail);
+    rtmemwritei16(buf, n * 2, 0);
+    return buf;
+}
+
+/// mciSendStringW(cmd, reply, reply ? cap : 0, 0) with the command freed; 1 when it could not be built.
+func salivo_gfx_mci(st: int, reply: int, cap: int, cmd: int) -> int {
+    if (cmd == 0) { return 1; }
+    if (reply != 0 && cap != 0) { rtmemwritei16(reply, 0, 0); }
+    let mut c = 0;
+    if (reply != 0) { c = cap; }
+    let r = rtcallptr4(rtmemreadi64(st, 144176), cmd, reply, c, 0) & 4294967295;
+    salivo_gfx_x_free(cmd);
+    return r;
+}
+
+func salivo_gfx_mci_int(st: int, idx: int, item: string) -> int {
+    let r = salivo_gfx_x_malloc(128);
+    if (r == 0) { return -8; }
+    if (salivo_gfx_mci(st, r, 64, salivo_gfx_cmd("status ", idx, item)) != 0) {
+        salivo_gfx_x_free(r);
+        return -8;
+    }
+    let v = salivo_gfx_x_wtoi64(r);
+    salivo_gfx_x_free(r);
+    return v;
+}
+
+/// The slot of a sound handle, or a negative error code.
+func salivo_gfx_sound_get(st: int, h: int) -> int {
+    if (salivo_gfx_thread_ok(st) == 0) { return -13; }
+    let s = salivo_gfx_slot_get(st, h, 5);
+    if (s < 0) { return -10; }
+    return s;
+}
+
+/// WAV, MP3 or any format a DirectShow decoder handles. -16 missing file, -17 not decodable.
+pub func salivo_sys_sound_load(path: string) -> int {
+    let st = salivo_gfx_plat();
+    if (st < 0) { return st; }
+    let pp = rtstrtoptr(path);
+    if (pp == 0 || rtmemreadbyte(pp, 0) == 0 || salivo_gfx_len(pp) > 4000) { return -7; }
+    for (let mut i = 0; rtmemreadbyte(pp, i) != 0; i = i + 1) {
+        if (rtmemreadbyte(pp, i) == 34) { return -7; }
+    }
+    if (salivo_gfx_mci_load(st) == 0) { return -12; }
+    let wp = salivo_gfx_widen(pp);
+    if (wp == 0) { return -8; }
+    let attr = salivo_gfx_x_GetFileAttributesW(wp);
+    if (attr == 4294967295 || (attr & 16) != 0) {
+        salivo_gfx_x_free(wp);
+        return -16;
+    }
+    let h = salivo_gfx_slot_new(st, 5, st, 0);
+    if (h < 0) {
+        salivo_gfx_x_free(wp);
+        return h;
+    }
+    let idx = (h & 65535) - 1;
+    // open "<path>" type mpegvideo alias salivo<idx>
+    let mut e = 1;
+    let cmd = salivo_gfx_x_malloc(2 * (salivo_gfx_len(pp) * 2 + 128));
+    if (cmd != 0) {
+        let mut n = salivo_gfx_wa(cmd, 0, "open \"");
+        let mut k = 0;
+        while (rtmemreadu16(wp, k * 2) != 0) {
+            rtmemwritei16(cmd, (n + k) * 2, rtmemreadu16(wp, k * 2));
+            k = k + 1;
+        }
+        n = n + k;
+        n = salivo_gfx_wa(cmd, n, "\" type mpegvideo alias salivo");
+        n = salivo_gfx_wi(cmd, n, idx);
+        rtmemwritei16(cmd, n * 2, 0);
+        e = salivo_gfx_mci(st, 0, 0, cmd);
+    }
+    salivo_gfx_x_free(wp);
+    if (e == 0) {
+        if (salivo_gfx_mci(st, 0, 0, salivo_gfx_cmd("set ", idx, " time format milliseconds")) != 0 || salivo_gfx_mci_int(st, idx, " length") <= 0) {
+            salivo_gfx_mci(st, 0, 0, salivo_gfx_cmd("close ", idx, ""));
+            e = 1;
+        }
+    }
+    if (e != 0) {
+        salivo_gfx_slot_release(st, idx * 32);
+        return -17;
+    }
+    rtmemwritei16(st, 135896 + idx * 2, 1000); // MCI's default
+    return h;
+}
+
+/// Plays from the start (restarting it if playing); looping 1 repeats until stopped.
+pub func salivo_sys_sound_play(h: int, looping: int) -> int {
+    let st = salivo_gfx_st();
+    if (st == 0) { return -8; }
+    let s = salivo_gfx_sound_get(st, h);
+    if (s < 0) { return s; }
+    if (looping != 0 && looping != 1) { return -7; }
+    let idx = (h & 65535) - 1;
+    let mut tail = " from 0";
+    if (looping != 0) { tail = " from 0 repeat"; }
+    if (salivo_gfx_mci(st, 0, 0, salivo_gfx_cmd("play ", idx, tail)) != 0) { return -8; }
+    return 0;
+}
+
+pub func salivo_sys_sound_stop(h: int) -> int {
+    let st = salivo_gfx_st();
+    if (st == 0) { return -8; }
+    let s = salivo_gfx_sound_get(st, h);
+    if (s < 0) { return s; }
+    let idx = (h & 65535) - 1;
+    if (salivo_gfx_mci(st, 0, 0, salivo_gfx_cmd("stop ", idx, "")) != 0) { return -8; }
+    if (salivo_gfx_mci(st, 0, 0, salivo_gfx_cmd("seek ", idx, " to start")) != 0) { return -8; }
+    return 0;
+}
+
+/// volume 0..1000
+pub func salivo_sys_sound_volume(h: int, volume: int) -> int {
+    let st = salivo_gfx_st();
+    if (st == 0) { return -8; }
+    let s = salivo_gfx_sound_get(st, h);
+    if (s < 0) { return s; }
+    if (volume < 0 || volume > 1000) { return -7; }
+    let idx = (h & 65535) - 1;
+    let buf = salivo_gfx_x_malloc(256);
+    if (buf == 0) { return -8; }
+    let mut n = salivo_gfx_wa(buf, 0, "setaudio salivo");
+    n = salivo_gfx_wi(buf, n, idx);
+    n = salivo_gfx_wa(buf, n, " volume to ");
+    n = salivo_gfx_wi(buf, n, volume);
+    rtmemwritei16(buf, n * 2, 0);
+    if (salivo_gfx_mci(st, 0, 0, buf) != 0) { return -8; }
+    rtmemwritei16(st, 135896 + idx * 2, volume);
+    return 0;
+}
+
+/// which: 0 playing (1/0), 1 length ms, 2 position ms, 3 volume 0..1000
+pub func salivo_sys_sound_int(h: int, which: int) -> int {
+    let st = salivo_gfx_st();
+    if (st == 0) { return -8; }
+    let s = salivo_gfx_sound_get(st, h);
+    if (s < 0) { return s; }
+    let idx = (h & 65535) - 1;
+    if (which == 0) {
+        let r = salivo_gfx_x_malloc(128);
+        if (r == 0) { return -8; }
+        if (salivo_gfx_mci(st, r, 64, salivo_gfx_cmd("status ", idx, " mode")) != 0) {
+            salivo_gfx_x_free(r);
+            return -8;
+        }
+        // wcscmp(r, L"playing") == 0
+        let want = "playing";
+        let wp = rtstrtoptr(want);
+        let mut same = 1;
+        let mut i = 0;
+        while (same != 0) {
+            let a = rtmemreadu16(r, i * 2);
+            let b = rtmemreadbyte(wp, i);
+            if (a != b) { same = 0; }
+            else if (a == 0) { break; }
+            i = i + 1;
+        }
+        salivo_gfx_x_free(r);
+        return same;
+    }
+    if (which == 1) { return salivo_gfx_mci_int(st, idx, " length"); }
+    if (which == 2) { return salivo_gfx_mci_int(st, idx, " position"); }
+    if (which == 3) { return rtmemreadi16(st, 135896 + idx * 2); }
+    return -7;
+}
+
+pub func salivo_sys_sound_destroy(h: int) -> int {
+    let st = salivo_gfx_st();
+    if (st == 0) { return -8; }
+    let s = salivo_gfx_sound_get(st, h);
+    if (s < 0) { return s; }
+    salivo_gfx_mci(st, 0, 0, salivo_gfx_cmd("close ", (h & 65535) - 1, ""));
+    salivo_gfx_slot_release(st, s);
+    return 0;
+}

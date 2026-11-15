@@ -1,0 +1,124 @@
+module compiler.custom_backend_test.dummy;
+// SPDX-License-Identifier: FSL-1.1-Apache-2.0
+
+// Test dummy for the custom backend: tiny IR, a constant-folding pass, x86-64 and AArch64 codegen,
+// PE32+ and ELF64 writers. No clang, no lld, no LLVM.
+
+><salivo.std.collections::{Vec, vecNew, push, get, set, veclen};
+><compiler.stage3.native.enc_x64::{x64MovRI, x64MovRR, x64AluRR, x64ImulRR, x64Ret, x64Syscall, X64_ADD};
+><compiler.stage3.native.enc_a64::{a64MovImm, a64AddSubReg, a64MulAdd, a64LogicReg, a64Svc, A64_ADD, A64_ORR, A64_LSL, A64_ZR};
+><compiler.custom_backend_test.exe_writer::{writePe, writeElf, ELF_X86_64, ELF_AARCH64};
+
+const DM_CONST: int = 1;
+const DM_ADD: int = 2;
+const DM_MUL: int = 3;
+const DM_RET: int = 4;
+
+/// One IR instruction on virtual registers: CONST dst=a, ADD/MUL dst=a op b, RET a.
+pub struct Ins { op: int, dst: int, a: int, b: int }
+
+func ins(op: int, dst: int, a: int, b: int) -> Ins {
+    return Ins { op: op, dst: dst, a: a, b: b };
+}
+
+/// Folds ADD/MUL of known constants into CONST; RET of a constant becomes the only live value.
+func foldConstants(prog: Vec<Ins>) -> Vec<Ins> {
+    let mut known = vecNew<int>();
+    let mut vals = vecNew<int>();
+    let mut out = vecNew<Ins>();
+    for (let mut i = 0; i < veclen<Ins>(prog); i = i + 1) {
+        let it = get<Ins>(prog, i);
+        while (veclen<int>(known) <= it.dst) {
+            known = push<int>(known, 0);
+            vals = push<int>(vals, 0);
+        }
+        if (it.op == DM_CONST) {
+            set<int>(known, it.dst, 1);
+            set<int>(vals, it.dst, it.a);
+        } else if ((it.op == DM_ADD || it.op == DM_MUL) && get<int>(known, it.a) == 1 && get<int>(known, it.b) == 1) {
+            let mut v = get<int>(vals, it.a) + get<int>(vals, it.b);
+            if (it.op == DM_MUL) { v = get<int>(vals, it.a) * get<int>(vals, it.b); }
+            set<int>(known, it.dst, 1);
+            set<int>(vals, it.dst, v);
+        } else if (it.op == DM_RET && get<int>(known, it.a) == 1) {
+            out = vecNew<Ins>();
+            out = push<Ins>(out, ins(DM_CONST, 0, get<int>(vals, it.a), 0));
+            out = push<Ins>(out, ins(DM_RET, 0, 0, 0));
+            return out;
+        } else {
+            out = push<Ins>(out, it);
+        }
+    }
+    return out;
+}
+
+// Limit: fixed vreg-to-register table, real backend needs linear-scan allocation
+func reg(v: int) -> int {
+    if (v < 3) { return v; }
+    if (v < 7) { return v + 5; }
+    panic("custom backend dummy: more than 7 virtual registers");
+    return 0;
+}
+
+/// x86-64: vregs in eax, ecx, edx, r8d-r11d; result in eax.
+func encodeX64(prog: Vec<Ins>) -> Vec<int> {
+    let mut c = vecNew<int>();
+    for (let mut i = 0; i < veclen<Ins>(prog); i = i + 1) {
+        let it = get<Ins>(prog, i);
+        let d = reg(it.dst);
+        if (it.op == DM_CONST) {
+            c = x64MovRI(c, 4, d, it.a);
+        } else if (it.op == DM_ADD || it.op == DM_MUL) {
+            c = x64MovRR(c, 4, d, reg(it.a));
+            if (it.op == DM_ADD) { c = x64AluRR(c, X64_ADD, 4, d, reg(it.b)); } else { c = x64ImulRR(c, 4, d, reg(it.b)); }
+        } else if (it.op == DM_RET && reg(it.a) != 0) {
+            c = x64MovRR(c, 4, 0, reg(it.a));
+        }
+    }
+    return c;
+}
+
+/// AArch64: vregs in x0-x6; result in x0.
+func encodeA64(prog: Vec<Ins>) -> Vec<int> {
+    let mut c = vecNew<int>();
+    for (let mut i = 0; i < veclen<Ins>(prog); i = i + 1) {
+        let it = get<Ins>(prog, i);
+        if (it.op == DM_CONST) {
+            c = a64MovImm(c, true, it.dst, it.a);
+        } else if (it.op == DM_ADD) {
+            c = a64AddSubReg(c, A64_ADD, true, it.dst, it.a, it.b, A64_LSL, 0);
+        } else if (it.op == DM_MUL) {
+            c = a64MulAdd(c, false, true, it.dst, it.a, it.b, A64_ZR);
+        } else if (it.op == DM_RET && it.a != 0) {
+            c = a64LogicReg(c, A64_ORR, true, 0, A64_ZR, it.a, A64_LSL, 0);
+        }
+    }
+    return c;
+}
+
+func emitAll(tag: string, prog: Vec<Ins>) -> int {
+    // Vec is a reference type and push appends in place, so each target gets its own encoding.
+    // Windows: return from the entry point; Linux: exit_group(result)
+    let pe = x64Ret(encodeX64(prog));
+    if (writePe("dummy_" + tag + ".exe", pe) != 0) { return 1; }
+    let xl = x64Syscall(x64MovRI(x64MovRR(encodeX64(prog), 4, 7, 0), 4, 0, 231));
+    if (writeElf("dummy_" + tag + "_x64.elf", xl, ELF_X86_64) != 0) { return 1; }
+    let al = a64Svc(a64MovImm(encodeA64(prog), true, 8, 94), 0);
+    if (writeElf("dummy_" + tag + "_a64.elf", al, ELF_AARCH64) != 0) { return 1; }
+    outln(tag + " code bytes: x64 " + intstr(veclen<int>(pe)) + ", a64 " + intstr(veclen<int>(encodeA64(prog))));
+    return 0;
+}
+
+pub func runDummy() -> int {
+    // return (6 * 7) + (10 - 10 via add of 0): v0=6 v1=7 v2=v0*v1 v3=0 v4=v2+v3 ret v4
+    let mut prog = vecNew<Ins>();
+    prog = push<Ins>(prog, ins(DM_CONST, 0, 6, 0));
+    prog = push<Ins>(prog, ins(DM_CONST, 1, 7, 0));
+    prog = push<Ins>(prog, ins(DM_MUL, 2, 0, 1));
+    prog = push<Ins>(prog, ins(DM_CONST, 3, 0, 0));
+    prog = push<Ins>(prog, ins(DM_ADD, 4, 2, 3));
+    prog = push<Ins>(prog, ins(DM_RET, 0, 4, 0));
+
+    if (emitAll("O0", prog) != 0) { return 1; }
+    return emitAll("O1", foldConstants(prog));
+}

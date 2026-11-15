@@ -1,0 +1,324 @@
+module main;
+
+// Stage 36.2 HTTP/2 negative tests over raw frames: every malformed input must end in the
+// GOAWAY (connection error) or RST_STREAM (stream error) code RFC 9113 requires. Also checks
+// flow-control violations, HPACK failures and rapid-reset abuse.
+
+><salivo.std.core::{Result, ok, err, panic};
+><salivo.std.runtime::{
+    AioError, TcpListener, TcpStream, Buffer,
+    runtimeCreate, runtimeRun, runtimeShutdown, runtimeJoin, runtimeDestroy,
+    spawn, join, release, sleep, tcpListen, listenerPort, tcpAccept, listenerClose, tcpConnect,
+    tcpRead, tcpWrite, tcpClose, bufferNew, bufferFree, bufferSet, bufferGet
+};
+><salivo.std.http::{
+    HttpError, HttpStream, httpServer, nextRequest, respondText, nextChunk, path, freeStream, httpClose, httpStat,
+    protoHttp2, openStreams
+};
+
+func must(r: Result<int, AioError>, what: string) -> int {
+    if (!r.is_ok) { panic("FAIL: " + what); }
+    return r.value;
+}
+
+func check(c: bool, what: string) {
+    if (!c) { panic("FAIL: " + what); }
+}
+
+global let g_port = 0;
+
+func streamTask(h: int) -> int {
+    let s = HttpStream { handle: h };
+    // consume the request body first, so stream errors come from the frames under test and not
+    // from an early response (which would legitimately reset the rest with NO_ERROR)
+    // (/hold reads nothing for a while, so the peer's flow-control window is not replenished)
+    if (path(s) == "/hold") { let z = sleep(500); }
+    let mut open = true;
+    while (open) { open = nextChunk(s).is_ok; }
+    let x = respondText(s, 200, "ok");
+    let y = freeStream(s);
+    return 0;
+}
+
+func serveConn(h: int) -> int {
+    let c = httpServer(TcpStream { handle: h }, protoHttp2()).value;
+    let mut open = true;
+    while (open) {
+        let r = nextRequest(c);
+        if (r.is_ok) {
+            must(release(spawn(streamTask, r.value.handle).value), "spawn");
+        } else {
+            open = false;
+        }
+    }
+    let mut waited = 0;
+    while (openStreams(c) > 0 && waited < 2000) {
+        must(sleep(5), "drain");
+        waited = waited + 5;
+    }
+    let q = httpClose(c);
+    return 0;
+}
+
+func acceptLoop(lh: int) -> int {
+    let l = TcpListener { handle: lh };
+    let mut running = true;
+    while (running) {
+        let r = tcpAccept(l);
+        if (r.is_ok) {
+            must(release(spawn(serveConn, r.value.handle).value), "release");
+        } else {
+            running = false;
+        }
+    }
+    return 0;
+}
+
+func hexNibble(ch: string) -> int {
+    let digits = "0123456789abcdef";
+    let mut i = 0;
+    while (i < 16) {
+        if (slice(digits, i, i + 1) == ch) { return i; }
+        i = i + 1;
+    }
+    panic("FAIL: hex digit " + ch);
+    return 0;
+}
+
+func putHex(b: Buffer, off: int, hex: string) -> int {
+    let mut i = 0;
+    let mut o = off;
+    while (i < len(hex)) {
+        must(bufferSet(b, o, hexNibble(slice(hex, i, i + 1)) * 16 + hexNibble(slice(hex, i + 1, i + 2))), "hex");
+        o = o + 1;
+        i = i + 2;
+    }
+    return o;
+}
+
+func putFill(b: Buffer, off: int, n: int) -> int {
+    let mut i = 0;
+    while (i < n) {
+        must(bufferSet(b, off + i, 97), "fill");
+        i = i + 1;
+    }
+    return off + n;
+}
+
+func be(b: Buffer, at: int, n: int) -> int {
+    let mut v = 0;
+    let mut i = 0;
+    while (i < n) {
+        v = v * 256 + bufferGet(b, at + i);
+        i = i + 1;
+    }
+    return v;
+}
+
+global let g_debug = 0;
+global let g_out = 0;
+global let g_outcap = 0;
+
+// Sends the prepared bytes (preface + client SETTINGS already in front) followed by a PING, then
+// reads the server's frames until EOF or the PING ACK. Returns "goaway:<code>",
+// "rst:<stream>:<code>" or "none".
+func probe(b: Buffer, n: int) -> string {
+    let o = putHex(b, n, "0000080600000000000102030405060708");
+    let s = tcpConnect("127.0.0.1", g_port).value;
+    must(tcpWrite(s, b, o), "write frames");
+    let rb = Buffer { addr: g_out, cap: g_outcap };
+    let mut got = 0;
+    let mut result = "none";
+    let mut done = false;
+    let mut pos = 0;
+    while (!done) {
+        let r = tcpRead(s, Buffer { addr: g_out + got, cap: g_outcap - got }, g_outcap - got);
+        if (!r.is_ok) {
+            done = true;
+        } else {
+            got = got + r.value;
+        }
+        // walk the complete frames received so far
+        let mut walking = true;
+        while (walking && pos + 9 <= got) {
+            let flen = be(rb, pos, 3);
+            if (pos + 9 + flen > got) {
+                walking = false;
+            } else {
+                let ftype = be(rb, pos + 3, 1);
+                let flags = be(rb, pos + 4, 1);
+                let sid = be(rb, pos + 5, 4);
+                if (g_debug == 1) { outln($"  frame type={ftype} flags={flags} len={flen} sid={sid}"); }
+                if (ftype == 7) {
+                    result = $"goaway:" + $"{be(rb, pos + 13, 4)}";
+                    done = true;
+                }
+                if (ftype == 3 && result == "none") {
+                    let code = be(rb, pos + 9, 4);
+                    result = $"rst:{sid}:{code}";
+                }
+                if (ftype == 6 && flags == 1) { done = true; }
+                pos = pos + 9 + flen;
+            }
+        }
+    }
+    must(tcpClose(s), "close");
+    return result;
+}
+
+global let g_frames = 0;
+
+func start(b: Buffer) -> int {
+    let o = putHex(b, 0, "505249202a20485454502f322e300d0a0d0a534d0d0a0d0a");
+    return putHex(b, o, "000000040000000000");
+}
+
+func expect(name: string, b: Buffer, n: int, want: string) {
+    let got = probe(b, n);
+    if (got != want) { panic("FAIL: " + name + " expected " + want + " got " + got); }
+    g_frames = g_frames + 1;
+}
+
+func rootTask(arg: int) -> int {
+    let l = tcpListen("127.0.0.1", 0, 128).value;
+    g_port = listenerPort(l);
+    let accTask = spawn(acceptLoop, l.handle).value;
+    let b = bufferNew(262144).value;
+    let ob = bufferNew(262144).value;
+    g_out = ob.addr;
+    g_outcap = ob.cap;
+    let auth = "410f7777772e6578616d706c652e636f6d"; // :authority www.example.com (literal, indexed name)
+
+    // baseline: a valid GET gets a response and no error
+    let mut o = start(b);
+    o = putHex(b, o, "000014010500000001828684" + auth);
+    expect("baseline", b, o, "none");
+
+    // connection errors -> GOAWAY
+    o = putHex(b, 0, "505249202a20485454502f322e300d0a0d0a58580d0a0d0a");
+    expect("bad preface", b, o, "goaway:1");
+    o = putHex(b, 0, "505249202a20485454502f322e300d0a0d0a534d0d0a0d0a");
+    o = putHex(b, o, "0000080600000000000102030405060708");
+    expect("PING before SETTINGS", b, o, "goaway:1");
+    o = putHex(b, start(b), "004001000000000001");
+    expect("frame larger than SETTINGS_MAX_FRAME_SIZE", b, o, "goaway:6");
+    o = putHex(b, start(b), "0000050400000000000001000000");
+    expect("SETTINGS length not a multiple of 6", b, o, "goaway:6");
+    o = putHex(b, start(b), "000006040000000000000480000000");
+    expect("SETTINGS_INITIAL_WINDOW_SIZE too large", b, o, "goaway:3");
+    g_debug = 1;
+    o = putHex(b, start(b), "000006040000000000000500000064");
+    expect("SETTINGS_MAX_FRAME_SIZE too small", b, o, "goaway:1");
+    o = putHex(b, start(b), "000006040000000000000200000002");
+    expect("SETTINGS_ENABLE_PUSH = 2", b, o, "goaway:1");
+    o = putHex(b, start(b), "000006040100000000000100001000");
+    expect("SETTINGS ACK with payload", b, o, "goaway:6");
+    o = putHex(b, start(b), "00000408000000000000000000");
+    expect("connection WINDOW_UPDATE of 0", b, o, "goaway:1");
+    o = putHex(b, start(b), "0000040800000000007fffffff");
+    expect("connection window overflow", b, o, "goaway:3");
+    o = putHex(b, start(b), "00000101050000000082");
+    expect("HEADERS on stream 0", b, o, "goaway:1");
+    o = putHex(b, start(b), "00000101050000000282");
+    expect("HEADERS on an even stream", b, o, "goaway:1");
+    o = putHex(b, start(b), "000001010500000001ff");
+    expect("HPACK truncated integer", b, o, "goaway:9");
+    o = putHex(b, start(b), "000001010500000001c6");
+    expect("HPACK index out of range", b, o, "goaway:9");
+    o = putHex(b, start(b), "0000030105000000013fe21f");
+    expect("HPACK table size above the limit", b, o, "goaway:9");
+    o = putHex(b, start(b), "00000100000000000761");
+    expect("DATA on an idle stream", b, o, "goaway:1");
+    o = putHex(b, start(b), "00000109040000000182");
+    expect("CONTINUATION without HEADERS", b, o, "goaway:1");
+    o = putHex(b, start(b), "00000405040000000100000002");
+    expect("PUSH_PROMISE from a client", b, o, "goaway:1");
+    o = putHex(b, start(b), "00000706000000000001020304050607");
+    expect("PING with length 7", b, o, "goaway:6");
+    o = putHex(b, start(b), "00000403000000000900000008");
+    expect("RST_STREAM on an idle stream", b, o, "goaway:1");
+    o = putHex(b, start(b), "0000020108000000010a82");
+    expect("padding longer than the frame", b, o, "goaway:1");
+    o = putHex(b, start(b), "000014010000000001828684" + auth);
+    o = putHex(b, o, "00000100000000000161");
+    expect("frame interleaved in a header block", b, o, "goaway:1");
+    o = putHex(b, start(b), "000014010500000003828684" + auth);
+    o = putHex(b, o, "000014010500000001828684" + auth);
+    expect("stream id going backwards", b, o, "goaway:5");
+
+    // stream errors -> RST_STREAM, the connection survives
+    o = putHex(b, start(b), "00001c010500000001828684" + auth + "0004582d55700161");
+    expect("uppercase field name", b, o, "rst:1:1");
+    // literal ":METHOD: GET" (new name, not indexed), then :scheme http, :path /, :authority
+    o = putHex(b, start(b), "000020010500000001" + "00073a4d4554484f4403474554" + "8684" + auth);
+    expect("uppercase pseudo-header rejected", b, o, "rst:1:1");
+    // CONNECT with :authority "example.com" (no port): not authority-form host:port
+    o = putHex(b, start(b), "000016010500000001" + "0207434f4e4e454354" + "010b6578616d706c652e636f6d");
+    expect("CONNECT authority without a port", b, o, "rst:1:1");
+    o = putHex(b, start(b), "000013010500000001" + "8286" + auth);
+    expect("missing :path", b, o, "rst:1:1");
+    o = putHex(b, start(b), "000026010500000001828684" + auth + "000a636f6e6e656374696f6e05636c6f7365");
+    expect("connection-specific field", b, o, "rst:1:1");
+    o = putHex(b, start(b), "000018010400000001838684" + auth + "0f0d0135");
+    o = putHex(b, o, "0000020001000000016162");
+    expect("content-length mismatch", b, o, "rst:1:1");
+    o = putHex(b, start(b), "00001a0104000000018386" + "04052f686f6c64" + auth); // POST /hold
+    let mut k = 0;
+    while (k < 5) {
+        o = putHex(b, o, "004000000000000001");
+        o = putFill(b, o, 16384);
+        k = k + 1;
+    }
+    expect("stream flow-control window exceeded", b, o, "rst:1:3");
+    o = putHex(b, start(b), "000014010400000001838684" + auth);
+    o = putHex(b, o, "0000040800000000017fffffff");
+    expect("stream window overflow", b, o, "rst:1:3");
+    o = putHex(b, start(b), "000014010400000001838684" + auth);
+    o = putHex(b, o, "00000408000000000100000000");
+    expect("stream WINDOW_UPDATE of 0", b, o, "rst:1:1");
+    o = putHex(b, start(b), "000014010500000001828684" + auth);
+    o = putHex(b, o, "00000500000000000168656c6c6f");
+    expect("DATA after END_STREAM", b, o, "rst:1:5");
+    o = putHex(b, start(b), "000005020000000001" + "0000000110");
+    expect("PRIORITY depending on itself", b, o, "rst:1:1");
+
+    // rapid reset: open and reset streams past the per-connection limit
+    o = start(b);
+    let mut sid = 1;
+    while (sid < 2100) {
+        o = putHex(b, o, "000014010400" + "00" + "0000");
+        o = o - 4;
+        must(bufferSet(b, o, sid / 16777216 % 256), "sid");
+        must(bufferSet(b, o + 1, sid / 65536 % 256), "sid");
+        must(bufferSet(b, o + 2, sid / 256 % 256), "sid");
+        must(bufferSet(b, o + 3, sid % 256), "sid");
+        o = o + 4;
+        o = putHex(b, o, "838684" + auth);
+        o = putHex(b, o, "00000403000000");
+        must(bufferSet(b, o, sid / 256 % 256), "sid");
+        must(bufferSet(b, o + 1, sid % 256), "sid");
+        o = o + 2;
+        o = putHex(b, o, "00000008");
+        sid = sid + 2;
+    }
+    expect("rapid reset", b, o, "goaway:11");
+    outln($"HTTP/2 negative cases ok ({g_frames})");
+
+    must(bufferFree(b), "free");
+    must(bufferFree(ob), "free");
+    must(listenerClose(l), "listener close");
+    must(join(accTask), "accept loop");
+    must(sleep(200), "wind down");
+    return 42;
+}
+
+pub func main() -> int {
+    let rt = runtimeCreate(4).value;
+    check(must(runtimeRun(rt, rootTask, 0), "run") == 42, "root");
+    must(runtimeShutdown(rt), "shutdown");
+    must(runtimeJoin(rt, 10000), "join");
+    must(runtimeDestroy(rt), "destroy");
+    check(httpStat(10) == 0 && httpStat(11) == 0 && httpStat(3) == 0, "no HTTP leaks");
+    outln("HTTP2 NEGATIVE OK");
+    return 0;
+}

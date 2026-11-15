@@ -1,0 +1,598 @@
+module compiler.stage3.optimizer.optimizer_verifier;
+// SPDX-License-Identifier: FSL-1.1-Apache-2.0
+
+><salivo.std.core::{outln};
+><salivo.std.collections::{Vec, vecNew, veccap, push, get, set, veclen, HashMap, mapNew, put, lookupOr};
+><compiler.stage3.tokens::{intToStr};
+><compiler.stage3.ssa::{SsaProgram, SsaFunction, SsaInstruction};
+><compiler.stage3.backend::{splitCallArguments, parseInstructionId};
+
+/// Mirrors the backend's formatOperand: an operand names an instruction only inside [base, id), anything else is a literal
+pub func optIsValueRef(val: int, base: int, id: int) -> bool {
+    return base > 0 && val >= base && val < id;
+}
+
+/// op1 holds a literal for constants, alloca sizes, field indices, branches and non-register returns
+pub func optOp1IsValue(inst: SsaInstruction) -> bool {
+    let op = inst.opcode;
+    if (op == "const" || op == "alloca" || op == "get_field" || op == "set_field" || op == "br" || op == "label" || op == "struct_alloc") {
+        return false;
+    }
+    if (op == "ret") {
+        return inst.str_val == "reg";
+    }
+    return true;
+}
+
+/// Instructions read by `inst`: op1-op3, dest_var (store and field object) and `%v_N` call arguments
+/// Branches and labels carry numeric label ids in op2/op3, not values
+pub func optLabelOperands(inst: SsaInstruction) -> bool {
+    return inst.opcode == "br" || inst.opcode == "cond_br" || inst.opcode == "label";
+}
+
+pub func optValueOperands(inst: SsaInstruction, base: int) -> Vec<int> {
+    let mut res = vecNew<int>();
+    if (optOp1IsValue(inst) && optIsValueRef(inst.op1, base, inst.id)) {
+        res = push<int>(res, inst.op1);
+    }
+    if (inst.opcode != "alloca" && !optLabelOperands(inst)) {
+        if (optIsValueRef(inst.op2, base, inst.id)) { res = push<int>(res, inst.op2); }
+        if (optIsValueRef(inst.op3, base, inst.id)) { res = push<int>(res, inst.op3); }
+    }
+    if (optIsValueRef(inst.dest_var, base, inst.id)) {
+        res = push<int>(res, inst.dest_var);
+    }
+    if (inst.opcode == "call" && inst.str_val != "") {
+        let args = splitCallArguments(inst.str_val);
+        let n = veclen<string>(args);
+        let mut i = 0;
+        while (i < n) {
+            let arg_id = parseInstructionId(get<string>(args, i));
+            if (optIsValueRef(arg_id, base, inst.id)) {
+                res = push<int>(res, arg_id);
+            }
+            i = i + 1;
+        }
+    }
+    return res;
+}
+
+/// A private copy of an instruction's text field. A rebuilt instruction must not share string storage
+/// with the one it replaces: a compiler whose runtime frees the replaced instruction's strings would
+/// leave the new one dangling (the same idiom resolveMemberAccessType uses for field types).
+pub func optCopyText(t: string) -> string {
+    if (t == "") {
+        return "";
+    }
+    return slice(t, 0, len(t));
+}
+
+/// Operand after replacing a copied instruction by its source (`table` holds source ids by id - lo, 0 for none)
+pub func optResolve(val: int, base: int, id: int, lo: int, table: Vec<int>) -> int {
+    if (!optIsValueRef(val, base, id)) {
+        return val;
+    }
+    let src = get<int>(table, val - lo);
+    if (src > 0) {
+        return src;
+    }
+    return val;
+}
+
+/// `inst` with every value operand resolved through the copy table
+pub func optRewriteOperands(inst: SsaInstruction, base: int, lo: int, table: Vec<int>) -> SsaInstruction {
+    let mut op1 = inst.op1;
+    if (optOp1IsValue(inst)) {
+        op1 = optResolve(inst.op1, base, inst.id, lo, table);
+    }
+    let mut op2 = inst.op2;
+    let mut op3 = inst.op3;
+    if (inst.opcode != "alloca" && !optLabelOperands(inst)) {
+        op2 = optResolve(inst.op2, base, inst.id, lo, table);
+        op3 = optResolve(inst.op3, base, inst.id, lo, table);
+    }
+    let dest = optResolve(inst.dest_var, base, inst.id, lo, table);
+    let mut args_text = inst.str_val;
+    let args_changed = inst.opcode == "call" && inst.str_val != "" && optArgsChange(inst.str_val, base, inst.id, lo, table);
+    if (!args_changed && op1 == inst.op1 && op2 == inst.op2 && op3 == inst.op3 && dest == inst.dest_var) {
+        // Nothing to rewrite: keep the instruction (passes share unchanged instructions, as DCE does)
+        return inst;
+    }
+    if (args_changed) {
+        let args = splitCallArguments(inst.str_val);
+        let n = veclen<string>(args);
+        let mut rebuilt = "";
+        let mut changed = false;
+        let mut i = 0;
+        while (i < n) {
+            let arg = get<string>(args, i);
+            let arg_id = parseInstructionId(arg);
+            let resolved = optResolve(arg_id, base, inst.id, lo, table);
+            if (i > 0) {
+                rebuilt = rebuilt + ", ";
+            }
+            if (resolved != arg_id) {
+                rebuilt = rebuilt + "%v_" + intToStr(resolved);
+                changed = true;
+            } else {
+                rebuilt = rebuilt + arg;
+            }
+            i = i + 1;
+        }
+        if (changed) {
+            args_text = rebuilt;
+        }
+    }
+    return SsaInstruction {
+        id: inst.id,
+        opcode: inst.opcode,
+        dest_var: dest,
+        op1: op1,
+        op2: op2,
+        op3: op3,
+        fn_name: optCopyText(inst.fn_name),
+        callee: optCopyText(inst.callee),
+        str_val: optCopyText(args_text),
+        label: optCopyText(inst.label),
+        type_name: optCopyText(inst.type_name),
+        nest: inst.nest,
+        nest_ty: inst.nest_ty,
+        line: inst.line,
+    };
+}
+
+/// True when resolving the `%v_<id>` arguments of a call's argument list changes one of them
+pub func optArgsChange(text: string, base: int, id: int, lo: int, table: Vec<int>) -> bool {
+    let n = len(text);
+    let mut i = 0;
+    while (i + 3 < n) {
+        if (rtcharat(text, i) == 37 && rtcharat(text, i + 1) == 118 && rtcharat(text, i + 2) == 95) {
+            let mut j = i + 3;
+            let mut v = 0;
+            while (j < n && rtcharat(text, j) >= 48 && rtcharat(text, j) <= 57) {
+                v = v * 10 + (rtcharat(text, j) - 48);
+                j = j + 1;
+            }
+            if (optResolve(v, base, id, lo, table) != v) {
+                return true;
+            }
+            i = j;
+        } else {
+            i = i + 1;
+        }
+    }
+    return false;
+}
+
+/// Smallest instruction id in a function (0 when empty). Always a full scan: LICM moves hoisted
+/// instructions ahead of lower ids, so first <= last does not mean the ids are sorted.
+pub func optMinId(insts: Vec<SsaInstruction>) -> int {
+    let n = veclen<SsaInstruction>(insts);
+    if (n == 0) { return 0; }
+    // fields read straight off get() borrow the element; a `let` of it would deep-copy it
+    let mut lo = get<SsaInstruction>(insts, 0).id;
+    let mut i = 1;
+    while (i < n) {
+        let id = get<SsaInstruction>(insts, i).id;
+        if (id < lo) { lo = id; }
+        i = i + 1;
+    }
+    return lo;
+}
+
+/// Largest instruction id in a function (0 when empty)
+pub func optMaxId(insts: Vec<SsaInstruction>) -> int {
+    let n = veclen<SsaInstruction>(insts);
+    if (n == 0) { return 0; }
+    let mut hi = get<SsaInstruction>(insts, 0).id;
+    let mut i = 0;
+    while (i < n) {
+        let id = get<SsaInstruction>(insts, i).id;
+        if (id > hi) { hi = id; }
+        i = i + 1;
+    }
+    return hi;
+}
+
+/// Zero-filled table with one slot per id in lo..hi
+pub func optIdTable(lo: int, hi: int) -> Vec<int> {
+    let count = hi - lo + 1;
+    if (count <= 0) {
+        return vecNew<int>();
+    }
+    let mut table = veccap<int>(count);
+    let mut i = 0;
+    while (i < count) {
+        table = push<int>(table, 0);
+        i = i + 1;
+    }
+    return table;
+}
+
+/// Fails when an optimized function still reads an instruction the optimizer removed
+pub func verifyOptimizedSsa(before: SsaProgram, after: SsaProgram) -> bool {
+    let fn_len = veclen<SsaFunction>(after.functions);
+    if (fn_len != veclen<SsaFunction>(before.functions)) {
+        outln("[Stage 3 Optimizer Verifier] Error: function count changed during optimization");
+        return false;
+    }
+    let mut ok = true;
+    let mut i = 0;
+    while (i < fn_len) {
+        let old_fn = get<SsaFunction>(before.functions, i);
+        let new_fn = get<SsaFunction>(after.functions, i);
+        let n_old = veclen<SsaInstruction>(old_fn.instructions);
+        let n_new = veclen<SsaInstruction>(new_fn.instructions);
+        if (n_old > 0 && n_new > 0) {
+            let lo = optMinId(old_fn.instructions);
+            // 1 = defined before optimization, 2 = still defined
+            let mut state = optIdTable(lo, optMaxId(old_fn.instructions));
+            let mut k = 0;
+            while (k < n_old) {
+                let inst = get<SsaInstruction>(old_fn.instructions, k);
+                set<int>(state, inst.id - lo, 1);
+                k = k + 1;
+            }
+            k = 0;
+            while (k < n_new) {
+                let inst = get<SsaInstruction>(new_fn.instructions, k);
+                set<int>(state, inst.id - lo, 2);
+                k = k + 1;
+            }
+            let first = get<SsaInstruction>(new_fn.instructions, 0);
+            k = 0;
+            while (k < n_new) {
+                let inst = get<SsaInstruction>(new_fn.instructions, k);
+                let refs = optValueOperands(inst, first.id);
+                let m = veclen<int>(refs);
+                let mut r = 0;
+                while (r < m) {
+                    let ref_id = get<int>(refs, r);
+                    if (get<int>(state, ref_id - lo) == 1) {
+                        outln("[Stage 3 Optimizer Verifier] Error: " + new_fn.name + " instruction " + intToStr(inst.id) + " (" + inst.opcode + ") reads removed instruction " + intToStr(ref_id));
+                        ok = false;
+                    }
+                    r = r + 1;
+                }
+                k = k + 1;
+            }
+        }
+        if (!verifySsaDominance(new_fn)) {
+            ok = false;
+        }
+        i = i + 1;
+    }
+    return ok;
+}
+
+/// Control-flow graph and dominator tree of one function's SSA: blocks start at the entry and at each
+/// `label`; unreachable blocks have rpo_num -1. Shared by the verifier and the GVN/LICM/SCCP passes.
+pub struct DomInfo {
+    bool ok;
+    int nblocks;
+    int reach;
+    Vec<int> block_of;
+    Vec<int> idom;
+    Vec<int> rpo_num;
+    Vec<int> postorder;
+    Vec<int> last;
+    Vec<int> succ_start;
+    Vec<int> succ;
+    Vec<int> pred_start;
+    Vec<int> preds;
+}
+
+// -----------------------------------------------------------------------------
+// SSA dominance: every value operand must be defined in a block that dominates its use
+// -----------------------------------------------------------------------------
+
+/// Block index of every instruction; blocks start at the entry and at each `label`
+func domBlockOf(insts: Vec<SsaInstruction>) -> Vec<int> {
+    let n = veclen<SsaInstruction>(insts);
+    let mut res = veccap<int>(n + 1);
+    let mut b = 0;
+    let mut k = 0;
+    while (k < n) {
+        let inst = get<SsaInstruction>(insts, k);
+        if (inst.opcode == "label" && k > 0) {
+            b = b + 1;
+        }
+        res = push<int>(res, b);
+        k = k + 1;
+    }
+    return res;
+}
+
+/// Successor block indices of block `b` whose final instruction is at index `last`
+func domSuccessors(insts: Vec<SsaInstruction>, last: int, b: int, nblocks: int, labels: HashMap<string, int>) -> Vec<int> {
+    let mut res = vecNew<int>();
+    let inst = get<SsaInstruction>(insts, last);
+    if (inst.opcode == "ret") {
+        return res;
+    }
+    if (inst.opcode == "br") {
+        res = push<int>(res, lookupOr<string, int>(labels, inst.label, -1));
+        return res;
+    }
+    if (inst.opcode == "cond_br") {
+        res = push<int>(res, lookupOr<string, int>(labels, inst.callee, -1));
+        res = push<int>(res, lookupOr<string, int>(labels, inst.label, -1));
+        return res;
+    }
+    if (b + 1 < nblocks) {
+        res = push<int>(res, b + 1);
+    }
+    return res;
+}
+
+/// Nearest common dominator of blocks a and b, given reverse-postorder numbers and idoms
+func domIntersect(a: int, b: int, idom: Vec<int>, rpo_num: Vec<int>) -> int {
+    let mut x = a;
+    let mut y = b;
+    while (x != y) {
+        while (get<int>(rpo_num, x) > get<int>(rpo_num, y)) { x = get<int>(idom, x); }
+        while (get<int>(rpo_num, y) > get<int>(rpo_num, x)) { y = get<int>(idom, y); }
+    }
+    return x;
+}
+
+func domZeros(n: int, v: int) -> Vec<int> {
+    let mut res = veccap<int>(n + 1);
+    let mut k = 0;
+    while (k < n) {
+        res = push<int>(res, v);
+        k = k + 1;
+    }
+    return res;
+}
+
+/// Operands codegen emits as SSA values: control flow and slot loads read none, cond_br reads its condition
+func domValueOperands(inst: SsaInstruction, base: int) -> Vec<int> {
+    let op = inst.opcode;
+    if (op == "br" || op == "label" || op == "phi") {
+        return vecNew<int>();
+    }
+    if (op == "cond_br") {
+        let mut res = vecNew<int>();
+        if (optIsValueRef(inst.op1, base, inst.id)) {
+            res = push<int>(res, inst.op1);
+        }
+        return res;
+    }
+    return optValueOperands(inst, base);
+}
+
+/// Fails when an instruction reads a value whose defining block does not dominate the use
+pub func computeDominators(insts: Vec<SsaInstruction>) -> DomInfo {
+    let n = veclen<SsaInstruction>(insts);
+    if (n == 0) {
+        return domEmpty(true);
+    }
+    let block_of = domBlockOf(insts);
+    let nblocks = get<int>(block_of, n - 1) + 1;
+    let mut labels = mapNew<string, int>();
+    let mut last = domZeros(nblocks, 0);
+    let mut k = 0;
+    while (k < n) {
+        let inst = get<SsaInstruction>(insts, k);
+        let b = get<int>(block_of, k);
+        if (inst.opcode == "label") {
+            labels = put<string, int>(labels, inst.label, b);
+        }
+        set<int>(last, b, k);
+        k = k + 1;
+    }
+
+    // Successor lists (CSR) and predecessor counts
+    let mut succ_start = veccap<int>(nblocks + 2);
+    let mut succ = vecNew<int>();
+    let mut pred_count = domZeros(nblocks, 0);
+    k = 0;
+    while (k < nblocks) {
+        succ_start = push<int>(succ_start, veclen<int>(succ));
+        let ss = domSuccessors(insts, get<int>(last, k), k, nblocks, labels);
+        let mut j = 0;
+        while (j < veclen<int>(ss)) {
+            let t = get<int>(ss, j);
+            if (t < 0) {
+                return domEmpty(false);
+            }
+            succ = push<int>(succ, t);
+            set<int>(pred_count, t, get<int>(pred_count, t) + 1);
+            j = j + 1;
+        }
+        k = k + 1;
+    }
+    succ_start = push<int>(succ_start, veclen<int>(succ));
+
+    // Iterative DFS from the entry for postorder
+    let mut rpo_num = domZeros(nblocks, -1);
+    let mut visited = domZeros(nblocks, 0);
+    let mut idom = domZeros(nblocks, -1);
+    let mut postorder = veccap<int>(nblocks + 1);
+    let mut stack_b = vecNew<int>();
+    let mut stack_i = vecNew<int>();
+    stack_b = push<int>(stack_b, 0);
+    stack_i = push<int>(stack_i, 0);
+    set<int>(visited, 0, 1);
+    let mut depth = 1;
+    while (depth > 0) {
+        let top = depth - 1;
+        let b = get<int>(stack_b, top);
+        let e = get<int>(stack_i, top);
+        let s_lo = get<int>(succ_start, b);
+        let s_hi = get<int>(succ_start, b + 1);
+        if (s_lo + e < s_hi) {
+            set<int>(stack_i, top, e + 1);
+            let t = get<int>(succ, s_lo + e);
+            if (get<int>(visited, t) == 0) {
+                set<int>(visited, t, 1);
+                if (depth < veclen<int>(stack_b)) {
+                    set<int>(stack_b, depth, t);
+                    set<int>(stack_i, depth, 0);
+                } else {
+                    stack_b = push<int>(stack_b, t);
+                    stack_i = push<int>(stack_i, 0);
+                }
+                depth = depth + 1;
+            }
+        } else {
+            postorder = push<int>(postorder, b);
+            depth = depth - 1;
+        }
+    }
+    let reach = veclen<int>(postorder);
+    k = 0;
+    while (k < reach) {
+        set<int>(rpo_num, get<int>(postorder, reach - 1 - k), k);
+        k = k + 1;
+    }
+
+    // Predecessor lists (CSR)
+    let mut pred_start = veccap<int>(nblocks + 2);
+    let mut acc = 0;
+    k = 0;
+    while (k < nblocks) {
+        pred_start = push<int>(pred_start, acc);
+        acc = acc + get<int>(pred_count, k);
+        k = k + 1;
+    }
+    pred_start = push<int>(pred_start, acc);
+    let mut fill = domZeros(nblocks, 0);
+    let mut preds = domZeros(acc, 0);
+    k = 0;
+    while (k < nblocks) {
+        let mut j = get<int>(succ_start, k);
+        while (j < get<int>(succ_start, k + 1)) {
+            let t = get<int>(succ, j);
+            set<int>(preds, get<int>(pred_start, t) + get<int>(fill, t), k);
+            set<int>(fill, t, get<int>(fill, t) + 1);
+            j = j + 1;
+        }
+        k = k + 1;
+    }
+
+    // Cooper-Harvey-Kennedy iterative immediate dominators in reverse postorder
+    set<int>(idom, 0, 0);
+    let mut changed = true;
+    while (changed) {
+        changed = false;
+        let mut r = 1;
+        while (r < reach) {
+            let b = get<int>(postorder, reach - 1 - r);
+            let mut new_idom = -1;
+            let mut j = get<int>(pred_start, b);
+            while (j < get<int>(pred_start, b + 1)) {
+                let p = get<int>(preds, j);
+                if (get<int>(idom, p) >= 0) {
+                    if (new_idom < 0) {
+                        new_idom = p;
+                    } else {
+                        new_idom = domIntersect(p, new_idom, idom, rpo_num);
+                    }
+                }
+                j = j + 1;
+            }
+            if (new_idom >= 0 && get<int>(idom, b) != new_idom) {
+                set<int>(idom, b, new_idom);
+                changed = true;
+            }
+            r = r + 1;
+        }
+    }
+
+    return DomInfo {
+        ok: true,
+        nblocks: nblocks,
+        reach: reach,
+        block_of: block_of,
+        idom: idom,
+        rpo_num: rpo_num,
+        postorder: postorder,
+        last: last,
+        succ_start: succ_start,
+        succ: succ,
+        pred_start: pred_start,
+        preds: preds,
+    };
+}
+
+func domEmpty(ok: bool) -> DomInfo {
+    return DomInfo {
+        ok: ok,
+        nblocks: 0,
+        reach: 0,
+        block_of: vecNew<int>(),
+        idom: vecNew<int>(),
+        rpo_num: vecNew<int>(),
+        postorder: vecNew<int>(),
+        last: vecNew<int>(),
+        succ_start: vecNew<int>(),
+        succ: vecNew<int>(),
+        pred_start: vecNew<int>(),
+        preds: vecNew<int>(),
+    };
+}
+
+/// True when block a dominates block b (both reachable)
+pub func domDominates(d: DomInfo, a: int, b: int) -> bool {
+    let mut x = b;
+    while (x != a && x != 0) { x = get<int>(d.idom, x); }
+    return x == a;
+}
+
+/// Fails when an instruction reads a value whose defining block does not dominate the use
+pub func verifySsaDominance(f: SsaFunction) -> bool {
+    let insts = f.instructions;
+    let n = veclen<SsaInstruction>(insts);
+    if (n == 0) {
+        return true;
+    }
+    let dom = computeDominators(insts);
+    if (!dom.ok) {
+        outln("[Stage 3 Optimizer Verifier] Error: " + f.name + " branches to an unknown label");
+        return false;
+    }
+    let block_of = dom.block_of;
+    let idom = dom.idom;
+    let rpo_num = dom.rpo_num;
+    let mut k = 0;
+    // Every operand of an instruction in a reachable block must come from a dominating block
+    let base = get<SsaInstruction>(insts, 0).id;
+    let span = optMaxId(insts) - base + 1;
+    let mut index_of = domZeros(span, -1);
+    k = 0;
+    while (k < n) {
+        set<int>(index_of, get<SsaInstruction>(insts, k).id - base, k);
+        k = k + 1;
+    }
+    let mut ok = true;
+    k = 0;
+    while (k < n) {
+        let inst = get<SsaInstruction>(insts, k);
+        let ub = get<int>(block_of, k);
+        if (get<int>(rpo_num, ub) >= 0) {
+            let refs = domValueOperands(inst, base);
+            let mut r = 0;
+            while (r < veclen<int>(refs)) {
+                let rel = get<int>(refs, r) - base;
+                let mut def_idx = -1;
+                if (rel >= 0 && rel < span) { def_idx = get<int>(index_of, rel); }
+                if (def_idx >= 0) {
+                    let db = get<int>(block_of, def_idx);
+                    if (db != ub) {
+                        let mut d = ub;
+                        while (d != db && d != 0) { d = get<int>(idom, d); }
+                        if (d != db) {
+                            outln("[Stage 3 Optimizer Verifier] Error: " + f.name + " instruction " + intToStr(inst.id) + " (" + inst.opcode + ") reads " + intToStr(get<int>(refs, r)) + " from a non-dominating block");
+                            ok = false;
+                        }
+                    }
+                }
+                r = r + 1;
+            }
+        }
+        k = k + 1;
+    }
+    return ok;
+}

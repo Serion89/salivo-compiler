@@ -1,0 +1,411 @@
+module compiler.stage3.native.kiln;
+// SPDX-License-Identifier: FSL-1.1-Apache-2.0
+
+// Kiln driver (SALIVO_BACKEND=kiln).
+// Windows x64: Stage 3's LLVM IR text is lowered to LIR (ll_lift), compiled to x64 machine code
+// (isel_x64), written as a COFF object (coff_writer) and linked with the runtime objects by Kiln's
+// own PE linker (link_pe). No LLVM codegen or linker runs. The import libraries come from the
+// directories in LIB, or from the ones clang would hand its linker when LIB is not set.
+// Linux arm64 / x86-64: the same LIR goes through isel_a64 / isel_x64 (System V) into an ELF object
+// (elf_writer), which Kiln's ELF linker (link_elf) links statically against musl.
+
+><salivo.std.collections::{Vec, vecNew, push, get, veclen};
+
+><salivo.std.io::{readStr, writeStr};
+><salivo.std.fs::{removeFile};
+><salivo.std.process::{system};
+><compiler.stage3.native.lir_verify::{lirVerify};
+><compiler.stage3.native.lir_opt::{loOptimize};
+><compiler.stage3.native.ll_lift::{llLift};
+><compiler.stage3.native.isel_x64::{xiModule, XI_FUNW, XI_SAVE};
+><compiler.stage3.native.ledger::{LedgerOut, ledgerBuild, ledgerFuncSig, ledgerCallSig};
+><compiler.stage3.native.kiln_check::{kcCheckObject};
+><compiler.stage3.native.lir::{LirModule, lirModuleFree, lirNumLaid, lirLaid, lirFirst, lirNext, lirOp, OP_CALLIND, lirNumFuncs, lirFunc, lirFuncName, lirNumParams, lirParamTy, lirIsFloat};
+><compiler.stage3.native.coff_writer::{coffWrite};
+><compiler.stage3.native.link_pe::{linkPe};
+><compiler.stage3.native.link_elf::{linkElf, leIsMusl};
+><compiler.stage3.native.isel_a64::{aiModule, AI_FUNW};
+><compiler.stage3.native.elf_writer::{elfWrite};
+><compiler.stage3.native.sys::{nsSplit};
+><compiler.stage3.native.rawvec::{rvNew, rvGet, rvPush, rvFree};
+
+func knLower(c: int) -> int {
+    if (c >= 65 && c <= 90) { return c + 32; }
+    return c;
+}
+
+/// "\\" pairs in clang's -### output become single backslashes.
+func knUnescape(s: string) -> string {
+    let n = len(s);
+    let mut out = "";
+    let mut i = 0;
+    while (i < n) {
+        let c = rtcharat(s, i);
+        if (c == 92 && i + 1 < n && rtcharat(s, i + 1) == 92) { i = i + 1; }
+        out = out + slice(s, i, i + 1);
+        i = i + 1;
+    }
+    return out;
+}
+
+func knStartsLibpath(s: string) -> bool {
+    let want = "-libpath:";
+    if (len(s) < 9) { return false; }
+    for (let mut i = 0; i < 9; i = i + 1) {
+        if (knLower(rtcharat(s, i)) != rtcharat(want, i)) { return false; }
+    }
+    return true;
+}
+
+/// Library directories: LIB if set, else the -libpath list clang would pass to lld-link.
+func knLibDirs(obj: string) -> Vec<string> {
+    let mut dirs = vecNew<string>();
+    let lib = env("LIB", "");
+    if (lib != "") {
+        let parts = nsSplit(lib, ";");
+        for (let mut i = 0; i < veclen<string>(parts); i = i + 1) {
+            if (get<string>(parts, i) != "") { dirs = push<string>(dirs, get<string>(parts, i)); }
+        }
+        return dirs;
+    }
+    let tmp = obj + ".libpath.txt";
+    system("clang -### -fuse-ld=lld-link \"" + obj + "\" 2> \"" + tmp + "\"");
+    let read = readStr(tmp);
+    removeFile(tmp);
+    let mut text = "";
+    if (read.is_ok) { text = read.value; }
+    let toks = nsSplit(text, "\"");
+    for (let mut i = 0; i < veclen<string>(toks); i = i + 1) {
+        let t = get<string>(toks, i);
+        if (knStartsLibpath(t)) { dirs = push<string>(dirs, knUnescape(slice(t, 9, len(t)))); }
+    }
+    return dirs;
+}
+
+/// Builds outPath from the IR at llPath plus the runtime objects; returns "" or an error.
+pub func kilnBuildExe(llPath: string, outPath: string, runtimeObjs: Vec<string>) -> string {
+    let read = readStr(llPath);
+    if (!read.is_ok) { return "cannot read " + llPath; }
+    let text = read.value;
+    let r = llLift(text);
+    if (r.err != "") { return "lowering: " + r.err; }
+    // The verifier runs once, after the optimizer, which also catches a bad lift; SALIVO_KILN_VERIFY=1
+    // checks the lifted LIR as well, to tell the two apart
+    let opt = env("SALIVO_KILN_OPT", "1") != "0";
+    if (!opt || env("SALIVO_KILN_VERIFY", "") == "1") {
+        let verr = lirVerify(r.m);
+        if (verr != "") { return "LIR verifier: " + verr; }
+    }
+    // lir_opt.sal (inlining, mem2reg, CSE, proof-based check removal); SALIVO_KILN_OPT=0 turns it off
+    if (opt) {
+        loOptimize(r.m, true);
+        let oerr = lirVerify(r.m);
+        if (oerr != "") { return "LIR verifier after optimization: " + oerr; }
+    }
+    let x = xiModule(r.m, false);
+    if (x.err != "") { return "code generation: " + x.err; }
+    let obj = outPath + ".kiln.obj";
+    // SALIVO_BUDGET / SALIVO_CERTIFY: the Ledger (ledger.sal) and the machine-code check (kiln_check.sal)
+    let want = knWanted();
+    let mut led = LedgerOut { text: "", mainStack: -1, taskStack: -1, heap: -1 };
+    let mut sigN = vecNew<string>();
+    let mut sigA = vecNew<int>();
+    let mut sigF = vecNew<int>();
+    let mut indS = vecNew<int>();
+    let mut indC = vecNew<int>();
+    if (want) {
+        let frames = knFrames(r.m, x.s, false);
+        led = ledgerBuild(r.m, frames, knAllowance(), "x86_64-windows");
+        rvFree(frames);
+        sigN = knSigNames(r.m);
+        sigA = knSigArgs(r.m, false);
+        sigF = knFnSigs(r.m);
+        indS = knIndSigs(r.m);
+        indC = knIndCounts(r.m);
+    }
+    let werr = coffWrite(r.m, x.s, obj);
+    lirModuleFree(r.m);
+    if (werr != "") { return werr; }
+    let mut cert = "";
+    if (want) {
+        cert = knCertify(led, obj, true, true, sigN, sigA, sigF, indS, indC);
+        if (knIsErr(cert)) {
+            removeFile(obj);
+            return slice(cert, 1, len(cert));
+        }
+    }
+    let mut objs = vecNew<string>();
+    objs = push<string>(objs, obj);
+    for (let mut i = 0; i < veclen<string>(runtimeObjs); i = i + 1) { objs = push<string>(objs, get<string>(runtimeObjs, i)); }
+    let mut libs = vecNew<string>();
+    let names = nsSplit("msvcrt vcruntime ucrt kernel32 ws2_32 user32 advapi32 bcrypt pdh iphlpapi shell32 gdi32 version", " ");
+    for (let mut i = 0; i < veclen<string>(names); i = i + 1) { libs = push<string>(libs, get<string>(names, i)); }
+    // SALIVO_DENY fails the build if reachable code can call a denied capability (net, process, fs,
+    // env, registry, service, dynload, ui); SALIVO_CAP_MANIFEST writes the capability set.
+    let lerr = linkPe(objs, libs, knLibDirs(obj), outPath, env("SALIVO_DENY", ""), env("SALIVO_CAP_MANIFEST", ""), cert);
+    removeFile(obj);
+    if (lerr != "") { return "link: " + lerr; }
+    return "";
+}
+
+/// Writes an ELF object for the IR at llPath to objPath (x86-64 System V when x64, else AArch64);
+/// returns "" or an error.
+pub func kilnBuildElfObject(llPath: string, objPath: string, x64: bool) -> string {
+    let read = readStr(llPath);
+    if (!read.is_ok) { return "cannot read " + llPath; }
+    let r = llLift(read.value);
+    if (r.err != "") { return "lowering: " + r.err; }
+    let opt = env("SALIVO_KILN_OPT", "1") != "0";
+    if (!opt || env("SALIVO_KILN_VERIFY", "") == "1") {
+        let verr = lirVerify(r.m);
+        if (verr != "") { return "LIR verifier: " + verr; }
+    }
+    if (opt) {
+        loOptimize(r.m, x64);
+        let oerr = lirVerify(r.m);
+        if (oerr != "") { return "LIR verifier after optimization: " + oerr; }
+    }
+    let mut s = 0;
+    if (x64) {
+        let xx = xiModule(r.m, true);
+        if (xx.err != "") { return "code generation: " + xx.err; }
+        s = xx.s;
+    } else {
+        let xa = aiModule(r.m);
+        if (xa.err != "") { return "code generation: " + xa.err; }
+        s = xa.s;
+    }
+    let want = knWanted();
+    let mut led = LedgerOut { text: "", mainStack: -1, taskStack: -1, heap: -1 };
+    let mut sigN = vecNew<string>();
+    let mut sigA = vecNew<int>();
+    let mut sigF = vecNew<int>();
+    let mut indS = vecNew<int>();
+    let mut indC = vecNew<int>();
+    if (want) {
+        let frames = knFrames(r.m, s, !x64);
+        let mut tgt = "aarch64-linux";
+        if (x64) { tgt = "x86_64-linux"; }
+        led = ledgerBuild(r.m, frames, knAllowance(), tgt);
+        rvFree(frames);
+        sigN = knSigNames(r.m);
+        sigA = knSigArgs(r.m, true);
+        sigF = knFnSigs(r.m);
+        indS = knIndSigs(r.m);
+        indC = knIndCounts(r.m);
+    }
+    let werr = elfWrite(r.m, s, objPath, x64);
+    lirModuleFree(r.m);
+    if (werr != "" || !want) { return werr; }
+    let cert = knCertify(led, objPath, false, x64, sigN, sigA, sigF, indS, indC);
+    if (knIsErr(cert)) { return slice(cert, 1, len(cert)); }
+    // the linker embeds it (kilnLinkElf reads it back)
+    writeStr(objPath + ".cert", cert);
+    return "";
+}
+
+/// Directories holding a musl toolchain's crt objects and archives: SALIVO_SYSROOT, or the ones the
+/// host clang reports (-print-file-name). Empty when the C library is not musl.
+pub func kilnMuslDirs(scratch: string) -> Vec<string> {
+    let mut dirs = vecNew<string>();
+    let sysroot = env("SALIVO_SYSROOT", "");
+    if (sysroot != "") {
+        if (leIsMusl(sysroot + "/libc.a")) { dirs = push<string>(dirs, sysroot); }
+        return dirs;
+    }
+    let mut target = "";
+    if (env("SALIVO_TARGET_TRIPLE", "") != "") { target = " --target=" + env("SALIVO_TARGET_TRIPLE", ""); }
+    let names = nsSplit("crt1.o libc.a libgcc.a libucontext.a libssp_nonshared.a", " ");
+    let tmp = scratch + ".files.txt";
+    let mut cmd = "";
+    for (let mut i = 0; i < veclen<string>(names); i = i + 1) {
+        cmd = cmd + "clang" + target + " -print-file-name=" + get<string>(names, i) + " >> \"" + tmp + "\"; ";
+    }
+    removeFile(tmp);
+    system(cmd);
+    let read = readStr(tmp);
+    removeFile(tmp);
+    if (!read.is_ok) { return dirs; }
+    let lines = nsSplit(read.value, "\n");
+    let mut libc = "";
+    for (let mut i = 0; i < veclen<string>(lines); i = i + 1) {
+        let p = get<string>(lines, i);
+        let mut cut = len(p);
+        while (cut > 0 && rtcharat(p, cut - 1) != 47) { cut = cut - 1; }
+        if (cut > 1 && slice(p, cut, len(p)) == "libc.a") { libc = p; }
+        if (cut > 1) {
+            let d = slice(p, 0, cut - 1);
+            let mut seen = false;
+            for (let mut k = 0; k < veclen<string>(dirs); k = k + 1) {
+                if (get<string>(dirs, k) == d) { seen = true; }
+            }
+            if (!seen) { dirs = push<string>(dirs, d); }
+        }
+    }
+    if (libc == "" || !leIsMusl(libc)) { return vecNew<string>(); }
+    return dirs;
+}
+
+/// Links Kiln's ELF object with the runtime objects into a static Linux executable; "" or an error.
+pub func kilnLinkElf(obj: string, runtimeObjs: Vec<string>, dirs: Vec<string>, x64: bool, outPath: string) -> string {
+    let mut objs = vecNew<string>();
+    objs = push<string>(objs, obj);
+    for (let mut i = 0; i < veclen<string>(runtimeObjs); i = i + 1) { objs = push<string>(objs, get<string>(runtimeObjs, i)); }
+    let mut cert = "";
+    let cr = readStr(obj + ".cert");
+    if (cr.is_ok) { cert = cr.value; }
+    removeFile(obj + ".cert");
+    return linkElf(objs, dirs, x64, outPath, env("SALIVO_DENY", ""), env("SALIVO_CAP_MANIFEST", ""), cert);
+}
+
+// ---- Ledger and machine-code certificate (SALIVO_BUDGET=path, SALIVO_CERTIFY=1) ----
+
+func knWanted() -> bool { return env("SALIVO_BUDGET", "") != "" || env("SALIVO_CERTIFY", "") == "1" || env("SALIVO_SLA_INSNS", "") != ""; }
+
+/// Bytes charged per call into C (SALIVO_C_STACK, default 64 KiB).
+pub func knAllowance() -> int {
+    let t = env("SALIVO_C_STACK", "");
+    if (t == "") { return 65536; }
+    return knParse(t, 1000000000);
+}
+
+/// The decimal digits of t as a number; digits past lim are ignored.
+func knParse(t: string, lim: int) -> int {
+    let mut v = 0;
+    for (let mut i = 0; i < len(t); i = i + 1) {
+        let c = rtcharat(t, i);
+        if (c >= 48 && c <= 57 && v < lim) { v = v * 10 + c - 48; }
+    }
+    return v;
+}
+
+func knNum(v: int) -> string {
+    if (v < 0) { return "null"; }
+    return intstr(v);
+}
+
+/// Stack bytes each function's frame takes, including the return address and saved frame pointer
+/// (x86-64: frame + 16 + 8 per pushed register; AArch64: body plus the x29/x30 record).
+pub func knFrames(m: LirModule, s: int, a64: bool) -> int {
+    let out = rvNew();
+    for (let mut f = 0; f < lirNumFuncs(m); f = f + 1) {
+        if (a64) {
+            rvPush(out, rvGet(rvGet(s, AI_FUNW), f));
+        } else {
+            // return address, and a saved rbp when the function has a frame pointer (System V)
+            let mut bytes = rvGet(rvGet(s, XI_FUNW), 4 * f + 3) + 8;
+            if (rvGet(rvGet(s, XI_FUNW), 4 * f + 1) != 0) { bytes = bytes + 8; }
+            let mask = rvGet(rvGet(s, XI_SAVE), f);
+            for (let mut r = 0; r < 16; r = r + 1) {
+                if ((mask / (1 << r)) % 2 == 1) { bytes = bytes + 8; }
+            }
+            rvPush(out, bytes);
+        }
+    }
+    return out;
+}
+
+pub func knSigNames(m: LirModule) -> Vec<string> {
+    let mut out = vecNew<string>();
+    for (let mut f = 0; f < lirNumFuncs(m); f = f + 1) { out = push<string>(out, lirFuncName(m, lirFunc(m, f))); }
+    return out;
+}
+
+/// Incoming stack-argument slots per function (above the return address): Win64 the shadow space
+/// and every parameter position (at least 4); System V integers beyond 6 and floats beyond 8.
+pub func knSigArgs(m: LirModule, sysv: bool) -> Vec<int> {
+    let mut out = vecNew<int>();
+    for (let mut fi = 0; fi < lirNumFuncs(m); fi = fi + 1) {
+        let f = lirFunc(m, fi);
+        let n = lirNumParams(f);
+        let mut st = 0;
+        if (!sysv) {
+            // Win64: the incoming area is the caller's shadow space plus the stack arguments, slot k
+            // at [rbp + 16 + 8k] for parameter k, at least 4 slots
+            st = 4;
+            if (n > 4) { st = n; }
+        } else {
+            let mut ni = 0;
+            let mut nf = 0;
+            for (let mut k = 0; k < n; k = k + 1) {
+                if (lirIsFloat(lirParamTy(f, k))) { nf = nf + 1; } else { ni = ni + 1; }
+            }
+            if (ni > 6) { st = st + ni - 6; }
+            if (nf > 8) { st = st + nf - 8; }
+        }
+        out = push<int>(out, st);
+    }
+    return out;
+}
+
+pub func knFnSigs(m: LirModule) -> Vec<int> {
+    let mut out = vecNew<int>();
+    for (let mut f = 0; f < lirNumFuncs(m); f = f + 1) { out = push<int>(out, ledgerFuncSig(lirFunc(m, f))); }
+    return out;
+}
+
+/// Signature ids of every indirect call, function by function, in code (layout) order.
+pub func knIndSigs(m: LirModule) -> Vec<int> {
+    let mut out = vecNew<int>();
+    for (let mut fi = 0; fi < lirNumFuncs(m); fi = fi + 1) {
+        let f = lirFunc(m, fi);
+        for (let mut k = 0; k < lirNumLaid(f); k = k + 1) {
+            let mut i = lirFirst(f, lirLaid(f, k));
+            while (i >= 0) {
+                if (lirOp(f, i) == OP_CALLIND) { out = push<int>(out, ledgerCallSig(f, i)); }
+                i = lirNext(f, i);
+            }
+        }
+    }
+    return out;
+}
+
+pub func knIndCounts(m: LirModule) -> Vec<int> {
+    let mut out = vecNew<int>();
+    for (let mut fi = 0; fi < lirNumFuncs(m); fi = fi + 1) {
+        let f = lirFunc(m, fi);
+        let mut n = 0;
+        for (let mut k = 0; k < lirNumLaid(f); k = k + 1) {
+            let mut i = lirFirst(f, lirLaid(f, k));
+            while (i >= 0) {
+                if (lirOp(f, i) == OP_CALLIND) { n = n + 1; }
+                i = lirNext(f, i);
+            }
+        }
+        out = push<int>(out, n);
+    }
+    return out;
+}
+
+func knIsErr(cert: string) -> bool { return len(cert) > 0 && rtcharat(cert, 0) == 33; }
+
+/// Completes the certificate: runs the machine-code checker on the x86-64 object and requires its
+/// stack bounds to equal the Ledger's. Writes SALIVO_BUDGET. Returns the JSON, or "!" + an error.
+func knCertify(led: LedgerOut, obj: string, coff: bool, x64: bool, sigN: Vec<string>, sigA: Vec<int>, sigF: Vec<int>, indS: Vec<int>, indC: Vec<int>) -> string {
+    let mut safety = "{\"checked\":false,\"reason\":\"the machine-code checker covers x86-64 only\"}";
+    if (x64) {
+        let kc = kcCheckObject(obj, coff, sigN, sigA, sigF, indS, indC, knAllowance());
+        if (kc.err != "") { return "!machine-code check: " + kc.err; }
+        if (kc.mainStack != led.mainStack || kc.taskStack != led.taskStack) {
+            return "!certificate: the Ledger's stack bounds (main " + intstr(led.mainStack) + ", tasks " + intstr(led.taskStack) + ") differ from the machine code's (main " + intstr(kc.mainStack) + ", tasks " + intstr(kc.taskStack) + ")";
+        }
+        // SALIVO_SLA_INSNS (sf --sla N): main's instruction bound must exist and not exceed N
+        let sla = env("SALIVO_SLA_INSNS", "");
+        if (sla != "") {
+            if (kc.mainInsns < 0) { return "!instruction bound (--sla " + sla + "): main is unbounded: " + kc.insnWhy; }
+            if (kc.mainInsns > knParse(sla, 1000000000000)) { return "!instruction bound (--sla " + sla + "): main runs up to " + intstr(kc.mainInsns) + " instructions"; }
+        }
+        let mut ins = "{\"main\":" + knNum(kc.mainInsns) + ",\"cCalls\":" + knNum(kc.mainCcalls) + ",\"tasks\":" + knNum(kc.taskInsns) + ",\"taskCCalls\":" + knNum(kc.taskCcalls);
+        if (kc.insnWhy != "") { ins = ins + ",\"why\":\"" + kc.insnWhy + "\""; }
+        ins = ins + ",\"loops\":{\"proven\":" + intstr(kc.loopsOk) + ",\"unproven\":" + intstr(kc.loopsBad) + ",\"byReason\":" + kc.loopsBy + "}";
+        ins = ins + ",\"trusted\":\"instructions in C code are not counted; each C call is counted\"}";
+        safety = "{\"checked\":true,\"isa\":\"x86_64\",\"functions\":" + intstr(kc.functions) + ",\"stackAccesses\":" + intstr(kc.frameAcc) + ",\"globalAccesses\":" + intstr(kc.globalAcc) + ",\"tlsAccesses\":" + intstr(kc.tlsAcc) + ",\"pointerAccesses\":" + intstr(kc.ptrAcc) + ",\"stackBoundConfirmed\":true,\"instructions\":" + ins + ",\"trusted\":\"pointer accesses rely on Salivo's bounds checks and ownership; C code is not checked\"}";
+    } else if (env("SALIVO_SLA_INSNS", "") != "") {
+        return "!--sla needs the x86-64 machine-code checker";
+    }
+    let cert = led.text + ",\"safety\":" + safety + "}";
+    let path = env("SALIVO_BUDGET", "");
+    if (path != "") { writeStr(path, cert); }
+    return cert;
+}
+

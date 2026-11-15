@@ -1,0 +1,761 @@
+module runtime.crypto;
+// SPDX-License-Identifier: Apache-2.0
+
+// =============================================================================
+// Phase 8, unit U2: SHA-256, HMAC-SHA256, constant-time compare, OS random and AES-256-GCM in Salivo.
+// Ports the crypto group of crates/salivo_backend/src/salivo_task_runtime.c (same exported symbols and
+// signatures):
+//   salivo_crypto_sha256_str, salivo_crypto_hmac_sha256_str, salivo_crypto_ct_equal, salivo_crypto_sha256_buf,
+//   salivo_crypto_sha256_state, salivo_crypto_random_bytes, salivo_crypto_aes256_gcm_seal_iv,
+//   salivo_crypto_aes256_encrypt, salivo_crypto_aes256_decrypt.
+//
+// The string arguments and results of the exports are plain addresses (`int`): a Salivo `string` is the same 64-bit
+// slot, and rtstrtoptr would be a call into C per argument.
+//
+// What stays C, and why (salivo_task_runtime.c): the SHA-NI block function and the AES-NI block function
+// (salivo_c_ni_sha_blocks, salivo_c_ni_aes_block) and the CPU probe (salivo_c_ni_probe). They are x86 vector
+// intrinsics; Salivo has no vector type, and the portable code below is several times slower on a CPU that
+// has the instructions. The static C copy of SHA-256 (salivo_c_sha256_*) stays because salivo_db_runtime.c calls it.
+//
+// Data independence (unchanged from the C): no branch and no table index depends on a key, a message or a
+// state byte. The portable AES S-box is computed in GF(2^8) (x^254 and the affine map, eight byte lanes per
+// 64-bit word), which has no table at all; the C scanned a 256-entry table for every byte. GHASH multiplies
+// bit by bit with a mask, on two 64-bit halves. Secrets in scratch blocks are zeroed before a call returns.
+//
+// Scratch is per thread (threadlocal blocks), so there is no allocation and no lock on any path.
+// Layout of salivo_crypto_tls (640 bytes): schedule W (64 words) +0, SHA context +256 (state +0, count +32,
+// buffer +40, 112 bytes), HMAC key +368, ipad +432, opad +496, inner digest +560, digest +592.
+// Layout of salivo_crypto_aes (448 bytes): round keys +0 (240), H +240, J0 +256, S +272, EK +288, counter
+// +304, key stream +320, portable AES state +336, temp +352, GHASH product +368.
+// =============================================================================
+
+extern "c" func salivo_rt_smalloc(n: int) -> int;
+extern "c" func salivo_crypto_x_ni_probe() -> int = "salivo_c_ni_probe";
+extern "c" func salivo_crypto_x_ni_sha(state: int, data: int, n: int) = "salivo_c_ni_sha_blocks";
+extern "c" func salivo_crypto_x_ni_aes(src: int, dst: int, rk: int) = "salivo_c_ni_aes_block";
+
+threadlocal let mut salivo_crypto_tls: [int; 80];
+threadlocal let mut salivo_crypto_sc: [int; 24];
+threadlocal let mut salivo_crypto_aes: [int; 56];
+shared let mut salivo_crypto_ktab: [int; 32];
+shared let mut salivo_crypto_kflag: [int; 1];
+// 0 = not probed; else bit 2 = probed, bit 0 = SHA-NI, bit 1 = AES-NI (a race only repeats the probe)
+shared let mut salivo_crypto_ni_state: int = 0;
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+func salivo_crypto_bswap32(x: int) -> int {
+    return ((x & 255) << 24) | ((x & 65280) << 8) | ((x >> 8) & 65280) | ((x >> 24) & 255);
+}
+
+/// Byte swap of each 32-bit half of x
+func salivo_crypto_bswap32x2(x: int) -> int {
+    return ((x & 1095216660735) << 24) | ((x & 280375465148160) << 8) | ((x >> 8) & 280375465148160) | ((x >> 24) & 1095216660735);
+}
+
+func salivo_crypto_bswap64(x: int) -> int {
+    return ((x & 255) << 56) | ((x & 65280) << 40) | ((x & 16711680) << 24) | ((x & 4278190080) << 8) |
+        ((x >> 8) & 4278190080) | ((x >> 24) & 16711680) | ((x >> 40) & 65280) | ((x >> 56) & 255);
+}
+
+/// Length of the NUL-terminated string at p (0 for a null pointer). Eight-byte words tested for a zero byte with the
+/// usual (v - 0x01..01) & ~v & 0x80..80, starting with the aligned word that holds p (the bytes before p are set to
+/// 0xFF so they cannot match), then four words per branch once 32-byte aligned. An aligned word that holds one byte of
+/// the string lies in one page, so reading it cannot fault; a 32-byte aligned chunk likewise. The lowest flagged byte
+/// of a word is the first zero byte (a false flag only follows a real one).
+func salivo_crypto_strlen(p: int) -> int {
+    if (p == 0) { return 0; }
+    let mut a = p & -8;
+    let mut v = rtmemreadi64(a, 0) | ((1 << ((p - a) * 8)) - 1);
+    let mut z = (v - 72340172838076673) & (~v) & -9187201950435737472;
+    while (z == 0) {
+        a = a + 8;
+        if ((a & 31) == 0) {
+            while (true) {
+                let v0 = rtmemreadi64(a, 0);
+                let v1 = rtmemreadi64(a, 8);
+                let v2 = rtmemreadi64(a, 16);
+                let v3 = rtmemreadi64(a, 24);
+                let z0 = (v0 - 72340172838076673) & (~v0);
+                let z1 = (v1 - 72340172838076673) & (~v1);
+                let z2 = (v2 - 72340172838076673) & (~v2);
+                let z3 = (v3 - 72340172838076673) & (~v3);
+                if (((z0 | z1 | z2 | z3) & -9187201950435737472) != 0) { break; }
+                a = a + 32;
+            }
+        }
+        v = rtmemreadi64(a, 0);
+        z = (v - 72340172838076673) & (~v) & -9187201950435737472;
+    }
+    // index of the first flagged byte: the bytes below the lowest flag, counted by one multiplication
+    let low = z & (0 - z);
+    return a + (((((low - 1) >> 7) & 72340172838076673) * 72340172838076673) >> 56 & 255) - p;
+}
+
+/// Zeroes n bytes at p; the stores go to scratch that stays live, so no optimizer drops them
+func salivo_crypto_wipe(p: int, n: int) {
+    let words = n >> 3;
+    let mut i = 0;
+    while (i < words) {
+        rtmemwritei64(p, i << 3, 0);
+        i = i + 1;
+    }
+    let mut r = words << 3;
+    while (r < n) {
+        rtmemwritebyte(p, r, 0);
+        r = r + 1;
+    }
+}
+
+/// Hex digit of a nibble without a branch or a table: '0'..'9', 'a'..'f'
+func salivo_crypto_hexdigit(d: int) -> int {
+    return d + 48 + (((9 - d) >> 63) & 39);
+}
+
+/// Copies n bytes (0 <= n <= 64) from src to dst with straight-line moves (no loop, so no call into the CPU-level probe)
+func salivo_crypto_copy64(src: int, dst: int, n: int) {
+    let words = n >> 3;
+    if (words > 0) { rtmemwritei64(dst, 0, rtmemreadi64(src, 0)); }
+    if (words > 1) { rtmemwritei64(dst, 8, rtmemreadi64(src, 8)); }
+    if (words > 2) { rtmemwritei64(dst, 16, rtmemreadi64(src, 16)); }
+    if (words > 3) { rtmemwritei64(dst, 24, rtmemreadi64(src, 24)); }
+    if (words > 4) { rtmemwritei64(dst, 32, rtmemreadi64(src, 32)); }
+    if (words > 5) { rtmemwritei64(dst, 40, rtmemreadi64(src, 40)); }
+    if (words > 6) { rtmemwritei64(dst, 48, rtmemreadi64(src, 48)); }
+    if (words > 7) { rtmemwritei64(dst, 56, rtmemreadi64(src, 56)); }
+    let mut o = words << 3;
+    if ((n & 4) != 0) {
+        rtmemwritei32(dst, o, rtmemreadi32(src, o));
+        o = o + 4;
+    }
+    if ((n & 2) != 0) {
+        rtmemwritei16(dst, o, rtmemreadi16(src, o));
+        o = o + 2;
+    }
+    if ((n & 1) != 0) { rtmemwritebyte(dst, o, rtmemreadbyte(src, o)); }
+}
+
+/// Eight lowercase hex characters (as one 64-bit word) of the four bytes in the low 32 bits of x: the nibbles of
+/// every byte are swapped, spread to one per byte lane, and each lane gets '0'..'9' or 'a'..'f' (+39 above 9)
+func salivo_crypto_hex8(x: int) -> int {
+    let mut v = ((x & 252645135) << 4) | ((x >> 4) & 252645135);
+    v = (v | (v << 16)) & 281470681808895;
+    v = (v | (v << 8)) & 71777214294589695;
+    v = (v | (v << 4)) & 1085102592571150095;
+    let gt = ((v + 8536140394893047414) >> 7) & 72340172838076673;
+    return v + 3472328296227680304 + gt * 39;
+}
+
+/// A new 64-character lowercase hex string of the 32 bytes at digest
+func salivo_crypto_hex_string(digest: int) -> int {
+    let r = salivo_rt_smalloc(65);
+    if (r == 0) { return rtstrtoptr(""); }
+    rtmemwritei64(r, 0, salivo_crypto_hex8(rtmemreadu32(digest, 0)));
+    rtmemwritei64(r, 8, salivo_crypto_hex8(rtmemreadu32(digest, 4)));
+    rtmemwritei64(r, 16, salivo_crypto_hex8(rtmemreadu32(digest, 8)));
+    rtmemwritei64(r, 24, salivo_crypto_hex8(rtmemreadu32(digest, 12)));
+    rtmemwritei64(r, 32, salivo_crypto_hex8(rtmemreadu32(digest, 16)));
+    rtmemwritei64(r, 40, salivo_crypto_hex8(rtmemreadu32(digest, 20)));
+    rtmemwritei64(r, 48, salivo_crypto_hex8(rtmemreadu32(digest, 24)));
+    rtmemwritei64(r, 56, salivo_crypto_hex8(rtmemreadu32(digest, 28)));
+    rtmemwritebyte(r, 64, 0);
+    return r;
+}
+
+/// Bit 0: SHA-NI usable, bit 1: AES-NI usable (bit 2 marks "probed")
+func salivo_crypto_ni() -> int {
+    let s = salivo_crypto_ni_state;
+    if (s != 0) { return s; }
+    let r = (salivo_crypto_x_ni_probe() & 3) | 4;
+    salivo_crypto_ni_state = r;
+    return r;
+}
+
+// ---------------------------------------------------------------------------
+// SHA-256 (FIPS 180-4)
+// ---------------------------------------------------------------------------
+
+func salivo_crypto_ktab_fill(t: int) {
+    rtmemwritei32(t, 0, 1116352408);
+    rtmemwritei32(t, 4, 1899447441);
+    rtmemwritei32(t, 8, 3049323471);
+    rtmemwritei32(t, 12, 3921009573);
+    rtmemwritei32(t, 16, 961987163);
+    rtmemwritei32(t, 20, 1508970993);
+    rtmemwritei32(t, 24, 2453635748);
+    rtmemwritei32(t, 28, 2870763221);
+    rtmemwritei32(t, 32, 3624381080);
+    rtmemwritei32(t, 36, 310598401);
+    rtmemwritei32(t, 40, 607225278);
+    rtmemwritei32(t, 44, 1426881987);
+    rtmemwritei32(t, 48, 1925078388);
+    rtmemwritei32(t, 52, 2162078206);
+    rtmemwritei32(t, 56, 2614888103);
+    rtmemwritei32(t, 60, 3248222580);
+    rtmemwritei32(t, 64, 3835390401);
+    rtmemwritei32(t, 68, 4022224774);
+    rtmemwritei32(t, 72, 264347078);
+    rtmemwritei32(t, 76, 604807628);
+    rtmemwritei32(t, 80, 770255983);
+    rtmemwritei32(t, 84, 1249150122);
+    rtmemwritei32(t, 88, 1555081692);
+    rtmemwritei32(t, 92, 1996064986);
+    rtmemwritei32(t, 96, 2554220882);
+    rtmemwritei32(t, 100, 2821834349);
+    rtmemwritei32(t, 104, 2952996808);
+    rtmemwritei32(t, 108, 3210313671);
+    rtmemwritei32(t, 112, 3336571891);
+    rtmemwritei32(t, 116, 3584528711);
+    rtmemwritei32(t, 120, 113926993);
+    rtmemwritei32(t, 124, 338241895);
+    rtmemwritei32(t, 128, 666307205);
+    rtmemwritei32(t, 132, 773529912);
+    rtmemwritei32(t, 136, 1294757372);
+    rtmemwritei32(t, 140, 1396182291);
+    rtmemwritei32(t, 144, 1695183700);
+    rtmemwritei32(t, 148, 1986661051);
+    rtmemwritei32(t, 152, 2177026350);
+    rtmemwritei32(t, 156, 2456956037);
+    rtmemwritei32(t, 160, 2730485921);
+    rtmemwritei32(t, 164, 2820302411);
+    rtmemwritei32(t, 168, 3259730800);
+    rtmemwritei32(t, 172, 3345764771);
+    rtmemwritei32(t, 176, 3516065817);
+    rtmemwritei32(t, 180, 3600352804);
+    rtmemwritei32(t, 184, 4094571909);
+    rtmemwritei32(t, 188, 275423344);
+    rtmemwritei32(t, 192, 430227734);
+    rtmemwritei32(t, 196, 506948616);
+    rtmemwritei32(t, 200, 659060556);
+    rtmemwritei32(t, 204, 883997877);
+    rtmemwritei32(t, 208, 958139571);
+    rtmemwritei32(t, 212, 1322822218);
+    rtmemwritei32(t, 216, 1537002063);
+    rtmemwritei32(t, 220, 1747873779);
+    rtmemwritei32(t, 224, 1955562222);
+    rtmemwritei32(t, 228, 2024104815);
+    rtmemwritei32(t, 232, 2227730452);
+    rtmemwritei32(t, 236, 2361852424);
+    rtmemwritei32(t, 240, 2428436474);
+    rtmemwritei32(t, 244, 2756734187);
+    rtmemwritei32(t, 248, 3204031479);
+    rtmemwritei32(t, 252, 3329325298);
+}
+
+/// The 64 round constants as 32-bit words; built once, published through a flag
+func salivo_crypto_kt() -> int {
+    let t = salivo_crypto_ktab;
+    let flag = salivo_crypto_kflag;
+    if (atomicLoad(flag) == 2) { return t; }
+    if (atomicCas(flag, 0, 1) == 0) {
+        salivo_crypto_ktab_fill(t);
+        atomicStore(flag, 2);
+    } else {
+        while (atomicLoad(flag) != 2) { }
+    }
+    return t;
+}
+
+/// One 64-byte block into the eight state words at st (w: 256 bytes of scratch, kt: the constants)
+func salivo_crypto_sha_block(st: int, data: int, w: int, kt: int) {
+    for (let mut i = 0; i < 16; i = i + 1) {
+        let x = rtmemreadu32(data, i * 4);
+        rtmemwritei32(w, i * 4, ((x & 255) << 24) | ((x & 65280) << 8) | ((x >> 8) & 65280) | ((x >> 24) & 255));
+    }
+    for (let mut i = 16; i < 64; i = i + 1) {
+        let x2 = rtmemreadu32(w, (i - 2) * 4);
+        let x15 = rtmemreadu32(w, (i - 15) * 4);
+        let d2 = x2 | (x2 << 32);
+        let d15 = x15 | (x15 << 32);
+        let sg1 = (((d2 >> 17) ^ (d2 >> 19)) & 4294967295) ^ (x2 >> 10);
+        let sg0 = (((d15 >> 7) ^ (d15 >> 18)) & 4294967295) ^ (x15 >> 3);
+        rtmemwritei32(w, i * 4, sg1 + rtmemreadu32(w, (i - 7) * 4) + sg0 + rtmemreadu32(w, (i - 16) * 4));
+    }
+    let mut a = rtmemreadu32(st, 0);
+    let mut b = rtmemreadu32(st, 4);
+    let mut c = rtmemreadu32(st, 8);
+    let mut d = rtmemreadu32(st, 12);
+    let mut e = rtmemreadu32(st, 16);
+    let mut f = rtmemreadu32(st, 20);
+    let mut g = rtmemreadu32(st, 24);
+    let mut h = rtmemreadu32(st, 28);
+    for (let mut i = 0; i < 64; i = i + 1) {
+        let de = e | (e << 32);
+        let s1 = ((de >> 6) ^ (de >> 11) ^ (de >> 25)) & 4294967295;
+        let ch = (e & f) ^ ((e ^ 4294967295) & g);
+        let t1 = (h + s1 + ch + rtmemreadu32(kt, i * 4) + rtmemreadu32(w, i * 4)) & 4294967295;
+        let da = a | (a << 32);
+        let s0 = ((da >> 2) ^ (da >> 13) ^ (da >> 22)) & 4294967295;
+        let maj = (a & b) ^ (a & c) ^ (b & c);
+        h = g;
+        g = f;
+        f = e;
+        e = (d + t1) & 4294967295;
+        d = c;
+        c = b;
+        b = a;
+        a = (t1 + s0 + maj) & 4294967295;
+    }
+    rtmemwritei32(st, 0, rtmemreadu32(st, 0) + a);
+    rtmemwritei32(st, 4, rtmemreadu32(st, 4) + b);
+    rtmemwritei32(st, 8, rtmemreadu32(st, 8) + c);
+    rtmemwritei32(st, 12, rtmemreadu32(st, 12) + d);
+    rtmemwritei32(st, 16, rtmemreadu32(st, 16) + e);
+    rtmemwritei32(st, 20, rtmemreadu32(st, 20) + f);
+    rtmemwritei32(st, 24, rtmemreadu32(st, 24) + g);
+    rtmemwritei32(st, 28, rtmemreadu32(st, 28) + h);
+}
+
+/// n blocks from data into the state of ctx (SHA-NI when the CPU has it)
+func salivo_crypto_sha_blocks(ctx: int, data: int, n: int) {
+    let mut ni = salivo_crypto_ni_state;
+    if (ni == 0) { ni = salivo_crypto_ni(); }
+    if ((ni & 1) != 0) {
+        salivo_crypto_x_ni_sha(ctx, data, n);
+        return;
+    }
+    let w = salivo_crypto_tls;
+    let kt = salivo_crypto_kt();
+    for (let mut i = 0; i < n; i = i + 1) {
+        salivo_crypto_sha_block(ctx, data + 64 * i, w, kt);
+    }
+}
+
+/// SHA-256 of an optional 64-byte prefix block (prefix != 0) followed by the len bytes at data; the 32-byte digest goes
+/// to out. The state is the one at salivo_crypto_tls + 256 (read it after the call for salivo_crypto_sha256_state).
+/// Whole blocks of a long message are hashed straight from data. The prefix (of a short message), the tail and the
+/// padding are assembled in the 192-byte scratch block and go to the block function in one call, so a short message
+/// or an HMAC half costs one call into the hardware kernel.
+func salivo_crypto_sha_run(prefix: int, data: int, len: int, out: int) {
+    let tls = salivo_crypto_tls;
+    let st = tls + 256;
+    let sc = salivo_crypto_sc;
+    rtmemwritei64(st, 0, -4942790177982912921);
+    rtmemwritei64(st, 8, -6534734903820487822);
+    rtmemwritei64(st, 16, -7276294671082564993);
+    rtmemwritei64(st, 24, 6620516960021240235);
+    let mut ni = salivo_crypto_ni_state;
+    if (ni == 0) { ni = salivo_crypto_ni(); }
+    let hw = (ni & 1) != 0;
+    let mut off = 0;
+    let nb = len >> 6;
+    if (prefix != 0) {
+        if (nb > 0) {
+            if (hw) { salivo_crypto_x_ni_sha(st, prefix, 1); } else { salivo_crypto_sha_blocks(st, prefix, 1); }
+        } else {
+            rtmemwritei64(sc, 0, rtmemreadi64(prefix, 0));
+            rtmemwritei64(sc, 8, rtmemreadi64(prefix, 8));
+            rtmemwritei64(sc, 16, rtmemreadi64(prefix, 16));
+            rtmemwritei64(sc, 24, rtmemreadi64(prefix, 24));
+            rtmemwritei64(sc, 32, rtmemreadi64(prefix, 32));
+            rtmemwritei64(sc, 40, rtmemreadi64(prefix, 40));
+            rtmemwritei64(sc, 48, rtmemreadi64(prefix, 48));
+            rtmemwritei64(sc, 56, rtmemreadi64(prefix, 56));
+            off = 64;
+        }
+    }
+    if (nb > 0) {
+        if (hw) { salivo_crypto_x_ni_sha(st, data, nb); } else { salivo_crypto_sha_blocks(st, data, nb); }
+    }
+    let rem = len - (nb << 6);
+    let mut total = len;
+    if (prefix != 0) { total = len + 64; }
+    let buf = sc + off;
+    rtmemwritei64(buf, 0, 0);
+    rtmemwritei64(buf, 8, 0);
+    rtmemwritei64(buf, 16, 0);
+    rtmemwritei64(buf, 24, 0);
+    rtmemwritei64(buf, 32, 0);
+    rtmemwritei64(buf, 40, 0);
+    rtmemwritei64(buf, 48, 0);
+    rtmemwritei64(buf, 56, 0);
+    salivo_crypto_copy64(data + (nb << 6), buf, rem);
+    rtmemwritebyte(buf, rem, 128);
+    let mut last = buf;
+    if (rem >= 56) {
+        last = buf + 64;
+        rtmemwritei64(last, 0, 0);
+        rtmemwritei64(last, 8, 0);
+        rtmemwritei64(last, 16, 0);
+        rtmemwritei64(last, 24, 0);
+        rtmemwritei64(last, 32, 0);
+        rtmemwritei64(last, 40, 0);
+        rtmemwritei64(last, 48, 0);
+    }
+    let bits = total << 3;
+    rtmemwritei64(last, 56, ((bits & 255) << 56) | ((bits & 65280) << 40) | ((bits & 16711680) << 24) | ((bits & 4278190080) << 8) |
+        ((bits >> 8) & 4278190080) | ((bits >> 24) & 16711680) | ((bits >> 40) & 65280) | ((bits >> 56) & 255));
+    let blocks = ((last + 64 - sc) >> 6);
+    if (hw) { salivo_crypto_x_ni_sha(st, sc, blocks); } else { salivo_crypto_sha_blocks(st, sc, blocks); }
+    let w0 = rtmemreadi64(st, 0);
+    let w1 = rtmemreadi64(st, 8);
+    let w2 = rtmemreadi64(st, 16);
+    let w3 = rtmemreadi64(st, 24);
+    rtmemwritei64(out, 0, salivo_crypto_bswap32x2(w0));
+    rtmemwritei64(out, 8, salivo_crypto_bswap32x2(w1));
+    rtmemwritei64(out, 16, salivo_crypto_bswap32x2(w2));
+    rtmemwritei64(out, 24, salivo_crypto_bswap32x2(w3));
+}
+
+pub func salivo_crypto_sha256_str(p: int) -> int {
+    let digest = salivo_crypto_tls + 592;
+    salivo_crypto_sha_run(0, p, salivo_crypto_strlen(p), digest);
+    return salivo_crypto_hex_string(digest);
+}
+
+/// RFC 2104 HMAC-SHA256 of msg under key, as 64 lowercase hex characters
+pub func salivo_crypto_hmac_sha256_str(kp: int, mp: int) -> int {
+    let tls = salivo_crypto_tls;
+    let k = tls + 368;
+    let ipad = tls + 432;
+    let opad = tls + 496;
+    let inner = tls + 560;
+    let digest = tls + 592;
+    let klen = salivo_crypto_strlen(kp);
+    rtmemwritei64(k, 0, 0);
+    rtmemwritei64(k, 8, 0);
+    rtmemwritei64(k, 16, 0);
+    rtmemwritei64(k, 24, 0);
+    rtmemwritei64(k, 32, 0);
+    rtmemwritei64(k, 40, 0);
+    rtmemwritei64(k, 48, 0);
+    rtmemwritei64(k, 56, 0);
+    if (klen > 64) {
+        salivo_crypto_sha_run(0, kp, klen, k);
+    } else {
+        salivo_crypto_copy64(kp, k, klen);
+    }
+    for (let mut i = 0; i < 8; i = i + 1) {
+        let kw = rtmemreadi64(k, i * 8);
+        rtmemwritei64(ipad, i * 8, kw ^ 3906369333256140342);
+        rtmemwritei64(opad, i * 8, kw ^ 6655295901103053916);
+    }
+    salivo_crypto_sha_run(ipad, mp, salivo_crypto_strlen(mp), inner);
+    salivo_crypto_sha_run(opad, inner, 32, digest);
+    salivo_crypto_wipe(k, 192);
+    return salivo_crypto_hex_string(digest);
+}
+
+/// 1 if equal; the time depends only on the lengths, not on where the strings differ. Both strings are scanned
+/// together, eight bytes per step while both words lie in one page; the loop stops at the first word that holds
+/// a terminator (a position fixed by the lengths), and the last bytes are compared one by one. The difference is
+/// accumulated with OR, so no branch looks at it before the end. A null string is an empty one.
+pub func salivo_crypto_ct_equal(pa: int, pb: int) -> int {
+    let mut a = pa;
+    let mut b = pb;
+    if (a == 0) { a = rtstrtoptr(""); }
+    if (b == 0) { b = rtstrtoptr(""); }
+    let mut diff = 0;
+    let mut i = 0;
+    while (true) {
+        if ((((a + i) & 4095) > 4088) || (((b + i) & 4095) > 4088)) { break; }
+        let va = rtmemreadi64(a, i);
+        let vb = rtmemreadi64(b, i);
+        let za = (va - 72340172838076673) & (~va);
+        let zb = (vb - 72340172838076673) & (~vb);
+        if (((za | zb) & -9187201950435737472) != 0) { break; }
+        diff = diff | (va ^ vb);
+        i = i + 8;
+    }
+    while (true) {
+        let ca = rtmemreadbyte(a, i);
+        let cb = rtmemreadbyte(b, i);
+        diff = diff | (ca ^ cb);
+        if (ca == 0 || cb == 0) { break; }
+        i = i + 1;
+    }
+    if (diff == 0) { return 1; }
+    return 0;
+}
+
+pub func salivo_crypto_sha256_buf(in_addr: int, in_len: int, out_addr: int) -> int {
+    if (in_addr == 0 || out_addr == 0 || in_len < 0) { return 0 - 1; }
+    salivo_crypto_sha_run(0, in_addr, in_len, out_addr);
+    return 0;
+}
+
+pub func salivo_crypto_sha256_state(p: int, state_idx: int) -> int {
+    let tls = salivo_crypto_tls;
+    salivo_crypto_sha_run(0, p, salivo_crypto_strlen(p), tls + 592);
+    let idx = state_idx & 4294967295;
+    if (idx >= 8) { return 0; }
+    return rtmemreadu32(tls + 256, idx * 4);
+}
+
+pub func salivo_crypto_random_bytes(out_addr: int, count_bytes: int) -> int {
+    if (out_addr == 0 || count_bytes <= 0) { return 0 - 1; }
+    if (salivo_crypto_os_random(out_addr, count_bytes) != 0) { return 0 - 1; }
+    return count_bytes;
+}
+
+// ---------------------------------------------------------------------------
+// AES-256 (FIPS 197) and GCM (SP 800-38D, no additional data)
+// ---------------------------------------------------------------------------
+
+/// Eight GF(2^8) products at once (one per byte lane of a and b), modulus x^8 + x^4 + x^3 + x + 1
+func salivo_crypto_gmul8(a: int, b: int) -> int {
+    let mut r = 0;
+    let mut x = a;
+    let mut y = b;
+    for (let mut i = 0; i < 8; i = i + 1) {
+        r = r ^ (x & ((y & 72340172838076673) * 255));
+        x = ((x & 9187201950435737471) << 1) ^ (((x >> 7) & 72340172838076673) * 27);
+        y = (y >> 1) & 9187201950435737471;
+    }
+    return r;
+}
+
+/// The AES S-box of each of the eight byte lanes of x: the inverse x^254 by a fixed chain of products, then
+/// the affine map. No table, no branch; 0 maps to 0x63 as in the standard.
+func salivo_crypto_sbox8(x: int) -> int {
+    let a2 = salivo_crypto_gmul8(x, x);
+    let a3 = salivo_crypto_gmul8(a2, x);
+    let a6 = salivo_crypto_gmul8(a3, a3);
+    let a12 = salivo_crypto_gmul8(a6, a6);
+    let a15 = salivo_crypto_gmul8(a12, a3);
+    let a30 = salivo_crypto_gmul8(a15, a15);
+    let a60 = salivo_crypto_gmul8(a30, a30);
+    let a120 = salivo_crypto_gmul8(a60, a60);
+    let a240 = salivo_crypto_gmul8(a120, a120);
+    let a252 = salivo_crypto_gmul8(a240, a12);
+    let r = salivo_crypto_gmul8(a252, a2);
+    let r1 = ((r << 1) & -72340172838076674) | ((r >> 7) & 72340172838076673);
+    let r2 = ((r << 2) & -217020518514230020) | ((r >> 6) & 217020518514230019);
+    let r3 = ((r << 3) & -506381209866536712) | ((r >> 5) & 506381209866536711);
+    let r4 = ((r << 4) & -1085102592571150096) | ((r >> 4) & 1085102592571150095);
+    return r ^ r1 ^ r2 ^ r3 ^ r4 ^ 7161677110969590627;
+}
+
+/// The 240-byte AES-256 key schedule of the 32-byte key
+func salivo_crypto_aes_expand(key: int, rk: int) {
+    rtmemcopy(key, rk, 32);
+    for (let mut i = 8; i < 60; i = i + 1) {
+        let prev = rtmemreadu32(rk, (i - 1) * 4);
+        let mut temp = prev;
+        let m = i & 7;
+        if (m == 0) {
+            let rot = ((prev >> 8) | ((prev & 255) << 24)) & 4294967295;
+            temp = (salivo_crypto_sbox8(rot) & 4294967295) ^ (1 << (i / 8 - 1));
+        } else if (m == 4) {
+            temp = salivo_crypto_sbox8(prev) & 4294967295;
+        }
+        rtmemwritei32(rk, i * 4, rtmemreadu32(rk, (i - 8) * 4) ^ temp);
+    }
+}
+
+func salivo_crypto_xtime(x: int) -> int {
+    return ((x << 1) ^ (((x >> 7) & 1) * 27)) & 255;
+}
+
+/// Portable AES-256 block (st: 32 bytes of scratch: state +0, shifted +16)
+func salivo_crypto_aes_block_sw(src: int, dst: int, rk: int, st: int) {
+    let tmp = st + 16;
+    rtmemwritei64(st, 0, rtmemreadi64(src, 0) ^ rtmemreadi64(rk, 0));
+    rtmemwritei64(st, 8, rtmemreadi64(src, 8) ^ rtmemreadi64(rk, 8));
+    for (let mut round = 1; round <= 14; round = round + 1) {
+        rtmemwritei64(st, 0, salivo_crypto_sbox8(rtmemreadi64(st, 0)));
+        rtmemwritei64(st, 8, salivo_crypto_sbox8(rtmemreadi64(st, 8)));
+        for (let mut c = 0; c < 4; c = c + 1) {
+            for (let mut r = 0; r < 4; r = r + 1) {
+                rtmemwritebyte(tmp, 4 * c + r, rtmemreadbyte(st, 4 * ((c + r) & 3) + r));
+            }
+        }
+        if (round < 14) {
+            for (let mut c = 0; c < 4; c = c + 1) {
+                let a = rtmemreadbyte(tmp, c * 4);
+                let b = rtmemreadbyte(tmp, c * 4 + 1);
+                let d = rtmemreadbyte(tmp, c * 4 + 2);
+                let e = rtmemreadbyte(tmp, c * 4 + 3);
+                rtmemwritebyte(st, c * 4, salivo_crypto_xtime(a) ^ salivo_crypto_xtime(b) ^ b ^ d ^ e);
+                rtmemwritebyte(st, c * 4 + 1, a ^ salivo_crypto_xtime(b) ^ salivo_crypto_xtime(d) ^ d ^ e);
+                rtmemwritebyte(st, c * 4 + 2, a ^ b ^ salivo_crypto_xtime(d) ^ salivo_crypto_xtime(e) ^ e);
+                rtmemwritebyte(st, c * 4 + 3, salivo_crypto_xtime(a) ^ a ^ b ^ d ^ salivo_crypto_xtime(e));
+            }
+            rtmemwritei64(st, 0, rtmemreadi64(st, 0) ^ rtmemreadi64(rk, round * 16));
+            rtmemwritei64(st, 8, rtmemreadi64(st, 8) ^ rtmemreadi64(rk, round * 16 + 8));
+        } else {
+            rtmemwritei64(dst, 0, rtmemreadi64(tmp, 0) ^ rtmemreadi64(rk, 224));
+            rtmemwritei64(dst, 8, rtmemreadi64(tmp, 8) ^ rtmemreadi64(rk, 232));
+        }
+    }
+}
+
+/// One AES-256 block; src and dst may be the same block
+func salivo_crypto_aes_block(src: int, dst: int, rk: int, st: int) {
+    if ((salivo_crypto_ni() & 2) != 0) {
+        salivo_crypto_x_ni_aes(src, dst, rk);
+        return;
+    }
+    salivo_crypto_aes_block_sw(src, dst, rk, st);
+}
+
+/// z = x * h in GF(2^128), GCM bit order (SP 800-38D 6.3), on big-endian 64-bit halves; masks, no branches
+/// on the operands. Writes the high and low half of z at zp.
+func salivo_crypto_gf128(hh: int, hl: int, xh: int, xl: int, zp: int) {
+    let mut zh = 0;
+    let mut zl = 0;
+    let mut vh = hh;
+    let mut vl = hl;
+    for (let mut i = 0; i < 64; i = i + 1) {
+        let m = 0 - ((xh >> (63 - i)) & 1);
+        zh = zh ^ (vh & m);
+        zl = zl ^ (vl & m);
+        let lsb = vl & 1;
+        vl = ((vl >> 1) & 9223372036854775807) | (vh << 63);
+        vh = ((vh >> 1) & 9223372036854775807) ^ (-2233785415175766016 & (0 - lsb));
+    }
+    for (let mut i = 0; i < 64; i = i + 1) {
+        let m = 0 - ((xl >> (63 - i)) & 1);
+        zh = zh ^ (vh & m);
+        zl = zl ^ (vl & m);
+        let lsb = vl & 1;
+        vl = ((vl >> 1) & 9223372036854775807) | (vh << 63);
+        vh = ((vh >> 1) & 9223372036854775807) ^ (-2233785415175766016 & (0 - lsb));
+    }
+    rtmemwritei64(zp, 0, zh);
+    rtmemwritei64(zp, 8, zl);
+}
+
+/// GHASH of the len bytes at data (zero padded to blocks) and then the length block, 16 bytes into tag
+func salivo_crypto_ghash(h: int, data: int, len: int, tag: int, zp: int) {
+    let hh = salivo_crypto_bswap64(rtmemreadi64(h, 0));
+    let hl = salivo_crypto_bswap64(rtmemreadi64(h, 8));
+    let mut yh = 0;
+    let mut yl = 0;
+    let mut off = 0;
+    while (off < len) {
+        let n = len - off;
+        let mut bh = 0;
+        let mut bl = 0;
+        if (n >= 16) {
+            bh = salivo_crypto_bswap64(rtmemreadi64(data, off));
+            bl = salivo_crypto_bswap64(rtmemreadi64(data, off + 8));
+        } else {
+            for (let mut j = 0; j < n; j = j + 1) {
+                let v = rtmemreadbyte(data, off + j);
+                if (j < 8) {
+                    bh = bh | (v << (56 - 8 * j));
+                } else {
+                    bl = bl | (v << (120 - 8 * j));
+                }
+            }
+        }
+        salivo_crypto_gf128(hh, hl, yh ^ bh, yl ^ bl, zp);
+        yh = rtmemreadi64(zp, 0);
+        yl = rtmemreadi64(zp, 8);
+        off = off + 16;
+    }
+    salivo_crypto_gf128(hh, hl, yh, yl ^ (len * 8), zp);
+    rtmemwritei64(tag, 0, salivo_crypto_bswap64(rtmemreadi64(zp, 0)));
+    rtmemwritei64(tag, 8, salivo_crypto_bswap64(rtmemreadi64(zp, 8)));
+}
+
+/// AES-256-CTR of the len bytes at src into dst; counter blocks start at inc32(J0). a: the AES scratch block.
+func salivo_crypto_gcm_ctr(rk: int, j0: int, src: int, len: int, dst: int, a: int) {
+    let ctr = a + 304;
+    let ks = a + 320;
+    let st = a + 336;
+    rtmemwritei64(ctr, 0, rtmemreadi64(j0, 0));
+    rtmemwritei32(ctr, 8, rtmemreadu32(j0, 8));
+    let mut cnt = salivo_crypto_bswap32(rtmemreadu32(j0, 12));
+    let mut off = 0;
+    while (off < len) {
+        cnt = (cnt + 1) & 4294967295;
+        rtmemwritei32(ctr, 12, salivo_crypto_bswap32(cnt));
+        salivo_crypto_aes_block(ctr, ks, rk, st);
+        let n = len - off;
+        if (n >= 16) {
+            rtmemwritei64(dst, off, rtmemreadi64(src, off) ^ rtmemreadi64(ks, 0));
+            rtmemwritei64(dst, off + 8, rtmemreadi64(src, off + 8) ^ rtmemreadi64(ks, 8));
+        } else {
+            for (let mut j = 0; j < n; j = j + 1) {
+                rtmemwritebyte(dst, off + j, rtmemreadbyte(src, off + j) ^ rtmemreadbyte(ks, j));
+            }
+        }
+        off = off + 16;
+    }
+    salivo_crypto_wipe(ks, 16);
+}
+
+/// The key schedule, H = E(0) and J0 = IV || 1 in the AES scratch block a
+func salivo_crypto_gcm_setup(key: int, iv: int, a: int) {
+    let rk = a;
+    let h = a + 240;
+    let j0 = a + 256;
+    salivo_crypto_aes_expand(key, rk);
+    rtmemwritei64(h, 0, 0);
+    rtmemwritei64(h, 8, 0);
+    salivo_crypto_aes_block(h, h, rk, a + 336);
+    rtmemwritei64(j0, 0, rtmemreadi64(iv, 0));
+    rtmemwritei32(j0, 8, rtmemreadu32(iv, 8));
+    rtmemwritei32(j0, 12, 16777216);
+}
+
+func salivo_crypto_gcm_wipe(a: int) {
+    salivo_crypto_wipe(a, 368);
+}
+
+/// out = ciphertext (len bytes) || tag (16 bytes)
+func salivo_crypto_gcm_seal(key: int, iv: int, src: int, len: int, dst: int) {
+    let a = salivo_crypto_aes;
+    let rk = a;
+    let h = a + 240;
+    let j0 = a + 256;
+    let s = a + 272;
+    let ek = a + 288;
+    salivo_crypto_gcm_setup(key, iv, a);
+    salivo_crypto_gcm_ctr(rk, j0, src, len, dst, a);
+    salivo_crypto_ghash(h, dst, len, s, a + 368);
+    salivo_crypto_aes_block(j0, ek, rk, a + 336);
+    rtmemwritei64(dst, len, rtmemreadi64(s, 0) ^ rtmemreadi64(ek, 0));
+    rtmemwritei64(dst, len + 8, rtmemreadi64(s, 8) ^ rtmemreadi64(ek, 8));
+    salivo_crypto_gcm_wipe(a);
+}
+
+/// Checks the tag after the len bytes at ct (constant time) before decrypting into dst: 0 or -1
+func salivo_crypto_gcm_open(key: int, iv: int, ct: int, len: int, dst: int) -> int {
+    let a = salivo_crypto_aes;
+    let rk = a;
+    let h = a + 240;
+    let j0 = a + 256;
+    let s = a + 272;
+    let ek = a + 288;
+    salivo_crypto_gcm_setup(key, iv, a);
+    salivo_crypto_ghash(h, ct, len, s, a + 368);
+    salivo_crypto_aes_block(j0, ek, rk, a + 336);
+    let diff = (rtmemreadi64(s, 0) ^ rtmemreadi64(ek, 0) ^ rtmemreadi64(ct, len)) |
+        (rtmemreadi64(s, 8) ^ rtmemreadi64(ek, 8) ^ rtmemreadi64(ct, len + 8));
+    let mut res = 0 - 1;
+    if (diff == 0) {
+        salivo_crypto_gcm_ctr(rk, j0, ct, len, dst, a);
+        res = 0;
+    }
+    salivo_crypto_gcm_wipe(a);
+    return res;
+}
+
+/// Test hook (known-answer tests): seal with a caller-chosen IV. Never reuse an IV with one key.
+pub func salivo_crypto_aes256_gcm_seal_iv(key_addr: int, iv_addr: int, plain_addr: int, len: int, out_addr: int) -> int {
+    if (key_addr == 0 || iv_addr == 0 || out_addr == 0 || len < 0 || (len > 0 && plain_addr == 0)) { return 0 - 1; }
+    salivo_crypto_gcm_seal(key_addr, iv_addr, plain_addr, len, out_addr);
+    return len + 16;
+}
+
+/// AES-256-GCM with a fresh random 96-bit nonce. out (len + 28 bytes) = nonce (12) || ciphertext (len) ||
+/// tag (16). Returns len + 28, or -1 (bad arguments, OS RNG unavailable).
+pub func salivo_crypto_aes256_encrypt(key_addr: int, plain_addr: int, len: int, out_addr: int) -> int {
+    if (key_addr == 0 || plain_addr == 0 || out_addr == 0 || len <= 0) { return 0 - 1; }
+    if (salivo_crypto_os_random(out_addr, 12) != 0) { return 0 - 1; }
+    salivo_crypto_gcm_seal(key_addr, out_addr, plain_addr, len, out_addr + 12);
+    return len + 28;
+}
+
+/// Opens what salivo_crypto_aes256_encrypt produced (len = plaintext + 28). Writes len - 28 plaintext bytes
+/// and returns that count, or -1 when the data was tampered with or the key is wrong (nothing written).
+pub func salivo_crypto_aes256_decrypt(key_addr: int, cipher_addr: int, len: int, out_addr: int) -> int {
+    if (key_addr == 0 || cipher_addr == 0 || out_addr == 0 || len < 28) { return 0 - 1; }
+    if (salivo_crypto_gcm_open(key_addr, cipher_addr, cipher_addr + 12, len - 28, out_addr) != 0) { return 0 - 1; }
+    return len - 28;
+}

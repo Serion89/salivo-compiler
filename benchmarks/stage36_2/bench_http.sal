@@ -1,0 +1,342 @@
+module main;
+
+// Stage 36.2 HTTP benchmarks (loopback, client and server in one process on one runtime).
+// Every number printed is measured here; scripts/stage36_2.py parses the BENCH lines.
+
+><salivo.std.core::{Result, ok, err, panic};
+><salivo.std.runtime::{
+    AioError, Runtime, TcpListener, TcpStream, Buffer, Channel,
+    runtimeCreate, runtimeRun, runtimeShutdown, runtimeJoin, runtimeDestroy, runtimeStat,
+    spawn, join, release, sleep, nowMicros, channel, send, recv, freeChannel,
+    tcpListen, listenerPort, tcpAccept, listenerClose, tcpConnect, bufferNew, bufferFree, bufferSet
+};
+><salivo.std.http::{
+    HttpError, HttpConn, HttpStream, httpServer, httpClient, nextRequest, request, addHeader,
+    respond, sendRequest, writeBody, finish, respondText, awaitResponse, readBody, nextChunk,
+    path, freeStream, httpClose, httpStat, protoAuto, protoHttp1, protoHttp2, openStreams,
+    setDefaultLimit, limitBodySize, enableHttpStats
+};
+
+func must(r: Result<int, AioError>, what: string) -> int {
+    if (!r.is_ok) { panic("FAIL: " + what); }
+    return r.value;
+}
+
+func mh(r: Result<int, HttpError>, what: string) -> int {
+    if (!r.is_ok) { panic("FAIL: " + what); }
+    return r.value;
+}
+
+global let g_port = 0;
+global let g_rt = 0;
+global let g_done = 0;
+global let g_conn = 0;
+global let g_buf = 0;
+global let g_path = 0;
+
+func stat(k: int) -> int { return runtimeStat(Runtime { handle: g_rt }, k); }
+
+// ---- server ---------------------------------------------------------------------------------
+func handle(s: HttpStream) {
+    let p = path(s);
+    if (p == "/large") {
+        let b = Buffer { addr: g_buf, cap: 65536 };
+        mh(respond(s, 200, 1048576), "large head");
+        let mut sent = 0;
+        while (sent < 1048576) {
+            mh(writeBody(s, b, 65536), "large body");
+            sent = sent + 65536;
+        }
+        mh(finish(s), "large finish");
+    } else if (p == "/upload") {
+        let mut total = 0;
+        let mut open = true;
+        while (open) {
+            let r = nextChunk(s);
+            if (r.is_ok) { total = total + r.value; } else { open = false; }
+        }
+        mh(respondText(s, 200, $"{total}"), "upload");
+    } else {
+        mh(respondText(s, 200, "hello"), "small");
+    }
+}
+
+func streamTask(h: int) -> int {
+    let s = HttpStream { handle: h };
+    handle(s);
+    mh(freeStream(s), "free");
+    return 0;
+}
+
+func serveConn(h: int) -> int {
+    let c = httpServer(TcpStream { handle: h }, protoAuto()).value;
+    let mut open = true;
+    while (open) {
+        let r = nextRequest(c);
+        if (r.is_ok) {
+            if (rtaiohttpinfo(c.handle, 0) == 2) {
+                must(release(spawn(streamTask, r.value.handle).value), "spawn");
+            } else {
+                handle(r.value);
+                mh(freeStream(r.value), "free");
+            }
+        } else {
+            open = false;
+        }
+    }
+    let mut w = 0;
+    while (openStreams(c) > 0 && w < 3000) {
+        must(sleep(1), "drain");
+        w = w + 1;
+    }
+    let q = httpClose(c);
+    return 0;
+}
+
+func acceptLoop(lh: int) -> int {
+    let l = TcpListener { handle: lh };
+    let mut running = true;
+    while (running) {
+        let r = tcpAccept(l);
+        if (r.is_ok) {
+            must(release(spawn(serveConn, r.value.handle).value), "release");
+        } else {
+            running = false;
+        }
+    }
+    return 0;
+}
+
+// ---- client ---------------------------------------------------------------------------------
+func connect(proto: int) -> HttpConn {
+    let s = tcpConnect("127.0.0.1", g_port).value;
+    return httpClient(s, proto).value;
+}
+
+// One exchange; returns body bytes read.
+func exchange(c: HttpConn, method: string, t: string, upload: int) -> int {
+    let s = request(c, method, t).value;
+    mh(addHeader(s, "host", "localhost"), "host");
+    let b = Buffer { addr: g_buf, cap: 65536 };
+    if (upload > 0) {
+        mh(sendRequest(s, upload), "upload head");
+        let mut sent = 0;
+        while (sent < upload) {
+            let mut n = upload - sent;
+            if (n > 65536) { n = 65536; }
+            mh(writeBody(s, b, n), "upload body");
+            sent = sent + n;
+        }
+        mh(finish(s), "upload finish");
+    } else {
+        mh(sendRequest(s, 0), "send");
+    }
+    mh(awaitResponse(s), "response");
+    let mut total = 0;
+    let mut open = true;
+    while (open) {
+        let r = nextChunk(s);
+        if (r.is_ok) { total = total + r.value; } else { open = false; }
+    }
+    mh(freeStream(s), "free");
+    return total;
+}
+
+func h1Worker(n: int) -> int {
+    let c = connect(protoHttp1());
+    let mut i = 0;
+    while (i < n) {
+        let x = exchange(c, "GET", "/", 0);
+        i = i + 1;
+    }
+    mh(httpClose(c), "close");
+    must(send(Channel { handle: g_done }, 1), "done");
+    return 0;
+}
+
+func connWorker(n: int) -> int {
+    let mut i = 0;
+    while (i < n) {
+        let c = connect(protoHttp1());
+        let x = exchange(c, "GET", "/", 0);
+        mh(httpClose(c), "close");
+        i = i + 1;
+    }
+    must(send(Channel { handle: g_done }, 1), "done");
+    return 0;
+}
+
+func h2Worker(n: int) -> int {
+    let c = HttpConn { handle: g_conn };
+    let mut i = 0;
+    while (i < n) {
+        let x = exchange(c, "GET", "/", 0);
+        i = i + 1;
+    }
+    must(send(Channel { handle: g_done }, 1), "done");
+    return 0;
+}
+
+func waitAll(n: int) {
+    let mut k = 0;
+    while (k < n) {
+        must(recv(Channel { handle: g_done }), "wait");
+        k = k + 1;
+    }
+}
+
+func report(name: string, requests: int, bytes: int, us: int, cpu0: int, a0: int, c0: int) {
+    let cpu = stat(25) - cpu0;
+    let allocs = httpStat(0) - a0;
+    let copies = httpStat(4) + httpStat(5) + httpStat(6) + httpStat(7) - c0;
+    let mut rps = 0;
+    if (us > 0) { rps = requests * 1000000 / us; }
+    let mut lat = 0;
+    if (requests > 0) { lat = us / requests; }
+    let mut mbps = 0;
+    if (us > 0) { mbps = bytes / us; }
+    let mut cpuReq = 0;
+    if (requests > 0) { cpuReq = cpu / requests; }
+    outln($"BENCH name={name} requests={requests} us={us} rps={rps} avg_us={lat} mb_per_s={mbps} cpu_us_per_req={cpuReq} seg_allocs={allocs} copied_bytes_per_req=" + $"{copies / requests}" + $" peak_mem={stat(27)}");
+}
+
+func copiesNow() -> int { return httpStat(4) + httpStat(5) + httpStat(6) + httpStat(7); }
+
+func rootTask(arg: int) -> int {
+    let l = tcpListen("127.0.0.1", 0, 1024).value;
+    g_port = listenerPort(l);
+    let accTask = spawn(acceptLoop, l.handle).value;
+    let done = channel(0).value;
+    g_done = done.handle;
+    let b = bufferNew(65536).value;
+    g_buf = b.addr;
+    let mut f = 0;
+    while (f < 65536) {
+        must(bufferSet(b, f, 120), "fill");
+        f = f + 1;
+    }
+
+    // small GET, HTTP/1.1 keep-alive: 50 connections x 400 requests
+    let mut t0 = nowMicros();
+    let mut cpu0 = stat(25);
+    let mut a0 = httpStat(0);
+    let mut c0 = copiesNow();
+    let mut i = 0;
+    while (i < 50) {
+        must(release(spawn(h1Worker, 400).value), "w");
+        i = i + 1;
+    }
+    waitAll(50);
+    report("h1_small_get", 20000, 0, nowMicros() - t0, cpu0, a0, c0);
+
+    // connections/sec: connect + GET + close
+    t0 = nowMicros(); cpu0 = stat(25); a0 = httpStat(0); c0 = copiesNow();
+    i = 0;
+    while (i < 10) {
+        must(release(spawn(connWorker, 100).value), "w");
+        i = i + 1;
+    }
+    waitAll(10);
+    report("h1_connections", 1000, 0, nowMicros() - t0, cpu0, a0, c0);
+    must(sleep(500), "ports");
+
+    // large GET: 1 MiB responses
+    let c = connect(protoHttp1());
+    t0 = nowMicros(); cpu0 = stat(25); a0 = httpStat(0); c0 = copiesNow();
+    let mut bytes = 0;
+    i = 0;
+    while (i < 128) {
+        bytes = bytes + exchange(c, "GET", "/large", 0);
+        i = i + 1;
+    }
+    report("h1_large_get", 128, bytes, nowMicros() - t0, cpu0, a0, c0);
+
+    // small POST
+    t0 = nowMicros(); cpu0 = stat(25); a0 = httpStat(0); c0 = copiesNow();
+    i = 0;
+    while (i < 5000) {
+        let x = exchange(c, "POST", "/upload", 512);
+        i = i + 1;
+    }
+    report("h1_small_post", 5000, 5000 * 512, nowMicros() - t0, cpu0, a0, c0);
+
+    // large streaming POST: 16 x 16 MiB
+    mh(setDefaultLimit(limitBodySize(), 1073741824), "limit");
+    let big = connect(protoHttp1());
+    t0 = nowMicros(); cpu0 = stat(25); a0 = httpStat(0); c0 = copiesNow();
+    i = 0;
+    while (i < 16) {
+        let x = exchange(big, "POST", "/upload", 16777216);
+        i = i + 1;
+    }
+    report("h1_large_streaming_post", 16, 16 * 16777216, nowMicros() - t0, cpu0, a0, c0);
+    mh(httpClose(big), "close");
+    mh(httpClose(c), "close");
+
+    // HTTP/2 multiplexing: one connection, 100 concurrent streams, 20000 requests
+    let h2 = connect(protoHttp2());
+    g_conn = h2.handle;
+    let warm = exchange(h2, "GET", "/", 0);
+    t0 = nowMicros(); cpu0 = stat(25); a0 = httpStat(0); c0 = copiesNow();
+    i = 0;
+    while (i < 100) {
+        must(release(spawn(h2Worker, 200).value), "w");
+        i = i + 1;
+    }
+    waitAll(100);
+    report("h2_multiplexed_small_get", 20000, 0, nowMicros() - t0, cpu0, a0, c0);
+
+    // HTTP/2 sequential latency and large GET
+    t0 = nowMicros(); cpu0 = stat(25); a0 = httpStat(0); c0 = copiesNow();
+    i = 0;
+    while (i < 2000) {
+        let x = exchange(h2, "GET", "/", 0);
+        i = i + 1;
+    }
+    report("h2_sequential_latency", 2000, 0, nowMicros() - t0, cpu0, a0, c0);
+    t0 = nowMicros(); cpu0 = stat(25); a0 = httpStat(0); c0 = copiesNow();
+    bytes = 0;
+    i = 0;
+    while (i < 64) {
+        bytes = bytes + exchange(h2, "GET", "/large", 0);
+        i = i + 1;
+    }
+    report("h2_large_get", 64, bytes, nowMicros() - t0, cpu0, a0, c0);
+    mh(httpClose(h2), "close");
+
+    // many idle keep-alive connections: memory per connection
+    must(sleep(300), "settle");
+    let m0 = stat(28);
+    let mut idle = 0;
+    let mut conns = 0;
+    let keep = channel(0).value;
+    i = 0;
+    while (i < 500) {
+        let ic = connect(protoHttp1());
+        let x = exchange(ic, "GET", "/", 0);
+        must(send(keep, ic.handle), "keep");
+        i = i + 1;
+    }
+    must(sleep(300), "settle");
+    let perConn = (stat(28) - m0) / 500;
+    outln($"BENCH name=idle_keepalive_connections connections=500 bytes_per_connection={perConn}");
+    must(freeChannel(keep), "free");
+
+    must(listenerClose(l), "listener close");
+    must(join(accTask), "accept");
+    must(freeChannel(done), "free");
+    must(bufferFree(b), "free");
+    return 42;
+}
+
+pub func main() -> int {
+    let rt = runtimeCreate(0).value;
+    let st = enableHttpStats(true);
+    g_rt = rt.handle;
+    must(runtimeRun(rt, rootTask, 0), "run");
+    must(runtimeShutdown(rt), "shutdown");
+    must(runtimeJoin(rt, 20000), "join");
+    let d = runtimeDestroy(rt);
+    outln("BENCH DONE");
+    return 0;
+}

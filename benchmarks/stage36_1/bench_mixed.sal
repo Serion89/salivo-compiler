@@ -1,0 +1,154 @@
+module main;
+
+// Benchmark E - mixed workload: CPU tasks + TCP round trips + timers + channels at once.
+
+><salivo.std.core::{Result, panic};
+><salivo.std.runtime::{
+    expectListener, expectStream,
+    AioError, Runtime, Task, Channel, TcpListener, TcpStream, Buffer,
+    runtimeCreate, runtimeStart, runtimeRun, runtimeShutdown, runtimeJoin, runtimeDestroy, runtimeStat,
+    spawn, join, release, sleep, yieldNow, channel, send, recv, closeChannel, freeChannel, nowMicros,
+    tcpListen, listenerPort, tcpAccept, listenerClose, tcpConnect, tcpRead, tcpReadExact, tcpWrite, tcpClose,
+    bufferNew, bufferFree, bufferPutText
+};
+
+func must(r: Result<int, AioError>, what: string) -> int {
+    if (!r.is_ok) { panic("FAIL: " + what); }
+    return r.value;
+}
+
+global let g_port = 0;
+global let g_done = 0;
+global let g_chan = 0;
+
+func cpuTask(n: int) -> int {
+    let mut acc = 0;
+    let mut i = 0;
+    while (i < n) {
+        acc = (acc * 31 + i) % 1000003;
+        if (i % 5000 == 0) { let y = yieldNow(); }
+        i = i + 1;
+    }
+    rtatomicintfetchadd(g_done, 1);
+    return acc;
+}
+
+func echoConn(h: int) -> int {
+    let s = TcpStream { handle: h };
+    let b = bufferNew(1024).value;
+    let mut open = true;
+    while (open) {
+        let r = tcpRead(s, b, 1024);
+        if (r.is_ok) {
+            let w = tcpWrite(s, b, r.value);
+            if (!w.is_ok) { open = false; }
+        } else {
+            open = false;
+        }
+    }
+    let c = tcpClose(s);
+    must(bufferFree(b), "free");
+    return 0;
+}
+
+func acceptLoop(lh: int) -> int {
+    let l = TcpListener { handle: lh };
+    let mut running = true;
+    while (running) {
+        let r = tcpAccept(l);
+        if (r.is_ok) {
+            must(release(spawn(echoConn, r.value.handle).value), "conn");
+        } else {
+            running = false;
+        }
+    }
+    return 0;
+}
+
+func netTask(x: int) -> int {
+    let c = expectStream(tcpConnect("127.0.0.1", g_port), "connect");
+    let b = bufferNew(32).value;
+    let n = bufferPutText(b, "mixed-workload-payload-32-bytes!");
+    let mut i = 0;
+    while (i < 100) {
+        must(tcpWrite(c, b, n), "w");
+        must(tcpReadExact(c, b, n), "r");
+        i = i + 1;
+    }
+    must(tcpClose(c), "c");
+    must(bufferFree(b), "f");
+    rtatomicintfetchadd(g_done, 1);
+    return 0;
+}
+
+func timerTask(ms: int) -> int {
+    let mut i = 0;
+    while (i < 10) {
+        must(sleep(ms), "sleep");
+        i = i + 1;
+    }
+    rtatomicintfetchadd(g_done, 1);
+    return 0;
+}
+
+func chanTask(x: int) -> int {
+    let ch = Channel { handle: g_chan };
+    let mut i = 0;
+    while (i < 2000) {
+        must(send(ch, i), "send");
+        must(recv(ch), "recv");
+        i = i + 1;
+    }
+    rtatomicintfetchadd(g_done, 1);
+    return 0;
+}
+
+func benchRoot(rtHandle: int) -> int {
+    let l = expectListener(tcpListen("127.0.0.1", 0, 1024), "listen");
+    g_port = listenerPort(l);
+    must(release(spawn(acceptLoop, l.handle).value), "server");
+    g_done = rtatomicintcreate(0);
+    g_chan = channel(16).value.handle;
+    let t0 = nowMicros();
+    let mut i = 0;
+    while (i < 32) {
+        must(release(spawn(cpuTask, 2000000).value), "cpu");
+        must(release(spawn(netTask, i).value), "net");
+        must(release(spawn(timerTask, 1 + i % 5).value), "timer");
+        must(release(spawn(chanTask, i).value), "chan");
+        i = i + 1;
+    }
+    while (rtatomicintload(g_done) < 128) {
+        must(sleep(2), "wait");
+    }
+    let wallUs = nowMicros() - t0;
+    must(listenerClose(l), "close");
+    must(freeChannel(Channel { handle: g_chan }), "free");
+    outln($"BENCH name=E_mixed tasks=128 cpu_tasks=32 net_tasks=32 timer_tasks=32 chan_tasks=32 wall_us={wallUs}");
+    return 0;
+}
+
+pub func main() -> int {
+    let t0 = nowMicros();
+    let rt = runtimeCreate(0).value;
+    must(runtimeStart(rt), "start");
+    let startUs = nowMicros() - t0;
+    let b0 = nowMicros();
+    must(runtimeRun(rt, benchRoot, rt.handle), "bench");
+    let wallUs = nowMicros() - b0;
+    let workers = runtimeStat(rt, 0);
+    let mut busy = 0;
+    let mut w = 0;
+    while (w < workers) {
+        busy = busy + runtimeStat(rt, 200 + w);
+        w = w + 1;
+    }
+    let t1 = nowMicros();
+    must(runtimeShutdown(rt), "shutdown");
+    must(runtimeJoin(rt, 30000), "join");
+    let stopUs = nowMicros() - t1;
+    let peak = runtimeStat(rt, 27);
+    must(runtimeDestroy(rt), "destroy");
+    outln($"RUNTIME workers={workers} wall_us={wallUs} worker_busy_us={busy} runtime_start_us={startUs} runtime_shutdown_us={stopUs} peak_bytes={peak}");
+    return 0;
+}

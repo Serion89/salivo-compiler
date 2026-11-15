@@ -1,0 +1,177 @@
+module runtime.mem;
+// SPDX-License-Identifier: Apache-2.0
+
+// =============================================================================
+// Port of CRT memory functions to Salivo (Phase 8 Step 1)
+//
+// Exported C functions ported from crates/salivo_backend/src/salivo_task_runtime.c:
+// 1. rtmemcopy(src_addr: int, dest_addr: int, count_bytes: int)
+//    Copies count_bytes from src_addr to dest_addr.
+//    Error paths: src_addr == 0, dest_addr == 0, count_bytes <= 0, src == dest -> no-op.
+// 2. rtmemmove(src_addr: int, dest_addr: int, count_bytes: int)
+//    Copies count_bytes from src_addr to dest_addr, handling overlapping memory correctly.
+//    Error paths: src_addr == 0, dest_addr == 0, count_bytes <= 0, src == dest -> no-op.
+// 3. rtmemfill(dest_addr: int, val: int, count_bytes: int)
+//    Sets count_bytes starting at dest_addr to (val & 0xFF).
+//    Error paths: dest_addr == 0, count_bytes <= 0 -> no-op.
+// 4. salivo_mem_read_byte(addr: int, offset: int) -> int
+//    Reads single unsigned byte from (addr + offset).
+//    Error paths: addr == 0, offset < 0 -> returns 0.
+// 5. salivo_mem_write_byte(addr: int, offset: int, val: int)
+//    Writes single byte (val & 0xFF) to (addr + offset).
+//    Error paths: addr == 0, offset < 0 -> no-op.
+// 6. salivo_hash_bytes(addr: int, len: int) -> int
+//    Computes 64-bit FNV-1a hash over len bytes starting at addr.
+//    Error paths: addr == 0, len <= 0 -> returns 0.
+// 7. salivo_mem_read_i64(addr: int, offset: int) -> int
+//    Reads 64-bit integer from (addr + offset).
+//    Error paths: addr == 0, offset < 0 -> returns 0.
+// 8. salivo_mem_write_i64(addr: int, offset: int, val: int)
+//    Writes 64-bit integer val to (addr + offset).
+//    Error paths: addr == 0, offset < 0 -> no-op.
+// 9. salivo_mem_cmp(s1: int, s2: int, n: int) -> int
+//    Compares first n bytes of s1 and s2. Returns difference (s1[i] - s2[i]), or 0 if equal.
+//    Error paths: s1 == s2 || n <= 0 -> 0; s1 == 0 -> -1; s2 == 0 -> 1.
+// =============================================================================
+
+/// Copies count_bytes from src_addr to dest_addr
+pub func rtmemcopy(src_addr: int, dest_addr: int, count_bytes: int) {
+    if (src_addr == 0 || dest_addr == 0 || count_bytes <= 0 || src_addr == dest_addr) {
+        return;
+    }
+    let words = count_bytes >> 3;
+    let mut i = 0;
+    while (i < words) {
+        let off = i << 3;
+        rtmemwritei64(dest_addr, off, rtmemreadi64(src_addr, off));
+        i = i + 1;
+    }
+    let mut rem = words << 3;
+    while (rem < count_bytes) {
+        rtmemwritebyte(dest_addr, rem, rtmemreadbyte(src_addr, rem));
+        rem = rem + 1;
+    }
+}
+
+/// Copies count_bytes from src_addr to dest_addr, handling overlapping buffers safely
+pub func rtmemmove(src_addr: int, dest_addr: int, count_bytes: int) {
+    if (src_addr == 0 || dest_addr == 0 || count_bytes <= 0 || src_addr == dest_addr) {
+        return;
+    }
+    if (dest_addr > src_addr && dest_addr < src_addr + count_bytes) {
+        // Overlapping with dest > src: copy backwards from end to avoid clobbering
+        let mut i = count_bytes - 1;
+        while (i >= 0) {
+            rtmemwritebyte(dest_addr, i, rtmemreadbyte(src_addr, i));
+            i = i - 1;
+        }
+        return;
+    }
+    // Non-overlapping or backward copy: copy forwards word by word
+    let words = count_bytes >> 3;
+    let mut i = 0;
+    while (i < words) {
+        let off = i << 3;
+        rtmemwritei64(dest_addr, off, rtmemreadi64(src_addr, off));
+        i = i + 1;
+    }
+    let mut rem = words << 3;
+    while (rem < count_bytes) {
+        rtmemwritebyte(dest_addr, rem, rtmemreadbyte(src_addr, rem));
+        rem = rem + 1;
+    }
+}
+
+/// Fills count_bytes at dest_addr with (val & 0xFF)
+pub func rtmemfill(dest_addr: int, val: int, count_bytes: int) {
+    if (dest_addr == 0 || count_bytes <= 0) {
+        return;
+    }
+    let b = val & 255;
+    let w1 = b | (b << 8);
+    let w2 = w1 | (w1 << 16);
+    let word = w2 | (w2 << 32);
+
+    let words = count_bytes >> 3;
+    let mut i = 0;
+    while (i < words) {
+        let off = i << 3;
+        rtmemwritei64(dest_addr, off, word);
+        i = i + 1;
+    }
+    let mut rem = words << 3;
+    while (rem < count_bytes) {
+        rtmemwritebyte(dest_addr, rem, b);
+        rem = rem + 1;
+    }
+}
+
+/// Size of the salivo_alloc block at addr, or -1 when addr is not one. The allocator writes a 48-byte
+/// SalivoMemHeader (salivo_task_runtime.c) before each block: user_ptr +8, size +16, magic +32 ("SALIVOME").
+func salivo_mem_block_size(addr: int) -> int {
+    if (addr >= 0 && addr < 48) { return 0 - 1; }
+    let hdr = addr - 48;
+    if (rtmemreadi64(hdr, 32) != 5999160056498572613 || rtmemreadi64(hdr, 8) != addr) { return 0 - 1; }
+    return rtmemreadi64(hdr, 16);
+}
+
+/// C kept these checked against the block size: an access past the end of a salivo_alloc block is ignored
+/// (read 0, write dropped). `offset > size - n` instead of `offset + n > size`: offset + n can wrap here.
+pub func salivo_mem_read_byte(addr: int, offset: int) -> int {
+    if (addr == 0 || offset < 0) { return 0; }
+    let size = salivo_mem_block_size(addr);
+    if (size >= 0 && offset > size - 1) { return 0; }
+    return rtmemreadbyte(addr, offset);
+}
+
+pub func salivo_mem_write_byte(addr: int, offset: int, val: int) {
+    if (addr == 0 || offset < 0) { return; }
+    let size = salivo_mem_block_size(addr);
+    if (size >= 0 && offset > size - 1) { return; }
+    rtmemwritebyte(addr, offset, val);
+}
+
+pub func salivo_mem_read_i64(addr: int, offset: int) -> int {
+    if (addr == 0 || offset < 0) { return 0; }
+    let size = salivo_mem_block_size(addr);
+    if (size >= 0 && offset > size - 8) { return 0; }
+    return rtmemreadi64(addr, offset);
+}
+
+pub func salivo_mem_write_i64(addr: int, offset: int, val: int) {
+    if (addr == 0 || offset < 0) { return; }
+    let size = salivo_mem_block_size(addr);
+    if (size >= 0 && offset > size - 8) { return; }
+    rtmemwritei64(addr, offset, val);
+}
+
+pub func salivo_hash_bytes(addr: int, len: int) -> int {
+    if (addr == 0 || len <= 0) { return 0; }
+    let mut h = -3750763034362895579;
+    let mut i = 0;
+    while (i < len) {
+        let b = rtmemreadbyte(addr, i);
+        h = h ^ b;
+        h = h * 1099511628211;
+        i = i + 1;
+    }
+    return h & 9223372036854775807;
+}
+
+/// Compares first n bytes of s1 and s2
+pub func salivo_mem_cmp(s1: int, s2: int, n: int) -> int {
+    if (s1 == s2 || n <= 0) { return 0; }
+    if (s1 == 0) { return 0 - 1; }
+    if (s2 == 0) { return 1; }
+    let mut i = 0;
+    while (i < n) {
+        let b1 = rtmemreadbyte(s1, i);
+        let b2 = rtmemreadbyte(s2, i);
+        if (b1 != b2) {
+            return b1 - b2;
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+

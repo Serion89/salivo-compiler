@@ -1,0 +1,681 @@
+module compiler.stage3.native.coff_writer;
+// SPDX-License-Identifier: FSL-1.1-Apache-2.0
+
+// x86-64 COFF object writer (phase 3a): .text from isel_x64.sal, and .data/.rdata/.bss/.tls$
+// from the module's globals. Relocations: REL32 and SECREL from code, ADDR64 from data.
+// Unwind info: each function's UNWIND_INFO follows its code in its own .text section, and its
+// RUNTIME_FUNCTION sits in a .pdata section associative to that .text, so section GC keeps both
+// exactly when the function is live.
+// Symbols are created only for definitions and for referenced undefined names, so unused
+// declarations never reach the linker.
+
+
+><compiler.stage3.native.rawvec::{rvNew, rvLen, rvGet, rvSet, rvPush, rvFree, rvFilled};
+><compiler.stage3.native.lir::{LirModule, lirNumSyms, lirSymName, lirNumFuncs, lirFunc, lirFuncSym, lirFlags, lirNumDebugFiles, lirDebugFile, lirLineFile, lirLineNo, mget, mlen, M_GSYM, M_GKIND, M_GALIGN, M_GOFF, M_GLEN, M_GDATA, M_GFLAGS, M_RGLOB, M_ROFF, M_RSYM, M_RADD, G_DATA, G_RODATA, G_BSS, G_TLS, FN_EXPORT};
+><compiler.stage3.native.isel_x64::{XI_CODE, XI_RPOS, XI_RSYM, XI_RTYPE, XI_FOFF, XI_FUNW, XI_SAVE, XI_XSV, XI_LPOS, XI_LLINE, XI_LFUN};
+><compiler.stage3.native.sys::{nsAllocZero, nsDealloc, nsWrite8, nsFileOpen, nsFileOk, nsFileWrite, nsFileClose};
+
+const CW_ADDR64: int = 1;      // IMAGE_REL_AMD64_ADDR64
+const CW_ADDR32NB: int = 3;    // IMAGE_REL_AMD64_ADDR32NB (image-relative)
+const CW_SECTION: int = 10;    // IMAGE_REL_AMD64_SECTION (section index)
+const CW_SECREL: int = 11;     // IMAGE_REL_AMD64_SECREL (offset in the section)
+
+/// Appends n little-endian bytes of v.
+func cwU(b: int, v: int, n: int) {
+    let mut x = v;
+    for (let mut i = 0; i < n; i = i + 1) {
+        let lo = ((x % 256) + 256) % 256;
+        rvPush(b, lo);
+        x = (x - lo) / 256;
+    }
+}
+
+func cwPad(b: int, n: int) { while (rvLen(b) < n) { rvPush(b, 0); } }
+
+func cwAlign(v: int, a: int) -> int { return ((v + a - 1) / a) * a; }
+
+func cwSecName(k: int) -> string {
+    if (k == 0) { return ".text"; }
+    if (k == 1) { return ".data"; }
+    if (k == 2) { return ".rdata"; }
+    if (k == 3) { return ".bss"; }
+    if (k == 5) { return ".pdata"; }
+    if (k == 6) { return ".debug$S"; }
+    return ".tls$";
+}
+
+func cwSecFlags(k: int, align: int) -> int {
+    let mut lg = 0;
+    while ((1 << lg) < align) { lg = lg + 1; }
+    let al = (lg + 1) * 1048576;
+    if (k == 0) { return 1610612768 + al; }      // code, execute, read
+    if (k == 2 || k == 5) { return 1073741888 + al; }      // initialized data, read
+    if (k == 3) { return 3221225600 + al; }      // uninitialized data, read, write
+    if (k == 6) { return 1107296320 + al; }      // initialized data, discardable, read
+    return 3221225536 + al;                      // initialized data, read, write
+}
+
+func cwKind(kind: int) -> int {
+    if (kind == G_DATA) { return 1; }
+    if (kind == G_RODATA) { return 2; }
+    if (kind == G_BSS) { return 3; }
+    return 4;
+}
+
+/// Pushes an 8-byte symbol or section name: inline when it fits, else "/n" or a string-table offset.
+func cwName(out: int, strtab: int, name: string, isSection: bool) {
+    let n = len(name);
+    if (n <= 8) {
+        for (let mut i = 0; i < 8; i = i + 1) {
+            if (i < n) { rvPush(out, rtcharat(name, i)); } else { rvPush(out, 0); }
+        }
+        return;
+    }
+    let off = rvLen(strtab) + 4;
+    for (let mut i = 0; i < n; i = i + 1) { rvPush(strtab, rtcharat(name, i)); }
+    rvPush(strtab, 0);
+    if (isSection) {
+        let t = "/" + intstr(off);
+        for (let mut i = 0; i < 8; i = i + 1) {
+            if (i < len(t)) { rvPush(out, rtcharat(t, i)); } else { rvPush(out, 0); }
+        }
+        return;
+    }
+    cwU(out, 0, 4);
+    cwU(out, off, 4);
+}
+
+/// Appends function f's UNWIND_INFO (4-aligned) to its code bytes b; returns its offset.
+/// Prologue: push rbp; mov rbp, rsp; push the registers in mask (increasing order); sub rsp, frame
+/// (or the __chkstk sequence); movups of the saved xmm6-15 to [rsp + base + 16k]. Frames have a
+/// fixed size, so the unwind info is rsp-based (no frame register; rbp only chains frames for
+/// Kiln's own backtraces) and the codes are, latest first: SAVE_XMM128 per saved xmm, the
+/// allocation, PUSH_NONVOL per pushed register, PUSH_NONVOL rbp. Epilogues use the `add rsp`
+/// form the unwinder recognizes.
+func cwUnwind(b: int, funw: int, f: int, mask: int, xsv: int) -> int {
+    let pushEnd = rvGet(funw, 4 * f);
+    let movEnd = rvGet(funw, 4 * f + 1);
+    let end = rvGet(funw, 4 * f + 2);
+    let frame = rvGet(funw, 4 * f + 3);
+    let xmask = rvGet(xsv, 3 * f);
+    let xend = rvGet(xsv, 3 * f + 1);
+    let xbase = rvGet(xsv, 3 * f + 2);
+    let mut nx = 0;
+    for (let mut r = 6; r < 16; r = r + 1) {
+        if ((xmask / (1 << r)) % 2 == 1) { nx = nx + 1; }
+    }
+    cwPad(b, cwAlign(rvLen(b), 4));
+    let at = rvLen(b);
+    let mut np = 0;
+    for (let mut r = 0; r < 16; r = r + 1) {
+        if ((mask / (1 << r)) % 2 == 1) { np = np + 1; }
+    }
+    let mut ak = 2;                             // slots of the allocation code
+    if (frame <= 128) { ak = 1; } else if (frame > 524280) { ak = 3; }
+    // no frame pointer (Win64 Kiln frames): the push and mov ends are 0, no rbp code
+    let fp = movEnd != 0;
+    let mut n = ak + np + 2 * nx;
+    if (fp) { n = n + 1; }
+    rvPush(b, 1);                               // version 1, no handler
+    rvPush(b, xend);                            // size of prologue
+    rvPush(b, n);                               // count of codes
+    rvPush(b, 0);                               // no frame register
+    let mut xk = 0;
+    for (let mut r = 6; r < 16; r = r + 1) {
+        if ((xmask / (1 << r)) % 2 == 1) {
+            rvPush(b, xend);
+            rvPush(b, 8 + 16 * r);              // UWOP_SAVE_XMM128 r, offset / 16 in the next slot
+            cwU(b, (xbase + 16 * xk) / 16, 2);
+            xk = xk + 1;
+        }
+    }
+    rvPush(b, end);
+    if (ak == 1) {
+        rvPush(b, 2 + 16 * ((frame - 8) / 8));  // UWOP_ALLOC_SMALL
+    } else if (ak == 2) {
+        rvPush(b, 1);                           // UWOP_ALLOC_LARGE, size / 8 in the next slot
+        cwU(b, frame / 8, 2);
+    } else {
+        rvPush(b, 17);                          // UWOP_ALLOC_LARGE, 32-bit size in two slots
+        cwU(b, frame, 4);
+    }
+    // push ends: rbx rsi rdi take one byte, r12-r15 two
+    let mut at2 = movEnd;
+    let ends = rvNew();
+    for (let mut r = 0; r < 16; r = r + 1) {
+        if ((mask / (1 << r)) % 2 == 1) {
+            at2 = at2 + 1;
+            if (r >= 8) { at2 = at2 + 1; }
+            rvPush(ends, at2);
+        }
+    }
+    let mut k = rvLen(ends);
+    for (let mut r = 15; r >= 0; r = r - 1) {
+        if ((mask / (1 << r)) % 2 == 1) {
+            k = k - 1;
+            rvPush(b, rvGet(ends, k));
+            rvPush(b, 16 * r);                  // UWOP_PUSH_NONVOL r
+        }
+    }
+    rvFree(ends);
+    if (fp) {
+        rvPush(b, pushEnd);
+        rvPush(b, 80);                          // UWOP_PUSH_NONVOL rbp
+    }
+    if (n % 2 == 1) { cwU(b, 0, 2); }           // the code array has an even number of slots
+    return at;
+}
+
+// ---- CodeView (debug info): .debug$S sections, read by lld-link and Kiln's PDB writer (link_pe) ----
+
+/// Pads b with zeros to a multiple of 4.
+func cwPad4(b: int) { while (rvLen(b) % 4 != 0) { rvPush(b, 0); } }
+
+/// Appends a C string.
+func cwStr(b: int, s: string) {
+    for (let mut i = 0; i < len(s); i = i + 1) { rvPush(b, rtcharat(s, i)); }
+    rvPush(b, 0);
+}
+
+/// Starts a subsection of the given kind; returns where its length goes.
+func cwSubBegin(b: int, kind: int) -> int {
+    cwU(b, kind, 4);
+    cwU(b, 0, 4);
+    return rvLen(b) - 4;
+}
+
+/// Ends the subsection whose length sits at at (the length excludes the padding).
+func cwSubEnd(b: int, at: int) {
+    let n = rvLen(b) - at - 4;
+    rvSet(b, at, n % 256);
+    rvSet(b, at + 1, (n / 256) % 256);
+    rvSet(b, at + 2, (n / 65536) % 256);
+    rvSet(b, at + 3, n / 16777216);
+    cwPad4(b);
+}
+
+/// Ends a symbol record started at at (its length field), padded to 4 bytes.
+func cwRecEnd(b: int, at: int) {
+    cwPad4(b);
+    let n = rvLen(b) - at - 2;
+    rvSet(b, at, n % 256);
+    rvSet(b, at + 1, n / 256);
+}
+
+/// The object-wide .debug$S: the string table (file paths) and one checksum entry (no checksum)
+/// per file, 8 bytes each, so file k's checksum offset is 8k.
+func cwDebugGlobal(m: LirModule, b: int) {
+    cwU(b, 4, 4);                               // CV_SIGNATURE_C13
+    let sym = cwSubBegin(b, 241);               // DEBUG_S_SYMBOLS: S_OBJNAME, S_COMPILE3
+    let r1 = rvLen(b);
+    cwU(b, 0, 2);
+    cwU(b, 4353, 2);                            // S_OBJNAME
+    cwU(b, 0, 4);
+    cwStr(b, "kiln.obj");
+    cwRecEnd(b, r1);
+    let r2 = rvLen(b);
+    cwU(b, 0, 2);
+    cwU(b, 4412, 2);                            // S_COMPILE3
+    cwU(b, 0, 4);                               // language C
+    cwU(b, 208, 2);                             // CV_CFL_X64
+    for (let mut k = 0; k < 8; k = k + 1) { cwU(b, 0, 2); }
+    cwStr(b, "Salivo Kiln");
+    cwRecEnd(b, r2);
+    cwSubEnd(b, sym);
+    let st = cwSubBegin(b, 243);                // DEBUG_S_STRINGTABLE
+    let base = rvLen(b);
+    rvPush(b, 0);
+    let offs = rvNew();
+    for (let mut k = 0; k < lirNumDebugFiles(m); k = k + 1) {
+        rvPush(offs, rvLen(b) - base);
+        cwStr(b, lirDebugFile(m, k));
+    }
+    cwSubEnd(b, st);
+    let ck = cwSubBegin(b, 244);                // DEBUG_S_FILECHKSMS
+    for (let mut k = 0; k < rvLen(offs); k = k + 1) {
+        cwU(b, rvGet(offs, k), 4);
+        cwU(b, 0, 4);                           // checksum size 0, kind none, padding
+    }
+    cwSubEnd(b, ck);
+    rvFree(offs);
+}
+
+/// Function f's .debug$S: S_GPROC32 (S_LPROC32 when not exported) and S_END, then its line table
+/// (one block per run of rows in the same file). The symbol and line headers take SECREL and
+/// SECTION relocations against the function (positions appended to rpos/rtype for sym).
+func cwDebugFunc(m: LirModule, s: int, f: int, b: int, rpos: int, rsym: int, rtype: int, size: int) {
+    let fn = lirFunc(m, f);
+    let sym = lirFuncSym(fn);
+    let funw = rvGet(s, XI_FUNW);
+    cwU(b, 4, 4);
+    let ss = cwSubBegin(b, 241);
+    let r = rvLen(b);
+    cwU(b, 0, 2);
+    if ((lirFlags(fn) & FN_EXPORT) != 0) { cwU(b, 4368, 2); } else { cwU(b, 4367, 2); }    // S_GPROC32 / S_LPROC32
+    cwU(b, 0, 12);                              // parent, end, next (the linker fills them in)
+    cwU(b, size, 4);
+    cwU(b, rvGet(funw, 4 * f + 2), 4);          // debug start: prologue end
+    cwU(b, size, 4);                            // debug end
+    cwU(b, 0, 4);                               // no type
+    rvPush(rpos, rvLen(b));
+    rvPush(rsym, sym);
+    rvPush(rtype, CW_SECREL);
+    cwU(b, 0, 4);
+    rvPush(rpos, rvLen(b));
+    rvPush(rsym, sym);
+    rvPush(rtype, CW_SECTION);
+    cwU(b, 0, 2);
+    rvPush(b, 0);                               // flags
+    cwStr(b, lirSymName(m, sym));
+    cwRecEnd(b, r);
+    cwU(b, 2, 2);
+    cwU(b, 6, 2);                               // S_END
+    cwSubEnd(b, ss);
+    let lpos = rvGet(s, XI_LPOS);
+    let lline = rvGet(s, XI_LLINE);
+    let lfun = rvGet(s, XI_LFUN);
+    let first = rvGet(lfun, f);
+    let mut last = rvLen(lpos);
+    if (f + 1 < rvLen(lfun)) { last = rvGet(lfun, f + 1); }
+    if (last <= first) { return; }
+    let start = rvGet(rvGet(s, XI_FOFF), f);
+    let ls = cwSubBegin(b, 242);                // DEBUG_S_LINES
+    rvPush(rpos, rvLen(b));
+    rvPush(rsym, sym);
+    rvPush(rtype, CW_SECREL);
+    cwU(b, 0, 4);
+    rvPush(rpos, rvLen(b));
+    rvPush(rsym, sym);
+    rvPush(rtype, CW_SECTION);
+    cwU(b, 0, 2);
+    cwU(b, 0, 2);                               // flags: no columns
+    cwU(b, size, 4);
+    let mut q = first;
+    while (q < last) {
+        let file = lirLineFile(rvGet(lline, q));
+        let mut e = q;
+        while (e < last && lirLineFile(rvGet(lline, e)) == file) { e = e + 1; }
+        cwU(b, 8 * file, 4);
+        cwU(b, e - q, 4);
+        cwU(b, 12 + 8 * (e - q), 4);
+        for (let mut k = q; k < e; k = k + 1) {
+            cwU(b, rvGet(lpos, k) - start, 4);
+            cwU(b, lirLineNo(rvGet(lline, k)) + 2147483648, 4);    // is a statement
+        }
+        q = e;
+    }
+    cwSubEnd(b, ls);
+}
+
+func cwSave(path: string, b: int) -> string {
+    let f = nsFileOpen(path, "wb");
+    if (!nsFileOk(f)) { return "cannot write " + path; }
+    let n = rvLen(b);
+    let buf = nsAllocZero(n + 16, 16);
+    for (let mut i = 0; i < n; i = i + 1) { nsWrite8(buf, i, rvGet(b, i)); }
+    nsFileWrite(f, buf, n);
+    nsFileClose(f);
+    nsDealloc(buf, n + 16, 16);
+    return "";
+}
+
+/// Writes m's code (isel state s) and data as a COFF object at path; returns "" or an error.
+/// Each function gets its own COMDAT .text section (like -ffunction-sections), so the linker's
+/// section GC drops functions nothing reaches and reports exactly the imports live code calls.
+pub func coffWrite(m: LirModule, s: int, path: string) -> string {
+    let nf = lirNumFuncs(m);
+    let code = rvGet(s, XI_CODE);
+    let foff = rvGet(s, XI_FOFF);
+    // section slots: [0, nf) one per function, then data kinds 1-4 (data, rdata, bss, tls),
+    // then [nf + 4, 2 nf + 4) the .pdata of each function; with debug info, [2 nf + 4, 3 nf + 4)
+    // each function's .debug$S and slot 3 nf + 4 the object's
+    let dbg = lirNumDebugFiles(m) > 0;
+    let mut nslot = 2 * nf + 4;
+    if (dbg) { nslot = 3 * nf + 5; }
+    let pd0 = nf + 4;
+    let db0 = 2 * nf + 4;
+    let bytes = rvNew();
+    let rpos = rvNew();
+    let rsym = rvNew();
+    let rtype = rvNew();
+    let skind = rvNew();
+    let salign = rvNew();
+    for (let mut j = 0; j < nslot; j = j + 1) {
+        rvPush(bytes, rvNew());
+        rvPush(rpos, rvNew());
+        rvPush(rsym, rvNew());
+        rvPush(rtype, rvNew());
+        if (j < nf) {
+            rvPush(skind, 0);
+            rvPush(salign, 64);
+        } else if (j >= db0) {
+            rvPush(skind, 6);
+            rvPush(salign, 4);
+        } else if (j >= pd0) {
+            rvPush(skind, 5);
+            rvPush(salign, 4);
+        } else {
+            rvPush(skind, j - nf + 1);
+            rvPush(salign, 1);
+        }
+    }
+    for (let mut f = 0; f < nf; f = f + 1) {
+        let start = rvGet(foff, f);
+        let mut end = rvLen(code);
+        if (f + 1 < nf) { end = rvGet(foff, f + 1); }
+        let b = rvGet(bytes, f);
+        for (let mut i = start; i < end; i = i + 1) { rvPush(b, rvGet(code, i)); }
+    }
+    // unwind info after each function's code, and its RUNTIME_FUNCTION (begin, end, unwind info)
+    let funw = rvGet(s, XI_FUNW);
+    let fsz = rvNew();
+    for (let mut f = 0; f < nf; f = f + 1) {
+        let b = rvGet(bytes, f);
+        let size = rvLen(b);
+        rvPush(fsz, size);
+        let info = cwUnwind(b, funw, f, rvGet(rvGet(s, XI_SAVE), f), rvGet(s, XI_XSV));
+        let pd = rvGet(bytes, pd0 + f);
+        cwU(pd, 0, 4);
+        cwU(pd, size, 4);
+        cwU(pd, info, 4);
+        let sym = lirFuncSym(lirFunc(m, f));
+        for (let mut k = 0; k < 3; k = k + 1) {
+            rvPush(rvGet(rpos, pd0 + f), 4 * k);
+            rvPush(rvGet(rsym, pd0 + f), sym);
+            rvPush(rvGet(rtype, pd0 + f), CW_ADDR32NB);
+        }
+    }
+    if (dbg) {
+        for (let mut f = 0; f < nf; f = f + 1) {
+            cwDebugFunc(m, s, f, rvGet(bytes, db0 + f), rvGet(rpos, db0 + f), rvGet(rsym, db0 + f), rvGet(rtype, db0 + f), rvGet(fsz, f));
+        }
+        cwDebugGlobal(m, rvGet(bytes, 3 * nf + 4));
+    }
+    // code relocations, assigned to the function whose bytes hold them (positions only grow)
+    let xpos = rvGet(s, XI_RPOS);
+    let mut fcur = 0;
+    for (let mut r = 0; r < rvLen(xpos); r = r + 1) {
+        let p = rvGet(xpos, r);
+        while (fcur + 1 < nf && p >= rvGet(foff, fcur + 1)) { fcur = fcur + 1; }
+        rvPush(rvGet(rpos, fcur), p - rvGet(foff, fcur));
+        rvPush(rvGet(rsym, fcur), rvGet(rvGet(s, XI_RSYM), r));
+        rvPush(rvGet(rtype, fcur), rvGet(rvGet(s, XI_RTYPE), r));
+    }
+    let mut bssSize = 0;
+    let ng = mlen(m, M_GSYM);
+    let gsec = rvNew();
+    let goff = rvNew();
+    for (let mut g = 0; g < ng; g = g + 1) {
+        let k = cwKind(mget(m, M_GKIND, g));
+        let j = nf + k - 1;
+        let mut al = mget(m, M_GALIGN, g);
+        if (al < 1) { al = 1; }
+        if (al > rvGet(salign, j)) { rvSet(salign, j, al); }
+        let n = mget(m, M_GLEN, g);
+        rvPush(gsec, j);
+        if (k == 3) {
+            let off = cwAlign(bssSize, al);
+            rvPush(goff, off);
+            bssSize = off + n;
+        } else {
+            let b = rvGet(bytes, j);
+            cwPad(b, cwAlign(rvLen(b), al));
+            rvPush(goff, rvLen(b));
+            let src = mget(m, M_GOFF, g);
+            for (let mut i = 0; i < n; i = i + 1) { rvPush(b, mget(m, M_GDATA, src + i)); }
+        }
+    }
+    for (let mut r = 0; r < mlen(m, M_RGLOB); r = r + 1) {
+        let g = mget(m, M_RGLOB, r);
+        let j = rvGet(gsec, g);
+        if (rvGet(skind, j) == 3) { return "pointer relocation in a bss global"; }
+        let pos = rvGet(goff, g) + mget(m, M_ROFF, r);
+        let b = rvGet(bytes, j);
+        let mut x = mget(m, M_RADD, r);
+        for (let mut i = 0; i < 8; i = i + 1) {
+            let lo = ((x % 256) + 256) % 256;
+            rvSet(b, pos + i, lo);
+            x = (x - lo) / 256;
+        }
+        rvPush(rvGet(rpos, j), pos);
+        rvPush(rvGet(rsym, j), mget(m, M_RSYM, r));
+        rvPush(rvGet(rtype, j), CW_ADDR64);
+    }
+
+    // section numbers: every function section, then the non-empty data sections
+    let snum = rvFilled(nslot, 0);
+    let mut ns = 0;
+    for (let mut j = 0; j < nslot; j = j + 1) {
+        let mut size = rvLen(rvGet(bytes, j));
+        if (rvGet(skind, j) == 3) { size = bssSize; }
+        if (j < nf || size > 0) {
+            ns = ns + 1;
+            rvSet(snum, j, ns);
+        }
+    }
+
+    // symbols: per function a section symbol (+ aux, COMDAT "any") then the function symbol;
+    // then globals; then undefined names as relocations reach them. Indices count aux records.
+    let map = rvFilled(lirNumSyms(m), -1);
+    let csSym = rvNew();      // LIR symbol, or -1 for a section symbol named ".text"
+    let csVal = rvNew();
+    let csSec = rvNew();
+    let csType = rvNew();
+    let csClass = rvNew();
+    let csAux = rvNew();      // slot of the section the aux record describes, or -1 for none
+    let mut nsym = 0;
+    // csSym -1 names a ".text" section symbol, -2 a ".pdata" one (COMDAT associative to slot aux - pd0)
+    for (let mut f = 0; f < nf; f = f + 1) {
+        rvPush(csSym, -1);
+        rvPush(csVal, 0);
+        rvPush(csSec, rvGet(snum, f));
+        rvPush(csType, 0);
+        rvPush(csClass, 3);
+        rvPush(csAux, f);
+        nsym = nsym + 2;
+        let fn = lirFunc(m, f);
+        rvSet(map, lirFuncSym(fn), nsym);
+        rvPush(csSym, lirFuncSym(fn));
+        rvPush(csVal, 0);
+        rvPush(csSec, rvGet(snum, f));
+        rvPush(csType, 32);
+        if ((lirFlags(fn) & FN_EXPORT) != 0) { rvPush(csClass, 2); } else { rvPush(csClass, 3); }
+        rvPush(csAux, -1);
+        nsym = nsym + 1;
+    }
+    for (let mut f = 0; f < nf; f = f + 1) {
+        rvPush(csSym, -2);
+        rvPush(csVal, 0);
+        rvPush(csSec, rvGet(snum, pd0 + f));
+        rvPush(csType, 0);
+        rvPush(csClass, 3);
+        rvPush(csAux, pd0 + f);
+        nsym = nsym + 2;
+    }
+    // csSym -3: a function's .debug$S, COMDAT associative to its .text like .pdata
+    for (let mut f = 0; dbg && f < nf; f = f + 1) {
+        rvPush(csSym, -3);
+        rvPush(csVal, 0);
+        rvPush(csSec, rvGet(snum, db0 + f));
+        rvPush(csType, 0);
+        rvPush(csClass, 3);
+        rvPush(csAux, db0 + f);
+        nsym = nsym + 2;
+    }
+    for (let mut g = 0; g < ng; g = g + 1) {
+        let sym = mget(m, M_GSYM, g);
+        rvSet(map, sym, nsym);
+        rvPush(csSym, sym);
+        rvPush(csVal, rvGet(goff, g));
+        rvPush(csSec, rvGet(snum, rvGet(gsec, g)));
+        rvPush(csType, 0);
+        if (mget(m, M_GFLAGS, g) != 0) { rvPush(csClass, 2); } else { rvPush(csClass, 3); }
+        rvPush(csAux, -1);
+        nsym = nsym + 1;
+    }
+    let ridx = rvNew();
+    for (let mut j = 0; j < nslot; j = j + 1) {
+        let col = rvNew();
+        rvPush(ridx, col);
+        let syms = rvGet(rsym, j);
+        for (let mut r = 0; r < rvLen(syms); r = r + 1) {
+            let sym = rvGet(syms, r);
+            if (rvGet(map, sym) < 0) {
+                rvSet(map, sym, nsym);
+                rvPush(csSym, sym);
+                rvPush(csVal, 0);
+                rvPush(csSec, 0);
+                rvPush(csType, 32);
+                rvPush(csClass, 2);
+                rvPush(csAux, -1);
+                nsym = nsym + 1;
+            }
+            rvPush(col, rvGet(map, sym));
+        }
+    }
+
+    // layout: header, section headers, then each section's raw data and relocations
+    let out = rvNew();
+    let strtab = rvNew();
+    let mut pos = 20 + 40 * ns;
+    let rawPtr = rvFilled(nslot, 0);
+    let relPtr = rvFilled(nslot, 0);
+    for (let mut j = 0; j < nslot; j = j + 1) {
+        if (rvGet(snum, j) > 0) {
+            if (rvGet(skind, j) != 3) {
+                rvSet(rawPtr, j, pos);
+                pos = pos + rvLen(rvGet(bytes, j));
+            }
+            let nr = rvLen(rvGet(rpos, j));
+            if (nr > 0) {
+                rvSet(relPtr, j, pos);
+                let mut slots = nr;
+                if (nr > 65534) { slots = nr + 1; }
+                pos = pos + 10 * slots;
+            }
+        }
+    }
+    cwU(out, 34404, 2);                         // machine x86-64
+    cwU(out, ns, 2);
+    cwU(out, 0, 4);                             // timestamp
+    cwU(out, pos, 4);                           // symbol table
+    cwU(out, nsym, 4);
+    cwU(out, 0, 4);                             // optional header size, characteristics
+    for (let mut j = 0; j < nslot; j = j + 1) {
+        if (rvGet(snum, j) > 0) {
+            let k = rvGet(skind, j);
+            cwName(out, strtab, cwSecName(k), true);
+            cwU(out, 0, 8);                     // virtual size, address
+            let mut size = rvLen(rvGet(bytes, j));
+            if (k == 3) { size = bssSize; }
+            cwU(out, size, 4);
+            cwU(out, rvGet(rawPtr, j), 4);
+            cwU(out, rvGet(relPtr, j), 4);
+            cwU(out, 0, 4);                     // line numbers
+            let nr = rvLen(rvGet(rpos, j));
+            let mut flags = cwSecFlags(k, rvGet(salign, j));
+            if (j < nf || (j >= pd0 && j < 3 * nf + 4)) { flags = flags | 4096; }      // IMAGE_SCN_LNK_COMDAT
+            if (nr > 65534) {
+                cwU(out, 65535, 2);
+                flags = flags | 16777216;       // IMAGE_SCN_LNK_NRELOC_OVFL
+            } else {
+                cwU(out, nr, 2);
+            }
+            cwU(out, 0, 2);
+            cwU(out, flags, 4);
+        }
+    }
+    for (let mut j = 0; j < nslot; j = j + 1) {
+        if (rvGet(snum, j) > 0) {
+            if (rvGet(skind, j) != 3) {
+                let b = rvGet(bytes, j);
+                for (let mut i = 0; i < rvLen(b); i = i + 1) { rvPush(out, rvGet(b, i)); }
+            }
+            let rp = rvGet(rpos, j);
+            let nr = rvLen(rp);
+            if (nr > 65534) {
+                cwU(out, nr + 1, 4);            // overflow: the first entry holds the real count
+                cwU(out, 0, 6);
+            }
+            for (let mut r = 0; r < nr; r = r + 1) {
+                cwU(out, rvGet(rp, r), 4);
+                cwU(out, rvGet(rvGet(ridx, j), r), 4);
+                cwU(out, rvGet(rvGet(rtype, j), r), 2);
+            }
+        }
+    }
+    for (let mut q = 0; q < rvLen(csSym); q = q + 1) {
+        let sym = rvGet(csSym, q);
+        if (sym == -1) {
+            cwName(out, strtab, ".text", false);
+        } else if (sym == -2) {
+            cwName(out, strtab, ".pdata", false);
+        } else if (sym == -3) {
+            cwName(out, strtab, ".debug$S", false);
+        } else {
+            cwName(out, strtab, lirSymName(m, sym), false);
+        }
+        cwU(out, rvGet(csVal, q), 4);
+        cwU(out, rvGet(csSec, q), 2);
+        cwU(out, rvGet(csType, q), 2);
+        rvPush(out, rvGet(csClass, q));
+        let aux = rvGet(csAux, q);
+        if (aux < 0) {
+            rvPush(out, 0);
+        } else {
+            // section definition: length, relocations, line numbers, checksum, number, selection
+            // (ANY for code, ASSOCIATIVE with the function's section for .pdata)
+            rvPush(out, 1);
+            cwU(out, rvLen(rvGet(bytes, aux)), 4);
+            let nr = rvLen(rvGet(rpos, aux));
+            if (nr > 65535) { cwU(out, 65535, 2); } else { cwU(out, nr, 2); }
+            cwU(out, 0, 2);
+            cwU(out, 0, 4);
+            if (aux >= db0) {
+                cwU(out, rvGet(snum, aux - db0), 2);
+                rvPush(out, 5);
+            } else if (aux >= pd0) {
+                cwU(out, rvGet(snum, aux - pd0), 2);
+                rvPush(out, 5);
+            } else {
+                cwU(out, 0, 2);
+                rvPush(out, 2);
+            }
+            cwU(out, 0, 3);
+        }
+    }
+    cwU(out, rvLen(strtab) + 4, 4);
+    for (let mut i = 0; i < rvLen(strtab); i = i + 1) { rvPush(out, rvGet(strtab, i)); }
+    let err = cwSave(path, out);
+
+    for (let mut j = 0; j < nslot; j = j + 1) {
+        rvFree(rvGet(bytes, j));
+        rvFree(rvGet(rpos, j));
+        rvFree(rvGet(rsym, j));
+        rvFree(rvGet(rtype, j));
+        rvFree(rvGet(ridx, j));
+    }
+    rvFree(bytes);
+    rvFree(rpos);
+    rvFree(rsym);
+    rvFree(rtype);
+    rvFree(ridx);
+    rvFree(skind);
+    rvFree(salign);
+    rvFree(gsec);
+    rvFree(goff);
+    rvFree(snum);
+    rvFree(fsz);
+    rvFree(map);
+    rvFree(csSym);
+    rvFree(csVal);
+    rvFree(csSec);
+    rvFree(csType);
+    rvFree(csClass);
+    rvFree(csAux);
+    rvFree(out);
+    rvFree(strtab);
+    rvFree(rawPtr);
+    rvFree(relPtr);
+    return err;
+}

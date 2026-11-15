@@ -1,0 +1,598 @@
+module compiler.stage3.native.enc_x64;
+// SPDX-License-Identifier: FSL-1.1-Apache-2.0
+
+// x86-64 machine-code encoder. Every function appends one instruction to `c` and returns it.
+// Registers: 0-15 = rax rcx rdx rbx rsp rbp rsi rdi r8-r15 (and xmm0-15 for SSE forms).
+// Sizes are operand bytes: 1, 2, 4, 8.
+
+><salivo.std.collections::{Vec, vecNew, push, get, veclen};
+
+pub const X64_RIP: int = 16;
+pub const X64_NONE: int = -1;
+
+// ALU group order (opcode = op * 8 + form)
+pub const X64_ADD: int = 0;
+pub const X64_OR: int = 1;
+pub const X64_ADC: int = 2;
+pub const X64_SBB: int = 3;
+pub const X64_AND: int = 4;
+pub const X64_SUB: int = 5;
+pub const X64_XOR: int = 6;
+pub const X64_CMP: int = 7;
+
+// F7 group /ext
+pub const X64_NOT: int = 2;
+pub const X64_NEG: int = 3;
+pub const X64_MUL: int = 4;
+pub const X64_IMUL: int = 5;
+pub const X64_DIV: int = 6;
+pub const X64_IDIV: int = 7;
+
+// Shift group /ext
+pub const X64_ROL: int = 0;
+pub const X64_ROR: int = 1;
+pub const X64_SHL: int = 4;
+pub const X64_SHR: int = 5;
+pub const X64_SAR: int = 7;
+
+// Condition codes
+pub const X64_CC_O: int = 0;
+pub const X64_CC_NO: int = 1;
+pub const X64_CC_B: int = 2;
+pub const X64_CC_AE: int = 3;
+pub const X64_CC_E: int = 4;
+pub const X64_CC_NE: int = 5;
+pub const X64_CC_BE: int = 6;
+pub const X64_CC_A: int = 7;
+pub const X64_CC_S: int = 8;
+pub const X64_CC_NS: int = 9;
+pub const X64_CC_P: int = 10;
+pub const X64_CC_NP: int = 11;
+pub const X64_CC_L: int = 12;
+pub const X64_CC_GE: int = 13;
+pub const X64_CC_LE: int = 14;
+pub const X64_CC_G: int = 15;
+
+/// Memory operand [base + index*scale + disp]. base = X64_RIP for RIP-relative, X64_NONE for none.
+pub struct X64Mem { base: int, index: int, scale: int, disp: int }
+
+pub func x64Mem(base: int, index: int, scale: int, disp: int) -> X64Mem {
+    return X64Mem { base: base, index: index, scale: scale, disp: disp };
+}
+
+pub func x64Fits8(v: int) -> bool { return v >= -128 && v <= 127; }
+
+pub func x64Fits32(v: int) -> bool { return v >= -2147483648 && v <= 2147483647; }
+
+/// Appends `n` little-endian bytes of `v` (two's complement for negatives).
+pub func x64Imm(c: Vec<int>, v: int, n: int) -> Vec<int> {
+    let mut b = c;
+    let mut x = v;
+    for (let mut i = 0; i < n; i = i + 1) {
+        let lo = ((x % 256) + 256) % 256;
+        b = push<int>(b, lo);
+        x = (x - lo) / 256;
+    }
+    return b;
+}
+
+func xxOpcode(c: Vec<int>, op: int) -> Vec<int> {
+    let mut b = c;
+    if (op >= 65536) { b = push<int>(b, op / 65536); }
+    if (op >= 256) { b = push<int>(b, (op / 256) % 256); }
+    return push<int>(b, op % 256);
+}
+
+func xxBit(cond: bool, v: int) -> int {
+    if (cond) { return v; }
+    return 0;
+}
+
+/// Byte registers spl/bpl/sil/dil need a REX prefix to not mean ah/ch/dh/bh.
+func xxByteRex(size: int, r: int) -> bool { return size == 1 && r >= 4 && r <= 7; }
+
+/// Legacy prefixes (lock, 66, mandatory SSE prefix) then REX.
+func xxPrefix(c: Vec<int>, lock: bool, size: int, mand: int, w: bool, r: int, x: int, bb: int, force: bool) -> Vec<int> {
+    let mut b = c;
+    if (lock) { b = push<int>(b, 240); }
+    if (size == 2) { b = push<int>(b, 102); }
+    if (mand != 0) { b = push<int>(b, mand); }
+    let rex = 64 + xxBit(w, 8) + xxBit(r >= 8, 4) + xxBit(x >= 8, 2) + xxBit(bb >= 8, 1);
+    if (rex != 64 || force) { b = push<int>(b, rex); }
+    return b;
+}
+
+func xxScaleBits(s: int) -> int {
+    if (s == 2) { return 1; }
+    if (s == 4) { return 2; }
+    if (s == 8) { return 3; }
+    return 0;
+}
+
+func xxModrmMem(c: Vec<int>, reg: int, m: X64Mem) -> Vec<int> { return xxModrmMemN(c, reg, m, 1); }
+
+/// ModRM, SIB and displacement; an 8-bit displacement counts in units of n bytes (EVEX disp8*N,
+/// n = 1 elsewhere), so a displacement that is not a multiple of n takes 32 bits.
+func xxModrmMemN(c: Vec<int>, reg: int, m: X64Mem, n: int) -> Vec<int> {
+    let mut b = c;
+    let rf = (reg % 8) * 8;
+    if (m.base == X64_RIP) {
+        b = push<int>(b, rf + 5);
+        return x64Imm(b, m.disp, 4);
+    }
+    if (m.base == X64_NONE) {
+        b = push<int>(b, rf + 4);
+        let idx = xxIndexBits(m);
+        b = push<int>(b, xxScaleBits(m.scale) * 64 + idx * 8 + 5);
+        return x64Imm(b, m.disp, 4);
+    }
+    let mut md = 2;
+    if (m.disp == 0 && m.base % 8 != 5) { md = 0; } else if (m.disp % n == 0 && x64Fits8(m.disp / n)) { md = 1; }
+    if (m.index != X64_NONE || m.base % 8 == 4) {
+        b = push<int>(b, md * 64 + rf + 4);
+        let idx = xxIndexBits(m);
+        b = push<int>(b, xxScaleBits(m.scale) * 64 + idx * 8 + m.base % 8);
+    } else {
+        b = push<int>(b, md * 64 + rf + m.base % 8);
+    }
+    if (md == 1) { b = x64Imm(b, m.disp / n, 1); }
+    if (md == 2) { b = x64Imm(b, m.disp, 4); }
+    return b;
+}
+
+func xxIndexBits(m: X64Mem) -> int {
+    if (m.index == X64_NONE) { return 4; }
+    return m.index % 8;
+}
+
+func xxMemB(m: X64Mem) -> int {
+    if (m.base == X64_RIP || m.base == X64_NONE) { return 0; }
+    return m.base;
+}
+
+func xxMemX(m: X64Mem) -> int {
+    if (m.index == X64_NONE) { return 0; }
+    return m.index;
+}
+
+/// Generic register-register form: opcode with ModRM reg=`reg`, rm=`rm`.
+pub func x64OpRR(c: Vec<int>, lock: bool, size: int, mand: int, op: int, reg: int, rm: int, regIsByte: bool) -> Vec<int> {
+    let force = (regIsByte && xxByteRex(size, reg)) || xxByteRex(size, rm);
+    let b = xxPrefix(c, lock, size, mand, size == 8, reg, 0, rm, force);
+    return push<int>(xxOpcode(b, op), 192 + (reg % 8) * 8 + rm % 8);
+}
+
+/// Generic register-memory form: opcode with ModRM reg=`reg` and memory operand `m`.
+pub func x64OpRM(c: Vec<int>, lock: bool, size: int, mand: int, op: int, reg: int, m: X64Mem, regIsByte: bool) -> Vec<int> {
+    let force = regIsByte && xxByteRex(size, reg);
+    let b = xxPrefix(c, lock, size, mand, size == 8, reg, xxMemX(m), xxMemB(m), force);
+    return xxModrmMem(xxOpcode(b, op), reg, m);
+}
+
+func xxByteOp(size: int, op: int) -> int {
+    if (size == 1) { return op - 1; }
+    return op;
+}
+
+func xxImmLen(size: int) -> int {
+    if (size == 1) { return 1; }
+    if (size == 2) { return 2; }
+    return 4;
+}
+
+// ---- integer ALU ----
+
+/// op dst, src (add/or/adc/sbb/and/sub/xor/cmp)
+pub func x64AluRR(c: Vec<int>, op: int, size: int, dst: int, src: int) -> Vec<int> {
+    return x64OpRR(c, false, size, 0, xxByteOp(size, op * 8 + 1), src, dst, true);
+}
+
+/// op dst, [mem]
+pub func x64AluRM(c: Vec<int>, op: int, size: int, dst: int, m: X64Mem) -> Vec<int> {
+    return x64OpRM(c, false, size, 0, xxByteOp(size, op * 8 + 3), dst, m, true);
+}
+
+/// op [mem], src
+pub func x64AluMR(c: Vec<int>, op: int, size: int, m: X64Mem, src: int) -> Vec<int> {
+    return x64OpRM(c, false, size, 0, xxByteOp(size, op * 8 + 1), src, m, true);
+}
+
+/// op dst, imm (picks imm8, accumulator short form, or imm32 like an assembler)
+pub func x64AluRI(c: Vec<int>, op: int, size: int, dst: int, imm: int) -> Vec<int> {
+    if (size != 1 && x64Fits8(imm)) {
+        return x64Imm(x64OpRR(c, false, size, 0, 131, op, dst, false), imm, 1);
+    }
+    if (dst == 0) {
+        let b = xxPrefix(c, false, size, 0, size == 8, 0, 0, 0, false);
+        return x64Imm(push<int>(b, xxByteOp(size, op * 8 + 5)), imm, xxImmLen(size));
+    }
+    return x64Imm(x64OpRR(c, false, size, 0, xxByteOp(size, 129), op, dst, false), imm, xxImmLen(size));
+}
+
+/// op [mem], imm
+pub func x64AluMI(c: Vec<int>, op: int, size: int, m: X64Mem, imm: int) -> Vec<int> {
+    if (size != 1 && x64Fits8(imm)) {
+        return x64Imm(x64OpRM(c, false, size, 0, 131, op, m, false), imm, 1);
+    }
+    return x64Imm(x64OpRM(c, false, size, 0, xxByteOp(size, 129), op, m, false), imm, xxImmLen(size));
+}
+
+// ---- moves ----
+
+pub func x64MovRR(c: Vec<int>, size: int, dst: int, src: int) -> Vec<int> {
+    return x64OpRR(c, false, size, 0, xxByteOp(size, 137), src, dst, true);
+}
+
+/// mov dst, imm: imm32 sign-extended (C7) for 64-bit when it fits, else movabs; B8+r otherwise.
+pub func x64MovRI(c: Vec<int>, size: int, dst: int, imm: int) -> Vec<int> {
+    if (size == 8 && x64Fits32(imm)) {
+        return x64Imm(x64OpRR(c, false, 8, 0, 199, 0, dst, false), imm, 4);
+    }
+    let b = xxPrefix(c, false, size, 0, size == 8, 0, 0, dst, xxByteRex(size, dst));
+    if (size == 1) { return x64Imm(push<int>(b, 176 + dst % 8), imm, 1); }
+    return x64Imm(push<int>(b, 184 + dst % 8), imm, size);
+}
+
+/// mov dst, [mem]
+pub func x64Load(c: Vec<int>, size: int, dst: int, m: X64Mem) -> Vec<int> {
+    return x64OpRM(c, false, size, 0, xxByteOp(size, 139), dst, m, true);
+}
+
+/// mov [mem], src
+pub func x64Store(c: Vec<int>, size: int, m: X64Mem, src: int) -> Vec<int> {
+    return x64OpRM(c, false, size, 0, xxByteOp(size, 137), src, m, true);
+}
+
+/// mov [mem], imm
+pub func x64StoreI(c: Vec<int>, size: int, m: X64Mem, imm: int) -> Vec<int> {
+    return x64Imm(x64OpRM(c, false, size, 0, xxByteOp(size, 199), 0, m, false), imm, xxImmLen(size));
+}
+
+/// movzx/movsx dst(size), src(srcSize 1 or 2); movsxd for srcSize 4 with signed.
+pub func x64Extend(c: Vec<int>, signed: bool, size: int, dst: int, srcSize: int, src: int) -> Vec<int> {
+    if (srcSize == 4) { return x64OpRR(c, false, 8, 0, 99, dst, src, false); }
+    let mut op = 4022;
+    if (signed) { op = 4030; }
+    if (srcSize == 2) { op = op + 1; }
+    let force = xxByteRex(srcSize, src);
+    let b = xxPrefix(c, false, size, 0, size == 8, dst, 0, src, force);
+    return push<int>(xxOpcode(b, op), 192 + (dst % 8) * 8 + src % 8);
+}
+
+pub func x64ExtendM(c: Vec<int>, signed: bool, size: int, dst: int, srcSize: int, m: X64Mem) -> Vec<int> {
+    if (srcSize == 4) { return x64OpRM(c, false, 8, 0, 99, dst, m, false); }
+    let mut op = 4022;
+    if (signed) { op = 4030; }
+    if (srcSize == 2) { op = op + 1; }
+    return x64OpRM(c, false, size, 0, op, dst, m, false);
+}
+
+pub func x64Lea(c: Vec<int>, size: int, dst: int, m: X64Mem) -> Vec<int> {
+    return x64OpRM(c, false, size, 0, 141, dst, m, false);
+}
+
+// ---- multiply, divide, unary ----
+
+pub func x64ImulRR(c: Vec<int>, size: int, dst: int, src: int) -> Vec<int> {
+    return x64OpRR(c, false, size, 0, 4015, dst, src, false);
+}
+
+pub func x64ImulRM(c: Vec<int>, size: int, dst: int, m: X64Mem) -> Vec<int> {
+    return x64OpRM(c, false, size, 0, 4015, dst, m, false);
+}
+
+pub func x64ImulRRI(c: Vec<int>, size: int, dst: int, src: int, imm: int) -> Vec<int> {
+    if (x64Fits8(imm)) { return x64Imm(x64OpRR(c, false, size, 0, 107, dst, src, false), imm, 1); }
+    return x64Imm(x64OpRR(c, false, size, 0, 105, dst, src, false), imm, xxImmLen(size));
+}
+
+/// not/neg/mul/div/idiv reg
+pub func x64Unary(c: Vec<int>, ext: int, size: int, r: int) -> Vec<int> {
+    return x64OpRR(c, false, size, 0, xxByteOp(size, 247), ext, r, false);
+}
+
+/// cqo (8), cdq (4): sign-extend rax into rdx before idiv
+pub func x64Cqo(c: Vec<int>, size: int) -> Vec<int> {
+    let mut b = c;
+    if (size == 8) { b = push<int>(b, 72); }
+    return push<int>(b, 153);
+}
+
+pub func x64ShiftRI(c: Vec<int>, ext: int, size: int, r: int, imm: int) -> Vec<int> {
+    if (imm == 1) { return x64OpRR(c, false, size, 0, xxByteOp(size, 209), ext, r, false); }
+    return x64Imm(x64OpRR(c, false, size, 0, xxByteOp(size, 193), ext, r, false), imm, 1);
+}
+
+/// shift reg by cl
+pub func x64ShiftRCl(c: Vec<int>, ext: int, size: int, r: int) -> Vec<int> {
+    return x64OpRR(c, false, size, 0, xxByteOp(size, 211), ext, r, false);
+}
+
+pub func x64TestRR(c: Vec<int>, size: int, a: int, b: int) -> Vec<int> {
+    return x64OpRR(c, false, size, 0, xxByteOp(size, 133), b, a, true);
+}
+
+pub func x64TestRI(c: Vec<int>, size: int, r: int, imm: int) -> Vec<int> {
+    if (r == 0) {
+        let b = xxPrefix(c, false, size, 0, size == 8, 0, 0, 0, false);
+        return x64Imm(push<int>(b, xxByteOp(size, 169)), imm, xxImmLen(size));
+    }
+    return x64Imm(x64OpRR(c, false, size, 0, xxByteOp(size, 247), 0, r, false), imm, xxImmLen(size));
+}
+
+pub func x64Setcc(c: Vec<int>, cc: int, r: int) -> Vec<int> {
+    return x64OpRR(c, false, 1, 0, 3984 + cc, 0, r, false);
+}
+
+pub func x64Cmov(c: Vec<int>, cc: int, size: int, dst: int, src: int) -> Vec<int> {
+    return x64OpRR(c, false, size, 0, 3904 + cc, dst, src, false);
+}
+
+// ---- control flow (disp is relative to the end of the instruction) ----
+
+pub func x64Jcc8(c: Vec<int>, cc: int, disp: int) -> Vec<int> {
+    return x64Imm(push<int>(c, 112 + cc), disp, 1);
+}
+
+pub func x64Jcc32(c: Vec<int>, cc: int, disp: int) -> Vec<int> {
+    return x64Imm(push<int>(push<int>(c, 15), 128 + cc), disp, 4);
+}
+
+pub func x64Jmp8(c: Vec<int>, disp: int) -> Vec<int> { return x64Imm(push<int>(c, 235), disp, 1); }
+
+pub func x64Jmp32(c: Vec<int>, disp: int) -> Vec<int> { return x64Imm(push<int>(c, 233), disp, 4); }
+
+pub func x64Call32(c: Vec<int>, disp: int) -> Vec<int> { return x64Imm(push<int>(c, 232), disp, 4); }
+
+pub func x64CallR(c: Vec<int>, r: int) -> Vec<int> { return x64OpRR(c, false, 4, 0, 255, 2, r, false); }
+
+pub func x64JmpR(c: Vec<int>, r: int) -> Vec<int> { return x64OpRR(c, false, 4, 0, 255, 4, r, false); }
+
+pub func x64CallM(c: Vec<int>, m: X64Mem) -> Vec<int> { return x64OpRM(c, false, 4, 0, 255, 2, m, false); }
+
+pub func x64Push(c: Vec<int>, r: int) -> Vec<int> {
+    let b = xxPrefix(c, false, 4, 0, false, 0, 0, r, false);
+    return push<int>(b, 80 + r % 8);
+}
+
+pub func x64Pop(c: Vec<int>, r: int) -> Vec<int> {
+    let b = xxPrefix(c, false, 4, 0, false, 0, 0, r, false);
+    return push<int>(b, 88 + r % 8);
+}
+
+/// bswap r32 (size 4), r64 (size 8)
+pub func x64Bswap(c: Vec<int>, size: int, r: int) -> Vec<int> {
+    let b = xxPrefix(c, false, 4, 0, size == 8, 0, 0, r, false);
+    return push<int>(push<int>(b, 15), 200 + r % 8);
+}
+
+pub func x64Ret(c: Vec<int>) -> Vec<int> { return push<int>(c, 195); }
+
+pub func x64Ud2(c: Vec<int>) -> Vec<int> { return push<int>(push<int>(c, 15), 11); }
+
+pub func x64Int3(c: Vec<int>) -> Vec<int> { return push<int>(c, 204); }
+
+pub func x64Nop(c: Vec<int>) -> Vec<int> { return push<int>(c, 144); }
+
+pub func x64Mfence(c: Vec<int>) -> Vec<int> { return push<int>(push<int>(push<int>(c, 15), 174), 240); }
+
+// ---- atomics ----
+
+/// xchg a, b (accumulator short form when either is rax, like an assembler)
+pub func x64XchgRR(c: Vec<int>, size: int, a: int, b: int) -> Vec<int> {
+    if (size != 1 && (a == 0 || b == 0)) {
+        let other = a + b;
+        let p = xxPrefix(c, false, size, 0, size == 8, 0, 0, other, false);
+        return push<int>(p, 144 + other % 8);
+    }
+    return x64OpRR(c, false, size, 0, xxByteOp(size, 135), a, b, true);
+}
+
+pub func x64XchgMR(c: Vec<int>, size: int, m: X64Mem, r: int) -> Vec<int> {
+    return x64OpRM(c, false, size, 0, xxByteOp(size, 135), r, m, true);
+}
+
+/// lock cmpxchg [mem], r (compares with rax)
+pub func x64LockCmpxchg(c: Vec<int>, size: int, m: X64Mem, r: int) -> Vec<int> {
+    return x64OpRM(c, true, size, 0, xxByteOp(size, 4017), r, m, true);
+}
+
+pub func x64LockXadd(c: Vec<int>, size: int, m: X64Mem, r: int) -> Vec<int> {
+    return x64OpRM(c, true, size, 0, xxByteOp(size, 4033), r, m, true);
+}
+
+// ---- SSE2 scalar ----
+
+pub const X64_SD: int = 242;   // F2: double
+pub const X64_SS: int = 243;   // F3: single
+
+pub const X64_FADD: int = 88;
+pub const X64_FMUL: int = 89;
+pub const X64_FSUB: int = 92;
+pub const X64_FMIN: int = 93;
+pub const X64_FDIV: int = 94;
+pub const X64_FMAX: int = 95;
+pub const X64_FSQRT: int = 81;
+
+/// addsd/mulsd/... dst, src (prec = X64_SD or X64_SS, op = X64_F*)
+pub func x64FArith(c: Vec<int>, prec: int, op: int, dst: int, src: int) -> Vec<int> {
+    return x64OpRR(c, false, 4, prec, 3840 + op, dst, src, false);
+}
+
+pub func x64FArithM(c: Vec<int>, prec: int, op: int, dst: int, m: X64Mem) -> Vec<int> {
+    return x64OpRM(c, false, 4, prec, 3840 + op, dst, m, false);
+}
+
+/// vaddsd/vmulsd/... dst, src1, src2 (AVX scalar, VEX.LIG; prec = X64_SD or X64_SS, op = X64_F*, X64_FSQRT
+/// too): dst gets src1's bits 64-127 (32-127 for ss) and zeroes the rest.
+pub func x64VFArith(c: Vec<int>, prec: int, op: int, dst: int, src1: int, src2: int) -> Vec<int> {
+    return x64VexRR(c, false, 245 - prec, 1, false, op, dst, src1, src2);
+}
+
+/// The memory form: v... dst, src1, [m].
+pub func x64VFArithM(c: Vec<int>, prec: int, op: int, dst: int, src1: int, m: X64Mem) -> Vec<int> {
+    return x64VexRM(c, false, 245 - prec, 1, false, op, dst, src1, m);
+}
+
+/// movsd/movss xmm, xmm
+pub func x64FMovRR(c: Vec<int>, prec: int, dst: int, src: int) -> Vec<int> {
+    return x64OpRR(c, false, 4, prec, 3856, dst, src, false);
+}
+
+pub func x64FLoad(c: Vec<int>, prec: int, dst: int, m: X64Mem) -> Vec<int> {
+    return x64OpRM(c, false, 4, prec, 3856, dst, m, false);
+}
+
+pub func x64FStore(c: Vec<int>, prec: int, m: X64Mem, src: int) -> Vec<int> {
+    return x64OpRM(c, false, 4, prec, 3857, src, m, false);
+}
+
+/// movaps dst, src (full register copy)
+pub func x64Movaps(c: Vec<int>, dst: int, src: int) -> Vec<int> {
+    return x64OpRR(c, false, 4, 0, 3880, dst, src, false);
+}
+
+/// xorps dst, src (xorps x, x zeroes)
+pub func x64Xorps(c: Vec<int>, dst: int, src: int) -> Vec<int> {
+    return x64OpRR(c, false, 4, 0, 3927, dst, src, false);
+}
+
+/// ucomisd / ucomiss a, b
+pub func x64Ucomi(c: Vec<int>, prec: int, a: int, b: int) -> Vec<int> {
+    if (prec == X64_SD) { return x64OpRR(c, false, 2, 0, 3886, a, b, false); }
+    return x64OpRR(c, false, 4, 0, 3886, a, b, false);
+}
+
+/// cvtsi2sd/ss xmm, gpr(size 4 or 8)
+pub func x64CvtIntToF(c: Vec<int>, prec: int, size: int, dst: int, src: int) -> Vec<int> {
+    return x64OpRR(c, false, size, prec, 3882, dst, src, false);
+}
+
+/// cvtsi2sd/cvtsi2ss xmm, m (size 4 or 8)
+pub func x64CvtIntToFM(c: Vec<int>, prec: int, size: int, dst: int, m: X64Mem) -> Vec<int> {
+    return x64OpRM(c, false, size, prec, 3882, dst, m, false);
+}
+
+/// cvttsd2si/cvttss2si gpr(size 4 or 8), xmm (truncating)
+pub func x64CvtFToInt(c: Vec<int>, prec: int, size: int, dst: int, src: int) -> Vec<int> {
+    return x64OpRR(c, false, size, prec, 3884, dst, src, false);
+}
+
+/// cvtsd2ss (prec = X64_SD) or cvtss2sd (prec = X64_SS)
+pub func x64CvtF(c: Vec<int>, prec: int, dst: int, src: int) -> Vec<int> {
+    return x64OpRR(c, false, 4, prec, 3930, dst, src, false);
+}
+
+/// movq xmm, gpr64
+pub func x64MovqToX(c: Vec<int>, dst: int, src: int) -> Vec<int> {
+    let b = push<int>(c, 102);
+    return x64OpRR(b, false, 8, 0, 3950, dst, src, false);
+}
+
+/// movq gpr64, xmm
+pub func x64MovqFromX(c: Vec<int>, dst: int, src: int) -> Vec<int> {
+    let b = push<int>(c, 102);
+    return x64OpRR(b, false, 8, 0, 3966, src, dst, false);
+}
+
+// ---- SSE2 packed (128-bit) ----
+
+/// 66 0F op /r: packed integer and double ops (op the byte after 0F), xmm dst, xmm src
+pub func x64POp(c: Vec<int>, op: int, dst: int, src: int) -> Vec<int> {
+    return x64OpRR(c, false, 4, 102, 3840 + op, dst, src, false);
+}
+
+/// movups xmm, m128 (wide 16) or movq xmm, m64 (wide 8, F3 0F 7E: upper half zeroed)
+pub func x64VLoad(c: Vec<int>, wide: int, dst: int, m: X64Mem) -> Vec<int> {
+    if (wide == 8) { return x64OpRM(c, false, 4, 243, 3966, dst, m, false); }
+    return x64OpRM(c, false, 4, 0, 3856, dst, m, false);
+}
+
+/// movups m128, xmm (wide 16) or movq m64, xmm (wide 8, 66 0F D6)
+pub func x64VStore(c: Vec<int>, wide: int, m: X64Mem, src: int) -> Vec<int> {
+    if (wide == 8) { return x64OpRM(c, false, 4, 102, 4054, src, m, false); }
+    return x64OpRM(c, false, 4, 0, 3857, src, m, false);
+}
+
+/// Packed shift by an immediate: 66 0F op /ext ib (op 0x71 words, 0x72 dwords, 0x73 qwords; ext 2
+/// logical right, 6 left)
+pub func x64PShiftI(c: Vec<int>, op: int, ext: int, r: int, imm: int) -> Vec<int> {
+    return push<int>(x64OpRR(c, false, 4, 102, 3840 + op, ext, r, false), imm);
+}
+
+/// pshufd (mand 0x66) or pshuflw (mand 0xF2) dst, src, imm
+pub func x64Pshuf(c: Vec<int>, mand: int, dst: int, src: int, imm: int) -> Vec<int> {
+    return push<int>(x64OpRR(c, false, 4, mand, 3952, dst, src, false), imm);
+}
+
+/// movd xmm, gpr32
+pub func x64MovdToX(c: Vec<int>, dst: int, src: int) -> Vec<int> {
+    return x64OpRR(c, false, 4, 102, 3950, dst, src, false);
+}
+
+pub func x64Syscall(c: Vec<int>) -> Vec<int> { return push<int>(push<int>(c, 15), 5); }
+
+// ---- VEX (AVX/AVX2) ----
+
+/// VEX prefix: 2-byte C5 form when map == 1, !w and no X/B extension, else the 3-byte C4 form.
+/// pp 0 none, 1 66, 2 F3, 3 F2; map 1 0F, 2 0F38, 3 0F3A; r/x/bb the register numbers feeding R/X/B;
+/// vvvv the extra source register (0 when unused, encoded inverted).
+func xxVexHead(c: Vec<int>, l256: bool, pp: int, map: int, w: bool, r: int, x: int, bb: int, vvvv: int) -> Vec<int> {
+    let vv = (15 - vvvv) * 8 + xxBit(l256, 4) + pp;
+    if (map == 1 && !w && x < 8 && bb < 8) {
+        return push<int>(push<int>(c, 197), xxBit(r < 8, 128) + vv);
+    }
+    let b1 = xxBit(r < 8, 128) + xxBit(x < 8, 64) + xxBit(bb < 8, 32) + map;
+    return push<int>(push<int>(push<int>(c, 196), b1), xxBit(w, 128) + vv);
+}
+
+/// VEX op reg, vvvv, rm (all registers, mod=11).
+pub func x64VexRR(c: Vec<int>, l256: bool, pp: int, map: int, w: bool, op: int, reg: int, vvvv: int, rm: int) -> Vec<int> {
+    let b = xxVexHead(c, l256, pp, map, w, reg, 0, rm, vvvv);
+    return push<int>(push<int>(b, op), 192 + (reg % 8) * 8 + rm % 8);
+}
+
+/// VEX op reg, vvvv, m.
+pub func x64VexRM(c: Vec<int>, l256: bool, pp: int, map: int, w: bool, op: int, reg: int, vvvv: int, m: X64Mem) -> Vec<int> {
+    let b = xxVexHead(c, l256, pp, map, w, reg, xxMemX(m), xxMemB(m), vvvv);
+    return xxModrmMem(push<int>(b, op), reg, m);
+}
+
+// ---- EVEX (AVX-512), 512-bit forms on zmm0-15, no masking ----
+
+/// EVEX prefix 62 P0 P1 P2: P0 inverted R X B R' and the map; P1 W, inverted vvvv, 1, pp; P2 L'L = 10
+/// (512 bits) and inverted V'. Registers below 16, so R', V' and the X of a register operand are 1.
+func xxEvexHead(c: Vec<int>, pp: int, map: int, w: bool, r: int, x: int, bb: int, vvvv: int) -> Vec<int> {
+    return xxEvexHeadK(c, pp, map, w, r, x, bb, vvvv, 0);
+}
+
+/// xxEvexHead with opmask register k (0 none, 1..7) in P2's aaa field.
+func xxEvexHeadK(c: Vec<int>, pp: int, map: int, w: bool, r: int, x: int, bb: int, vvvv: int, k: int) -> Vec<int> {
+    let p0 = xxBit(r < 8, 128) + xxBit(x < 8, 64) + xxBit(bb < 8, 32) + 16 + map;
+    let p1 = xxBit(w, 128) + (15 - vvvv) * 8 + 4 + pp;
+    return push<int>(push<int>(push<int>(push<int>(c, 98), p0), p1), 72 + k);
+}
+
+/// EVEX.512 op reg, vvvv, rm (all registers).
+pub func x64EvexRR(c: Vec<int>, pp: int, map: int, w: bool, op: int, reg: int, vvvv: int, rm: int) -> Vec<int> {
+    let b = xxEvexHead(c, pp, map, w, reg, 0, rm, vvvv);
+    return push<int>(push<int>(b, op), 192 + (reg % 8) * 8 + rm % 8);
+}
+
+/// EVEX.512 op reg, vvvv, m; n is the memory operand's size (the disp8 unit).
+pub func x64EvexRM(c: Vec<int>, pp: int, map: int, w: bool, op: int, reg: int, vvvv: int, m: X64Mem, n: int) -> Vec<int> {
+    let b = xxEvexHead(c, pp, map, w, reg, xxMemX(m), xxMemB(m), vvvv);
+    return xxModrmMemN(push<int>(b, op), reg, m, n);
+}
+
+/// EVEX.512 op reg, m under opmask register k (1..7), merging: the bytes of a store whose mask bit is clear stay
+/// untouched in memory (vmovdqu8 m512 {k}, zmm is F2 0F 7F). n is the memory operand's size (the disp8 unit).
+pub func x64EvexRMk(c: Vec<int>, pp: int, map: int, w: bool, op: int, reg: int, m: X64Mem, n: int, k: int) -> Vec<int> {
+    let b = xxEvexHeadK(c, pp, map, w, reg, xxMemX(m), xxMemB(m), 0, k);
+    return xxModrmMemN(push<int>(b, op), reg, m, n);
+}
+
+pub func x64Vzeroupper(c: Vec<int>) -> Vec<int> { return push<int>(push<int>(push<int>(c, 197), 248), 119); }
+
+/// BMI2 `mulx hi, lo, src`: (hi:lo) = rdx * src, no flags; hi and lo may be one register (it then holds hi).
+pub func x64Mulx(c: Vec<int>, hi: int, lo: int, src: int) -> Vec<int> { return x64VexRR(c, false, 3, 2, true, 246, hi, lo, src); }

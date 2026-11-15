@@ -1,0 +1,389 @@
+module salivojson;
+><salivo.std.core::{panic, assert, asserteq, Option, some, none, Result, ok, err};
+><salivo.std.convert;
+
+/// JSON Value AST Type.
+/// Array and Object carry their canonical (compact, escaped) JSON text; read their
+/// contents with arraylen / arrayget / objectlen / objectget / objectkeyat.
+pub enum JsonValue {
+    Null,
+    Bool(bool),
+    Number(float),
+    String(string),
+    Array(string),
+    Object(string),
+}
+
+/// Internal: parsed result carrying a value and the new cursor position
+struct ParseResult {
+    JsonValue value;
+    int pos;
+    bool success;
+    string error;
+}
+
+func fail(int pos, string msg) -> ParseResult {
+    return ParseResult { value: JsonValue::Null, pos: pos, success: false, error: msg };
+}
+
+// ---------------------------------------------------------------------------
+// Internal helpers
+// ---------------------------------------------------------------------------
+
+func skipws(string s, int pos) -> int {
+    let n = len(s);
+    while (pos < n) {
+        let ch = charat(s, pos);
+        if (ch == 32 || ch == 9 || ch == 10 || ch == 13) {
+            pos = pos + 1;
+        } else {
+            return pos;
+        }
+    }
+    return pos;
+}
+
+func isdigit(int ch) -> bool {
+    return ch >= 48 && ch <= 57;
+}
+
+func hexval(int ch) -> int {
+    if (ch >= 48 && ch <= 57) { return ch - 48; }
+    if (ch >= 97 && ch <= 102) { return ch - 87; }
+    if (ch >= 65 && ch <= 70) { return ch - 55; }
+    return -1;
+}
+
+// Four hex digits at pos, or -1
+func hex4(string s, int pos) -> int {
+    if (pos + 4 > len(s)) { return -1; }
+    let mut v = 0;
+    let mut k = 0;
+    while (k < 4) {
+        let h = hexval(charat(s, pos + k));
+        if (h < 0) { return -1; }
+        v = v * 16 + h;
+        k = k + 1;
+    }
+    return v;
+}
+
+/// Encodes s as a quoted JSON string literal with all required escapes
+pub func encodestr(string s) -> string {
+    let n = len(s);
+    let mut out = "\"";
+    let mut run = 0;
+    let mut i = 0;
+    while (i < n) {
+        let ch = charat(s, i);
+        let mut esc = "";
+        if (ch == 34) { esc = "\\\""; }
+        else if (ch == 92) { esc = "\\\\"; }
+        else if (ch == 10) { esc = "\\n"; }
+        else if (ch == 13) { esc = "\\r"; }
+        else if (ch == 9) { esc = "\\t"; }
+        else if (ch == 8) { esc = "\\b"; }
+        else if (ch == 12) { esc = "\\f"; }
+        else if (ch >= 0 && ch < 32) { esc = "\\u00" + slice("0123456789abcdef", ch / 16, ch / 16 + 1) + slice("0123456789abcdef", ch % 16, ch % 16 + 1); }
+        if (esc != "") {
+            out = out + slice(s, run, i) + esc;
+            run = i + 1;
+        }
+        i = i + 1;
+    }
+    return out + slice(s, run, n) + "\"";
+}
+
+func parseinnerstr(string s, int pos) -> ParseResult {
+    let n = len(s);
+    if (pos >= n || charat(s, pos) != 34) {
+        return fail(pos, "Expected '\"'");
+    }
+    let mut out = "";
+    let mut run = pos + 1;
+    let mut cur = pos + 1;
+    while (cur < n) {
+        let ch = charat(s, cur);
+        if (ch == 34) {
+            return ParseResult { value: JsonValue::String(out + slice(s, run, cur)), pos: cur + 1, success: true, error: "" };
+        }
+        if (ch < 32 && ch >= 0) {
+            return fail(cur, "Control character in string");
+        }
+        if (ch == 92) {
+            out = out + slice(s, run, cur);
+            if (cur + 1 >= n) { return fail(cur, "Unterminated escape"); }
+            let e = charat(s, cur + 1);
+            cur = cur + 2;
+            if (e == 34) { out = out + "\""; }
+            else if (e == 92) { out = out + "\\"; }
+            else if (e == 47) { out = out + "/"; }
+            else if (e == 98) { out = out + rtcpstr(8); }
+            else if (e == 102) { out = out + rtcpstr(12); }
+            else if (e == 110) { out = out + "\n"; }
+            else if (e == 114) { out = out + "\r"; }
+            else if (e == 116) { out = out + "\t"; }
+            else if (e == 117) {
+                let mut cp = hex4(s, cur);
+                if (cp < 0) { return fail(cur, "Invalid \\u escape"); }
+                cur = cur + 4;
+                // UTF-16 surrogate pair
+                if (cp >= 55296 && cp <= 56319 && cur + 6 <= n && charat(s, cur) == 92 && charat(s, cur + 1) == 117) {
+                    let lo = hex4(s, cur + 2);
+                    if (lo >= 56320 && lo <= 57343) {
+                        cp = 65536 + (cp - 55296) * 1024 + (lo - 56320);
+                        cur = cur + 6;
+                    }
+                }
+                out = out + rtcpstr(cp);
+            } else {
+                return fail(cur - 1, "Invalid escape");
+            }
+            run = cur;
+        } else {
+            cur = cur + 1;
+        }
+    }
+    return fail(cur, "Unterminated string");
+}
+
+func parseinnernum(string s, int pos) -> ParseResult {
+    let n = len(s);
+    let start = pos;
+    if (pos < n && charat(s, pos) == 45) { pos = pos + 1; }
+    if (pos >= n || !isdigit(charat(s, pos))) { return fail(start, "Expected number"); }
+    if (charat(s, pos) == 48) {
+        pos = pos + 1;
+    } else {
+        while (pos < n && isdigit(charat(s, pos))) { pos = pos + 1; }
+    }
+    if (pos < n && charat(s, pos) == 46) {
+        pos = pos + 1;
+        if (pos >= n || !isdigit(charat(s, pos))) { return fail(pos, "Expected digit after '.'"); }
+        while (pos < n && isdigit(charat(s, pos))) { pos = pos + 1; }
+    }
+    if (pos < n && (charat(s, pos) == 101 || charat(s, pos) == 69)) {
+        pos = pos + 1;
+        if (pos < n && (charat(s, pos) == 43 || charat(s, pos) == 45)) { pos = pos + 1; }
+        if (pos >= n || !isdigit(charat(s, pos))) { return fail(pos, "Expected exponent digits"); }
+        while (pos < n && isdigit(charat(s, pos))) { pos = pos + 1; }
+    }
+    let num = convert.strfloat(slice(s, start, pos));
+    return ParseResult { value: JsonValue::Number(num), pos: pos, success: true, error: "" };
+}
+
+func parseval(string s, int pos) -> ParseResult {
+    let n = len(s);
+    pos = skipws(s, pos);
+    if (pos >= n) {
+        return fail(pos, "Unexpected end of input");
+    }
+    let ch = charat(s, pos);
+
+    if (ch == 34) { return parseinnerstr(s, pos); }
+    if (ch == 45 || isdigit(ch)) { return parseinnernum(s, pos); }
+    if (ch == 116 && pos + 4 <= n && slice(s, pos, pos + 4) == "true") {
+        return ParseResult { value: JsonValue::Bool(true), pos: pos + 4, success: true, error: "" };
+    }
+    if (ch == 102 && pos + 5 <= n && slice(s, pos, pos + 5) == "false") {
+        return ParseResult { value: JsonValue::Bool(false), pos: pos + 5, success: true, error: "" };
+    }
+    if (ch == 110 && pos + 4 <= n && slice(s, pos, pos + 4) == "null") {
+        return ParseResult { value: JsonValue::Null, pos: pos + 4, success: true, error: "" };
+    }
+
+    // Array (91 = '['): elements are re-serialized into canonical text
+    if (ch == 91) {
+        let mut text = "[";
+        let mut cur = skipws(s, pos + 1);
+        if (cur < n && charat(s, cur) == 93) {
+            return ParseResult { value: JsonValue::Array("[]"), pos: cur + 1, success: true, error: "" };
+        }
+        while (cur < n) {
+            let elem = parseval(s, cur);
+            if (!elem.success) { return elem; }
+            text = text + stringval(elem.value);
+            cur = skipws(s, elem.pos);
+            if (cur < n && charat(s, cur) == 44) {
+                text = text + ",";
+                cur = cur + 1;
+            } else if (cur < n && charat(s, cur) == 93) {
+                return ParseResult { value: JsonValue::Array(text + "]"), pos: cur + 1, success: true, error: "" };
+            } else {
+                return fail(cur, "Expected ',' or ']'");
+            }
+        }
+        return fail(cur, "Expected ']'");
+    }
+
+    // Object (123 = '{')
+    if (ch == 123) {
+        let mut text = "{";
+        let mut cur = skipws(s, pos + 1);
+        if (cur < n && charat(s, cur) == 125) {
+            return ParseResult { value: JsonValue::Object("{}"), pos: cur + 1, success: true, error: "" };
+        }
+        while (cur < n) {
+            cur = skipws(s, cur);
+            let key_res = parseinnerstr(s, cur);
+            if (!key_res.success) { return fail(cur, "Expected string key"); }
+            cur = skipws(s, key_res.pos);
+            if (cur >= n || charat(s, cur) != 58) { return fail(cur, "Expected ':'"); }
+            let val_res = parseval(s, cur + 1);
+            if (!val_res.success) { return val_res; }
+            text = text + stringval(key_res.value) + ":" + stringval(val_res.value);
+            cur = skipws(s, val_res.pos);
+            if (cur < n && charat(s, cur) == 44) {
+                text = text + ",";
+                cur = cur + 1;
+            } else if (cur < n && charat(s, cur) == 125) {
+                return ParseResult { value: JsonValue::Object(text + "}"), pos: cur + 1, success: true, error: "" };
+            } else {
+                return fail(cur, "Expected ',' or '}'");
+            }
+        }
+        return fail(cur, "Expected '}'");
+    }
+
+    return fail(pos, "Unexpected character");
+}
+
+// ---------------------------------------------------------------------------
+// Public API
+// ---------------------------------------------------------------------------
+
+/// Parses a raw JSON string into a JsonValue Result
+pub func parse(string json_str) -> Result<JsonValue, string> {
+    let n = len(json_str);
+    if (n == 0) {
+        return err<JsonValue, string>("Empty JSON string");
+    }
+    let result = parseval(json_str, 0);
+    if (!result.success) {
+        return err<JsonValue, string>(result.error);
+    }
+    if (skipws(json_str, result.pos) < n) {
+        return err<JsonValue, string>("Unexpected trailing content");
+    }
+    return ok<JsonValue, string>(result.value);
+}
+
+/// Serializes a boolean value to a JSON string
+pub func stringify(bool val) -> string {
+    return stringbool(val);
+}
+
+pub func stringbool(bool val) -> string {
+    if (val) {
+        return "true";
+    }
+    return "false";
+}
+
+/// Integral values print without a fraction; others use the float formatter
+func stringnum(float f) -> string {
+    let i = convert.floattoint(f);
+    if (i + 0.0 == f && i < 1000000000000000 && i > -1000000000000000) {
+        return convert.intstr(i);
+    }
+    return convert.floatstr(f);
+}
+
+/// Serializes a JsonValue to a JSON string
+pub func stringval(JsonValue val) -> string {
+    return match val {
+        JsonValue::Null => "null",
+        JsonValue::Bool(b) => stringbool(b),
+        JsonValue::Number(f) => stringnum(f),
+        JsonValue::String(s) => encodestr(s),
+        JsonValue::Array(text) => text,
+        JsonValue::Object(text) => text,
+    };
+}
+
+// ---------------------------------------------------------------------------
+// Container access (canonical text is always valid JSON, so parsing cannot fail)
+// ---------------------------------------------------------------------------
+
+func containertext(JsonValue v) -> string {
+    return match v {
+        JsonValue::Array(text) => text,
+        JsonValue::Object(text) => text,
+        _ => "",
+    };
+}
+
+/// Number of elements of an Array or members of an Object (0 for scalars)
+pub func arraylen(JsonValue v) -> int {
+    let text = containertext(v);
+    if (len(text) <= 2) { return 0; }
+    let mut count = 0;
+    let mut cur = 1;
+    let isobj = charat(text, 0) == 123;
+    while (cur < len(text) - 1) {
+        if (isobj) {
+            cur = parseinnerstr(text, cur).pos + 1;
+        }
+        cur = parseval(text, cur).pos + 1;
+        count = count + 1;
+    }
+    return count;
+}
+
+pub func objectlen(JsonValue v) -> int {
+    return arraylen(v);
+}
+
+/// Element i of an Array
+pub func arrayget(JsonValue v, int index) -> Option<JsonValue> {
+    let text = containertext(v);
+    if (len(text) <= 2 || charat(text, 0) != 91 || index < 0) { return none<JsonValue>(); }
+    let mut cur = 1;
+    let mut i = 0;
+    while (cur < len(text) - 1) {
+        let r = parseval(text, cur);
+        if (i == index) { return some<JsonValue>(r.value); }
+        cur = r.pos + 1;
+        i = i + 1;
+    }
+    return none<JsonValue>();
+}
+
+/// Member value for key in an Object (last one wins on duplicate keys)
+pub func objectget(JsonValue v, string key) -> Option<JsonValue> {
+    let text = containertext(v);
+    if (len(text) <= 2 || charat(text, 0) != 123) { return none<JsonValue>(); }
+    let mut found = none<JsonValue>();
+    let mut cur = 1;
+    while (cur < len(text) - 1) {
+        let k = parseinnerstr(text, cur);
+        let r = parseval(text, k.pos + 1);
+        let name = match k.value {
+            JsonValue::String(s) => s,
+            _ => "",
+        };
+        if (name == key) { found = some<JsonValue>(r.value); }
+        cur = r.pos + 1;
+    }
+    return found;
+}
+
+/// Key of member i of an Object
+pub func objectkeyat(JsonValue v, int index) -> Option<string> {
+    let text = containertext(v);
+    if (len(text) <= 2 || charat(text, 0) != 123 || index < 0) { return none<string>(); }
+    let mut cur = 1;
+    let mut i = 0;
+    while (cur < len(text) - 1) {
+        let k = parseinnerstr(text, cur);
+        if (i == index) {
+            return match k.value {
+                JsonValue::String(s) => some<string>(s),
+                _ => none<string>(),
+            };
+        }
+        cur = parseval(text, k.pos + 1).pos + 1;
+        i = i + 1;
+    }
+    return none<string>();
+}

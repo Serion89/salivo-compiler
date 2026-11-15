@@ -1,0 +1,170 @@
+module main;
+
+// Stage 36.1 runtime core: lifecycle, multi-worker parallelism, scheduling invariants, task
+// states, failure, fairness and stale-handle (ABA) protection.
+
+><salivo.std.core::{Result, ok, err, panic};
+><salivo.std.runtime::{
+    AioError, Runtime, Task,
+    runtimeCreate, runtimeStart, runtimeRun, runtimeShutdown, runtimeJoin, runtimeDestroy, runtimeStat,
+    spawn, join, awaitTask, release, cancel, sleep, yieldNow, failTask, taskState, workerId, nowMicros,
+    stateCompleted, stateFailed, stateCancelled
+};
+
+func must(r: Result<int, AioError>, what: string) -> int {
+    if (!r.is_ok) { panic("FAIL: " + what); }
+    return r.value;
+}
+
+func mustTask(r: Result<Task, AioError>) -> Task {
+    if (!r.is_ok) { panic("FAIL: spawn"); }
+    return r.value;
+}
+
+func expectErr(r: Result<int, AioError>, e: AioError, what: string) {
+    if (r.is_ok) { panic("FAIL (expected error): " + what); }
+    if (r.error != e) { panic("FAIL (wrong error): " + what); }
+}
+
+// Spins WITHOUT yielding until `need` tasks have arrived. On a single worker (or a runtime that
+// ran tasks one at a time) the first spinner would never see the others: it gives up after 5 s.
+func spinner(counter: int) -> int {
+    rtatomicintfetchadd(counter, 1);
+    let start = nowMicros();
+    while (rtatomicintload(counter) < 4) {
+        if (nowMicros() - start > 5000000) { return 0; }
+    }
+    return 1;
+}
+
+func leaf(n: int) -> int {
+    return n + 1;
+}
+
+func worker(counter: int) -> int {
+    rtatomicintfetchadd(counter, 1);
+    return workerId();
+}
+
+func failing(code: int) -> int {
+    must(failTask(code), "failTask");
+    return 0;
+}
+
+func napper(ms: int) -> int {
+    let r = sleep(ms);
+    if (!r.is_ok) { return -1; }
+    return ms;
+}
+
+// Fairness: a CPU-bound task that yields must not starve the others.
+func hog(progress: int) -> int {
+    let mut rounds = 0;
+    while (rtatomicintload(progress) < 50) {
+        let y = yieldNow();
+        if (!y.is_ok) { return rounds; }
+        rounds = rounds + 1;
+        if (rounds > 50000000) { return -1; }
+    }
+    return rounds;
+}
+
+func stepper(progress: int) -> int {
+    let mut i = 0;
+    while (i < 5) {
+        must(yieldNow(), "stepper yield");
+        i = i + 1;
+    }
+    rtatomicintfetchadd(progress, 1);
+    return 0;
+}
+
+func coreRoot(arg: int) -> int {
+    // 1. many short tasks, no lost or duplicated results
+    let mut sum = 0;
+    let mut i = 0;
+    while (i < 1000) {
+        sum = sum + must(join(mustTask(spawn(leaf, i))), "join leaf");
+        i = i + 1;
+    }
+    if (sum != 500500) { panic("FAIL: fan-out sum"); }
+    outln("PASS spawn-1000");
+
+    // 2. genuine parallelism: 4 non-yielding spinners only finish if they run simultaneously
+    let counter = rtatomicintcreate(0);
+    let a = mustTask(spawn(spinner, counter));
+    let b = mustTask(spawn(spinner, counter));
+    let c = mustTask(spawn(spinner, counter));
+    let d = mustTask(spawn(spinner, counter));
+    let ok4 = must(join(a), "a") + must(join(b), "b") + must(join(c), "c") + must(join(d), "d");
+    if (ok4 != 4) { panic("FAIL: tasks did not execute concurrently on multiple workers"); }
+    outln("PASS parallel-workers");
+
+    // 3. terminal states and results
+    let done = mustTask(spawn(leaf, 41));
+    if (must(awaitTask(done), "await") != 42) { panic("FAIL: result"); }
+    if (taskState(done) != stateCompleted()) { panic("FAIL: completed state"); }
+    must(release(done), "release");
+    let f = mustTask(spawn(failing, 77));
+    let fr = awaitTask(f);
+    expectErr(fr, AioError::TaskFailed, "failed task");
+    if (taskState(f) != stateFailed()) { panic("FAIL: failed state"); }
+    must(release(f), "release failed");
+    let s = mustTask(spawn(napper, 60000));
+    must(sleep(5), "sleep");
+    must(cancel(s), "cancel");
+    expectErr(awaitTask(s), AioError::Cancelled, "cancelled task");
+    if (taskState(s) != stateCancelled()) { panic("FAIL: cancelled state"); }
+    expectErr(cancel(s), AioError::InvalidArgument, "cancel finished task");
+    must(release(s), "release cancelled");
+    outln("PASS task-states");
+
+    // 4. stale handles: after release the handle is dead even once its slot is reused (ABA)
+    let old = mustTask(spawn(leaf, 1));
+    must(join(old), "join old");
+    let mut k = 0;
+    while (k < 200) {
+        must(join(mustTask(spawn(napper, 1))), "churn");
+        k = k + 1;
+    }
+    expectErr(awaitTask(old), AioError::InvalidHandle, "await released handle");
+    expectErr(cancel(old), AioError::InvalidHandle, "cancel released handle");
+    expectErr(release(old), AioError::InvalidHandle, "double release");
+    outln("PASS stale-handle");
+
+    // 5. fairness: 20 steppers must all progress while a hog keeps yielding
+    let progress = rtatomicintcreate(0);
+    let h = mustTask(spawn(hog, progress));
+    let mut j = 0;
+    while (j < 50) {
+        must(release(mustTask(spawn(stepper, progress))), "release stepper");
+        j = j + 1;
+    }
+    if (must(join(h), "hog") < 0) { panic("FAIL: starvation"); }
+    outln("PASS fairness");
+    return 7;
+}
+
+pub func main() -> int {
+    // Repeated full lifecycles with different worker counts.
+    let mut cycle = 0;
+    while (cycle < 3) {
+        let rt = runtimeCreate(4 + cycle).value;
+        must(runtimeStart(rt), "start");
+        if (runtimeStat(rt, 0) != 4 + cycle) { panic("FAIL: worker count"); }
+        if (must(runtimeRun(rt, coreRoot, 0), "run") != 7) { panic("FAIL: root"); }
+        if (runtimeStat(rt, 13) != 0) { panic("FAIL: scheduler invariant violations"); }
+        if (runtimeStat(rt, 15) < 2) { panic("FAIL: never more than one task running at once"); }
+        must(runtimeShutdown(rt), "shutdown");
+        must(runtimeJoin(rt, 10000), "join");
+        if (runtimeStat(rt, 17) != 0) { panic("FAIL: runtime threads still alive after join"); }
+        must(runtimeDestroy(rt), "destroy (no leaks)");
+        cycle = cycle + 1;
+    }
+    // Invalid runtime handle after destroy
+    let gone = Runtime { handle: 12345 };
+    expectErr(runtimeStart(gone), AioError::InvalidHandle, "invalid runtime handle");
+    outln("PASS lifecycle-cycles");
+    outln("RUNTIME CORE OK");
+    return 0;
+}

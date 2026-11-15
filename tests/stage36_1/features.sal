@@ -1,0 +1,157 @@
+module main;
+
+// Stage 36.1 features: several live runtimes (spawnOn / runtimeUse), text channels, IPv6 TCP and
+// UDP with textual peer addresses.
+
+><salivo.std.core::{Result, panic};
+><salivo.std.runtime::{
+    expectListener, expectStream, expectUdp,
+    AioError, Runtime, Task, TextChannel, TcpListener, TcpStream, UdpSocket, Buffer, Datagram,
+    runtimeCreate, runtimeStart, runtimeRun, runtimeShutdown, runtimeJoin, runtimeDestroy, runtimeStat,
+    runtimeUse, spawn, spawnOn, join, awaitTask, release, sleep,
+    textChannel, sendText, trySendText, recvText, tryRecvText, closeTextChannel, freeTextChannel, textChannelLen,
+    tcpListen, listenerPort, tcpAccept, listenerClose, tcpConnect, tcpRead, tcpWriteText, tcpClose,
+    udpBind, udpPort, udpSendTo, udpRecvFrom, udpClose,
+    bufferNew, bufferFree, bufferText, bufferPutText
+};
+
+func must(r: Result<int, AioError>, what: string) -> int {
+    if (!r.is_ok) { panic("FAIL: " + what); }
+    return r.value;
+}
+
+func expectErr(r: Result<int, AioError>, e: AioError, what: string) {
+    if (r.is_ok) { panic("FAIL (expected error): " + what); }
+    if (r.error != e) { panic("FAIL (wrong error): " + what); }
+}
+
+func tag(n: int) -> int {
+    return n * 10;
+}
+
+global let g_text = 0;
+
+func textProducer(count: int) -> int {
+    let ch = TextChannel { handle: g_text };
+    let mut i = 0;
+    while (i < count) {
+        must(sendText(ch, $"message-{i}"), "send text");
+        i = i + 1;
+    }
+    must(closeTextChannel(ch), "close text");
+    return count;
+}
+
+func v6Echo(lh: int) -> int {
+    let s = expectStream(tcpAccept(TcpListener { handle: lh }), "accept");
+    let b = bufferNew(64).value;
+    let n = must(tcpRead(s, b, 64), "v6 read");
+    must(tcpWriteText(s, "v6:" + bufferText(b, n)), "v6 write");
+    must(tcpClose(s), "v6 close");
+    must(bufferFree(b), "free");
+    return n;
+}
+
+func featuresRoot(arg: int) -> int {
+    // text channels: owned string messages, bounded capacity, close semantics
+    let ch = textChannel(4).value;
+    g_text = ch.handle;
+    let p = spawn(textProducer, 50).value;
+    let mut got = 0;
+    let mut open = true;
+    while (open) {
+        let r = recvText(ch);
+        if (r.is_ok) {
+            if (r.value != $"message-{got}") { panic("FAIL: text order/content"); }
+            got = got + 1;
+        } else {
+            if (r.error != AioError::Closed) { panic("FAIL: text close"); }
+            open = false;
+        }
+    }
+    if (got != 50) { panic("FAIL: text count"); }
+    if (must(join(p), "producer") != 50) { panic("FAIL: producer result"); }
+    must(freeTextChannel(ch), "free text");
+    let ch2 = textChannel(1).value;
+    must(trySendText(ch2, "only"), "fill");
+    expectErr(trySendText(ch2, "second"), AioError::Full, "text full");
+    if (rtaiochansend(ch2.handle, 7) != -7) { panic("FAIL: int send on a text channel must be rejected"); }
+    if (textChannelLen(ch2) != 1) { panic("FAIL: text len"); }
+    must(freeTextChannel(ch2), "free text 2 (frees the buffered copy)");
+    outln("PASS text-channels");
+
+    // IPv6 TCP
+    let l = expectListener(tcpListen("::1", 0, 8), "listen");
+    let server = spawn(v6Echo, l.handle).value;
+    let c = expectStream(tcpConnect("[::1]", listenerPort(l)), "connect");
+    must(tcpWriteText(c, "hello6"), "v6 client write");
+    let b = bufferNew(64).value;
+    let n = must(tcpRead(c, b, 64), "v6 client read");
+    if (bufferText(b, n) != "v6:hello6") { panic("FAIL: IPv6 echo"); }
+    must(join(server), "v6 server");
+    must(tcpClose(c), "close");
+    must(listenerClose(l), "close l");
+    outln("PASS ipv6-tcp");
+
+    // IPv6 UDP with textual peer address; dual-stack socket reaches an IPv4 peer too
+    let u6 = expectUdp(udpBind("::1", 0), "bind");
+    let u6b = expectUdp(udpBind("::1", 0), "bind");
+    let m = bufferPutText(b, "dgram6");
+    must(udpSendTo(u6, b, m, "::1", udpPort(u6b)), "send6");
+    let d = udpRecvFrom(u6b, b, 64);
+    if (!d.is_ok) { panic("FAIL: recv6"); }
+    if (d.value.peerHost != "::1" || d.value.peerPort != udpPort(u6)) { panic("FAIL: IPv6 peer " + d.value.peerHost); }
+    let u4 = expectUdp(udpBind("127.0.0.1", 0), "bind");
+    let any6 = expectUdp(udpBind("::", 0), "bind");
+    must(udpSendTo(any6, b, m, "127.0.0.1", udpPort(u4)), "dual-stack send to IPv4");
+    let d4 = udpRecvFrom(u4, b, 64);
+    if (!d4.is_ok || d4.value.len != m) { panic("FAIL: dual-stack delivery"); }
+    must(udpClose(u6), "c1");
+    must(udpClose(u6b), "c2");
+    must(udpClose(u4), "c3");
+    must(udpClose(any6), "c4");
+    must(bufferFree(b), "free b");
+    outln("PASS ipv6-udp");
+    return 0;
+}
+
+pub func main() -> int {
+    // two runtimes at once
+    let a = runtimeCreate(2).value;
+    let bb = runtimeCreate(2).value;
+    must(runtimeStart(a), "start a");
+    must(runtimeStart(bb), "start b");
+    if (runtimeStat(a, 30) != 2) { panic("FAIL: live runtime count"); }
+    // with two live runtimes a handle-less spawn from the main thread is ambiguous
+    let amb = spawn(tag, 1);
+    if (amb.is_ok || amb.error != AioError::InvalidArgument) { panic("FAIL: ambiguous spawn must be rejected"); }
+    let ta = spawnOn(a, tag, 1).value;
+    let tb = spawnOn(bb, tag, 2).value;
+    if (must(join(ta), "on a") != 10 || must(join(tb), "on b") != 20) { panic("FAIL: spawnOn"); }
+    must(runtimeUse(bb), "use b");
+    if (must(join(spawn(tag, 3).value), "default b") != 30) { panic("FAIL: runtimeUse"); }
+    let stale = spawnOn(a, tag, 4).value;
+    must(join(stale), "stale join");
+    must(runtimeRun(a, featuresRoot, 0), "features");
+    must(runtimeShutdown(a), "shutdown a");
+    must(runtimeJoin(a, 10000), "join a");
+    must(runtimeDestroy(a), "destroy a");
+    // A new runtime reuses the destroyed runtime's registry slot and occupies the same table
+    // slots: the old handle must still never resolve (registry incarnation check).
+    let c = runtimeCreate(1).value;
+    must(runtimeStart(c), "start c");
+    let c1 = spawnOn(c, tag, 5).value;
+    let c2 = spawnOn(c, tag, 6).value;
+    let c3 = spawnOn(c, tag, 7).value;
+    expectErr(awaitTask(stale), AioError::InvalidHandle, "handle of a destroyed runtime");
+    if (must(join(c1), "c1") + must(join(c2), "c2") + must(join(c3), "c3") != 180) { panic("FAIL: runtime c"); }
+    must(runtimeShutdown(c), "shutdown c");
+    must(runtimeJoin(c, 10000), "join c");
+    must(runtimeDestroy(c), "destroy c");
+    must(runtimeShutdown(bb), "shutdown b");
+    must(runtimeJoin(bb, 10000), "join b");
+    must(runtimeDestroy(bb), "destroy b");
+    outln("PASS multi-runtime");
+    outln("FEATURES OK");
+    return 0;
+}

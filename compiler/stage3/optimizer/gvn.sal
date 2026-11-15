@@ -1,0 +1,129 @@
+module compiler.stage3.optimizer.gvn;
+// SPDX-License-Identifier: FSL-1.1-Apache-2.0
+
+><salivo.std.collections::{Vec, vecNew, veccap, push, get, set, veclen, HashMap, mapNew, put, has, lookupOr};
+><compiler.stage3.tokens::{intToStr};
+><compiler.stage3.ssa::{SsaInstruction};
+><compiler.stage3.optimizer.optimizer_verifier::{optCopyText, optIsValueRef, DomInfo, computeDominators, domDominates};
+><compiler.stage3.optimizer.cse::{isPureValueOpcode};
+><compiler.stage3.optimizer.sccp::{storeCounts};
+
+/// Operand as a value-number key part: the canonical SSA reference or a literal
+func gvnOperand(val: int, base: int, id: int, canon: HashMap<int, int>) -> string {
+    if (optIsValueRef(val, base, id)) {
+        return "r" + intToStr(lookupOr<int, int>(canon, val, val));
+    }
+    return "l" + intToStr(val);
+}
+
+/// Global value numbering: a pure computation equal to one in a dominating block (same opcode,
+/// type and operands) becomes a copy of it; copy propagation and DCE then remove the copy.
+/// Blocks are visited in reverse postorder, so every dominator is numbered before the blocks it
+/// dominates. Occurrences of a key form a linked list in flat vectors (no per-key strings grow).
+pub func globalValueNumbering(insts: Vec<SsaInstruction>) -> Vec<SsaInstruction> {
+    let n = veclen<SsaInstruction>(insts);
+    if (n == 0) {
+        return insts;
+    }
+    let dom = computeDominators(insts);
+    if (!dom.ok || dom.nblocks < 2) {
+        return insts;
+    }
+    let base = get<SsaInstruction>(insts, 0).id;
+    let mut blk_begin = veccap<int>(dom.nblocks + 1);
+    let mut b = 0 - 1;
+    let mut k = 0;
+    while (k < n) {
+        let kb = get<int>(dom.block_of, k);
+        while (b < kb) {
+            blk_begin = push<int>(blk_begin, k);
+            b = b + 1;
+        }
+        k = k + 1;
+    }
+    blk_begin = push<int>(blk_begin, n);
+    // head: key -> 1 + index of the newest occurrence; occurrence i: occ_id, occ_blk, occ_next (1-based)
+    let mut head = mapNew<string, int>();
+    let mut occ_id = vecNew<int>();
+    let mut occ_blk = vecNew<int>();
+    let mut occ_next = vecNew<int>();
+    let mut replace_with = mapNew<int, int>();
+    let mut replaced = 0;
+    // canon: id -> the value it equals (pure copies and reused computations)
+    let mut canon = mapNew<int, int>();
+    let stores = storeCounts(insts);
+    let mut r = 0;
+    while (r < dom.reach) {
+        let blk = get<int>(dom.postorder, dom.reach - 1 - r);
+        let mut i = get<int>(blk_begin, blk);
+        let end = get<int>(blk_begin, blk + 1);
+        while (i < end) {
+            let inst = get<SsaInstruction>(insts, i);
+            if (inst.opcode == "var" && inst.callee == "" && optIsValueRef(inst.op1, base, inst.id)) {
+                canon = put<int, int>(canon, inst.id, lookupOr<int, int>(canon, inst.op1, inst.op1));
+            }
+            // a parameter never assigned in the function holds the same value at every read
+            let fixed_param = inst.opcode == "param" && inst.callee != "" && lookupOr<string, int>(stores, inst.callee, 0) == 0;
+            if (fixed_param || (inst.str_val == "" && isPureValueOpcode(inst))) {
+                let mut key = inst.opcode + "|" + inst.type_name + "|" + gvnOperand(inst.op1, base, inst.id, canon) + "|" + gvnOperand(inst.op2, base, inst.id, canon) + "|" + gvnOperand(inst.op3, base, inst.id, canon);
+                if (fixed_param) { key = "param|" + inst.callee; }
+                let first = lookupOr<string, int>(head, key, 0);
+                let mut found = 0;
+                let mut cur = first;
+                let mut steps = 0;
+                // Limit: at most 16 candidates per key are examined; more would only find extra reuse
+                while (cur > 0 && found == 0 && steps < 16) {
+                    let oid = get<int>(occ_id, cur - 1);
+                    let ob = get<int>(occ_blk, cur - 1);
+                    if (oid < inst.id && (ob == blk || domDominates(dom, ob, blk))) {
+                        found = oid;
+                    }
+                    cur = get<int>(occ_next, cur - 1);
+                    steps = steps + 1;
+                }
+                if (found > 0) {
+                    replace_with = put<int, int>(replace_with, inst.id, found);
+                    canon = put<int, int>(canon, inst.id, found);
+                    replaced = replaced + 1;
+                } else {
+                    occ_id = push<int>(occ_id, inst.id);
+                    occ_blk = push<int>(occ_blk, blk);
+                    occ_next = push<int>(occ_next, first);
+                    head = put<string, int>(head, key, veclen<int>(occ_id));
+                }
+            }
+            i = i + 1;
+        }
+        r = r + 1;
+    }
+    if (replaced == 0) {
+        return insts;
+    }
+    let mut res = veccap<SsaInstruction>(n);
+    k = 0;
+    while (k < n) {
+        let inst = get<SsaInstruction>(insts, k);
+        if (has<int, int>(replace_with, inst.id)) {
+            res = push<SsaInstruction>(res, SsaInstruction {
+                id: inst.id,
+                opcode: "var",
+                dest_var: inst.dest_var,
+                op1: lookupOr<int, int>(replace_with, inst.id, 0),
+                op2: 0,
+                op3: 0,
+                fn_name: optCopyText(inst.fn_name),
+                callee: "",
+                str_val: "",
+                label: optCopyText(inst.label),
+                type_name: optCopyText(inst.type_name),
+                nest: inst.nest,
+                nest_ty: inst.nest_ty,
+                line: inst.line,
+            });
+        } else {
+            res = push<SsaInstruction>(res, inst);
+        }
+        k = k + 1;
+    }
+    return res;
+}

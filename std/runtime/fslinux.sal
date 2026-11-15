@@ -1,0 +1,844 @@
+module runtime.fslinux;
+// SPDX-License-Identifier: Apache-2.0
+
+// Linux OS implementation of the filesystem, mmap, watching and file-stat layer (Phase 8, Module 3a, Linux port).
+// Ported line by line from crates/salivo_backend/src/salivo_fsx.inc (sections 2-5) and salivo_sys_runtime.c
+// (salivo_sys_file_stat, salivo_sys_stat); the C code is the specification. macOS keeps the C runtime.
+//
+// Layouts and constants (Linux x86-64 and arm64, musl and glibc):
+//   struct inotify_event (linux/inotify.h): wd i32 +0, mask u32 +4, cookie u32 +8, len u32 +12, name[] +16
+//   struct dirent (musl dirent.h, glibc bits/dirent.h): d_ino +0, d_off +8, d_reclen u16 +16, d_type +18, d_name +19
+//   struct pollfd (poll.h): fd i32 +0, events i16 +4, revents i16 +6
+//   struct statx (linux/stat.h, the same on every architecture): stx_mode u16 +28, stx_size u64 +40,
+//   stx_mtime.tv_sec i64 +112; used instead of struct stat, whose st_mode offset differs between x86-64 and arm64
+//   O_RDONLY 0, O_RDWR 2, O_NONBLOCK 0x800, O_CLOEXEC 0x80000, PROT_READ 1, PROT_WRITE 2, MAP_SHARED 1, MS_SYNC 4,
+//   POLLIN 1, EINTR 4, EAGAIN 11, AT_FDCWD -100, AT_SYMLINK_NOFOLLOW 0x100, AT_EMPTY_PATH 0x1000,
+//   STATX_BASIC_STATS 0x7ff, S_IFMT 0xF000, S_IFDIR 0x4000, S_IFLNK 0xA000, _SC_NPROCESSORS_ONLN 84
+//   IN_CREATE 0x100 | IN_DELETE 0x200 | IN_MODIFY 2 | IN_ATTRIB 4 | IN_MOVED_FROM 0x40 | IN_MOVED_TO 0x80 = 0x3C6
+
+extern "c" func salivo_fs_x_malloc(size: int) -> int = "malloc";
+extern "c" func salivo_fs_x_calloc(count: int, size: int) -> int = "calloc";
+extern "c" func salivo_fs_x_free(ptr: int) = "free";
+extern "c" func salivo_fs_x_errno_location() -> int = "__errno_location";
+extern "c" func salivo_fs_x_rt_environ() -> int = "salivo_rt_environ";
+extern "c" func salivo_fs_x_mkstemp(tmpl: int) -> i32 = "mkstemp";
+extern "c" func salivo_fs_x_mkdtemp(tmpl: int) -> int = "mkdtemp";
+extern "c" func salivo_fs_x_close(fd: i32) -> i32 = "close";
+extern "c" func salivo_fs_x_open(path: int, flags: i32) -> i32 = "open";
+extern "c" func salivo_fs_x_read(fd: i32, buf: int, n: int) -> int = "read";
+extern "c" func salivo_fs_x_rename(from: int, to: int) -> i32 = "rename";
+extern "c" func salivo_fs_x_chmod(path: int, mode: i32) -> i32 = "chmod";
+extern "c" func salivo_fs_x_symlink(target: int, link: int) -> i32 = "symlink";
+extern "c" func salivo_fs_x_readlink(path: int, buf: int, n: int) -> int = "readlink";
+extern "c" func salivo_fs_x_statx(dirfd: i32, path: int, flags: i32, mask: i32, buf: int) -> i32 = "statx";
+extern "c" func salivo_fs_x_mmap(addr: int, len: int, prot: i32, flags: i32, fd: i32, off: int) -> int = "mmap";
+extern "c" func salivo_fs_x_munmap(addr: int, len: int) -> i32 = "munmap";
+extern "c" func salivo_fs_x_msync(addr: int, len: int, flags: i32) -> i32 = "msync";
+extern "c" func salivo_fs_x_inotify_init1(flags: i32) -> i32 = "inotify_init1";
+extern "c" func salivo_fs_x_inotify_add_watch(fd: i32, path: int, mask: i32) -> i32 = "inotify_add_watch";
+extern "c" func salivo_fs_x_poll(fds: int, nfds: int, timeout: i32) -> i32 = "poll";
+extern "c" func salivo_fs_x_pthread_mutex_init(m: int, attr: int) -> i32 = "pthread_mutex_init";
+extern "c" func salivo_fs_x_pthread_mutex_lock(m: int) -> i32 = "pthread_mutex_lock";
+extern "c" func salivo_fs_x_pthread_mutex_unlock(m: int) -> i32 = "pthread_mutex_unlock";
+extern "c" func salivo_fs_x_opendir(path: int) -> int = "opendir";
+extern "c" func salivo_fs_x_readdir(dir: int) -> int = "readdir";
+extern "c" func salivo_fs_x_closedir(dir: int) -> i32 = "closedir";
+extern "c" func salivo_fs_x_faccessat(dirfd: i32, path: int, mode: i32, flags: i32) -> i32 = "faccessat";
+extern "c" func salivo_fs_x_sysconf(name: i32) -> int = "sysconf";
+
+// -----------------------------------------------------------------------------
+// C string helpers (NUL-terminated, never read past the NUL)
+// -----------------------------------------------------------------------------
+
+func salivo_fs_errno() -> int {
+    return salivo_fs_read_i32(salivo_fs_x_errno_location(), 0);
+}
+
+func salivo_fs_cstrlen(p: int) -> int {
+    if (p == 0) { return 0; }
+    let mut n = 0;
+    while (rtmemreadbyte(p, n) != 0) { n = n + 1; }
+    return n;
+}
+
+/// getenv(name) over the current environment (the backend's IR already declares libc getenv with another signature, so
+/// it cannot be imported): the address of the value, or 0. salivo_rt_environ is the one C accessor of fsx.inc.
+func salivo_fs_getenv(name: int) -> int {
+    let nlen = salivo_fs_cstrlen(name);
+    if (nlen == 0) { return 0; }
+    let env = salivo_fs_x_rt_environ();
+    if (env == 0) { return 0; }
+    let first = rtmemreadbyte(name, 0);
+    let mut i = 0;
+    while (true) {
+        let e = rtmemreadi64(env, i * 8);
+        if (e == 0) { return 0; }
+        if (rtmemreadbyte(e, 0) == first && salivo_fs_starts(e, name, nlen) && rtmemreadbyte(e, nlen) == 61) { return e + nlen + 1; }
+        i = i + 1;
+    }
+    return 0;
+}
+
+/// Appends the C string src to buf (length len, capacity cap incl. NUL), clamped to cap - 1; returns the new length
+func salivo_fs_pcat(buf: int, len: int, cap: int, src: int) -> int {
+    let mut n = len;
+    let mut i = 0;
+    while (n < cap - 1 && rtmemreadbyte(src, i) != 0) {
+        rtmemwritebyte(buf, n, rtmemreadbyte(src, i));
+        n = n + 1;
+        i = i + 1;
+    }
+    rtmemwritebyte(buf, n, 0);
+    return n;
+}
+
+/// Appends the decimal text of v >= 0
+func salivo_fs_pnum(buf: int, len: int, cap: int, v: int) -> int {
+    let mut digits = 1;
+    let mut t = v / 10;
+    while (t > 0) { digits = digits + 1; t = t / 10; }
+    if (len + digits > cap - 1) { rtmemwritebyte(buf, len, 0); return len; }
+    let mut x = v;
+    let mut i = digits - 1;
+    while (i >= 0) {
+        rtmemwritebyte(buf, len + i, 48 + (x % 10));
+        x = x / 10;
+        i = i - 1;
+    }
+    rtmemwritebyte(buf, len + digits, 0);
+    return len + digits;
+}
+
+/// strncmp(p, lit, n) == 0 for a literal of n bytes
+func salivo_fs_starts(p: int, lit: int, n: int) -> bool {
+    let mut i = 0;
+    while (i < n) {
+        if (rtmemreadbyte(p, i) != rtmemreadbyte(lit, i)) { return false; }
+        i = i + 1;
+    }
+    return true;
+}
+
+/// strstr: address of the first occurrence of the literal lit (n bytes) in the C string hay, or 0
+func salivo_fs_strstr(hay: int, lit: int, n: int) -> int {
+    let mut i = 0;
+    while (rtmemreadbyte(hay, i) != 0) {
+        if (salivo_fs_starts(hay + i, lit, n)) { return hay + i; }
+        i = i + 1;
+    }
+    return 0;
+}
+
+func salivo_fs_isspace(c: int) -> bool {
+    return c == 32 || (c >= 9 && c <= 13);
+}
+
+/// strtoll(p, &end, 10). mode 0 returns the value (saturating like strtoll), mode 1 the end pointer (p when there are no digits)
+func salivo_fs_numscan(p: int, mode: int) -> int {
+    let mut i = p;
+    while (salivo_fs_isspace(rtmemreadbyte(i, 0))) { i = i + 1; }
+    let mut neg = false;
+    let c0 = rtmemreadbyte(i, 0);
+    if (c0 == 45) { neg = true; i = i + 1; }
+    else if (c0 == 43) { i = i + 1; }
+    let ds = i;
+    // accumulate negatively so that -2^63 is representable; -922337203685477580 = LLONG_MIN / 10
+    let mut v = 0;
+    let mut over = false;
+    while (rtmemreadbyte(i, 0) >= 48 && rtmemreadbyte(i, 0) <= 57) {
+        let d = rtmemreadbyte(i, 0) - 48;
+        if (!over) {
+            if (v < (0 - 922337203685477580) || (v == (0 - 922337203685477580) && d > 8)) {
+                over = true;
+            } else {
+                v = v * 10 - d;
+            }
+        }
+        i = i + 1;
+    }
+    if (i == ds) {
+        if (mode == 1) { return p; }
+        return 0;
+    }
+    if (mode == 1) { return i; }
+    if (neg) {
+        if (over) { return 0 - 9223372036854775807 - 1; }
+        return v;
+    }
+    if (over || v == (0 - 9223372036854775807 - 1)) { return 9223372036854775807; }
+    return 0 - v;
+}
+
+func salivo_fs_atoll(p: int) -> int {
+    return salivo_fs_numscan(p, 0);
+}
+
+/// sscanf(p, "%lld %lld ...") for up to k numbers into out (i64 each); stops at the first failure like sscanf
+func salivo_fs_scan(p: int, k: int, out: int) {
+    let mut q = p;
+    let mut i = 0;
+    while (i < k) {
+        let e = salivo_fs_numscan(q, 1);
+        if (e == q) { return; }
+        rtmemwritei64(out, i * 8, salivo_fs_numscan(q, 0));
+        q = e;
+        i = i + 1;
+    }
+}
+
+/// Reads a small text file into buf (capacity cap >= 1); returns the length (0 when unreadable); buf is NUL-terminated
+func salivo_fs_slurp(path: int, buf: int, cap: int) -> int {
+    let fd: int = salivo_fs_x_open(path, 0);
+    if (fd < 0) { rtmemwritebyte(buf, 0, 0); return 0; }
+    let mut n = 0;
+    while (n < cap - 1) {
+        let r = salivo_fs_x_read(fd, buf + n, cap - 1 - n);
+        if (r < 0) {
+            if (salivo_fs_errno() == 4) { continue; }
+            break;
+        }
+        if (r == 0) { break; }
+        n = n + r;
+    }
+    let c: int = salivo_fs_x_close(fd);
+    rtmemwritebyte(buf, n, 0);
+    return n;
+}
+
+/// strtoll of a small file, or fallback when the file is unreadable or has no number; sc is a 64-byte scratch buffer
+func salivo_fs_read_ll(path: int, fallback: int, sc: int) -> int {
+    if (salivo_fs_slurp(path, sc, 64) == 0) { return fallback; }
+    if (salivo_fs_numscan(sc, 1) == sc) { return fallback; }
+    return salivo_fs_numscan(sc, 0);
+}
+
+// -----------------------------------------------------------------------------
+// State: one lazily allocated block, published with atomicCas (C: static tables and mutexes)
+//   +0 watch mutex (64 bytes), +64 mmap mutex (64 bytes; pthread_mutex_t is 40 or 48 bytes)
+//   +128 mmap table: 256 slots of 32 bytes: active +0, fd +8, addr +16, len +24
+//   +8320 watch table: 64 slots of 4136 bytes: active +0, inotify fd +8, wd +16, off +24, n +32, buf[4096] +40
+// -----------------------------------------------------------------------------
+
+shared let mut salivo_fs_cell: [int; 1];
+
+func salivo_fs_state() -> int {
+    let cell = salivo_fs_cell;
+    let cur = atomicLoad(cell);
+    if (cur != 0) { return cur; }
+    let fresh = salivo_fs_x_calloc(1, 8320 + 64 * 4136);
+    if (fresh == 0) { return 0; }
+    let a: int = salivo_fs_x_pthread_mutex_init(fresh, 0);
+    let b: int = salivo_fs_x_pthread_mutex_init(fresh + 64, 0);
+    let prev = atomicCas(cell, 0, fresh);
+    if (prev == 0) { return fresh; }
+    salivo_fs_x_free(fresh);
+    return prev;
+}
+
+// -----------------------------------------------------------------------------
+// Temporary directories & files
+// -----------------------------------------------------------------------------
+
+func salivo_fs_os_temp_dir() -> string {
+    let mut tmp = salivo_fs_getenv(rtstrtoptr("TMPDIR"));
+    if (tmp == 0 || rtmemreadbyte(tmp, 0) == 0) { tmp = salivo_fs_getenv(rtstrtoptr("TMP")); }
+    if (tmp == 0 || rtmemreadbyte(tmp, 0) == 0) { tmp = salivo_fs_getenv(rtstrtoptr("TEMP")); }
+    if (tmp == 0 || rtmemreadbyte(tmp, 0) == 0) { tmp = rtstrtoptr("/tmp"); }
+    return salivo_fs_out_cstr(tmp);
+}
+
+/// "<TMPDIR or /tmp>/<prefix or sal>_XXXXXX" in a block sized from the real lengths (0 when out of memory)
+func salivo_fs_tmpl(prefix_ptr: int) -> int {
+    let mut dir = salivo_fs_getenv(rtstrtoptr("TMPDIR"));
+    if (dir == 0 || rtmemreadbyte(dir, 0) == 0) { dir = rtstrtoptr("/tmp"); }
+    let mut p = rtstrtoptr("sal");
+    if (prefix_ptr != 0 && rtmemreadbyte(prefix_ptr, 0) != 0) { p = prefix_ptr; }
+    let dlen = salivo_fs_cstrlen(dir);
+    let plen = salivo_fs_cstrlen(p);
+    let cap = dlen + plen + 9; // "/" + "_" + "XXXXXX" + NUL
+    if (cap <= 0 || cap > 1073741824) { return 0; }
+    let tmpl = salivo_fs_x_malloc(cap);
+    if (tmpl == 0) { return 0; }
+    let mut n = salivo_fs_pcat(tmpl, 0, cap, dir);
+    n = salivo_fs_pcat(tmpl, n, cap, rtstrtoptr("/"));
+    n = salivo_fs_pcat(tmpl, n, cap, p);
+    n = salivo_fs_pcat(tmpl, n, cap, rtstrtoptr("_XXXXXX"));
+    return tmpl;
+}
+
+func salivo_fs_os_temp_file(prefix_ptr: int) -> string {
+    let tmpl = salivo_fs_tmpl(prefix_ptr);
+    if (tmpl == 0) { return ""; }
+    let fd: int = salivo_fs_x_mkstemp(tmpl);
+    if (fd < 0) {
+        salivo_fs_x_free(tmpl);
+        return "";
+    }
+    let c: int = salivo_fs_x_close(fd);
+    let res = salivo_fs_out_cstr(tmpl);
+    salivo_fs_x_free(tmpl);
+    return res;
+}
+
+func salivo_fs_os_temp_mkdir(prefix_ptr: int) -> string {
+    let tmpl = salivo_fs_tmpl(prefix_ptr);
+    if (tmpl == 0) { return ""; }
+    if (salivo_fs_x_mkdtemp(tmpl) == 0) {
+        salivo_fs_x_free(tmpl);
+        return "";
+    }
+    let res = salivo_fs_out_cstr(tmpl);
+    salivo_fs_x_free(tmpl);
+    return res;
+}
+
+// -----------------------------------------------------------------------------
+// Rename, chmod, symlink, readlink
+// -----------------------------------------------------------------------------
+
+func salivo_fs_os_rename(from_ptr: int, to_ptr: int) -> int {
+    if (from_ptr == 0 || to_ptr == 0) { return 0 - 1; }
+    let r: int = salivo_fs_x_rename(from_ptr, to_ptr);
+    if (r == 0) { return 0; }
+    return 0 - 1;
+}
+
+func salivo_fs_os_chmod(path_ptr: int, mode: int) -> int {
+    if (path_ptr == 0) { return 0 - 1; }
+    let r: int = salivo_fs_x_chmod(path_ptr, mode);
+    if (r == 0) { return 0; }
+    return 0 - 1;
+}
+
+func salivo_fs_os_symlink(target_ptr: int, link_ptr: int) -> int {
+    if (target_ptr == 0 || link_ptr == 0) { return 0 - 1; }
+    let r: int = salivo_fs_x_symlink(target_ptr, link_ptr);
+    if (r == 0) { return 0; }
+    return 0 - 1;
+}
+
+func salivo_fs_os_readlink(path_ptr: int) -> string {
+    if (path_ptr == 0) { return ""; }
+    let buf = salivo_fs_x_malloc(4096);
+    if (buf == 0) { return ""; }
+    let n = salivo_fs_x_readlink(path_ptr, buf, 4095);
+    if (n < 0) {
+        salivo_fs_x_free(buf);
+        return "";
+    }
+    let res = salivo_fs_out_str(buf, n);
+    salivo_fs_x_free(buf);
+    return res;
+}
+
+func salivo_fs_os_is_symlink(path_ptr: int) -> int {
+    if (path_ptr == 0) { return 0; }
+    let st = salivo_fs_x_malloc(256);
+    if (st == 0) { return 0; }
+    // lstat: AT_FDCWD (-100), AT_SYMLINK_NOFOLLOW (0x100), STATX_BASIC_STATS (0x7ff)
+    let r: int = salivo_fs_x_statx(0 - 100, path_ptr, 256, 2047, st);
+    let mut res = 0;
+    if (r == 0 && (salivo_fs_read_u16(st, 28) & 61440) == 40960) { res = 1; }
+    salivo_fs_x_free(st);
+    return res;
+}
+
+// -----------------------------------------------------------------------------
+// Memory-mapped files (256 slots)
+// -----------------------------------------------------------------------------
+
+func salivo_fs_os_mmap_open(path_ptr: int, writable: int) -> int {
+    if (path_ptr == 0) { return 0 - 1; }
+    let s = salivo_fs_state();
+    if (s == 0) { return 0 - 1; }
+    let lock = s + 64;
+    let tab = s + 128;
+    let lk: int = salivo_fs_x_pthread_mutex_lock(lock);
+    let mut slot = 0 - 1;
+    let mut i = 0;
+    while (i < 256) {
+        if (rtmemreadi64(tab, i * 32) == 0) { slot = i; break; }
+        i = i + 1;
+    }
+    if (slot < 0) {
+        let u: int = salivo_fs_x_pthread_mutex_unlock(lock);
+        return 0 - 1;
+    }
+    let mut flags = 0; // O_RDONLY
+    if (writable != 0) { flags = 2; } // O_RDWR
+    let fd: int = salivo_fs_x_open(path_ptr, flags);
+    if (fd < 0) {
+        let u: int = salivo_fs_x_pthread_mutex_unlock(lock);
+        return 0 - 1;
+    }
+    // fstat(fd): statx on the descriptor with an empty path (AT_EMPTY_PATH 0x1000)
+    let st = salivo_fs_x_malloc(256);
+    let mut size = 0;
+    let mut ok = false;
+    if (st != 0) {
+        let r: int = salivo_fs_x_statx(fd, rtstrtoptr(""), 4096, 2047, st);
+        if (r == 0) { size = rtmemreadi64(st, 40); ok = true; }
+        salivo_fs_x_free(st);
+    }
+    if (!ok || size <= 0) {
+        let c: int = salivo_fs_x_close(fd);
+        let u: int = salivo_fs_x_pthread_mutex_unlock(lock);
+        return 0 - 1;
+    }
+    let mut prot = 1; // PROT_READ
+    if (writable != 0) { prot = 3; } // | PROT_WRITE
+    let addr = salivo_fs_x_mmap(0, size, prot, 1, fd, 0); // MAP_SHARED
+    if (addr == 0 - 1) {
+        let c: int = salivo_fs_x_close(fd);
+        let u: int = salivo_fs_x_pthread_mutex_unlock(lock);
+        return 0 - 1;
+    }
+    let base = slot * 32;
+    rtmemwritei64(tab, base + 8, fd);
+    rtmemwritei64(tab, base + 16, addr);
+    rtmemwritei64(tab, base + 24, size);
+    rtmemwritei64(tab, base, 1);
+    let u: int = salivo_fs_x_pthread_mutex_unlock(lock);
+    return slot + 1;
+}
+
+func salivo_fs_os_mmap_addr(h: int) -> int {
+    if (h < 1 || h > 256) { return 0; }
+    let s = salivo_fs_state();
+    if (s == 0) { return 0; }
+    let base = s + 128 + (h - 1) * 32;
+    let lk: int = salivo_fs_x_pthread_mutex_lock(s + 64);
+    let mut addr = 0;
+    if (rtmemreadi64(base, 0) != 0) { addr = rtmemreadi64(base, 16); }
+    let u: int = salivo_fs_x_pthread_mutex_unlock(s + 64);
+    return addr;
+}
+
+func salivo_fs_os_mmap_len(h: int) -> int {
+    if (h < 1 || h > 256) { return 0; }
+    let s = salivo_fs_state();
+    if (s == 0) { return 0; }
+    let base = s + 128 + (h - 1) * 32;
+    let lk: int = salivo_fs_x_pthread_mutex_lock(s + 64);
+    let mut len = 0;
+    if (rtmemreadi64(base, 0) != 0) { len = rtmemreadi64(base, 24); }
+    let u: int = salivo_fs_x_pthread_mutex_unlock(s + 64);
+    return len;
+}
+
+func salivo_fs_os_mmap_close(h: int) -> int {
+    if (h < 1 || h > 256) { return 0 - 1; }
+    let s = salivo_fs_state();
+    if (s == 0) { return 0 - 1; }
+    let base = s + 128 + (h - 1) * 32;
+    let lk: int = salivo_fs_x_pthread_mutex_lock(s + 64);
+    if (rtmemreadi64(base, 0) == 0) {
+        let u: int = salivo_fs_x_pthread_mutex_unlock(s + 64);
+        return 0 - 1;
+    }
+    let addr = rtmemreadi64(base, 16);
+    let len = rtmemreadi64(base, 24);
+    let fd = rtmemreadi64(base, 8);
+    if (addr != 0 && addr != 0 - 1) {
+        let m: int = salivo_fs_x_msync(addr, len, 4); // MS_SYNC
+        let n: int = salivo_fs_x_munmap(addr, len);
+    }
+    if (fd >= 0) {
+        let c: int = salivo_fs_x_close(fd);
+    }
+    rtmemwritei64(base, 0, 0);
+    rtmemwritei64(base, 8, 0);
+    rtmemwritei64(base, 16, 0);
+    rtmemwritei64(base, 24, 0);
+    let u: int = salivo_fs_x_pthread_mutex_unlock(s + 64);
+    return 0;
+}
+
+// -----------------------------------------------------------------------------
+// Directory watching (64 inotify watches; names relative to the watched directory, not recursive)
+// -----------------------------------------------------------------------------
+
+func salivo_fs_os_watch_open(dir_ptr: int) -> int {
+    if (dir_ptr == 0) { return 0 - 1; }
+    // IN_NONBLOCK (0x800) | IN_CLOEXEC (0x80000)
+    let ifd: int = salivo_fs_x_inotify_init1(526336);
+    if (ifd < 0) { return 0 - 1; }
+    let wd: int = salivo_fs_x_inotify_add_watch(ifd, dir_ptr, 966);
+    if (wd < 0) {
+        let c: int = salivo_fs_x_close(ifd);
+        return 0 - 1;
+    }
+    let s = salivo_fs_state();
+    if (s == 0) {
+        let c: int = salivo_fs_x_close(ifd);
+        return 0 - 1;
+    }
+    let lk: int = salivo_fs_x_pthread_mutex_lock(s);
+    let mut slot = 0 - 1;
+    let mut i = 0;
+    while (i < 64) {
+        if (rtmemreadi64(s + 8320 + i * 4136, 0) == 0) { slot = i; break; }
+        i = i + 1;
+    }
+    if (slot >= 0) {
+        let w = s + 8320 + slot * 4136;
+        rtmemwritei64(w, 8, ifd);
+        rtmemwritei64(w, 16, wd);
+        rtmemwritei64(w, 24, 0);
+        rtmemwritei64(w, 32, 0);
+        rtmemwritei64(w, 0, 1);
+    }
+    let u: int = salivo_fs_x_pthread_mutex_unlock(s);
+    if (slot < 0) {
+        let c: int = salivo_fs_x_close(ifd);
+        return 0 - 1;
+    }
+    return slot + 1;
+}
+
+/// Next event name in the watch's buffer (the name is bounded by the event's len), "" when there is none;
+/// the caller holds the lock. A header or name that does not fit in the n bytes read ends the buffer.
+func salivo_fs_watch_pop(w: int) -> string {
+    let n = rtmemreadi64(w, 32);
+    let buf = w + 40;
+    while (rtmemreadi64(w, 24) < n) {
+        let off = rtmemreadi64(w, 24);
+        if (off + 16 > n) { rtmemwritei64(w, 24, n); break; }
+        let ev = buf + off;
+        let elen = salivo_fs_read_u32(ev, 12);
+        if (elen > n - off - 16) { rtmemwritei64(w, 24, n); break; }
+        rtmemwritei64(w, 24, off + 16 + elen);
+        if (elen > 0 && rtmemreadbyte(ev, 16) != 0) {
+            let mut k = 0;
+            while (k < elen && rtmemreadbyte(ev, 16 + k) != 0) { k = k + 1; }
+            return salivo_fs_out_str(ev + 16, k);
+        }
+    }
+    return "";
+}
+
+func salivo_fs_os_watch_next(h: int, timeout_ms: int) -> string {
+    if (h < 1 || h > 64) { return ""; }
+    let s = salivo_fs_state();
+    if (s == 0) { return ""; }
+    let w = s + 8320 + (h - 1) * 4136;
+    let pfd = salivo_fs_x_malloc(8);
+    if (pfd == 0) { return ""; }
+    while (true) {
+        let lk: int = salivo_fs_x_pthread_mutex_lock(s);
+        if (rtmemreadi64(w, 0) == 0) {
+            let u: int = salivo_fs_x_pthread_mutex_unlock(s);
+            salivo_fs_x_free(pfd);
+            return "";
+        }
+        if (rtmemreadi64(w, 24) < rtmemreadi64(w, 32)) {
+            let res = salivo_fs_watch_pop(w);
+            if (len(res) > 0) {
+                let u: int = salivo_fs_x_pthread_mutex_unlock(s);
+                salivo_fs_x_free(pfd);
+                return res;
+            }
+        }
+        let ifd = rtmemreadi64(w, 8);
+        let u1: int = salivo_fs_x_pthread_mutex_unlock(s);
+
+        rtmemwritei64(pfd, 0, 0);
+        rtmemwritebyte(pfd, 0, ifd & 255);
+        rtmemwritebyte(pfd, 1, (ifd >> 8) & 255);
+        rtmemwritebyte(pfd, 2, (ifd >> 16) & 255);
+        rtmemwritebyte(pfd, 3, (ifd >> 24) & 255);
+        rtmemwritebyte(pfd, 4, 1); // events = POLLIN
+        let mut tmo = timeout_ms;
+        if (timeout_ms < 0) { tmo = 0 - 1; }
+        let pr: int = salivo_fs_x_poll(pfd, 1, tmo);
+        if (pr <= 0) {
+            salivo_fs_x_free(pfd);
+            return "";
+        }
+
+        let lk2: int = salivo_fs_x_pthread_mutex_lock(s);
+        let mut got = 0;
+        let mut err = 0;
+        if (rtmemreadi64(w, 0) != 0 && rtmemreadi64(w, 8) == ifd && rtmemreadi64(w, 24) >= rtmemreadi64(w, 32)) {
+            got = salivo_fs_x_read(ifd, w + 40, 4096);
+            if (got < 0) { err = salivo_fs_errno(); }
+        }
+        if (got > 0) {
+            rtmemwritei64(w, 24, 0);
+            rtmemwritei64(w, 32, got);
+        }
+        let u2: int = salivo_fs_x_pthread_mutex_unlock(s);
+        if (got < 0 && err != 11) { // EAGAIN
+            salivo_fs_x_free(pfd);
+            return "";
+        }
+    }
+    salivo_fs_x_free(pfd);
+    return "";
+}
+
+func salivo_fs_os_watch_close(h: int) -> int {
+    if (h < 1 || h > 64) { return 0 - 1; }
+    let s = salivo_fs_state();
+    if (s == 0) { return 0 - 1; }
+    let w = s + 8320 + (h - 1) * 4136;
+    let lk: int = salivo_fs_x_pthread_mutex_lock(s);
+    if (rtmemreadi64(w, 0) == 0) {
+        let u: int = salivo_fs_x_pthread_mutex_unlock(s);
+        return 0 - 1;
+    }
+    let c: int = salivo_fs_x_close(rtmemreadi64(w, 8));
+    rtmemfill(w, 0, 4136);
+    let u: int = salivo_fs_x_pthread_mutex_unlock(s);
+    return 0;
+}
+
+// -----------------------------------------------------------------------------
+// salivo_sys_file_stat
+// -----------------------------------------------------------------------------
+
+/// 0 size, 1 modified time (Unix seconds), 2 directory flag; -errno when the path is missing
+func salivo_fs_os_file_stat(path_ptr: int, which: int) -> int {
+    if (path_ptr == 0 || rtmemreadbyte(path_ptr, 0) == 0) { return 0 - 7; } // SYS_INVALID_ARG
+    let st = salivo_fs_x_malloc(256);
+    if (st == 0) { return 0 - 8; } // SYS_OS
+    // stat: AT_FDCWD (-100), follow symlinks, STATX_BASIC_STATS (0x7ff)
+    let r: int = salivo_fs_x_statx(0 - 100, path_ptr, 0, 2047, st);
+    if (r != 0) {
+        let e = salivo_fs_errno();
+        salivo_fs_x_free(st);
+        return 0 - e;
+    }
+    let size = rtmemreadi64(st, 40);
+    let mtime = rtmemreadi64(st, 112);
+    let mode = salivo_fs_read_u16(st, 28);
+    salivo_fs_x_free(st);
+    if (which == 0) { return size; }
+    if (which == 1) { return mtime; }
+    if (which == 2) {
+        if ((mode & 61440) == 16384) { return 1; }
+        return 0;
+    }
+    return 0 - 7;
+}
+
+// -----------------------------------------------------------------------------
+// salivo_sys_stat: whole-machine counters for a task manager
+// scratch v (192 bytes): numbers +0..79, found +96, total +104, best +112, 64-byte buffer +128
+// -----------------------------------------------------------------------------
+
+func salivo_fs_stat_path(path: int, a: int, b: int, c: int) {
+    let mut n = salivo_fs_pcat(path, 0, 600, a);
+    n = salivo_fs_pcat(path, n, 600, b);
+    n = salivo_fs_pcat(path, n, 600, c);
+}
+
+func salivo_fs_stat_disk(f: int, name: int, path: int, buf: int, v: int) {
+    if (rtmemreadbyte(name, 0) == 46) { return; }
+    if (salivo_fs_starts(name, rtstrtoptr("sr"), 2)) { return; }
+    salivo_fs_stat_path(path, rtstrtoptr("/sys/block/"), name, rtstrtoptr("/device"));
+    let a: int = salivo_fs_x_faccessat(0 - 100, path, 0, 0);
+    if (a != 0) { return; }
+    rtmemwritei64(v, 96, rtmemreadi64(v, 96) + 1);
+    if (f == 3) {
+        salivo_fs_stat_path(path, rtstrtoptr("/sys/block/"), name, rtstrtoptr("/size"));
+        rtmemwritei64(v, 104, rtmemreadi64(v, 104) + salivo_fs_read_ll(path, 0, v + 128) * 512);
+        return;
+    }
+    salivo_fs_stat_path(path, rtstrtoptr("/sys/block/"), name, rtstrtoptr("/stat"));
+    if (salivo_fs_slurp(path, buf, 512) == 0) { return; }
+    rtmemfill(v, 0, 80);
+    salivo_fs_scan(buf, 10, v);
+    let mut t = rtmemreadi64(v, 104);
+    if (f == 0) { t = t + rtmemreadi64(v, 16) * 512; }
+    else if (f == 1) { t = t + rtmemreadi64(v, 48) * 512; }
+    else if (f == 2) { t = t + rtmemreadi64(v, 72); }
+    rtmemwritei64(v, 104, t);
+}
+
+func salivo_fs_stat_net(f: int, name: int, path: int, buf: int, v: int) {
+    if (rtmemreadbyte(name, 0) == 46) { return; }
+    if (rtmemreadbyte(name, 0) == 108 && rtmemreadbyte(name, 1) == 111 && rtmemreadbyte(name, 2) == 0) { return; } // "lo"
+    if (f == 4 || f == 5) {
+        let mut leaf = rtstrtoptr("/statistics/tx_bytes");
+        if (f == 4) { leaf = rtstrtoptr("/statistics/rx_bytes"); }
+        salivo_fs_stat_path(path, rtstrtoptr("/sys/class/net/"), name, leaf);
+        rtmemwritei64(v, 104, rtmemreadi64(v, 104) + salivo_fs_read_ll(path, 0, v + 128));
+        return;
+    }
+    salivo_fs_stat_path(path, rtstrtoptr("/sys/class/net/"), name, rtstrtoptr("/operstate"));
+    let n = salivo_fs_slurp(path, buf, 512);
+    if (!salivo_fs_starts(buf, rtstrtoptr("up"), 2)) { return; }
+    if (f == 11) {
+        salivo_fs_stat_path(path, rtstrtoptr("/sys/class/net/"), name, rtstrtoptr("/wireless"));
+        let a: int = salivo_fs_x_faccessat(0 - 100, path, 0, 0);
+        if (a == 0) { rtmemwritei64(v, 96, 1); }
+        return;
+    }
+    salivo_fs_stat_path(path, rtstrtoptr("/sys/class/net/"), name, rtstrtoptr("/speed"));
+    let mut speed = salivo_fs_read_ll(path, 0, v + 128);
+    if (speed < 0) { speed = 0; }
+    if (speed > rtmemreadi64(v, 112)) { rtmemwritei64(v, 112, speed); }
+}
+
+/// GPU temperature: first hwmon temp1_input of card c that reads >= 0, else -1
+func salivo_fs_stat_hwmon(c: int, path: int, buf: int, v: int) -> int {
+    let mut n = salivo_fs_pcat(path, 0, 600, rtstrtoptr("/sys/class/drm/card"));
+    n = salivo_fs_pnum(path, n, 600, c);
+    n = salivo_fs_pcat(path, n, 600, rtstrtoptr("/device/hwmon"));
+    let d = salivo_fs_x_opendir(path);
+    if (d == 0) { return 0 - 1; }
+    let mut best = 0 - 1;
+    let mut de = salivo_fs_x_readdir(d);
+    while (de != 0) {
+        if (salivo_fs_starts(de + 19, rtstrtoptr("hwmon"), 5)) {
+            let mut m = salivo_fs_pcat(buf, 0, 512, path);
+            m = salivo_fs_pcat(buf, m, 512, rtstrtoptr("/"));
+            m = salivo_fs_pcat(buf, m, 512, de + 19);
+            m = salivo_fs_pcat(buf, m, 512, rtstrtoptr("/temp1_input"));
+            best = salivo_fs_read_ll(buf, 0 - 1, v + 128);
+            if (best >= 0) { break; }
+        }
+        de = salivo_fs_x_readdir(d);
+    }
+    let cl: int = salivo_fs_x_closedir(d);
+    return best;
+}
+
+func salivo_fs_stat_power(f: int, name: int, path: int, buf: int, v: int) -> bool {
+    if (rtmemreadbyte(name, 0) == 46) { return false; }
+    salivo_fs_stat_path(path, rtstrtoptr("/sys/class/power_supply/"), name, rtstrtoptr("/type"));
+    let n = salivo_fs_slurp(path, buf, 512);
+    if (f == 9 && salivo_fs_starts(buf, rtstrtoptr("Battery"), 7)) {
+        salivo_fs_stat_path(path, rtstrtoptr("/sys/class/power_supply/"), name, rtstrtoptr("/capacity"));
+        let b = salivo_fs_read_ll(path, 0 - 1, v + 128);
+        rtmemwritei64(v, 112, b);
+        if (b >= 0) { return true; }
+    }
+    if (f == 10 && salivo_fs_starts(buf, rtstrtoptr("Mains"), 5)) {
+        salivo_fs_stat_path(path, rtstrtoptr("/sys/class/power_supply/"), name, rtstrtoptr("/online"));
+        let b = salivo_fs_read_ll(path, 0 - 1, v + 128);
+        rtmemwritei64(v, 112, b);
+        if (b >= 0) { return true; }
+    }
+    return false;
+}
+
+func salivo_fs_stat_inner(f: int, path: int, buf: int, v: int) -> int {
+    rtmemwritei64(v, 112, 0 - 1); // best
+    if ((f >= 0 && f <= 3) || f == 13) {
+        // whole disks have a device link; loop, ram and zram devices do not
+        let d = salivo_fs_x_opendir(rtstrtoptr("/sys/block"));
+        if (d == 0) { return 0; }
+        let mut de = salivo_fs_x_readdir(d);
+        while (de != 0) {
+            salivo_fs_stat_disk(f, de + 19, path, buf, v);
+            de = salivo_fs_x_readdir(d);
+        }
+        let cl: int = salivo_fs_x_closedir(d);
+        if (f == 13) { return rtmemreadi64(v, 96); }
+        return rtmemreadi64(v, 104);
+    }
+    if ((f >= 4 && f <= 6) || f == 11) {
+        let d = salivo_fs_x_opendir(rtstrtoptr("/sys/class/net"));
+        if (d == 0) {
+            if (f == 6) { return 0 - 1; }
+            return 0;
+        }
+        let mut de = salivo_fs_x_readdir(d);
+        while (de != 0) {
+            salivo_fs_stat_net(f, de + 19, path, buf, v);
+            de = salivo_fs_x_readdir(d);
+        }
+        let cl: int = salivo_fs_x_closedir(d);
+        if (f == 6) { return rtmemreadi64(v, 112); }
+        if (f == 11) { return rtmemreadi64(v, 96); }
+        return rtmemreadi64(v, 104);
+    }
+    if (f == 7) {
+        let n = salivo_fs_x_sysconf(84); // _SC_NPROCESSORS_ONLN
+        let mut total = 0;
+        let mut found = 0;
+        let mut c = 0;
+        while (c < n && c < 4096) {
+            let mut m = salivo_fs_pcat(path, 0, 600, rtstrtoptr("/sys/devices/system/cpu/cpu"));
+            m = salivo_fs_pnum(path, m, 600, c);
+            m = salivo_fs_pcat(path, m, 600, rtstrtoptr("/cpufreq/scaling_cur_freq"));
+            let khz = salivo_fs_read_ll(path, 0 - 1, v + 128);
+            if (khz > 0) { total = total + khz; found = found + 1; }
+            c = c + 1;
+        }
+        if (found > 0) { return total / found / 1000; }
+        // no cpufreq driver (virtual machines): the clock the kernel measured at boot
+        if (salivo_fs_slurp(rtstrtoptr("/proc/cpuinfo"), buf, 4096) == 0) { return 0; }
+        let lit = rtstrtoptr("cpu MHz");
+        let p = salivo_fs_strstr(buf, lit, 7);
+        if (p == 0) { return 0; }
+        let mut q = p;
+        while (rtmemreadbyte(q, 0) != 0 && rtmemreadbyte(q, 0) != 58) { q = q + 1; } // strchr(p, ':')
+        if (rtmemreadbyte(q, 0) == 0) { return 0; }
+        return salivo_fs_atoll(q + 1);
+    }
+    if (f == 8 || f == 12) {
+        let mut c = 0;
+        while (c < 8) {
+            if (f == 8) {
+                let mut m = salivo_fs_pcat(path, 0, 600, rtstrtoptr("/sys/class/drm/card"));
+                m = salivo_fs_pnum(path, m, 600, c);
+                m = salivo_fs_pcat(path, m, 600, rtstrtoptr("/device/gpu_busy_percent"));
+                let g = salivo_fs_read_ll(path, 0 - 1, v + 128);
+                if (g >= 0) { return g; }
+            } else {
+                let t = salivo_fs_stat_hwmon(c, path, buf, v);
+                if (t >= 0) { return t; }
+            }
+            c = c + 1;
+        }
+        return 0 - 1;
+    }
+    if (f == 9 || f == 10) {
+        let d = salivo_fs_x_opendir(rtstrtoptr("/sys/class/power_supply"));
+        if (d == 0) { return 0 - 1; }
+        let mut de = salivo_fs_x_readdir(d);
+        while (de != 0) {
+            if (salivo_fs_stat_power(f, de + 19, path, buf, v)) { break; }
+            de = salivo_fs_x_readdir(d);
+        }
+        let cl: int = salivo_fs_x_closedir(d);
+        return rtmemreadi64(v, 112);
+    }
+    return 0 - 7; // SYS_INVALID_ARG
+}
+
+func salivo_fs_os_stat(f: int) -> int {
+    let path = salivo_fs_x_malloc(640);
+    let buf = salivo_fs_x_malloc(4112);
+    let v = salivo_fs_x_calloc(1, 192);
+    if (path == 0 || buf == 0 || v == 0) {
+        salivo_fs_x_free(path);
+        salivo_fs_x_free(buf);
+        salivo_fs_x_free(v);
+        return 0 - 8; // SYS_OS
+    }
+    let r = salivo_fs_stat_inner(f, path, buf, v);
+    salivo_fs_x_free(path);
+    salivo_fs_x_free(buf);
+    salivo_fs_x_free(v);
+    return r;
+}
+
+// -----------------------------------------------------------------------------
+// Not supported on Linux (C stubs): open, reveal, file_info
+// -----------------------------------------------------------------------------
+
+func salivo_fs_os_open(target_ptr: int) -> int {
+    return 0 - 12; // SYS_UNSUPPORTED
+}
+
+func salivo_fs_os_reveal(path_ptr: int) -> int {
+    return 0 - 12;
+}
+
+func salivo_fs_os_file_info(path_ptr: int, key_ptr: int) -> string {
+    return "";
+}

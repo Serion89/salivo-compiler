@@ -1,0 +1,543 @@
+module main;
+
+// Stage 36.3 security tests: JWS/JWT verification (RFC 7515 vector, algorithm confusion, claims,
+// clock skew), bearer authentication and authorization, CORS and rate limiting. Every
+// framework-level case runs through a real server over sockets (HTTP/1.1 and HTTP/2).
+
+><salivo.std.core::{Result, panic};
+><salivo.std.runtime::{runtimeCreate, runtimeRun, runtimeShutdown, runtimeJoin, runtimeDestroy, spawn, join, sleep};
+><salivo.std.http::{protoHttp1, protoHttp2};
+><salivo.std.web::{
+    WebServer, WebCtx, WebResponse, WebError, JwtVerifier, JwtClaims, JwtError, webServer, route, listen, shutdown,
+    useMiddleware, sendText, param, subject, tokenId, claim, hasScope, requireAuth, requireScope, requireRole,
+    requirePolicy, authenticate, cors, rateLimiter, rateLimit, rateTake, rateTracked, identityHeader, identityIp,
+    identityCustom, setRateKey, reqHeader, corsAllowOrigin, corsAllowAnyOrigin, corsAllowCredentials,
+    corsAllowMethods, corsAllowHeaders, corsExposeHeaders, corsMaxAge, configError, useJwt, setClock,
+    jwtVerifier, jwtAddKey, jwtAllow, jwtRequireExp, jwtIssuer, jwtAudience, jwtLeeway, jwtMaxFutureIat, jwtVerify, jwtSign,
+    jwsSignRaw, jwtErrorName, jwtConfigError, base64UrlEncode, base64UrlDecode, webRequest, respHeader,
+    respHeaderCount, metric, metricAuthFailures, metricRateLimited, validateConfig
+};
+
+global let g_port = 0;
+global let g_now = 1700000000;
+global let g_security_cases = 0;
+
+// Test keys (base64url JWK "k" values, 32+ bytes); never used outside this test.
+func keyA() -> string { return "c2FsaXZvLXN0YWdlLTM2LjMtdGVzdC1rZXktQS0wMTIzNDU2Nzg5"; }
+func keyB() -> string { return "c2FsaXZvLXN0YWdlLTM2LjMtdGVzdC1rZXktQi0wMTIzNDU2Nzg5"; }
+
+func check(cond: bool, what: string) {
+    g_security_cases = g_security_cases + 1;
+    if (!cond) { panic("FAILED: " + what); }
+}
+
+func fixedClock(unused: int) -> int { return g_now; }
+
+func expectErr(r: Result<JwtClaims, JwtError>, e: JwtError, what: string) {
+    if (r.is_ok) { panic("FAILED (accepted): " + what); }
+    if (r.error != e) { panic("FAILED: " + what + " gave " + jwtErrorName(r.error) + ", want " + jwtErrorName(e)); }
+    g_security_cases = g_security_cases + 1;
+}
+
+func verifier() -> JwtVerifier {
+    let v = jwtVerifier();
+    check(jwtAddKey(v, "k1", "HS256", keyA()).is_ok, "add key k1");
+    check(jwtAddKey(v, "k2", "HS256", keyB()).is_ok, "add key k2");
+    jwtIssuer(v, "https://issuer.example");
+    jwtAudience(v, "api://orders");
+    check(jwtLeeway(v, 30).is_ok, "leeway");
+    check(jwtMaxFutureIat(v, 60).is_ok, "iat window");
+    return v;
+}
+
+func claims(extra: string) -> string {
+    return "{\"iss\":\"https://issuer.example\",\"aud\":\"api://orders\",\"sub\":\"alice\",\"jti\":\"t-1\",\"exp\":1700000600,\"iat\":1700000000" + extra + "}";
+}
+
+func sign(v: JwtVerifier, kid: string, body: string) -> string {
+    let t = jwtSign(v, kid, body);
+    check(t.is_ok, "sign " + body);
+    return t.value;
+}
+
+func testJwsUnit() {
+    // RFC 7515 Appendix A.1 (HS256) - interoperability vector
+    let rfc = jwtVerifier();
+    check(jwtAddKey(rfc, "", "HS256", "AyM1SysPpbyDfgZld3umj1qzKObwVMkoqQ-EstJQLr_T-1qS0gZH75aKtMN3Yj0iPS4hcgUuTwjAzZr1Z9CAow").is_ok, "RFC key");
+    let tok = "eyJ0eXAiOiJKV1QiLA0KICJhbGciOiJIUzI1NiJ9.eyJpc3MiOiJqb2UiLA0KICJleHAiOjEzMDA4MTkzODAsDQogImh0dHA6Ly9leGFtcGxlLmNvbS9pc19yb290Ijp0cnVlfQ.dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+    let a1 = jwtVerify(rfc, tok, 1300819000);
+    check(a1.is_ok, "RFC 7515 A.1 verifies");
+    let a1c: JwtClaims = a1.value;
+    check(a1c.iss == "joe" && a1c.exp == 1300819380, "RFC 7515 A.1 claims");
+    expectErr(jwtVerify(rfc, tok, 1300819380), JwtError::Expired, "RFC token at exp");
+    check(jwtLeeway(rfc, 30).is_ok, "rfc leeway");
+    check(jwtVerify(rfc, tok, 1300819400).is_ok, "clock skew tolerates 20 s past exp");
+    expectErr(jwtVerify(rfc, tok, 1300819410), JwtError::Expired, "clock skew bounded");
+    let rt = sign(rfc, "", "{\"sub\":\"x\",\"exp\":1300819999}");
+    check(jwtVerify(rfc, rt, 1300819000).is_ok, "sign/verify round trip (single key, no kid)");
+
+    let v = verifier();
+    let good = sign(v, "k1", claims(",\"scope\":\"read write\",\"roles\":[\"admin\",\"ops\"],\"tenant\":\"t9\""));
+    let ok1 = jwtVerify(v, good, g_now);
+    check(ok1.is_ok, "valid token");
+    let c: JwtClaims = ok1.value;
+    check(c.sub == "alice" && c.jti == "t-1" && c.kid == "k1" && c.alg == "HS256", "claims exposed");
+    check(jwtVerify(v, sign(v, "k2", claims("")), g_now).is_ok, "key rotation: second key verifies");
+
+    // tampering
+    let d1 = find(good, ".");
+    let rest = slice(good, d1 + 1, len(good));
+    let d2 = d1 + 1 + find(rest, ".");
+    let otherPayload = base64UrlEncode(claims(",\"roles\":[\"admin\"],\"sub\":\"mallory\"}"));
+    expectErr(jwtVerify(v, slice(good, 0, d1 + 1) + base64UrlEncode(claims(",\"x\":1")) + slice(good, d2, len(good)), g_now), JwtError::BadSignature, "tampered payload");
+    let hdr2 = base64UrlEncode("{\"alg\":\"HS256\",\"kid\":\"k1\",\"typ\":\"JWT\",\"x\":1}");
+    expectErr(jwtVerify(v, hdr2 + slice(good, d1, len(good)), g_now), JwtError::BadSignature, "tampered header");
+    let sig = slice(good, d2 + 1, len(good));
+    let flipped = slice(sig, 0, 5) + "A" + slice(sig, 6, len(sig));
+    let flip2 = slice(sig, 0, 5) + "B" + slice(sig, 6, len(sig));
+    let mut fs = flipped;
+    if (flipped == sig) { fs = flip2; }
+    expectErr(jwtVerify(v, slice(good, 0, d2 + 1) + fs, g_now), JwtError::BadSignature, "tampered signature");
+    check(otherPayload != "", "payload encoded");
+
+    // malformed / encoding
+    expectErr(jwtVerify(v, "", g_now), JwtError::Malformed, "empty token");
+    expectErr(jwtVerify(v, "abc", g_now), JwtError::Malformed, "one segment");
+    expectErr(jwtVerify(v, "a.b", g_now), JwtError::Malformed, "two segments");
+    expectErr(jwtVerify(v, "a.b.c.d", g_now), JwtError::Malformed, "four segments");
+    expectErr(jwtVerify(v, "..", g_now), JwtError::Malformed, "empty segments");
+    expectErr(jwtVerify(v, slice(good, 0, d2 + 1), g_now), JwtError::Malformed, "empty signature");
+    expectErr(jwtVerify(v, "e30=.e30.AAAA", g_now), JwtError::BadEncoding, "padding is not base64url");
+    expectErr(jwtVerify(v, "e3@.e30.AAAA", g_now), JwtError::BadEncoding, "invalid base64url character");
+    expectErr(jwtVerify(v, "eyJ.e30.AAAA", g_now), JwtError::BadEncoding, "non-canonical base64url");
+    expectErr(jwtVerify(v, base64UrlEncode("not json") + ".e30.AAAA", g_now), JwtError::Malformed, "header not JSON");
+    expectErr(jwtVerify(v, base64UrlEncode("{\"alg\":\"HS256\",\"alg\":\"none\"}") + ".e30.AAAA", g_now), JwtError::Malformed, "duplicate header member");
+    expectErr(jwtVerify(v, base64UrlEncode("{\"typ\":\"JWT\"}") + ".e30.AAAA", g_now), JwtError::Malformed, "missing alg");
+    let mut longTok = "";
+    for (let mut i = 0; i < 9000; i = i + 1) { longTok = longTok + "A"; }
+    expectErr(jwtVerify(v, longTok + ".e30.AAAA", g_now), JwtError::Malformed, "oversized token");
+
+    // algorithm policy / confusion
+    let hNone = base64UrlEncode("{\"alg\":\"none\",\"typ\":\"JWT\"}");
+    let pl = base64UrlEncode(claims(""));
+    expectErr(jwtVerify(v, hNone + "." + pl + ".", g_now), JwtError::Malformed, "alg=none unsigned");
+    expectErr(jwtVerify(v, hNone + "." + pl + ".AAAA", g_now), JwtError::UnsupportedAlgorithm, "alg=none");
+    expectErr(jwtVerify(v, base64UrlEncode("{\"alg\":\"NoNe\"}") + "." + pl + ".AAAA", g_now), JwtError::UnsupportedAlgorithm, "alg=NoNe");
+    // An RS256 header whose signature is a valid HMAC over the input with the shared secret:
+    // the classic confusion attack. The algorithm is refused before any key is used.
+    let rs = jwsSignRaw(v, "k1", "{\"alg\":\"RS256\",\"kid\":\"k1\"}", claims(""));
+    check(rs.is_ok, "craft RS256-labelled token");
+    expectErr(jwtVerify(v, rs.value, g_now), JwtError::UnsupportedAlgorithm, "RS256 token verified with HMAC secret");
+    let hs512 = jwsSignRaw(v, "k1", "{\"alg\":\"HS512\",\"kid\":\"k1\"}", claims(""));
+    expectErr(jwtVerify(v, hs512.value, g_now), JwtError::UnsupportedAlgorithm, "unsupported algorithm HS512");
+    let crit = jwsSignRaw(v, "k1", "{\"alg\":\"HS256\",\"kid\":\"k1\",\"crit\":[\"exp\"]}", claims(""));
+    expectErr(jwtVerify(v, crit.value, g_now), JwtError::UnsupportedHeader, "crit header");
+    let jku = jwsSignRaw(v, "k1", "{\"alg\":\"HS256\",\"kid\":\"k1\",\"jku\":\"https://evil.example/keys\"}", claims(""));
+    expectErr(jwtVerify(v, jku.value, g_now), JwtError::UnsupportedHeader, "jku key URL never fetched");
+    let jwk = jwsSignRaw(v, "k1", "{\"alg\":\"HS256\",\"kid\":\"k1\",\"jwk\":{\"kty\":\"oct\",\"k\":\"AAAA\"}}", claims(""));
+    expectErr(jwtVerify(v, jwk.value, g_now), JwtError::UnsupportedHeader, "embedded jwk refused");
+    let typ = jwsSignRaw(v, "k1", "{\"alg\":\"HS256\",\"kid\":\"k1\",\"typ\":\"dpop+jwt\"}", claims(""));
+    expectErr(jwtVerify(v, typ.value, g_now), JwtError::UnsupportedHeader, "unexpected typ");
+
+    // keys
+    let other = jwtVerifier();
+    check(jwtAddKey(other, "k1", "HS256", keyB()).is_ok, "other key");
+    expectErr(jwtVerify(v, sign(other, "k1", claims("")), g_now), JwtError::BadSignature, "wrong key");
+    let unknown = jwtVerifier();
+    check(jwtAddKey(unknown, "k9", "HS256", keyA()).is_ok, "k9");
+    expectErr(jwtVerify(v, sign(unknown, "k9", claims("")), g_now), JwtError::UnknownKey, "unknown kid");
+    let nokid = jwsSignRaw(v, "k1", "{\"alg\":\"HS256\"}", claims(""));
+    expectErr(jwtVerify(v, nokid.value, g_now), JwtError::UnknownKey, "no kid with several keys");
+    let numkid = jwsSignRaw(v, "k1", "{\"alg\":\"HS256\",\"kid\":7}", claims(""));
+    expectErr(jwtVerify(v, numkid.value, g_now), JwtError::Malformed, "non-string kid");
+    let bad = jwtVerifier();
+    check(!jwtAddKey(bad, "r", "RS256", keyA()).is_ok, "wrong key type refused");
+    check(jwtConfigError(bad) != "", "config error recorded");
+    expectErr(jwtVerify(bad, good, g_now), JwtError::Config, "misconfigured verifier fails closed");
+    let weak = jwtVerifier();
+    check(!jwtAddKey(weak, "w", "HS256", "c2hvcnQ").is_ok, "short HMAC key refused");
+    check(!jwtAllow(jwtVerifier(), "HS256, ES256").is_ok, "allowlist with unimplemented algorithm refused");
+    check(!jwtAllow(jwtVerifier(), "none").is_ok, "allowlist none refused");
+    check(!jwtLeeway(jwtVerifier(), 3600).is_ok, "excessive leeway refused");
+
+    // claims
+    let noexp = sign(v, "k1", "{\"iss\":\"https://issuer.example\",\"aud\":\"api://orders\",\"sub\":\"a\"}");
+    expectErr(jwtVerify(v, noexp, g_now), JwtError::MissingClaim, "exp required");
+    expectErr(jwtVerify(v, sign(v, "k1", claims(",\"nbf\":1700000100")), g_now), JwtError::NotYetValid, "nbf in the future");
+    check(jwtVerify(v, sign(v, "k1", claims(",\"nbf\":1700000020")), g_now).is_ok, "nbf inside clock skew");
+    expectErr(jwtVerify(v, sign(v, "k1", claims("")), 1700000630), JwtError::Expired, "expired (exp + skew)");
+    check(jwtVerify(v, sign(v, "k1", claims("")), 1700000620).is_ok, "exp inside clock skew");
+    expectErr(jwtVerify(v, sign(v, "k1", "{\"iss\":\"https://evil.example\",\"aud\":\"api://orders\",\"exp\":1700000600}"), g_now), JwtError::IssuerMismatch, "issuer mismatch");
+    expectErr(jwtVerify(v, sign(v, "k1", "{\"aud\":\"api://orders\",\"exp\":1700000600}"), g_now), JwtError::IssuerMismatch, "issuer missing");
+    expectErr(jwtVerify(v, sign(v, "k1", "{\"iss\":\"https://issuer.example\",\"aud\":\"api://billing\",\"exp\":1700000600}"), g_now), JwtError::AudienceMismatch, "audience mismatch");
+    check(jwtVerify(v, sign(v, "k1", "{\"iss\":\"https://issuer.example\",\"aud\":[\"x\",\"api://orders\"],\"exp\":1700000600}"), g_now).is_ok, "audience array");
+    expectErr(jwtVerify(v, sign(v, "k1", "{\"iss\":\"https://issuer.example\",\"aud\":[1],\"exp\":1700000600}"), g_now), JwtError::InvalidClaim, "audience array of numbers");
+    expectErr(jwtVerify(v, sign(v, "k1", "{\"iss\":\"https://issuer.example\",\"aud\":\"api://orders\",\"exp\":1700000600,\"iat\":1700000200}"), g_now), JwtError::IssuedInFuture, "iat far in the future");
+    check(jwtVerify(v, sign(v, "k1", "{\"iss\":\"https://issuer.example\",\"aud\":\"api://orders\",\"exp\":1700000600,\"iat\":1700000080}"), g_now).is_ok, "iat inside the allowed window");
+    expectErr(jwtVerify(v, sign(v, "k1", "{\"iss\":\"https://issuer.example\",\"aud\":\"api://orders\",\"exp\":\"1700000600\"}"), g_now), JwtError::InvalidClaim, "exp as string");
+    expectErr(jwtVerify(v, sign(v, "k1", "{\"iss\":\"https://issuer.example\",\"aud\":\"api://orders\",\"exp\":1.7e9}"), g_now), JwtError::InvalidClaim, "exp with exponent");
+    expectErr(jwtVerify(v, sign(v, "k1", "{\"iss\":\"https://issuer.example\",\"aud\":\"api://orders\",\"exp\":1700000600,\"sub\":5}"), g_now), JwtError::InvalidClaim, "sub not a string");
+    let dup = jwsSignRaw(v, "k1", "{\"alg\":\"HS256\",\"kid\":\"k1\"}", "{\"exp\":1700000600,\"exp\":9999999999,\"iss\":\"https://issuer.example\",\"aud\":\"api://orders\"}");
+    expectErr(jwtVerify(v, dup.value, g_now), JwtError::Malformed, "duplicate claim");
+    check(!jwtSign(v, "k1", "[1]").is_ok, "sign refuses non-object claims");
+    // Nested members are data, never claims or header parameters
+    let nested = "{\"meta\":{\"iss\":\"https://issuer.example\",\"aud\":\"api://orders\",\"exp\":1700000600,\"sub\":\"alice\",\"scope\":\"write\",\"roles\":[\"admin\"]}}";
+    expectErr(jwtVerify(v, sign(v, "k1", nested), g_now), JwtError::MissingClaim, "claims nested in an object do not count (exp)");
+    let v2 = jwtVerifier();
+    check(jwtAddKey(v2, "k1", "HS256", keyA()).is_ok, "nested test key");
+    jwtRequireExp(v2, false);
+    let nr = jwtVerify(v2, sign(v2, "k1", nested), g_now);
+    check(nr.is_ok, "nested-only token verifies without exp requirement");
+    let ncl: JwtClaims = nr.value;
+    check(ncl.sub == "" && ncl.scope == "" && ncl.iss == "", "nested sub/scope/iss are not claims");
+    let inner = jwtVerify(v, sign(v, "k1", claims(",\"meta\":{\"roles\":[\"admin\"],\"sub\":\"mallory\",\"exp\":9999999999}")), g_now);
+    check(inner.is_ok, "top-level claims with a nested object");
+    let icl: JwtClaims = inner.value;
+    check(icl.sub == "alice" && icl.exp == 1700000600, "top-level values win over nested ones");
+    let nh = jwsSignRaw(v, "k1", "{\"meta\":{\"alg\":\"HS256\"},\"kid\":\"k1\"}", claims(""));
+    expectErr(jwtVerify(v, nh.value, g_now), JwtError::Malformed, "nested alg is not the header alg");
+    let nc = jwsSignRaw(v, "k1", "{\"alg\":\"HS256\",\"kid\":\"k1\",\"x\":{\"crit\":[\"exp\"]}}", claims(""));
+    check(jwtVerify(v, nc.value, g_now).is_ok, "nested crit is not a header parameter");
+    expectErr(jwtVerify(v, sign(v, "k1", claims(",\"nbf\":1699999999.5")), g_now), JwtError::InvalidClaim, "fractional NumericDate refused");
+    check(!base64UrlDecode("abc=").valid && base64UrlDecode("YWJj").valid, "base64url strictness");
+    outln("JWS/JWT verification ok");
+}
+
+// ---- server for authentication, authorization, CORS and rate limiting ---------------------
+
+func hPublic(ctx: WebCtx) -> int { return sendText(ctx, 200, "public"); }
+func hMe(ctx: WebCtx) -> int { return sendText(ctx, 200, "sub=" + subject(ctx) + " jti=" + tokenId(ctx) + " tenant=" + claim(ctx, "tenant")); }
+func hAdmin(ctx: WebCtx) -> int { return sendText(ctx, 200, "admin"); }
+func hWrite(ctx: WebCtx) -> int { return sendText(ctx, 200, "written"); }
+func hPolicy(ctx: WebCtx) -> int { return sendText(ctx, 200, "policy ok"); }
+func hLimited(ctx: WebCtx) -> int { return sendText(ctx, 200, "limited"); }
+func tenantPolicy(ctx: WebCtx) -> int {
+    if (claim(ctx, "tenant") == "t9") { return 1; }
+    return 0;
+}
+
+func buildAuth(v: JwtVerifier) -> WebServer {
+    let srv = webServer();
+    check(useJwt(srv, v).is_ok, "useJwt");
+    setClock(srv, fixedClock);
+    check(corsAllowOrigin(srv, "https://app.example.com").is_ok, "cors origin");
+    corsAllowCredentials(srv, true);
+    check(corsAllowMethods(srv, "GET, POST").is_ok, "cors methods");
+    check(corsAllowHeaders(srv, "Content-Type, Authorization").is_ok, "cors headers");
+    check(corsExposeHeaders(srv, "X-Total").is_ok, "cors expose");
+    check(corsMaxAge(srv, 600).is_ok, "cors max-age");
+    check(useMiddleware(srv, cors).is_ok, "use cors");
+    check(useMiddleware(srv, authenticate).is_ok, "use authenticate");
+    check(route(srv, "GET", "/public", hPublic).is_ok, "public");
+    let me = route(srv, "GET", "/me", hMe);
+    check(me.is_ok && requireAuth(srv, me.value).is_ok, "me");
+    let ad = route(srv, "GET", "/admin", hAdmin);
+    check(ad.is_ok && requireRole(srv, ad.value, "admin").is_ok, "admin");
+    let wr = route(srv, "POST", "/write", hWrite);
+    check(wr.is_ok && requireScope(srv, wr.value, "write").is_ok, "write");
+    let po = route(srv, "GET", "/policy", hPolicy);
+    check(po.is_ok && requireAuth(srv, po.value).is_ok && requirePolicy(srv, po.value, tenantPolicy).is_ok, "policy");
+    return srv;
+}
+
+func req(proto: int, method: string, target: string, headers: string) -> WebResponse {
+    return webRequest("127.0.0.1", g_port, proto, method, target, headers, "", 65536);
+}
+
+func testAuth(v: JwtVerifier, proto: int) {
+    let alice = sign(v, "k1", claims(",\"scope\":\"read\",\"roles\":[\"user\"],\"tenant\":\"t1\""));
+    let admin = sign(v, "k2", claims(",\"scope\":\"read write\",\"roles\":[\"admin\"],\"tenant\":\"t9\""));
+    check(req(proto, "GET", "/public", "").body == "public", "public route without credentials");
+    let m = req(proto, "GET", "/me", "");
+    check(m.status == 401 && respHeader(m, "www-authenticate") == "Bearer", "missing Authorization -> 401");
+    check(req(proto, "GET", "/me", "authorization: Bearer " + alice).body == "sub=alice jti=t-1 tenant=t1", "valid token");
+    check(req(proto, "GET", "/me", "authorization: bearer " + alice).status == 200, "scheme is case-insensitive");
+    check(req(proto, "GET", "/me", "authorization: Basic YWxpY2U6cHc=").status == 401, "Basic credentials refused");
+    check(req(proto, "GET", "/me", "authorization: Bearer").status == 401, "Bearer without token");
+    check(req(proto, "GET", "/me", "authorization: Bearer  " + alice).status == 401, "Bearer with two spaces");
+    check(req(proto, "GET", "/me", "authorization: Bearer " + alice + " extra").status == 401, "Bearer with trailing data");
+    check(req(proto, "GET", "/me", "authorization: Bearer " + alice + "\nauthorization: Bearer " + admin).status == 401, "two Authorization headers");
+    check(req(proto, "GET", "/public", "authorization: Bearer garbage").status == 401, "invalid token rejected even on a public route");
+    let bad = req(proto, "GET", "/me", "authorization: Bearer " + slice(alice, 0, len(alice) - 2) + "xx");
+    check(bad.status == 401, "bad signature -> 401");
+    check(find(bad.body, "ignature") < 0 && find(bad.body, "HS256") < 0 && find(bad.body, "key") < 0, "no verification details leaked");
+    let hNone = base64UrlEncode("{\"alg\":\"none\"}") + "." + base64UrlEncode(claims(",\"roles\":[\"admin\"]")) + ".";
+    check(req(proto, "GET", "/admin", "authorization: Bearer " + hNone).status == 401, "alg=none over the wire");
+    g_now = 1700000700;
+    check(req(proto, "GET", "/me", "authorization: Bearer " + alice).status == 401, "expired token over the wire");
+    g_now = 1700000000;
+    // authorization
+    check(req(proto, "GET", "/admin", "authorization: Bearer " + alice).status == 403, "missing role -> 403");
+    check(req(proto, "GET", "/admin", "authorization: Bearer " + admin).body == "admin", "role grants access");
+    check(req(proto, "GET", "/admin", "").status == 401, "role route without identity -> 401");
+    let w = req(proto, "POST", "/write", "authorization: Bearer " + alice);
+    check(w.status == 403 && find(respHeader(w, "www-authenticate"), "insufficient_scope") >= 0, "missing scope -> 403");
+    check(req(proto, "POST", "/write", "authorization: Bearer " + admin).body == "written", "scope grants access");
+    check(req(proto, "GET", "/policy", "authorization: Bearer " + alice).status == 403, "custom policy denies");
+    check(req(proto, "GET", "/policy", "authorization: Bearer " + admin).body == "policy ok", "custom policy allows");
+}
+
+func testCors(proto: int) {
+    let o = "origin: https://app.example.com";
+    let a = req(proto, "GET", "/public", o);
+    check(respHeader(a, "access-control-allow-origin") == "https://app.example.com", "allowed origin granted");
+    check(respHeader(a, "access-control-allow-credentials") == "true", "credentials flag");
+    check(respHeader(a, "access-control-expose-headers") == "X-Total", "expose headers");
+    check(find(respHeader(a, "vary"), "Origin") >= 0, "Vary: Origin");
+    let r = req(proto, "GET", "/public", "origin: https://evil.example");
+    check(r.status == 200 && respHeader(r, "access-control-allow-origin") == "" && respHeader(r, "access-control-allow-credentials") == "", "rejected origin gets no CORS grant");
+    check(find(respHeader(r, "vary"), "Origin") >= 0, "Vary: Origin on rejected origin");
+    check(respHeader(req(proto, "GET", "/public", "origin: https://app.example.com.evil.example"), "access-control-allow-origin") == "", "suffix origin not reflected");
+    check(respHeader(req(proto, "GET", "/public", "origin: null"), "access-control-allow-origin") == "", "null origin not reflected");
+    check(respHeader(req(proto, "GET", "/public", "origin: HTTPS://APP.EXAMPLE.COM"), "access-control-allow-origin") == "", "origin compared exactly");
+    let p = req(proto, "OPTIONS", "/write", o + "\naccess-control-request-method: POST\naccess-control-request-headers: content-type, authorization");
+    check(p.status == 204, "preflight answered");
+    check(respHeader(p, "access-control-allow-origin") == "https://app.example.com", "preflight origin");
+    check(respHeader(p, "access-control-allow-methods") == "GET, POST", "preflight methods");
+    check(respHeader(p, "access-control-allow-headers") == "content-type, authorization", "preflight headers");
+    check(respHeader(p, "access-control-max-age") == "600", "preflight max-age");
+    let pm = req(proto, "OPTIONS", "/write", o + "\naccess-control-request-method: DELETE");
+    check(pm.status == 403 && respHeader(pm, "access-control-allow-origin") == "", "preflight rejected method");
+    let ph = req(proto, "OPTIONS", "/write", o + "\naccess-control-request-method: POST\naccess-control-request-headers: x-evil");
+    check(ph.status == 403 && respHeader(ph, "access-control-allow-origin") == "", "preflight rejected header");
+    let po = req(proto, "OPTIONS", "/write", "origin: https://evil.example\naccess-control-request-method: POST");
+    check(po.status == 403 && respHeader(po, "access-control-allow-origin") == "", "preflight rejected origin");
+}
+
+// Regression: the verifier is built in a helper and freed when the helper returns; the server
+// must keep working from its own copy.
+func serverWithLocalVerifier() -> WebServer {
+    let v = jwtVerifier();
+    check(jwtAddKey(v, "k1", "HS256", keyA()).is_ok, "local verifier key");
+    let srv = webServer();
+    check(useJwt(srv, v).is_ok && useMiddleware(srv, authenticate).is_ok, "local verifier server");
+    setClock(srv, fixedClock);
+    let me = route(srv, "GET", "/me", hMe);
+    check(me.is_ok && requireAuth(srv, me.value).is_ok, "local verifier route");
+    return srv;
+}
+
+func churn() -> int {
+    let mut n = 0;
+    for (let mut i = 0; i < 200; i = i + 1) {
+        let v = jwtVerifier();
+        let k = jwtAddKey(v, "x", "HS256", keyB());
+        n = n + len(jwtConfigError(v));
+    }
+    return n;
+}
+
+func testVerifierLifetime() {
+    let srv = serverWithLocalVerifier();
+    let x = churn();
+    let port = listen(srv, "127.0.0.1", 0).value;
+    let signer = jwtVerifier();
+    check(jwtAddKey(signer, "k1", "HS256", keyA()).is_ok, "signer");
+    let t = sign(signer, "k1", claims(""));
+    check(webRequest("127.0.0.1", port, protoHttp1(), "GET", "/me", "authorization: Bearer " + t, "", 4096).status == 200, "server verifier outlives the caller's verifier");
+    let s = shutdown(srv);
+    outln("verifier lifetime ok");
+}
+
+// Regression: a server on the default (system) clock whose first request carries a token.
+func testSystemClock() {
+    let v = jwtVerifier();
+    check(jwtAddKey(v, "k1", "HS256", keyA()).is_ok, "system clock key");
+    let srv = webServer();
+    check(useJwt(srv, v).is_ok && useMiddleware(srv, authenticate).is_ok, "system clock server");
+    let me = route(srv, "GET", "/me", hMe);
+    check(me.is_ok && requireAuth(srv, me.value).is_ok, "system clock route");
+    let port = listen(srv, "127.0.0.1", 0).value;
+    let now = rttimenowms() / 1000;
+    let good = sign(v, "k1", "{\"sub\":\"clock\",\"exp\":" + str(now + 300) + "}");
+    let old = sign(v, "k1", "{\"sub\":\"clock\",\"exp\":" + str(now - 300) + "}");
+    check(webRequest("127.0.0.1", port, protoHttp1(), "GET", "/me", "authorization: Bearer " + good, "", 4096).status == 200, "first request authenticated on the system clock");
+    check(webRequest("127.0.0.1", port, protoHttp2(), "GET", "/me", "authorization: Bearer " + old, "", 4096).status == 401, "system clock rejects expired token");
+    let s = shutdown(srv);
+    outln("system clock ok");
+}
+
+func testCorsConfig() {
+    let a = webServer();
+    check(corsAllowAnyOrigin(a).is_ok, "any origin");
+    corsAllowCredentials(a, true);
+    let l = listen(a, "127.0.0.1", 0);
+    check(!l.is_ok && l.error == WebError::InvalidConfig, "wildcard + credentials refused at startup");
+    check(find(configError(a), "wildcard") >= 0, "config error explains");
+    let b = webServer();
+    check(!corsAllowOrigin(b, "https://app.example.com/path").is_ok, "origin with path refused");
+    check(!corsAllowOrigin(b, "*").is_ok, "literal * origin refused");
+    check(!corsAllowOrigin(b, "app.example.com").is_ok, "origin without scheme refused");
+    check(!listen(b, "127.0.0.1", 0).is_ok, "invalid CORS config fails closed");
+    let c = webServer();
+    check(!corsAllowMethods(c, "GET, FROB").is_ok, "unknown CORS method refused");
+    let d = webServer();
+    check(!rateLimit(d, 0, 1000, identityIp(), "", 0, 10).is_ok, "zero rate limit refused");
+    check(!rateLimit(d, 5, 1000, identityCustom(), "", 0, 10).is_ok, "custom identity without function refused");
+    check(!listen(d, "127.0.0.1", 0).is_ok, "invalid rate-limit config fails closed");
+    let e = webServer();
+    let bad = jwtVerifier();
+    let x = jwtAddKey(bad, "", "HS256", "c2hvcnQ");
+    check(!useJwt(e, bad).is_ok && !listen(e, "127.0.0.1", 0).is_ok, "invalid auth config fails closed");
+    let f = webServer();
+    let rid = route(f, "GET", "/x", hPublic);
+    check(requireAuth(f, rid.value).is_ok && !validateConfig(f).is_ok, "protected route without authentication refused");
+
+    // wildcard server: "*" and never credentials
+    let w = webServer();
+    check(corsAllowAnyOrigin(w).is_ok && useMiddleware(w, cors).is_ok && route(w, "GET", "/p", hPublic).is_ok, "wildcard server");
+    let wp = listen(w, "127.0.0.1", 0);
+    check(wp.is_ok, "wildcard listen");
+    let wr = webRequest("127.0.0.1", wp.value, protoHttp1(), "GET", "/p", "origin: https://anything.example", "", 4096);
+    check(respHeader(wr, "access-control-allow-origin") == "*" && respHeader(wr, "access-control-allow-credentials") == "", "wildcard grants * without credentials");
+    let s = shutdown(w);
+    outln("CORS configuration ok");
+}
+
+// ---- rate limiting -------------------------------------------------------------------------
+
+global let g_rl_port = 0;
+global let g_rl_ok = 0;
+global let g_rl_limited = 0;
+
+func rlWorker(i: int) -> int {
+    let r = webRequest("127.0.0.1", g_rl_port, protoHttp1(), "GET", "/r", "x-api-key: race", "", 4096);
+    if (r.status == 200) { return 1; }
+    if (r.status == 429) { return 2; }
+    return 0;
+}
+
+func rlWorker2(i: int) -> int {
+    let r = webRequest("127.0.0.1", g_rl_port, protoHttp2(), "GET", "/r", "x-api-key: race2", "", 4096);
+    if (r.status == 200) { return 1; }
+    if (r.status == 429) { return 2; }
+    return 0;
+}
+
+func customIdentity(ctx: WebCtx) -> int {
+    setRateKey(ctx, reqHeader(ctx, "x-tenant"));
+    return 0;
+}
+
+func testRateLimit() {
+    // Deterministic unit checks with explicit time (ms)
+    let u = webServer();
+    check(rateLimit(u, 2, 1000, identityIp(), "", 0, 3).is_ok, "unit limiter");
+    check(rateTake(u, "a", 10000) == 1 && rateTake(u, "a", 10001) == 0, "below / at limit");
+    let over = rateTake(u, "a", 10500);
+    check(over < 0 && 0 - over - 1 == 500, "over limit reports retry-after");
+    check(rateTake(u, "a", 11000) == 1, "window reset");
+    check(rateTake(u, "b", 11000) == 1 && rateTake(u, "c", 11000) == 1, "multiple identities");
+    check(rateTake(u, "d", 11001) < 0, "capacity full: new identity refused (fail closed)");
+    check(rateTracked(u) == 3, "tracked identities bounded");
+    check(rateTake(u, "e", 12500) == 1 && rateTracked(u) <= 3, "expired identities are removed");
+    for (let mut i = 0; i < 1000; i = i + 1) { let x = rateTake(u, $"attacker-{i}", 20000 + i * 3000); }
+    check(rateTracked(u) <= 3, "attacker-controlled identities cannot grow memory");
+
+    let srv = webServer();
+    check(rateLimit(srv, 3, 1000, identityHeader(), "X-Api-Key", 0, 64).is_ok, "rate limit config");
+    check(useMiddleware(srv, rateLimiter).is_ok && route(srv, "GET", "/r", hLimited).is_ok, "rl server");
+    let lp = listen(srv, "127.0.0.1", 0);
+    check(lp.is_ok, "rl listen");
+    g_rl_port = lp.value;
+    for (let mut i = 0; i < 3; i = i + 1) {
+        let r = webRequest("127.0.0.1", g_rl_port, protoHttp1(), "GET", "/r", "x-api-key: A", "", 4096);
+        check(r.status == 200 && respHeader(r, "ratelimit-remaining") == $"{2 - i}" && respHeader(r, "ratelimit-limit") == "3", "under limit");
+    }
+    let t = webRequest("127.0.0.1", g_rl_port, protoHttp1(), "GET", "/r", "x-api-key: A", "", 4096);
+    check(t.status == 429, "429 over limit");
+    check(respHeader(t, "retry-after") == "1" && respHeader(t, "ratelimit-remaining") == "0", "Retry-After");
+    check(find(t.body, "\"status\":429") >= 0, "structured 429");
+    check(webRequest("127.0.0.1", g_rl_port, protoHttp2(), "GET", "/r", "x-api-key: B", "", 4096).status == 200, "identity isolation (HTTP/2)");
+    let sl = sleep(1100);
+    check(webRequest("127.0.0.1", g_rl_port, protoHttp1(), "GET", "/r", "x-api-key: A", "", 4096).status == 200, "window reset over the wire");
+    check(metric(srv, metricRateLimited()) >= 1, "rate-limited metric");
+    let s = shutdown(srv);
+
+    // Concurrency: 40 simultaneous requests for one identity with limit 10 in a long window
+    let race = webServer();
+    check(rateLimit(race, 10, 60000, identityHeader(), "x-api-key", 0, 64).is_ok, "race limiter");
+    check(useMiddleware(race, rateLimiter).is_ok && route(race, "GET", "/r", hLimited).is_ok, "race server");
+    g_rl_port = listen(race, "127.0.0.1", 0).value;
+    let r1 = spawnJoin(40, 1);
+    check(g_rl_ok == 10 && g_rl_limited == 30, $"concurrent HTTP/1.1 requests cannot exceed the limit ({g_rl_ok} ok, {g_rl_limited} limited)");
+    let r2 = spawnJoin(40, 2);
+    check(g_rl_ok == 0 + 10 && g_rl_limited == 30, $"concurrent HTTP/2 requests cannot exceed the limit ({g_rl_ok} ok, {g_rl_limited} limited)");
+    let s2 = shutdown(race);
+
+    // Custom identity
+    let cu = webServer();
+    check(rateLimit(cu, 1, 60000, identityCustom(), "", customIdentity, 16).is_ok, "custom identity");
+    check(useMiddleware(cu, rateLimiter).is_ok && route(cu, "GET", "/r", hLimited).is_ok, "custom server");
+    let cp = listen(cu, "127.0.0.1", 0).value;
+    check(webRequest("127.0.0.1", cp, protoHttp1(), "GET", "/r", "x-tenant: one", "", 4096).status == 200, "custom identity first");
+    check(webRequest("127.0.0.1", cp, protoHttp1(), "GET", "/r", "x-tenant: one", "", 4096).status == 429, "custom identity limited");
+    check(webRequest("127.0.0.1", cp, protoHttp1(), "GET", "/r", "x-tenant: two", "", 4096).status == 200, "custom identity isolation");
+    let s3 = shutdown(cu);
+    outln("rate limiting ok");
+}
+
+global let g_ok_ctr = 0;
+global let g_lim_ctr = 0;
+global let g_done_ctr = 0;
+
+func raceTask(kind: int) -> int {
+    let mut r = 0;
+    if (kind == 1) { r = rlWorker(0); } else { r = rlWorker2(0); }
+    if (r == 1) { let a = rtatomicintfetchadd(g_ok_ctr, 1); }
+    if (r == 2) { let b = rtatomicintfetchadd(g_lim_ctr, 1); }
+    let d = rtatomicintfetchadd(g_done_ctr, 1);
+    return 0;
+}
+
+// Starts n concurrent requests and waits for all of them.
+func spawnJoin(n: int, kind: int) -> int {
+    g_ok_ctr = rtatomicintcreate(0);
+    g_lim_ctr = rtatomicintcreate(0);
+    g_done_ctr = rtatomicintcreate(0);
+    for (let mut i = 0; i < n; i = i + 1) {
+        let t = rtaiospawn(raceTask, kind);
+        let r = rtaiorelease(t);
+    }
+    while (rtatomicintload(g_done_ctr) < n) { let z = sleep(2); }
+    g_rl_ok = rtatomicintload(g_ok_ctr);
+    g_rl_limited = rtatomicintload(g_lim_ctr);
+    return 0;
+}
+
+func rootTask(arg: int) -> int {
+    testJwsUnit();
+    let v = verifier();
+    let srv = buildAuth(v);
+    let lp = listen(srv, "127.0.0.1", 0);
+    check(lp.is_ok, "listen");
+    g_port = lp.value;
+    testAuth(v, protoHttp1());
+    testAuth(v, protoHttp2());
+    check(metric(srv, metricAuthFailures()) >= 16, "authentication failure metric");
+    outln("authentication + authorization ok (HTTP/1.1 + HTTP/2)");
+    testCors(protoHttp1());
+    testCors(protoHttp2());
+    outln("CORS ok (HTTP/1.1 + HTTP/2)");
+    let s = shutdown(srv);
+    testSystemClock();
+    testVerifierLifetime();
+    testCorsConfig();
+    testRateLimit();
+    outln($"security cases: {g_security_cases}");
+    outln("WEB SECURITY OK");
+    return 0;
+}
+
+pub func main() -> int {
+    let rt = runtimeCreate(4).value;
+    let r = runtimeRun(rt, rootTask, 0);
+    let s = runtimeShutdown(rt);
+    let j = runtimeJoin(rt, 10000);
+    let d = runtimeDestroy(rt);
+    if (!r.is_ok || r.value != 0) { return 1; }
+    // runtimeDestroy fails if any task, socket, HTTP connection or stream was leaked
+    if (!d.is_ok) { outln("FAILED: runtime objects leaked"); return 1; }
+    outln("runtime objects released");
+    return 0;
+}

@@ -1,0 +1,820 @@
+module compiler.stage3.hir;
+// SPDX-License-Identifier: FSL-1.1-Apache-2.0
+
+><salivo.std.core::{outln, panic};
+><salivo.std.collections::{Vec, vecNew, veccap, push, get, veclen, HashMap, mapNew, put, lookup, has};
+><compiler.stage3.ast::{AstNode, AstNodeKind};
+><compiler.stage3.tokens::{intToStr};
+><compiler.stage3.semantic::{SemanticModel, inferExprType, isDropType, FieldDef, StructDef, findStructDef, findFieldDefIndex, makeFunctionSymbolKey, resolveNodeExprType, resolveMemberAccessType, resolveCollectionCallee, collectionDropSuffix, isCollectionBuiltinCall, findSubtreeStartIndex, extractBaseType, getPrimitiveTypeSize, getPrimitiveTypeAlign, lowerBuiltinFields, StructLayout, builtinStructDefs, splitGenericArgs};
+
+/// HIR Item classification enum
+pub enum HirItemKind {
+    Function,
+    TypeDefinition,
+    GlobalBinding,
+    Statement,
+    Expression,
+    DropGlue,
+}
+
+/// Canonical High-Level Intermediate Representation Item with rich semantic attributes
+pub struct HirItem {
+    int id;
+    HirItemKind kind;
+    string name;
+    string item_type;
+    bool is_desugared;
+    int parent_fn_id;
+    string op;
+    int int_val;
+    string str_val;
+    int left_id;
+    int right_id;
+    string target_type;
+    bool is_lvalue;
+    bool is_move;
+    bool is_borrow;
+    bool requires_drop;
+    // source line (file id << 20 | line under SALIVO_DEBUG=1), from the AST node
+    int line;
+}
+
+/// Complete HIR Program container
+pub struct HirProgram {
+    Vec<HirItem> items;
+    int total_items;
+    int desugared_patterns;
+    int drop_glue_count;
+}
+
+/// Visible local bindings: source name, storage name, and lexical depth
+pub struct BindingScope {
+    Vec<string> names;
+    Vec<string> storage_names;
+    Vec<int> depths;
+}
+
+/// Creates an empty binding scope
+pub func createBindingScope() -> BindingScope {
+    return BindingScope {
+        names: vecNew<string>(),
+        storage_names: vecNew<string>(),
+        depths: vecNew<int>(),
+    };
+}
+
+/// Declares a binding at a lexical depth
+pub func scopeDeclareBinding(scope: BindingScope, name: string, storage_name: string, depth: int) -> BindingScope {
+    return BindingScope {
+        names: push<string>(scope.names, name),
+        storage_names: push<string>(scope.storage_names, storage_name),
+        depths: push<int>(scope.depths, depth),
+    };
+}
+
+/// Removes every binding declared at depth >= depth
+pub func scopeCloseBindings(scope: BindingScope, depth: int) -> BindingScope {
+    let mut res = createBindingScope();
+    let n = veclen<string>(scope.names);
+    let mut i = 0;
+    while (i < n) {
+        let d = get<int>(scope.depths, i);
+        if (d < depth) {
+            res = scopeDeclareBinding(res, get<string>(scope.names, i), get<string>(scope.storage_names, i), d);
+        }
+        i = i + 1;
+    }
+    return res;
+}
+
+/// Returns true when a binding with this source name is visible
+pub func scopeHasBinding(scope: BindingScope, name: string) -> bool {
+    let mut i = veclen<string>(scope.names) - 1;
+    while (i >= 0) {
+        if (get<string>(scope.names, i) == name) {
+            return true;
+        }
+        i = i - 1;
+    }
+    return false;
+}
+
+/// Gives every `let` that re-declares a name already declared in its function (shadowing a visible
+/// binding or reusing a name from a closed sibling scope) a unique name, `<name>__b<node id>`, and
+/// points each reference (identifier, assignment target, drop) at the binding it sees. Runs before
+/// semantic analysis, so every phase keys types, slots and ownership by declaration, not by name.
+pub func renameRedeclaredBindings(nodes: Vec<AstNode>) -> Vec<AstNode> {
+    let n = veclen<AstNode>(nodes);
+    let mut out = veccap<AstNode>(n + 1);
+    let mut scope = createBindingScope();
+    let mut depth = 0;
+    let mut declared = mapNew<string, int>();
+    let mut renamed_any = false;
+    let mut i = 0;
+    while (i < n) {
+        let node = get<AstNode>(nodes, i);
+        let k = node.kind;
+        let mut new_name = node.name;
+        if (k == AstNodeKind::FunctionDecl) {
+            scope = createBindingScope();
+            depth = 0;
+            declared = mapNew<string, int>();
+        } else if (k == AstNodeKind::Parameter) {
+            scope = scopeDeclareBinding(scope, node.name, node.name, 0);
+            declared = put<string, int>(declared, node.name, 1);
+        } else if (k == AstNodeKind::IfStmt || k == AstNodeKind::WhileStmt || k == AstNodeKind::ForStmt || k == AstNodeKind::BlockStmt) {
+            let marker = node.name;
+            if (marker == "if" || marker == "while_cond" || marker == "for" || marker == "block_start") {
+                depth = depth + 1;
+            } else if (marker == "else" || marker == "for_update") {
+                scope = scopeCloseBindings(scope, depth);
+            } else if (marker == "if_end" || marker == "while_end" || marker == "for_end" || marker == "block_end") {
+                scope = scopeCloseBindings(scope, depth);
+                if (depth > 0) { depth = depth - 1; }
+            }
+        } else if (k == AstNodeKind::LetStmt || k == AstNodeKind::MutStmt) {
+            // the initializer precedes the let in post-order, so it still saw the outer binding; a second
+            // `let` in the same open scope keeps its name, so semantic analysis reports it (SEM013)
+            let same_scope = scopeBindingDepth(scope, node.name) == depth;
+            if (!same_scope && (scopeHasBinding(scope, node.name) || has<string, int>(declared, node.name))) {
+                new_name = node.name + "__b" + intToStr(node.id);
+            }
+            declared = put<string, int>(declared, node.name, 1);
+            scope = scopeDeclareBinding(scope, node.name, new_name, depth);
+        } else if (k == AstNodeKind::IdentifierExpr || k == AstNodeKind::AssignStmt || k == AstNodeKind::DropStmt) {
+            new_name = scopeResolveBinding(scope, node.name);
+        }
+        if (new_name != node.name) {
+            renamed_any = true;
+            let mut s_val = node.str_val;
+            if (s_val == node.name) { s_val = new_name; }
+            let mut v_text = node.value_text;
+            if (v_text == node.name) { v_text = new_name; }
+            out = push<AstNode>(out, AstNode {
+                id: node.id,
+                kind: node.kind,
+                name: new_name,
+                line: node.line,
+                column: node.column,
+                child_count: node.child_count,
+                type_name: node.type_name,
+                value_text: v_text,
+                parent_id: node.parent_id,
+                op: node.op,
+                int_val: node.int_val,
+                str_val: s_val,
+            });
+        } else {
+            out = push<AstNode>(out, node);
+        }
+        i = i + 1;
+    }
+    if (!renamed_any) { return nodes; }
+    return out;
+}
+
+/// Lexical depth of the innermost visible binding with this source name, or -1
+pub func scopeBindingDepth(scope: BindingScope, name: string) -> int {
+    let mut i = veclen<string>(scope.names) - 1;
+    while (i >= 0) {
+        if (get<string>(scope.names, i) == name) {
+            return get<int>(scope.depths, i);
+        }
+        i = i - 1;
+    }
+    return 0 - 1;
+}
+
+/// Storage name of the innermost visible binding, or the name itself when none is visible
+pub func scopeResolveBinding(scope: BindingScope, name: string) -> string {
+    let mut i = veclen<string>(scope.names) - 1;
+    while (i >= 0) {
+        if (get<string>(scope.names, i) == name) {
+            return get<string>(scope.storage_names, i);
+        }
+        i = i - 1;
+    }
+    return name;
+}
+
+/// Lowers validated AST nodes and semantic model to canonical typed HIR
+/// Runtime conversion to a C string for an operand of string `+`, or "" when the operand is already one
+pub func concatConversionCallee(ty: string) -> string {
+    if (ty == "int") { return "salivo_fmt_int"; }
+    if (ty == "bool") { return "salivo_fmt_bool"; }
+    if (ty == "char") { return "rtdebugchar"; }
+    if (ty == "float" || ty == "double") { return "salivo_fmt_float"; }
+    if (ty == "String" || ty == "StrSlice") { return "salivo_fmt_view"; }
+    return "";
+}
+
+/// Static type of an operand subtree; field accesses resolve through the struct definitions
+pub func resolveOperandType(model: SemanticModel, nodes: Vec<AstNode>, root: int) -> string {
+    if (get<AstNode>(nodes, root).kind == AstNodeKind::MemberAccessExpr) {
+        let field_ty = resolveMemberAccessType(nodes, root, model.symbol_types, model.func_ret_types, model.struct_defs);
+        if (field_ty != "") {
+            return field_ty;
+        }
+    }
+    return resolveNodeExprType(nodes, root, model.symbol_types, model.func_ret_types);
+}
+
+/// AST index of each operand root of string `+` that needs a conversion, mapped to the conversion callee
+pub func collectConcatConversions(model: SemanticModel, nodes: Vec<AstNode>) -> HashMap<int, string> {
+    let mut conversions = mapNew<int, string>();
+    let n_len = veclen<AstNode>(nodes);
+    let mut idx = 1;
+    while (idx < n_len) {
+        let node = get<AstNode>(nodes, idx);
+        if (node.kind == AstNodeKind::CallExpr && node.child_count == 1 && (node.name == "outln" || node.name == "out" || node.name == "println" || node.name == "print")) {
+            // a printed char is its integer value (the Rust pipeline); only inside `{}` and `+` does it show as 'c'
+            let mut cur = idx - 1;
+            while (cur > 0 && get<AstNode>(nodes, cur).kind == AstNodeKind::BinaryExpr && get<AstNode>(nodes, cur).op == "+") {
+                if (resolveOperandType(model, nodes, cur - 1) == "char") {
+                    conversions = put<int, string>(conversions, cur - 1, "salivo_fmt_int");
+                }
+                cur = findSubtreeStartIndex(nodes, cur - 1) - 1;
+            }
+        }
+        if (node.kind == AstNodeKind::BinaryExpr && node.op == "+") {
+            let right_root = idx - 1;
+            let left_root = findSubtreeStartIndex(nodes, right_root) - 1;
+            if (left_root >= 0) {
+                let left_ty = resolveOperandType(model, nodes, left_root);
+                let right_ty = resolveOperandType(model, nodes, right_root);
+                let left_text = (left_ty == "string" || left_ty == "String" || left_ty == "StrSlice");
+                let right_text = (right_ty == "string" || right_ty == "String" || right_ty == "StrSlice");
+                if (left_text || right_text) {
+                    let mut left_conv = concatConversionCallee(left_ty);
+                    if (left_conv == "" && has<string, string>(model.func_ret_types, left_ty + ".display")) { left_conv = left_ty + ".display"; }
+                    if (left_conv != "") {
+                        conversions = put<int, string>(conversions, left_root, left_conv);
+                    }
+                    let mut right_conv = concatConversionCallee(right_ty);
+                    if (right_conv == "" && has<string, string>(model.func_ret_types, right_ty + ".display")) { right_conv = right_ty + ".display"; }
+                    if (right_conv != "") {
+                        conversions = put<int, string>(conversions, right_root, right_conv);
+                    }
+                }
+            }
+        }
+        idx = idx + 1;
+    }
+    return conversions;
+}
+
+/// Language (natural alignment) layout of a type, as the Rust pipeline computes size_of/align_of.
+/// Stage 3 stores structs as 8-byte-aligned objects, so struct_sizes overstates structs made of
+/// byte/bool fields, and registers enums as 16 bytes where the language uses 8. Option/Result keep
+/// their frozen ABI layout (24/8). size_bytes is 0 when the type has no known layout (an unbound
+/// generic parameter, a pointer).
+func hirNaturalLayout(model: SemanticModel, ty: string) -> StructLayout {
+    let base = extractBaseType(ty);
+    if ((base == "Option" || base == "Result") && base != ty) {
+        // Frozen ABI: 24 bytes, align 8, or the natural by-value size the Rust pipeline uses when a large
+        // payload needs more: Option<T> = 8 + stride(T), Result<T, E> = { T value; E error; bool is_ok }
+        let args = splitGenericArgs(ty);
+        let mut size = 0;
+        let mut al = 8;
+        if (base == "Option" && veclen<string>(args) > 0) {
+            let t = hirNaturalLayout(model, get<string>(args, 0));
+            if (t.size_bytes == 0) { return t; }
+            let mut stride = t.size_bytes;
+            let r = stride % t.align_bytes;
+            if (r != 0) { stride = stride + t.align_bytes - r; }
+            size = 8 + stride;
+            if (t.align_bytes > al) { al = t.align_bytes; }
+        } else {
+            let mut field_types = args;
+            field_types = push<string>(field_types, "bool");
+            let mut fa = 1;
+            let mut fi = 0;
+            while (fi < veclen<string>(field_types)) {
+                let f = hirNaturalLayout(model, get<string>(field_types, fi));
+                if (f.size_bytes == 0) { return f; }
+                let r = size % f.align_bytes;
+                if (r != 0) { size = size + f.align_bytes - r; }
+                size = size + f.size_bytes;
+                if (f.align_bytes > fa) { fa = f.align_bytes; }
+                fi = fi + 1;
+            }
+            let r2 = size % fa;
+            if (r2 != 0) { size = size + fa - r2; }
+            if (fa > al) { al = fa; }
+        }
+        if (size < 24) { size = 24; }
+        let r3 = size % al;
+        if (r3 != 0) { size = size + al - r3; }
+        return StructLayout { size_bytes: size, align_bytes: al };
+    }
+    let idx = findStructDef(model.struct_defs, base);
+    // struct_defs starts with the builtin runtime layouts (Option, Result, FileMetadata)
+    if (idx < veclen<StructDef>(builtinStructDefs())) {
+        let sz = getPrimitiveTypeSize(base);
+        if (sz > 0) {
+            return StructLayout { size_bytes: sz, align_bytes: getPrimitiveTypeAlign(base) };
+        }
+        if (has<string, int>(model.struct_sizes, base)) {
+            // a declared enum (or trait object): one 8-byte slot
+            return StructLayout { size_bytes: 8, align_bytes: 8 };
+        }
+        return StructLayout { size_bytes: 0, align_bytes: 0 };
+    }
+    let sd = get<StructDef>(model.struct_defs, idx);
+    let n = veclen<string>(sd.field_types);
+    let mut off = 0;
+    let mut al = 1;
+    let mut i = 0;
+    while (i < n) {
+        let f = hirNaturalLayout(model, get<string>(sd.field_types, i));
+        if (f.size_bytes == 0) {
+            return f;
+        }
+        let r = off % f.align_bytes;
+        if (r != 0) { off = off + f.align_bytes - r; }
+        off = off + f.size_bytes;
+        if (f.align_bytes > al) { al = f.align_bytes; }
+        i = i + 1;
+    }
+    // an empty struct still occupies one byte
+    if (off == 0) { off = 1; }
+    let r = off % al;
+    if (r != 0) { off = off + al - r; }
+    return StructLayout { size_bytes: off, align_bytes: al };
+}
+
+/// size_of / align_of in the language layout (hirNaturalLayout)
+pub func layoutOf(model: SemanticModel, ty: string, want_align: bool) -> int {
+    let natural = hirNaturalLayout(model, ty);
+    if (natural.size_bytes == 0) {
+        panic("error[SEM004]: size_of/align_of: unresolved layout for type '" + ty + "'");
+    }
+    if (want_align) { return natural.align_bytes; }
+    return natural.size_bytes;
+}
+
+pub func lowerToHir(model: SemanticModel, source_nodes: Vec<AstNode>) -> HirProgram {
+    let nodes = lowerBuiltinFields(source_nodes, model);
+    let n_len = veclen<AstNode>(nodes);
+    let mut items = vecNew<HirItem>();
+    if (n_len >= 100) {
+        items = veccap<HirItem>(n_len + 64);
+    }
+    let mut i = 0;
+    let mut desugared = 0;
+    let mut drop_glue = 0;
+
+    let mut current_fn_id = 0;
+    let mut last_expr_id = 0;
+    // Lexical binding scopes: a let that re-declares a name already declared in the function (visible
+    // or in a closed sibling scope) gets a unique storage name, so each declaration has its own slot and
+    // its own ownership verdict (a move of one `s` must not stop another `s` from being freed)
+    let mut binding_scope = createBindingScope();
+    let mut binding_depth = 0;
+    let mut declared_names = mapNew<string, int>();
+    let concat_conversions = collectConcatConversions(model, nodes);
+
+    while (i < n_len) {
+        let node = get<AstNode>(nodes, i);
+        let k = node.kind;
+        if (k == AstNodeKind::FunctionDecl) {
+            binding_scope = createBindingScope();
+            binding_depth = 0;
+            declared_names = mapNew<string, int>();
+        } else if (k == AstNodeKind::Parameter) {
+            binding_scope = scopeDeclareBinding(binding_scope, node.name, node.name, 0);
+            declared_names = put<string, int>(declared_names, node.name, 1);
+        } else if (k == AstNodeKind::IfStmt || k == AstNodeKind::WhileStmt || k == AstNodeKind::ForStmt || k == AstNodeKind::BlockStmt) {
+            let marker = node.name;
+            if (marker == "if" || marker == "while_cond" || marker == "for" || marker == "block_start") {
+                binding_depth = binding_depth + 1;
+            } else if (marker == "else" || marker == "for_update") {
+                binding_scope = scopeCloseBindings(binding_scope, binding_depth);
+            } else if (marker == "if_end" || marker == "while_end" || marker == "for_end" || marker == "block_end") {
+                binding_scope = scopeCloseBindings(binding_scope, binding_depth);
+                if (binding_depth > 0) {
+                    binding_depth = binding_depth - 1;
+                }
+            }
+        }
+        let mut binding_name = node.name;
+        if (k == AstNodeKind::LetStmt || k == AstNodeKind::MutStmt) {
+            // The initializer precedes the let in post-order, so it still sees the outer binding
+            if (scopeHasBinding(binding_scope, node.name) || has<string, int>(declared_names, node.name)) {
+                binding_name = node.name + "." + intToStr(node.id);
+            }
+            declared_names = put<string, int>(declared_names, node.name, 1);
+            binding_scope = scopeDeclareBinding(binding_scope, node.name, binding_name, binding_depth);
+        }
+        let mut target_ty = inferExprType(node, model.symbol_types, model.func_ret_types);
+        if (k == AstNodeKind::BinaryExpr) {
+            target_ty = resolveNodeExprType(nodes, i, model.symbol_types, model.func_ret_types);
+        }
+        if (node.type_name != "" &&
+            node.type_name != "var" &&
+            node.type_name != "stmt" &&
+            node.type_name != "expr" &&
+            node.type_name != "binop" &&
+            node.type_name != "member" &&
+            node.type_name != "unary" &&
+            node.type_name != "call" &&
+            node.type_name != "try" &&
+            node.type_name != "ident") {
+            // A generic call's type_name is its type-argument text, not its result type
+            if (k != AstNodeKind::CallExpr || target_ty == "") {
+                target_ty = node.type_name;
+            }
+        }
+        if (target_ty == "" || target_ty == "var") {
+            let sym_key = makeFunctionSymbolKey(current_fn_id, node.name);
+            if (has<string, string>(model.symbol_types, sym_key)) {
+                let opt = lookup<string, string>(model.symbol_types, sym_key);
+                target_ty = opt.value;
+            }
+        }
+        if (k == AstNodeKind::MemberAccessExpr) {
+            // Field types come from the semantic struct layouts (generic parameters substituted)
+            let found_ty = resolveMemberAccessType(nodes, i, model.symbol_types, model.func_ret_types, model.struct_defs);
+            if (found_ty != "") {
+                target_ty = found_ty;
+            }
+        }
+        let req_drop = isDropType(target_ty, model.drop_types);
+
+        if (k == AstNodeKind::FunctionDecl) {
+            current_fn_id = node.id;
+            let item = HirItem {
+                id: node.id,
+                kind: HirItemKind::Function,
+                name: node.name,
+                item_type: node.type_name,
+                is_desugared: false,
+                parent_fn_id: node.parent_id,
+                op: "",
+                int_val: node.child_count, // param_count
+                str_val: node.value_text,
+                left_id: 0,
+                right_id: 0,
+                target_type: node.type_name,
+                is_lvalue: false,
+                is_move: false,
+                is_borrow: false,
+                requires_drop: isDropType(node.type_name, model.drop_types), // return type owns resources
+                line: node.line,
+            };
+            items = push<HirItem>(items, item);
+        } else if (k == AstNodeKind::StructDecl ||
+                   k == AstNodeKind::EnumDecl ||
+                   k == AstNodeKind::TraitDecl ||
+                   k == AstNodeKind::ImplBlock) {
+            let item = HirItem {
+                id: node.id,
+                kind: HirItemKind::TypeDefinition,
+                name: node.name,
+                item_type: "type",
+                is_desugared: false,
+                parent_fn_id: current_fn_id,
+                op: "",
+                int_val: node.child_count,
+                str_val: node.value_text,
+                left_id: 0,
+                right_id: 0,
+                target_type: node.name,
+                is_lvalue: false,
+                is_move: false,
+                is_borrow: false,
+                requires_drop: req_drop,
+                line: node.line,
+            };
+            items = push<HirItem>(items, item);
+        } else if (k == AstNodeKind::LetStmt || k == AstNodeKind::MutStmt) {
+            let item = HirItem {
+                id: node.id,
+                kind: HirItemKind::Statement,
+                name: binding_name,
+                item_type: node.type_name,
+                is_desugared: true,
+                parent_fn_id: current_fn_id,
+                op: node.op,
+                int_val: node.int_val,
+                str_val: binding_name,
+                left_id: node.id,
+                right_id: last_expr_id,
+                target_type: target_ty,
+                is_lvalue: true,
+                is_move: false,
+                is_borrow: false,
+                requires_drop: req_drop,
+                line: node.line,
+            };
+            items = push<HirItem>(items, item);
+            desugared = desugared + 1;
+        } else if (k == AstNodeKind::Parameter) {
+            let item = HirItem {
+                id: node.id,
+                kind: HirItemKind::Statement,
+                name: node.name,
+                item_type: node.type_name,
+                is_desugared: false,
+                parent_fn_id: current_fn_id,
+                op: "param",
+                int_val: node.int_val,
+                str_val: node.str_val,
+                left_id: node.id,
+                right_id: 0,
+                target_type: target_ty,
+                is_lvalue: true,
+                is_move: false,
+                is_borrow: false,
+                requires_drop: req_drop,
+                line: node.line,
+            };
+            items = push<HirItem>(items, item);
+        } else if (k == AstNodeKind::AssignStmt ||
+                   k == AstNodeKind::IfStmt ||
+                   k == AstNodeKind::WhileStmt ||
+                   k == AstNodeKind::ForStmt ||
+                   k == AstNodeKind::MatchStmt ||
+                   k == AstNodeKind::ReturnStmt ||
+                   k == AstNodeKind::BlockStmt ||
+                   k == AstNodeKind::BreakStmt ||
+                   k == AstNodeKind::ContinueStmt) {
+            let mut left_operand_id = last_expr_id;
+            let mut stmt_target_type = target_ty;
+            if (k == AstNodeKind::BreakStmt || k == AstNodeKind::ContinueStmt) {
+                left_operand_id = 0;
+                stmt_target_type = "stmt";
+            }
+            let mut stmt_name = node.name;
+            if (k == AstNodeKind::AssignStmt) {
+                stmt_name = scopeResolveBinding(binding_scope, node.name);
+            }
+            let mut stmt_operand_count = 0;
+            if (k == AstNodeKind::ReturnStmt) {
+                stmt_operand_count = node.child_count;
+            }
+            let item = HirItem {
+                id: node.id,
+                kind: HirItemKind::Statement,
+                name: stmt_name,
+                item_type: "stmt",
+                is_desugared: false,
+                parent_fn_id: current_fn_id,
+                op: node.op,
+                int_val: node.int_val,
+                str_val: node.str_val,
+                left_id: left_operand_id,
+                right_id: stmt_operand_count,
+                target_type: stmt_target_type,
+                is_lvalue: (k == AstNodeKind::AssignStmt),
+                is_move: false,
+                is_borrow: false,
+                requires_drop: false,
+                line: node.line,
+            };
+            items = push<HirItem>(items, item);
+        } else if (k == AstNodeKind::TryExpr) {
+            let item = HirItem {
+                id: node.id,
+                kind: HirItemKind::Expression,
+                name: "try",
+                item_type: "expr",
+                is_desugared: true,
+                parent_fn_id: current_fn_id,
+                op: "?",
+                int_val: 0,
+                str_val: "",
+                left_id: last_expr_id,
+                right_id: 0,
+                target_type: target_ty,
+                is_lvalue: false,
+                is_move: false,
+                is_borrow: false,
+                requires_drop: false,
+                line: node.line,
+            };
+            items = push<HirItem>(items, item);
+            desugared = desugared + 1;
+            last_expr_id = node.id;
+        } else if (k == AstNodeKind::DropStmt) {
+            let drop_var_name = scopeResolveBinding(binding_scope, node.name);
+            let mut drop_var_type = "";
+            let drop_key = makeFunctionSymbolKey(current_fn_id, node.name);
+            if (drop_var_name != "" && has<string, string>(model.symbol_types, drop_key)) {
+                let drop_ty_opt = lookup<string, string>(model.symbol_types, drop_key);
+                drop_var_type = drop_ty_opt.value;
+            }
+            let mut drop_op = "drop";
+            let mut drop_str = drop_var_name;
+            if (node.value_text != "") {
+                // Field drop: the destroyed value has the field's type
+                drop_op = "drop_field";
+                drop_str = drop_var_name + ":" + node.value_text;
+                let owner_idx = findStructDef(model.struct_defs, drop_var_type);
+                let mut field_type = "";
+                if (owner_idx >= 0) {
+                    let owner_def = get<StructDef>(model.struct_defs, owner_idx);
+                    let fidx = findFieldDefIndex(owner_def, node.value_text);
+                    if (fidx >= 0) {
+                        field_type = get<FieldDef>(owner_def.fields, fidx).type_name;
+                    }
+                }
+                drop_var_type = field_type;
+            }
+            let item = HirItem {
+                id: node.id,
+                kind: HirItemKind::DropGlue,
+                name: drop_var_name,
+                item_type: "drop",
+                is_desugared: true,
+                parent_fn_id: current_fn_id,
+                op: drop_op,
+                int_val: 0,
+                str_val: drop_str,
+                left_id: last_expr_id,
+                right_id: 0,
+                target_type: drop_var_type,
+                is_lvalue: false,
+                is_move: false,
+                is_borrow: false,
+                requires_drop: isDropType(drop_var_type, model.drop_types),
+                line: node.line,
+            };
+            items = push<HirItem>(items, item);
+            drop_glue = drop_glue + 1;
+        } else if (k == AstNodeKind::CallExpr) {
+            let mut c_op = node.op;
+            if (c_op == "") { c_op = "call"; }
+            let mut itype = "call";
+            if (c_op == "struct") { itype = "struct"; }
+            let mut is_move_call = (node.name == "move");
+            let mut call_name = node.name;
+            if (!has<string, string>(model.func_ret_types, node.name)) {
+                // Collections builtins (explicit type arguments required) lower to their internal runtime symbols
+                if (isCollectionBuiltinCall(node.name, node.value_text) || node.name == "maplen") {
+                    call_name = resolveCollectionCallee(node.name, node.value_text) + collectionDropSuffix(node.name, node.value_text, model.drop_types, model.struct_defs);
+                } else if (node.name == "set") {
+                    call_name = "set" + collectionDropSuffix(node.name, node.value_text, model.drop_types, model.struct_defs);
+                } else if (node.name == "open" || node.name == "close") {
+                    call_name = "salivo_file_" + node.name;
+                }
+            }
+            // `x:str` / str(x) / intstr(x) on a float formats the float (its argument is the node before)
+            if ((node.name == "str" || node.name == "intstr") && node.child_count == 1 && i > 0 && resolveOperandType(model, nodes, i - 1) == "float") {
+                call_name = "salivo_fmt_float";
+            }
+            if ((node.name == "asStr" || node.name == "asstr") && node.child_count == 1 && i > 0 && !has<string, string>(model.func_ret_types, node.name)) {
+                // a C string literal or value where a String view is wanted: a StrSlice over its bytes
+                let view_ty = resolveOperandType(model, nodes, i - 1);
+                if (view_ty == "string" || view_ty == "str") { call_name = "salivo_strslice_from_cstr"; }
+            }
+            if (node.name == "fmtDebugArg" && node.child_count == 1 && i > 0) {
+                // `{:?}` in format!: Debug text by the argument's static type (scalars read as their Display text)
+                let dbg_ty = resolveOperandType(model, nodes, i - 1);
+                call_name = "debugEscape";
+                if (dbg_ty != "string") {
+                    call_name = concatConversionCallee(dbg_ty);
+                    if (call_name == "" && has<string, string>(model.func_ret_types, dbg_ty + ".debug")) { call_name = dbg_ty + ".debug"; }
+                }
+            }
+            let mut move_var_name = node.str_val;
+            if (is_move_call) {
+                let h_len = veclen<HirItem>(items);
+                if (h_len > 0) {
+                    let prev_item = get<HirItem>(items, h_len - 1);
+                    if (prev_item.name != "") {
+                        move_var_name = prev_item.name;
+                    }
+                }
+            }
+            let item = HirItem {
+                id: node.id,
+                kind: HirItemKind::Expression,
+                name: call_name,
+                item_type: itype,
+                is_desugared: false,
+                parent_fn_id: current_fn_id,
+                op: c_op,
+                int_val: node.child_count,
+                str_val: move_var_name,
+                left_id: last_expr_id,
+                right_id: 0,
+                target_type: target_ty,
+                is_lvalue: false,
+                is_move: is_move_call,
+                is_borrow: false,
+                requires_drop: (req_drop && !is_move_call),
+                line: node.line,
+            };
+            items = push<HirItem>(items, item);
+            last_expr_id = node.id;
+        } else if (k == AstNodeKind::UnaryExpr) {
+            let item = HirItem {
+                id: node.id,
+                kind: HirItemKind::Expression,
+                name: node.name,
+                item_type: "unary",
+                is_desugared: false,
+                parent_fn_id: current_fn_id,
+                op: "unary",
+                int_val: 1,
+                str_val: node.name,
+                left_id: last_expr_id,
+                right_id: 0,
+                target_type: target_ty,
+                is_lvalue: false,
+                is_move: false,
+                is_borrow: false,
+                requires_drop: false,
+                line: node.line,
+            };
+            items = push<HirItem>(items, item);
+            last_expr_id = node.id;
+        } else if (k == AstNodeKind::BinaryExpr ||
+                   k == AstNodeKind::LiteralExpr ||
+                   k == AstNodeKind::IdentifierExpr ||
+                   k == AstNodeKind::MemberAccessExpr) {
+            let is_borrow_op = (node.op == "borrow" || (node.op == "&" && k != AstNodeKind::BinaryExpr));
+            let is_move_op = (node.op == "move");
+            let mut s_val = node.str_val;
+            if (s_val == "" && node.value_text != "") {
+                s_val = node.value_text;
+            }
+            let mut expr_name = node.name;
+            let mut expr_op = node.op;
+            let mut expr_int = node.int_val;
+            if (k == AstNodeKind::LiteralExpr && (node.op == "size_of" || node.op == "align_of")) {
+                expr_int = layoutOf(model, node.name, node.op == "align_of");
+                s_val = intToStr(expr_int);
+                expr_name = "int";
+                expr_op = "";
+            }
+            if (k == AstNodeKind::IdentifierExpr) {
+                expr_name = scopeResolveBinding(binding_scope, node.name);
+                if (s_val == node.name) {
+                    s_val = expr_name;
+                }
+            }
+            let mut expr_req_drop = req_drop;
+            if (is_borrow_op || is_move_op) {
+                expr_req_drop = false;
+            }
+            let item = HirItem {
+                id: node.id,
+                kind: HirItemKind::Expression,
+                name: expr_name,
+                item_type: target_ty,
+                is_desugared: false,
+                parent_fn_id: current_fn_id,
+                op: expr_op,
+                int_val: expr_int,
+                str_val: s_val,
+                left_id: last_expr_id,
+                right_id: 0,
+                target_type: target_ty,
+                is_lvalue: (k == AstNodeKind::IdentifierExpr),
+                is_move: is_move_op,
+                is_borrow: is_borrow_op,
+                requires_drop: expr_req_drop,
+                line: node.line,
+            };
+            items = push<HirItem>(items, item);
+            last_expr_id = node.id;
+        }
+
+        if (has<int, string>(concat_conversions, i)) {
+            // A non-string operand of string `+` is converted by its static type
+            let conv = lookup<int, string>(concat_conversions, i);
+            let conv_item = HirItem {
+                id: node.id,
+                kind: HirItemKind::Expression,
+                name: conv.value,
+                item_type: "call",
+                is_desugared: true,
+                parent_fn_id: current_fn_id,
+                op: "call",
+                int_val: 1,
+                str_val: "",
+                left_id: last_expr_id,
+                right_id: 0,
+                target_type: "string",
+                is_lvalue: false,
+                is_move: false,
+                is_borrow: false,
+                requires_drop: false,
+                line: node.line,
+            };
+            items = push<HirItem>(items, conv_item);
+            desugared = desugared + 1;
+        }
+
+        i = i + 1;
+    }
+
+    return HirProgram {
+        items: items,
+        total_items: veclen<HirItem>(items),
+        desugared_patterns: desugared,
+        drop_glue_count: drop_glue,
+    };
+}

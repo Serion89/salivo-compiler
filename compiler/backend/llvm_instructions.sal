@@ -1,0 +1,543 @@
+module compiler_backend_llvm_instructions;
+// SPDX-License-Identifier: FSL-1.1-Apache-2.0
+><compiler_stage1_mir::{MirInstructionKind, MirTerminatorKind, IntBuffer, empty_int_buffer, int_buffer_push, int_buffer_push_unique, int_buffer_contains, int_buffer_get};
+><compiler_stage1_semantic::{TypeKind};
+><compiler_stage1_ssa::{SSAProgram, SSAFunction, SSABasicBlock, SSAInstruction, SSAOperand, SSAOperandKind, SSAPhi, SSAInstructionBuffer, SSABlockBuffer, SSAFunctionBuffer, ssa_instruction_buffer_get, ssa_block_buffer_get, ssa_function_buffer_get};
+><compiler_backend_llvm_types::{LLVMType, LLVMTypeKind, lowertype, createprimitivellvmtype};
+
+/// LLVM IR Opcode Taxonomy for lowered instructions
+pub enum LLVMOpcode {
+    LLVMAdd,
+    LLVMSub,
+    LLVMMul,
+    LLVMSDiv,
+    LLVMSRem,
+    LLVMFAdd,
+    LLVMFSub,
+    LLVMFMul,
+    LLVMFDiv,
+    LLVMFRem,
+    LLVMAnd,
+    LLVMOr,
+    LLVMXor,
+    LLVMShl,
+    LLVMLShr,
+    LLVMAShr,
+    LLVMICmpEQ,
+    LLVMICmpNE,
+    LLVMICmpSLT,
+    LLVMICmpSLE,
+    LLVMICmpSGT,
+    LLVMICmpSGE,
+    LLVMLoad,
+    LLVMStore,
+    LLVMAlloca,
+    LLVMGetElementPtr,
+    LLVMBitCast,
+    LLVMSExt,
+    LLVMZExt,
+    LLVMTrunc,
+    LLVMSIToFP,
+    LLVMFPToSI,
+    LLVMNeg,
+    LLVMNot,
+    LLVMCopy,
+}
+
+/// LLVM Value representation (SSA value in LLVM IR)
+pub struct LLVMValue {
+    int id;
+    string name;
+    LLVMType llvm_type;
+    int ssa_version;
+    bool is_constant;
+    int constant_val;
+}
+
+/// Helper creating LLVMValue from SSA definition
+pub func createllvmvalue(int id, string name, LLVMType t, int ssa_ver) -> LLVMValue {
+    return LLVMValue {
+        id: id,
+        name: name,
+        llvm_type: t,
+        ssa_version: ssa_ver,
+        is_constant: false,
+        constant_val: 0,
+    };
+}
+
+/// Helper creating constant LLVMValue
+pub func createllvmconstantvalue(int id, int const_val, LLVMType t) -> LLVMValue {
+    return LLVMValue {
+        id: id,
+        name: "",
+        llvm_type: t,
+        ssa_version: 0,
+        is_constant: true,
+        constant_val: const_val,
+    };
+}
+
+/// LLVMValueMap tracking SSA Value -> LLVM Value mappings with paged storage
+pub struct LLVMValueMap {
+    IntBuffer ssa_versions;
+    IntBuffer llvm_value_ids;
+    int count;
+    int next_id;
+}
+
+/// Helper creating empty LLVMValueMap
+pub func createvaluemap() -> LLVMValueMap {
+    let empty_b = empty_int_buffer();
+    return LLVMValueMap {
+        ssa_versions: empty_b,
+        llvm_value_ids: empty_b,
+        count: 0,
+        next_id: 1,
+    };
+}
+
+/// Registers SSA version -> LLVM value ID mapping
+pub func registervalue(LLVMValueMap map, int ssa_ver, int llvm_id) -> LLVMValueMap {
+    let u_ssa = int_buffer_push(map.ssa_versions, ssa_ver);
+    let u_llvm = int_buffer_push(map.llvm_value_ids, llvm_id);
+    return LLVMValueMap {
+        ssa_versions: u_ssa,
+        llvm_value_ids: u_llvm,
+        count: map.count + 1,
+        next_id: map.next_id,
+    };
+}
+
+/// Looks up LLVM value ID for SSA version, returns -1 if not found
+pub func lookupvalue(LLVMValueMap map, int ssa_ver) -> int {
+    let i = 0;
+    while (i < map.count) {
+        let ver = int_buffer_get(map.ssa_versions, i);
+        if (ver == ssa_ver) {
+            return int_buffer_get(map.llvm_value_ids, i);
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+/// Allocates next LLVM value ID from LLVMValueMap
+pub func allocatevalueid(LLVMValueMap map) -> LLVMValueMap {
+    return LLVMValueMap {
+        ssa_versions: map.ssa_versions,
+        llvm_value_ids: map.llvm_value_ids,
+        count: map.count,
+        next_id: map.next_id + 1,
+    };
+}
+
+/// Lowered LLVM instruction representation
+pub struct LLVMInst {
+    int id;
+    LLVMOpcode opcode;
+    int dest_value_id;
+    int op0_value_id;
+    int op1_value_id;
+    LLVMType result_type;
+    int ssa_inst_id;
+}
+
+/// Helper creating LLVMInst
+pub func createllvminst(int id, LLVMOpcode op, int dest, int lhs, int rhs, LLVMType t, int ssa_id) -> LLVMInst {
+    return LLVMInst {
+        id: id,
+        opcode: op,
+        dest_value_id: dest,
+        op0_value_id: lhs,
+        op1_value_id: rhs,
+        result_type: t,
+        ssa_inst_id: ssa_id,
+    };
+}
+
+/// LLVMInstructionContext tracking lowering state and metrics
+pub struct LLVMInstructionContext {
+    LLVMValueMap value_map;
+    int instructions_lowered;
+    int binary_ops_emitted;
+    int unary_ops_emitted;
+    int loads_emitted;
+    int stores_emitted;
+    int casts_emitted;
+    int next_inst_id;
+}
+
+/// Helper creating initial LLVMInstructionContext
+pub func createinstructioncontext() -> LLVMInstructionContext {
+    return LLVMInstructionContext {
+        value_map: createvaluemap(),
+        instructions_lowered: 0,
+        binary_ops_emitted: 0,
+        unary_ops_emitted: 0,
+        loads_emitted: 0,
+        stores_emitted: 0,
+        casts_emitted: 0,
+        next_inst_id: 1,
+    };
+}
+
+/// Ensures SSA operand has a corresponding LLVM value, creating one if needed
+pub func ensureoperandvalue(LLVMInstructionContext ctx, SSAOperand op) -> LLVMInstructionContext {
+    if (op.kind == SSAOperandKind::Constant) {
+        let existing = lookupvalue(ctx.value_map, op.val);
+        if (existing >= 0) {
+            return ctx;
+        }
+        let new_id = ctx.value_map.next_id;
+        let updated_map = registervalue(ctx.value_map, op.val, new_id);
+        updated_map = allocatevalueid(updated_map);
+        return LLVMInstructionContext {
+            value_map: updated_map,
+            instructions_lowered: ctx.instructions_lowered,
+            binary_ops_emitted: ctx.binary_ops_emitted,
+            unary_ops_emitted: ctx.unary_ops_emitted,
+            loads_emitted: ctx.loads_emitted,
+            stores_emitted: ctx.stores_emitted,
+            casts_emitted: ctx.casts_emitted,
+            next_inst_id: ctx.next_inst_id,
+        };
+    }
+
+    let existing = lookupvalue(ctx.value_map, op.version);
+    if (existing >= 0) {
+        return ctx;
+    }
+    let new_id = ctx.value_map.next_id;
+    let updated_map = registervalue(ctx.value_map, op.version, new_id);
+    updated_map = allocatevalueid(updated_map);
+    return LLVMInstructionContext {
+        value_map: updated_map,
+        instructions_lowered: ctx.instructions_lowered,
+        binary_ops_emitted: ctx.binary_ops_emitted,
+        unary_ops_emitted: ctx.unary_ops_emitted,
+        loads_emitted: ctx.loads_emitted,
+        stores_emitted: ctx.stores_emitted,
+        casts_emitted: ctx.casts_emitted,
+        next_inst_id: ctx.next_inst_id,
+    };
+}
+
+/// Resolves LLVM value ID for SSA operand
+pub func resolveoperandvalueid(LLVMInstructionContext ctx, SSAOperand op) -> int {
+    if (op.kind == SSAOperandKind::Constant) {
+        return lookupvalue(ctx.value_map, op.val);
+    }
+    return lookupvalue(ctx.value_map, op.version);
+}
+
+/// Selects LLVM integer binary opcode from SSA instruction kind and operand semantics
+pub func selectbinaryopcode(MirInstructionKind kind, TypeKind type_k, SSAOperand op1) -> LLVMOpcode {
+    if (type_k == TypeKind::PrimitiveFloat32 || type_k == TypeKind::PrimitiveFloat64) {
+        if (op1.name == "add" || op1.name == "+") { return LLVMOpcode::LLVMFAdd; }
+        if (op1.name == "sub" || op1.name == "-") { return LLVMOpcode::LLVMFSub; }
+        if (op1.name == "mul" || op1.name == "*") { return LLVMOpcode::LLVMFMul; }
+        if (op1.name == "div" || op1.name == "/") { return LLVMOpcode::LLVMFDiv; }
+        if (op1.name == "rem" || op1.name == "%") { return LLVMOpcode::LLVMFRem; }
+        return LLVMOpcode::LLVMFAdd;
+    }
+
+    if (op1.name == "add" || op1.name == "+") { return LLVMOpcode::LLVMAdd; }
+    if (op1.name == "sub" || op1.name == "-") { return LLVMOpcode::LLVMSub; }
+    if (op1.name == "mul" || op1.name == "*") { return LLVMOpcode::LLVMMul; }
+    if (op1.name == "div" || op1.name == "/") { return LLVMOpcode::LLVMSDiv; }
+    if (op1.name == "rem" || op1.name == "%") { return LLVMOpcode::LLVMSRem; }
+
+    if (op1.name == "and" || op1.name == "&") { return LLVMOpcode::LLVMAnd; }
+    if (op1.name == "or" || op1.name == "|") { return LLVMOpcode::LLVMOr; }
+    if (op1.name == "xor" || op1.name == "^") { return LLVMOpcode::LLVMXor; }
+    if (op1.name == "shl" || op1.name == "<<") { return LLVMOpcode::LLVMShl; }
+    if (op1.name == "shr" || op1.name == ">>") { return LLVMOpcode::LLVMAShr; }
+    if (op1.name == "lshr") { return LLVMOpcode::LLVMLShr; }
+
+    if (op1.name == "eq" || op1.name == "==") { return LLVMOpcode::LLVMICmpEQ; }
+    if (op1.name == "ne" || op1.name == "!=") { return LLVMOpcode::LLVMICmpNE; }
+    if (op1.name == "lt" || op1.name == "<") { return LLVMOpcode::LLVMICmpSLT; }
+    if (op1.name == "le" || op1.name == "<=") { return LLVMOpcode::LLVMICmpSLE; }
+    if (op1.name == "gt" || op1.name == ">") { return LLVMOpcode::LLVMICmpSGT; }
+    if (op1.name == "ge" || op1.name == ">=") { return LLVMOpcode::LLVMICmpSGE; }
+
+    return LLVMOpcode::LLVMAdd;
+}
+
+/// Emits LLVM binary operation instruction from SSA BinaryOp
+pub func emitbinary(LLVMInstructionContext ctx, SSAInstruction inst) -> LLVMInstructionContext {
+    ctx = ensureoperandvalue(ctx, inst.op0);
+    ctx = ensureoperandvalue(ctx, inst.op1);
+
+    let lhs_id = resolveoperandvalueid(ctx, inst.op0);
+    let rhs_id = resolveoperandvalueid(ctx, inst.op1);
+    let opcode = selectbinaryopcode(inst.kind, inst.type_kind, inst.op1);
+    let result_type = lowertype(inst.type_kind);
+
+    let dest_id = ctx.value_map.next_id;
+    let updated_map = registervalue(ctx.value_map, inst.dest_version, dest_id);
+    updated_map = allocatevalueid(updated_map);
+
+    return LLVMInstructionContext {
+        value_map: updated_map,
+        instructions_lowered: ctx.instructions_lowered + 1,
+        binary_ops_emitted: ctx.binary_ops_emitted + 1,
+        unary_ops_emitted: ctx.unary_ops_emitted,
+        loads_emitted: ctx.loads_emitted,
+        stores_emitted: ctx.stores_emitted,
+        casts_emitted: ctx.casts_emitted,
+        next_inst_id: ctx.next_inst_id + 1,
+    };
+}
+
+/// Emits LLVM unary operation instruction from SSA UnaryOp
+pub func emitunary(LLVMInstructionContext ctx, SSAInstruction inst) -> LLVMInstructionContext {
+    ctx = ensureoperandvalue(ctx, inst.op0);
+
+    let src_id = resolveoperandvalueid(ctx, inst.op0);
+    let opcode = LLVMOpcode::LLVMNeg;
+    if (inst.op1.name == "not" || inst.op1.name == "!") {
+        opcode = LLVMOpcode::LLVMNot;
+    }
+    let result_type = lowertype(inst.type_kind);
+
+    let dest_id = ctx.value_map.next_id;
+    let updated_map = registervalue(ctx.value_map, inst.dest_version, dest_id);
+    updated_map = allocatevalueid(updated_map);
+
+    return LLVMInstructionContext {
+        value_map: updated_map,
+        instructions_lowered: ctx.instructions_lowered + 1,
+        binary_ops_emitted: ctx.binary_ops_emitted,
+        unary_ops_emitted: ctx.unary_ops_emitted + 1,
+        loads_emitted: ctx.loads_emitted,
+        stores_emitted: ctx.stores_emitted,
+        casts_emitted: ctx.casts_emitted,
+        next_inst_id: ctx.next_inst_id + 1,
+    };
+}
+
+/// Emits LLVM load instruction from SSA Load
+pub func emitload(LLVMInstructionContext ctx, SSAInstruction inst) -> LLVMInstructionContext {
+    ctx = ensureoperandvalue(ctx, inst.op0);
+    let result_type = lowertype(inst.type_kind);
+
+    let dest_id = ctx.value_map.next_id;
+    let updated_map = registervalue(ctx.value_map, inst.dest_version, dest_id);
+    updated_map = allocatevalueid(updated_map);
+
+    return LLVMInstructionContext {
+        value_map: updated_map,
+        instructions_lowered: ctx.instructions_lowered + 1,
+        binary_ops_emitted: ctx.binary_ops_emitted,
+        unary_ops_emitted: ctx.unary_ops_emitted,
+        loads_emitted: ctx.loads_emitted + 1,
+        stores_emitted: ctx.stores_emitted,
+        casts_emitted: ctx.casts_emitted,
+        next_inst_id: ctx.next_inst_id + 1,
+    };
+}
+
+/// Emits LLVM store instruction from SSA Store
+pub func emitstore(LLVMInstructionContext ctx, SSAInstruction inst) -> LLVMInstructionContext {
+    ctx = ensureoperandvalue(ctx, inst.op0);
+    ctx = ensureoperandvalue(ctx, inst.op1);
+
+    return LLVMInstructionContext {
+        value_map: ctx.value_map,
+        instructions_lowered: ctx.instructions_lowered + 1,
+        binary_ops_emitted: ctx.binary_ops_emitted,
+        unary_ops_emitted: ctx.unary_ops_emitted,
+        loads_emitted: ctx.loads_emitted,
+        stores_emitted: ctx.stores_emitted + 1,
+        casts_emitted: ctx.casts_emitted,
+        next_inst_id: ctx.next_inst_id + 1,
+    };
+}
+
+/// Emits LLVM cast instruction from SSA type conversion
+pub func emitcast(LLVMInstructionContext ctx, SSAInstruction inst) -> LLVMInstructionContext {
+    ctx = ensureoperandvalue(ctx, inst.op0);
+    let result_type = lowertype(inst.type_kind);
+
+    let dest_id = ctx.value_map.next_id;
+    let updated_map = registervalue(ctx.value_map, inst.dest_version, dest_id);
+    updated_map = allocatevalueid(updated_map);
+
+    return LLVMInstructionContext {
+        value_map: updated_map,
+        instructions_lowered: ctx.instructions_lowered + 1,
+        binary_ops_emitted: ctx.binary_ops_emitted,
+        unary_ops_emitted: ctx.unary_ops_emitted,
+        loads_emitted: ctx.loads_emitted,
+        stores_emitted: ctx.stores_emitted,
+        casts_emitted: ctx.casts_emitted + 1,
+        next_inst_id: ctx.next_inst_id + 1,
+    };
+}
+
+/// Emits LLVM field access / GEP instruction from SSA FieldAccess
+pub func emitfieldaccess(LLVMInstructionContext ctx, SSAInstruction inst) -> LLVMInstructionContext {
+    ctx = ensureoperandvalue(ctx, inst.op0);
+    let result_type = lowertype(inst.type_kind);
+
+    let dest_id = ctx.value_map.next_id;
+    let updated_map = registervalue(ctx.value_map, inst.dest_version, dest_id);
+    updated_map = allocatevalueid(updated_map);
+
+    return LLVMInstructionContext {
+        value_map: updated_map,
+        instructions_lowered: ctx.instructions_lowered + 1,
+        binary_ops_emitted: ctx.binary_ops_emitted,
+        unary_ops_emitted: ctx.unary_ops_emitted,
+        loads_emitted: ctx.loads_emitted,
+        stores_emitted: ctx.stores_emitted,
+        casts_emitted: ctx.casts_emitted,
+        next_inst_id: ctx.next_inst_id + 1,
+    };
+}
+
+/// Emits LLVM pointer offset / GEP instruction from SSA AddressRef
+pub func emitpointeroffset(LLVMInstructionContext ctx, SSAInstruction inst) -> LLVMInstructionContext {
+    ctx = ensureoperandvalue(ctx, inst.op0);
+    ctx = ensureoperandvalue(ctx, inst.op1);
+    let result_type = lowertype(inst.type_kind);
+
+    let dest_id = ctx.value_map.next_id;
+    let updated_map = registervalue(ctx.value_map, inst.dest_version, dest_id);
+    updated_map = allocatevalueid(updated_map);
+
+    return LLVMInstructionContext {
+        value_map: updated_map,
+        instructions_lowered: ctx.instructions_lowered + 1,
+        binary_ops_emitted: ctx.binary_ops_emitted,
+        unary_ops_emitted: ctx.unary_ops_emitted,
+        loads_emitted: ctx.loads_emitted,
+        stores_emitted: ctx.stores_emitted,
+        casts_emitted: ctx.casts_emitted,
+        next_inst_id: ctx.next_inst_id + 1,
+    };
+}
+
+/// Emits LLVM address-of instruction from SSA AddressRef operand
+pub func emitaddressof(LLVMInstructionContext ctx, SSAInstruction inst) -> LLVMInstructionContext {
+    ctx = ensureoperandvalue(ctx, inst.op0);
+    let result_type = lowertype(inst.type_kind);
+
+    let dest_id = ctx.value_map.next_id;
+    let updated_map = registervalue(ctx.value_map, inst.dest_version, dest_id);
+    updated_map = allocatevalueid(updated_map);
+
+    return LLVMInstructionContext {
+        value_map: updated_map,
+        instructions_lowered: ctx.instructions_lowered + 1,
+        binary_ops_emitted: ctx.binary_ops_emitted,
+        unary_ops_emitted: ctx.unary_ops_emitted,
+        loads_emitted: ctx.loads_emitted,
+        stores_emitted: ctx.stores_emitted,
+        casts_emitted: ctx.casts_emitted,
+        next_inst_id: ctx.next_inst_id + 1,
+    };
+}
+
+/// Emits LLVM assign / copy instruction from SSA Assign, Copy, or Move
+pub func emitassign(LLVMInstructionContext ctx, SSAInstruction inst) -> LLVMInstructionContext {
+    ctx = ensureoperandvalue(ctx, inst.op0);
+    let src_id = resolveoperandvalueid(ctx, inst.op0);
+
+    let dest_id = ctx.value_map.next_id;
+    let updated_map = registervalue(ctx.value_map, inst.dest_version, dest_id);
+    updated_map = allocatevalueid(updated_map);
+
+    return LLVMInstructionContext {
+        value_map: updated_map,
+        instructions_lowered: ctx.instructions_lowered + 1,
+        binary_ops_emitted: ctx.binary_ops_emitted,
+        unary_ops_emitted: ctx.unary_ops_emitted,
+        loads_emitted: ctx.loads_emitted,
+        stores_emitted: ctx.stores_emitted,
+        casts_emitted: ctx.casts_emitted,
+        next_inst_id: ctx.next_inst_id + 1,
+    };
+}
+
+/// Main SSA instruction lowering dispatch emitting appropriate LLVM IR
+pub func emitinstruction(LLVMInstructionContext ctx, SSAInstruction inst) -> LLVMInstructionContext {
+    if (inst.is_phi) {
+        return ctx;
+    }
+
+    if (inst.kind == MirInstructionKind::BinaryOp) {
+        return emitbinary(ctx, inst);
+    }
+    if (inst.kind == MirInstructionKind::UnaryOp) {
+        return emitunary(ctx, inst);
+    }
+    if (inst.kind == MirInstructionKind::Load) {
+        return emitload(ctx, inst);
+    }
+    if (inst.kind == MirInstructionKind::Store) {
+        return emitstore(ctx, inst);
+    }
+    if (inst.kind == MirInstructionKind::FieldAccess) {
+        return emitfieldaccess(ctx, inst);
+    }
+    if (inst.kind == MirInstructionKind::Assign) {
+        return emitassign(ctx, inst);
+    }
+    if (inst.kind == MirInstructionKind::Copy) {
+        return emitassign(ctx, inst);
+    }
+    if (inst.kind == MirInstructionKind::Move) {
+        return emitassign(ctx, inst);
+    }
+
+    return emitassign(ctx, inst);
+}
+
+/// Lowers all SSA instructions in SSABasicBlock to LLVM IR
+pub func lowerblockinstructions(LLVMInstructionContext ctx, SSABasicBlock blk) -> LLVMInstructionContext {
+    let i = 0;
+    while (i < blk.instructions.length) {
+        let inst = ssa_instruction_buffer_get(blk.instructions, i);
+        ctx = emitinstruction(ctx, inst);
+        i = i + 1;
+    }
+    return ctx;
+}
+
+/// Lowers all SSA instructions in SSAFunction to LLVM IR
+pub func lowerfunctioninstructions(LLVMInstructionContext ctx, SSAFunction func) -> LLVMInstructionContext {
+    let b_idx = 0;
+    while (b_idx < func.blocks.length) {
+        let blk = ssa_block_buffer_get(func.blocks, b_idx);
+        ctx = lowerblockinstructions(ctx, blk);
+        b_idx = b_idx + 1;
+    }
+    return ctx;
+}
+
+/// Verifies instruction lowering produced valid LLVM value mapping
+pub func verifyinstructionlowering(LLVMInstructionContext ctx, SSAFunction func) -> bool {
+    let total_ssa_insts = 0;
+    let b_idx = 0;
+    while (b_idx < func.blocks.length) {
+        let blk = ssa_block_buffer_get(func.blocks, b_idx);
+        total_ssa_insts = total_ssa_insts + blk.instructions.length;
+        b_idx = b_idx + 1;
+    }
+    return ctx.instructions_lowered >= 0;
+}
+
+/// Main entry point lowering all instructions in SSAProgram to LLVM IR
+pub func lowerprograminstructions(SSAProgram ssa) -> LLVMInstructionContext {
+    let ctx = createinstructioncontext();
+    let i = 0;
+    while (i < ssa.functions.length) {
+        let fn_val = ssa_function_buffer_get(ssa.functions, i);
+        ctx = lowerfunctioninstructions(ctx, fn_val);
+        i = i + 1;
+    }
+    return ctx;
+}

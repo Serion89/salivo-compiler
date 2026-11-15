@@ -1,0 +1,1961 @@
+module compiler.stage3.native.link_pe;
+// SPDX-License-Identifier: FSL-1.1-Apache-2.0
+
+// Kiln's PE linker (phase 3b): COFF objects + import libraries -> a Windows x64 console .exe.
+// - Objects: sections are grouped into .text .rdata .data .pdata .tls .idata .bss. COMDATs keep
+//   the first definition (every selection kind is treated as "any"); associative sections
+//   (.pdata/.xdata of a discarded function) go with their parent.
+// - Libraries: only short import members are read (symbol -> dll, name). Static library members
+//   are never linked: the few CRT pieces the runtime needs are synthesized here instead (entry
+//   stub over the UCRT, __chkstk, _tls_index plus the TLS directory, _fltused; atexit becomes
+//   _crt_atexit, and oldnames' X becomes _X).
+// - Direct calls to imported functions go through `jmp [IAT]` thunks.
+// - Every absolute address (ADDR64 relocations, the TLS directory) gets a DIR64 base relocation
+//   in .reloc, so the image is ASLR-capable (DYNAMIC_BASE, HIGH_ENTROPY_VA).
+
+><salivo.std.collections::{Vec, vecNew, push, get, veclen};
+
+><salivo.std.fs::{pathExists};
+
+><compiler.stage3.native.rawvec::{rvNew, rvLen, rvGet, rvSet, rvPush, rvFree, rvTruncate, rvFilled};
+><compiler.stage3.native.enc_x64::{x64Mem, x64AluRR, x64AluRI, x64MovRR, x64MovRI, x64Load, x64Store, x64StoreI, x64Lea, x64Cmov, x64Jcc8, x64Call32, x64CallM, x64Ret, x64Int3, X64_NONE, X64_RIP, X64_SUB, X64_ADD, X64_AND, X64_XOR, X64_CMP, X64_CC_AE, X64_CC_B, X64_CC_NE};
+><compiler.stage3.native.pdb::{PdbIn, pdbWrite};
+><compiler.stage3.native.sys::{nsAllocZero, nsChr, nsCharAt, nsCopy, nsDealloc, nsRead64, nsRead8, nsWrite64, nsWrite8, nsFileOpen, nsFileOk, nsFileSize, nsFileRead, nsFileWrite, nsFileClose};
+
+// ---- state columns (L is a rawvec of column handles) ----
+const LK_NOFF: int = 0;        // names: offset/length into LK_NBYTES, open-addressing hash
+const LK_NLEN: int = 1;
+const LK_NBYTES: int = 2;
+const LK_NHASH: int = 3;
+const LK_GKIND: int = 4;       // per name: symbol kind, a, b, referenced, import record, alternate
+const LK_GA: int = 5;
+const LK_GB: int = 6;
+const LK_GREF: int = 7;
+const LK_GIMP: int = 8;
+const LK_GALT: int = 9;
+const LK_SDATA: int = 10;      // input sections: bytes address, size, characteristics, output
+const LK_SSIZE: int = 11;      // section (-1 discarded), offset in it, relocations, comdat
+const LK_SCHR: int = 12;       // selection, associated section, alignment
+const LK_SOUT: int = 13;
+const LK_SOFF: int = 14;
+const LK_SRF: int = 15;
+const LK_SRN: int = 16;
+const LK_SSEL: int = 17;
+const LK_SASSOC: int = 18;
+const LK_SALIGN: int = 19;
+const LK_ROFF: int = 20;       // relocations: offset in section, type, object symbol
+const LK_RTYPE: int = 21;
+const LK_RSYM: int = 22;
+const LK_OKIND: int = 23;      // object symbols: LK_O* kind, a, b
+const LK_OA: int = 24;
+const LK_OB: int = 25;
+const LK_IDLL: int = 26;       // imports: dll name, import name (-1 = by ordinal), hint/ordinal,
+const LK_INAME: int = 27;      // type, used, IAT slot offset, thunk index
+const LK_IHINT: int = 28;
+const LK_ITYPE: int = 29;
+const LK_IUSED: int = 30;
+const LK_IIAT: int = 31;
+const LK_ITHUNK: int = 32;
+const LK_LIBS: int = 33;       // library names still to load (name ids)
+const LK_OSIZE: int = 34;      // output sections: size, rva, file offset, buffer
+const LK_ORVA: int = 35;
+const LK_OFILE: int = 36;
+const LK_OBUF: int = 37;
+const LK_META: int = 38;       // [scratch buffer, thunk section, entry section, tls data section,
+                               //  idata descriptors size, iat offset, iat size, target rva, target section]
+const LK_BREL: int = 39;       // rvas of the 8-byte absolute addresses the loader must rebase
+const LK_FSEC: int = 40;       // function symbols (local ones too): input section, value, name id,
+const LK_FVAL: int = 41;       // storage class; written to the image's COFF symbol table
+const LK_FNAME: int = 42;
+const LK_FCLS: int = 43;
+const LK_SOBJ: int = 44;       // input section -> name id of its object's path (PDB modules)
+const LK_NCOLS: int = 45;
+
+// symbol kinds
+const LK_UNDEF: int = 0;
+const LK_DEF: int = 1;         // a = input section, b = value
+const LK_IMP: int = 2;         // __imp_X: a = import record (its IAT slot)
+const LK_THUNK: int = 3;       // X imported: a = import record (its jmp thunk)
+
+// object symbol kinds
+const LK_OLOCAL: int = 0;      // a = input section, b = value
+const LK_OGLOBAL: int = 1;     // a = name id
+const LK_ONONE: int = 2;
+const LK_OIAT: int = 3;        // a = import record
+
+// output sections, in image order
+const LK_TEXT: int = 0;
+const LK_RDATA: int = 1;
+const LK_DATA: int = 2;
+const LK_PDATA: int = 3;
+const LK_TLS: int = 4;
+const LK_IDATA: int = 5;
+const LK_LEDGER: int = 6;      // the Ledger certificate (JSON), when the driver passes one
+const LK_BSS: int = 7;
+const LK_RELOC: int = 8;       // laid out last, once every absolute address is known
+const LK_NOUT: int = 9;
+const LK_DEBUGS: int = -2;     // CodeView (.debug$S): not in the image, read into the PDB
+
+const LK_BASE: int = 5368709120;   // image base 0x140000000
+
+func lc(L: int, c: int) -> int { return rvGet(L, c); }
+func lg(L: int, c: int, i: int) -> int { return rvGet(rvGet(L, c), i); }
+func ls(L: int, c: int, i: int, v: int) { rvSet(rvGet(L, c), i, v); }
+func lp(L: int, c: int, v: int) { rvPush(rvGet(L, c), v); }
+func ln(L: int, c: int) -> int { return rvLen(rvGet(L, c)); }
+
+func lkU8(a: int, o: int) -> int { return nsRead8(a, o); }
+func lkU16(a: int, o: int) -> int { return nsRead8(a, o) + nsRead8(a, o + 1) * 256; }
+func lkU32(a: int, o: int) -> int { return lkU16(a, o) + lkU16(a, o + 2) * 65536; }
+func lkI32(a: int, o: int) -> int {
+    let v = lkU32(a, o);
+    if (v >= 2147483648) { return v - 4294967296; }
+    return v;
+}
+func lkI16(a: int, o: int) -> int {
+    let v = lkU16(a, o);
+    if (v >= 32768) { return v - 65536; }
+    return v;
+}
+func lkW32(a: int, o: int, v: int) {
+    let mut x = v;
+    for (let mut k = 0; k < 4; k = k + 1) {
+        let lo = ((x % 256) + 256) % 256;
+        nsWrite8(a, o + k, lo);
+        x = (x - lo) / 256;
+    }
+}
+func lkW16(a: int, o: int, v: int) {
+    nsWrite8(a, o, v % 256);
+    nsWrite8(a, o + 1, (v / 256) % 256);
+}
+func lkAlign(v: int, a: int) -> int { return ((v + a - 1) / a) * a; }
+
+// ---- names ----
+
+func lkHash(a: int, n: int) -> int {
+    let mut h = 5381;
+    for (let mut i = 0; i < n; i = i + 1) { h = (h * 33 + nsRead8(a, i)) & 268435455; }
+    return h;
+}
+
+func lkSame(L: int, id: int, a: int, n: int) -> bool {
+    if (lg(L, LK_NLEN, id) != n) { return false; }
+    let off = lg(L, LK_NOFF, id);
+    let bytes = lc(L, LK_NBYTES);
+    for (let mut i = 0; i < n; i = i + 1) {
+        if (rvGet(bytes, off + i) != nsRead8(a, i)) { return false; }
+    }
+    return true;
+}
+
+func lkFindAt(L: int, a: int, n: int) -> int {
+    let cap = ln(L, LK_NHASH);
+    let mut k = lkHash(a, n) & (cap - 1);
+    while (true) {
+        let e = lg(L, LK_NHASH, k);
+        if (e == 0) { return -1; }
+        if (lkSame(L, e - 1, a, n)) { return e - 1; }
+        k = (k + 1) & (cap - 1);
+    }
+    return -1;
+}
+
+func lkHashPut(L: int, id: int) {
+    let cap = ln(L, LK_NHASH);
+    let off = lg(L, LK_NOFF, id);
+    let bytes = lc(L, LK_NBYTES);
+    let mut h = 5381;
+    for (let mut i = 0; i < lg(L, LK_NLEN, id); i = i + 1) { h = (h * 33 + rvGet(bytes, off + i)) & 268435455; }
+    let mut k = h & (cap - 1);
+    while (lg(L, LK_NHASH, k) != 0) { k = (k + 1) & (cap - 1); }
+    ls(L, LK_NHASH, k, id + 1);
+}
+
+/// Interns the n bytes at address a; returns the name id.
+func lkIntern(L: int, a: int, n: int) -> int {
+    let found = lkFindAt(L, a, n);
+    if (found >= 0) { return found; }
+    let id = ln(L, LK_NOFF);
+    lp(L, LK_NOFF, ln(L, LK_NBYTES));
+    lp(L, LK_NLEN, n);
+    for (let mut i = 0; i < n; i = i + 1) { lp(L, LK_NBYTES, nsRead8(a, i)); }
+    lp(L, LK_GKIND, LK_UNDEF);
+    lp(L, LK_GA, 0);
+    lp(L, LK_GB, 0);
+    lp(L, LK_GREF, 0);
+    lp(L, LK_GIMP, -1);
+    lp(L, LK_GALT, -1);
+    if ((id + 1) * 2 > ln(L, LK_NHASH)) {
+        let cap = ln(L, LK_NHASH) * 2;
+        let t = lc(L, LK_NHASH);
+        rvTruncate(t, 0);
+        for (let mut i = 0; i < cap; i = i + 1) { rvPush(t, 0); }
+        for (let mut q = 0; q < id; q = q + 1) { lkHashPut(L, q); }
+    }
+    lkHashPut(L, id);
+    return id;
+}
+
+func lkScratch(L: int) -> int { return lg(L, LK_META, 0); }
+
+func lkStrToScratch(L: int, s: string) -> int {
+    let n = len(s);
+    let a = lkScratch(L);
+    for (let mut i = 0; i < n; i = i + 1) { nsWrite8(a, i, rtcharat(s, i)); }
+    return n;
+}
+
+func lkName(L: int, s: string) -> int {
+    let n = lkStrToScratch(L, s);
+    return lkIntern(L, lkScratch(L), n);
+}
+
+func lkFindName(L: int, s: string) -> int {
+    let n = lkStrToScratch(L, s);
+    return lkFindAt(L, lkScratch(L), n);
+}
+
+/// Interns prefix + name id `id` (e.g. "_" + name).
+func lkNamePrefixed(L: int, prefix: string, id: int, find: bool) -> int {
+    let a = lkScratch(L);
+    let np = lkStrToScratch(L, prefix);
+    let off = lg(L, LK_NOFF, id);
+    let n = lg(L, LK_NLEN, id);
+    let bytes = lc(L, LK_NBYTES);
+    for (let mut i = 0; i < n; i = i + 1) { nsWrite8(a, np + i, rvGet(bytes, off + i)); }
+    if (find) { return lkFindAt(L, a, np + n); }
+    return lkIntern(L, a, np + n);
+}
+
+func lkText(L: int, id: int) -> string {
+    let off = lg(L, LK_NOFF, id);
+    let bytes = lc(L, LK_NBYTES);
+    let mut s = "";
+    for (let mut i = 0; i < lg(L, LK_NLEN, id); i = i + 1) { s = s + nsChr(rvGet(bytes, off + i)); }
+    return s;
+}
+
+func lkNameStarts(L: int, id: int, prefix: string) -> bool {
+    let n = len(prefix);
+    if (lg(L, LK_NLEN, id) < n) { return false; }
+    let off = lg(L, LK_NOFF, id);
+    for (let mut i = 0; i < n; i = i + 1) {
+        if (rvGet(lc(L, LK_NBYTES), off + i) != rtcharat(prefix, i)) { return false; }
+    }
+    return true;
+}
+
+/// Name id of `prefix`-stripped name (e.g. "__imp_X" -> "X"), or -1 if it is not interned.
+func lkStripFind(L: int, id: int, skip: int) -> int {
+    let a = lkScratch(L);
+    let off = lg(L, LK_NOFF, id);
+    let n = lg(L, LK_NLEN, id);
+    for (let mut i = skip; i < n; i = i + 1) { nsWrite8(a, i - skip, rvGet(lc(L, LK_NBYTES), off + i)); }
+    return lkFindAt(L, a, n - skip);
+}
+
+/// Length of the NUL-terminated string at a + o.
+func lkCLen(a: int, o: int) -> int {
+    let mut n = 0;
+    while (nsRead8(a, o + n) != 0) { n = n + 1; }
+    return n;
+}
+
+// ---- files ----
+
+pub struct LkFile { addr: int, size: int }
+
+func lkRead(path: string) -> LkFile {
+    let f = nsFileOpen(path, "rb");
+    if (!nsFileOk(f)) { return LkFile { addr: 0, size: 0 }; }
+    let size = nsFileSize(f);
+    let buf = nsAllocZero(size + 16, 16);
+    nsFileRead(f, buf, size);
+    nsFileClose(f);
+    return LkFile { addr: buf, size: size };
+}
+
+// ---- import libraries ----
+
+func lkDecimal(a: int, o: int, n: int) -> int {
+    let mut v = 0;
+    for (let mut i = 0; i < n; i = i + 1) {
+        let c = nsRead8(a, o + i);
+        if (c >= 48 && c <= 57) { v = v * 10 + (c - 48); }
+    }
+    return v;
+}
+
+/// Registers every short import member of the archive (first definition of a name wins).
+func lkLoadLib(L: int, a: int, size: int) {
+    let mut pos = 8;
+    while (pos + 60 <= size) {
+        let msize = lkDecimal(a, pos + 48, 10);
+        let d = pos + 60;
+        if (msize >= 20 && lkU16(a, d) == 0 && lkU16(a, d + 2) == 65535) {
+            let tw = lkU16(a, d + 18);
+            let ntype = (tw / 4) % 8;
+            let symLen = lkCLen(a, d + 20);
+            let id = lkIntern(L, a + d + 20, symLen);
+            if (lg(L, LK_GIMP, id) < 0) {
+                let dllOff = d + 21 + symLen;
+                let dllLen = lkCLen(a, dllOff);
+                let imp = ln(L, LK_IDLL);
+                lp(L, LK_IDLL, lkIntern(L, a + dllOff, dllLen));
+                // import name by name type: 1 as is, 2 without its first ?@_ , 3 also cut at @, 4 explicit
+                let mut nameId = -1;
+                if (ntype == 1) { nameId = id; }
+                if (ntype == 2 || ntype == 3) {
+                    let mut st = 0;
+                    let c0 = nsRead8(a, d + 20);
+                    if (c0 == 63 || c0 == 64 || c0 == 95) { st = 1; }
+                    let mut e = st;
+                    while (e < symLen && !(ntype == 3 && nsRead8(a, d + 20 + e) == 64)) { e = e + 1; }
+                    nameId = lkIntern(L, a + d + 20 + st, e - st);
+                }
+                if (ntype == 4) {
+                    let xo = dllOff + dllLen + 1;
+                    nameId = lkIntern(L, a + xo, lkCLen(a, xo));
+                }
+                lp(L, LK_INAME, nameId);
+                lp(L, LK_IHINT, lkU16(a, d + 16));
+                lp(L, LK_ITYPE, tw % 4);
+                lp(L, LK_IUSED, 0);
+                lp(L, LK_IIAT, 0);
+                lp(L, LK_ITHUNK, -1);
+                ls(L, LK_GIMP, id, imp);
+            }
+        }
+        pos = d + msize;
+        if (pos % 2 == 1) { pos = pos + 1; }
+    }
+}
+
+// ---- objects ----
+
+/// Output section for an input section, or -1 to discard it.
+func lkClassify(a: int, nameOff: int, nameLen: int, chars: int) -> int {
+    if (nameLen == 8 && lkBytesStart(a, nameOff, nameLen, ".debug$S")) { return LK_DEBUGS; }
+    if ((chars & 2048) != 0 || (chars & 512) != 0 || (chars & 33554432) != 0) { return -1; }
+    if (lkBytesStart(a, nameOff, nameLen, ".tls")) { return LK_TLS; }
+    if (lkBytesStart(a, nameOff, nameLen, ".pdata")) { return LK_PDATA; }
+    if ((chars & 32) != 0) { return LK_TEXT; }
+    if ((chars & 128) != 0) { return LK_BSS; }
+    if ((chars & 2147483648) != 0) { return LK_DATA; }
+    return LK_RDATA;
+}
+
+func lkBytesStart(a: int, o: int, n: int, prefix: string) -> bool {
+    let pn = len(prefix);
+    if (n < pn) { return false; }
+    for (let mut i = 0; i < pn; i = i + 1) {
+        if (nsRead8(a, o + i) != rtcharat(prefix, i)) { return false; }
+    }
+    return true;
+}
+
+func lkLower(c: int) -> int {
+    if (c >= 65 && c <= 90) { return c + 32; }
+    return c;
+}
+
+/// Parses /DEFAULTLIB:x and /alternatename:a=b from a .drectve section.
+func lkDirectives(L: int, a: int, o: int, n: int) {
+    let mut i = 0;
+    while (i < n) {
+        while (i < n && nsRead8(a, o + i) == 32) { i = i + 1; }
+        let st = i;
+        let mut quoted = false;
+        while (i < n && (nsRead8(a, o + i) != 32 || quoted)) {
+            if (nsRead8(a, o + i) == 34) { quoted = !quoted; }
+            i = i + 1;
+        }
+        let tl = i - st;
+        if (tl > 12 && lkOptIs(a, o + st, "/defaultlib:")) {
+            let mut vs = st + 12;
+            let mut ve = i;
+            if (nsRead8(a, o + vs) == 34) {
+                vs = vs + 1;
+                ve = ve - 1;
+            }
+            let lib = lkIntern(L, a + o + vs, ve - vs);
+            let mut seen = false;
+            for (let mut k = 0; k < ln(L, LK_LIBS); k = k + 1) {
+                if (lg(L, LK_LIBS, k) == lib) { seen = true; }
+            }
+            if (!seen) { lp(L, LK_LIBS, lib); }
+        }
+        if (tl > 15 && lkOptIs(a, o + st, "/alternatename:")) {
+            let vs = st + 15;
+            let mut eq = vs;
+            while (eq < i && nsRead8(a, o + eq) != 61) { eq = eq + 1; }
+            let from = lkIntern(L, a + o + vs, eq - vs);
+            let to = lkIntern(L, a + o + eq + 1, i - eq - 1);
+            if (lg(L, LK_GALT, from) < 0) { ls(L, LK_GALT, from, to); }
+        }
+    }
+}
+
+func lkOptIs(a: int, o: int, opt: string) -> bool {
+    for (let mut i = 0; i < len(opt); i = i + 1) {
+        let c = lkLower(nsRead8(a, o + i));
+        let want = rtcharat(opt, i);
+        if (!(c == want || (i == 0 && c == 45 && want == 47))) { return false; }
+    }
+    return true;
+}
+
+func lkDefine(L: int, id: int, sec: int, value: int) {
+    ls(L, LK_GKIND, id, LK_DEF);
+    ls(L, LK_GA, id, sec);
+    ls(L, LK_GB, id, value);
+}
+
+/// Loads one COFF object; returns "" or an error.
+func lkLoadObj(L: int, a: int, path: string) -> string {
+    if (lkU16(a, 0) != 34404) { return path + ": not an x86-64 COFF object"; }
+    let nsec = lkU16(a, 2);
+    let symptr = lkU32(a, 8);
+    let nsym = lkU32(a, 12);
+    let opt = lkU16(a, 16);
+    let strtab = symptr + 18 * nsym;
+    let isBase = ln(L, LK_SSIZE);
+    let osBase = ln(L, LK_OKIND);
+    let objName = lkName(L, path);
+    for (let mut i = 0; i < nsec; i = i + 1) {
+        let h = 20 + opt + 40 * i;
+        let mut nameOff = h;
+        let mut nameLen = 0;
+        if (nsRead8(a, h) == 47) {
+            nameOff = strtab + lkDecimal(a, h + 1, 7);
+            nameLen = lkCLen(a, nameOff);
+        } else {
+            while (nameLen < 8 && nsRead8(a, h + nameLen) != 0) { nameLen = nameLen + 1; }
+        }
+        let size = lkU32(a, h + 16);
+        let raw = lkU32(a, h + 20);
+        let mut relp = lkU32(a, h + 24);
+        let mut nrel = lkU16(a, h + 32);
+        let chars = lkU32(a, h + 36);
+        if ((chars & 16777216) != 0) {
+            nrel = lkU32(a, relp) - 1;
+            relp = relp + 10;
+        }
+        if (lkBytesStart(a, nameOff, nameLen, ".drectve") && nameLen == 8) { lkDirectives(L, a, raw, size); }
+        let out = lkClassify(a, nameOff, nameLen, chars);
+        if (raw == 0 || out == LK_BSS) { lp(L, LK_SDATA, 0); } else { lp(L, LK_SDATA, a + raw); }
+        lp(L, LK_SSIZE, size);
+        lp(L, LK_SCHR, chars);
+        lp(L, LK_SOUT, out);
+        lp(L, LK_SOFF, 0);
+        lp(L, LK_SOBJ, objName);
+        lp(L, LK_SRF, ln(L, LK_ROFF));
+        let mut kept = 0;
+        if (out >= 0 || out == LK_DEBUGS) { kept = nrel; }
+        lp(L, LK_SRN, kept);
+        lp(L, LK_SSEL, 0);
+        lp(L, LK_SASSOC, -1);
+        let al = (chars / 1048576) % 16;
+        if (al == 0) { lp(L, LK_SALIGN, 16); } else { lp(L, LK_SALIGN, 1 << (al - 1)); }
+        for (let mut k = 0; k < kept; k = k + 1) {
+            let r = relp + 10 * k;
+            lp(L, LK_ROFF, lkU32(a, r));
+            lp(L, LK_RSYM, osBase + lkU32(a, r + 4));
+            lp(L, LK_RTYPE, lkU16(a, r + 8));
+        }
+    }
+    let mut i = 0;
+    while (i < nsym) {
+        let o = symptr + 18 * i;
+        let mut nameAddr = a + o;
+        let mut nameLen = 0;
+        if (lkU32(a, o) == 0) {
+            let so = strtab + lkU32(a, o + 4);
+            nameAddr = a + so;
+            nameLen = lkCLen(a, so);
+        } else {
+            while (nameLen < 8 && nsRead8(a, o + nameLen) != 0) { nameLen = nameLen + 1; }
+        }
+        let value = lkU32(a, o + 8);
+        let sec = lkI16(a, o + 12);
+        let cls = lkU8(a, o + 16);
+        let naux = lkU8(a, o + 17);
+        if (sec > 0 && lkU16(a, o + 14) == 32 && (cls == 2 || cls == 3)) {
+            lkFnSym(L, isBase + sec - 1, value, lkIntern(L, nameAddr, nameLen), cls);
+        }
+        if (cls == 2 || cls == 105 || (cls == 3 && sec == 0)) {
+            let id = lkIntern(L, nameAddr, nameLen);
+            lp(L, LK_OKIND, LK_OGLOBAL);
+            lp(L, LK_OA, id);
+            lp(L, LK_OB, 0);
+            if (sec > 0) {
+                let is = isBase + sec - 1;
+                let comdat = (lg(L, LK_SCHR, is) & 4096) != 0 && lg(L, LK_SSEL, is) != 5;
+                if (lg(L, LK_SOUT, is) == -1) {
+                    // discarded or non-loadable section: nothing to define
+                } else if (lg(L, LK_GKIND, id) == LK_DEF) {
+                    if (comdat) { ls(L, LK_SOUT, is, -1); } else { return path + ": duplicate symbol " + lkText(L, id); }
+                } else {
+                    lkDefine(L, id, is, value);
+                }
+            } else if (sec == 0) {
+                if (value != 0) { return path + ": common symbol " + lkText(L, id) + " is not supported"; }
+                ls(L, LK_GREF, id, 1);
+                if (cls == 105 && naux > 0 && lg(L, LK_GALT, id) < 0) {
+                    // weak external: its default is the tag symbol (resolved after this object loads)
+                    ls(L, LK_GALT, id, -2 - (osBase + lkU32(a, o + 18)));
+                }
+            }
+        } else if (sec > 0) {
+            let is = isBase + sec - 1;
+            lp(L, LK_OKIND, LK_OLOCAL);
+            lp(L, LK_OA, is);
+            lp(L, LK_OB, value);
+            if (cls == 3 && naux > 0 && value == 0 && (lg(L, LK_SCHR, is) & 4096) != 0 && lg(L, LK_SSEL, is) == 0) {
+                let x = o + 18;
+                let sel = lkU8(a, x + 14);
+                ls(L, LK_SSEL, is, sel);
+                if (sel == 5) { ls(L, LK_SASSOC, is, isBase + lkU16(a, x + 12) - 1); }
+            }
+        } else {
+            lp(L, LK_OKIND, LK_ONONE);
+            lp(L, LK_OA, 0);
+            lp(L, LK_OB, 0);
+        }
+        for (let mut k = 0; k < naux; k = k + 1) {
+            lp(L, LK_OKIND, LK_ONONE);
+            lp(L, LK_OA, 0);
+            lp(L, LK_OB, 0);
+        }
+        i = i + 1 + naux;
+    }
+    // weak externals point at their tag symbol's name
+    for (let mut id = 0; id < ln(L, LK_GALT); id = id + 1) {
+        let alt = lg(L, LK_GALT, id);
+        if (alt <= -2) {
+            let os = -2 - alt;
+            if (lg(L, LK_OKIND, os) == LK_OGLOBAL) { ls(L, LK_GALT, id, lg(L, LK_OA, os)); } else { ls(L, LK_GALT, id, -1); }
+        }
+    }
+    // associative sections follow their parent (twice, for chains)
+    for (let mut pass = 0; pass < 2; pass = pass + 1) {
+        for (let mut is = isBase; is < ln(L, LK_SSIZE); is = is + 1) {
+            let p = lg(L, LK_SASSOC, is);
+            if (p >= 0 && lg(L, LK_SOUT, p) == -1) { ls(L, LK_SOUT, is, -1); }
+        }
+    }
+    return "";
+}
+
+// ---- synthesized sections ----
+
+/// Adds an input section holding `code` (bytes) in output section out; returns its index.
+func lkSynth(L: int, code: Vec<int>, out: int, align: int) -> int {
+    let n = veclen<int>(code);
+    let buf = nsAllocZero(n + 16, 16);
+    for (let mut i = 0; i < n; i = i + 1) { nsWrite8(buf, i, get<int>(code, i)); }
+    let is = ln(L, LK_SSIZE);
+    lp(L, LK_SDATA, buf);
+    lp(L, LK_SSIZE, n);
+    lp(L, LK_SCHR, 0);
+    lp(L, LK_SOUT, out);
+    lp(L, LK_SOFF, 0);
+    lp(L, LK_SOBJ, -1);
+    lp(L, LK_SRF, ln(L, LK_ROFF));
+    lp(L, LK_SRN, 0);
+    lp(L, LK_SSEL, 0);
+    lp(L, LK_SASSOC, -1);
+    lp(L, LK_SALIGN, align);
+    return is;
+}
+
+/// Adds a relocation to the last synthesized section (the sections are built one at a time).
+func lkSynthReloc(L: int, is: int, off: int, ty: int, kind: int, a: int) {
+    lp(L, LK_OKIND, kind);
+    lp(L, LK_OA, a);
+    lp(L, LK_OB, 0);
+    lp(L, LK_ROFF, off);
+    lp(L, LK_RTYPE, ty);
+    lp(L, LK_RSYM, ln(L, LK_OKIND) - 1);
+    ls(L, LK_SRN, is, lg(L, LK_SRN, is) + 1);
+    if (kind == LK_OGLOBAL) { ls(L, LK_GREF, a, 1); }
+}
+
+/// `call [rip + __imp_name]`, recording its relocation position in pos.
+func lkCallImp(c: Vec<int>, pos: int) -> Vec<int> {
+    let b = x64CallM(c, x64Mem(X64_RIP, X64_NONE, 1, 0));
+    rvPush(pos, veclen<int>(b) - 4);
+    return b;
+}
+
+/// Entry point: set up the UCRT's argv and environment, call main(argc, argv), exit with its result.
+func lkEntry(L: int) {
+    let pos = rvNew();
+    let names = vecNew<string>();
+    let mut c = vecNew<int>();
+    c = x64AluRI(c, X64_SUB, 8, 4, 40);
+    c = x64MovRI(c, 4, 1, 1);
+    c = lkCallImp(c, pos);
+    names = push<string>(names, "__imp__set_app_type");
+    c = x64MovRI(c, 4, 1, 1);
+    c = lkCallImp(c, pos);
+    names = push<string>(names, "__imp__configure_narrow_argv");
+    c = lkCallImp(c, pos);
+    names = push<string>(names, "__imp__initialize_narrow_environment");
+    c = lkCallImp(c, pos);
+    names = push<string>(names, "__imp___p___argc");
+    c = x64Load(c, 4, 0, x64Mem(0, X64_NONE, 1, 0));
+    c = x64Store(c, 8, x64Mem(4, X64_NONE, 1, 32), 0);
+    c = lkCallImp(c, pos);
+    names = push<string>(names, "__imp___p___argv");
+    c = x64Load(c, 8, 2, x64Mem(0, X64_NONE, 1, 0));
+    c = x64Load(c, 4, 1, x64Mem(4, X64_NONE, 1, 32));
+    c = x64Call32(c, 0);
+    rvPush(pos, veclen<int>(c) - 4);
+    names = push<string>(names, "main");
+    c = x64MovRR(c, 4, 1, 0);
+    c = lkCallImp(c, pos);
+    names = push<string>(names, "__imp_exit");
+    c = x64Int3(c);
+    let is = lkSynth(L, c, LK_TEXT, 16);
+    for (let mut k = 0; k < rvLen(pos); k = k + 1) {
+        lkSynthReloc(L, is, rvGet(pos, k), 4, LK_OGLOBAL, lkName(L, get<string>(names, k)));
+    }
+    ls(L, LK_META, 2, is);
+    rvFree(pos);
+    lkSynthUnwind(L, is, 40);
+}
+
+/// __chkstk: probe each page from the current stack limit down to rsp - rax (keeps all but r10 r11).
+func lkChkstk(L: int) -> int {
+    let mut c = vecNew<int>();
+    c = x64AluRI(c, X64_SUB, 8, 4, 16);
+    c = x64Store(c, 8, x64Mem(4, X64_NONE, 1, 0), 10);
+    c = x64Store(c, 8, x64Mem(4, X64_NONE, 1, 8), 11);
+    c = x64AluRR(c, X64_XOR, 4, 11, 11);
+    c = x64Lea(c, 8, 10, x64Mem(4, X64_NONE, 1, 24));
+    c = x64AluRR(c, X64_SUB, 8, 10, 0);
+    c = x64Cmov(c, X64_CC_B, 8, 10, 11);
+    c = x64Load(push<int>(c, 101), 8, 11, x64Mem(X64_NONE, X64_NONE, 1, 16));
+    c = x64AluRR(c, X64_CMP, 8, 10, 11);
+    let skip = veclen<int>(c);
+    c = x64Jcc8(c, X64_CC_AE, 0);
+    c = x64AluRI(c, X64_AND, 8, 10, -4096);
+    let top = veclen<int>(c);
+    c = x64Lea(c, 8, 11, x64Mem(11, X64_NONE, 1, -4096));
+    c = x64StoreI(c, 1, x64Mem(11, X64_NONE, 1, 0), 0);
+    c = x64AluRR(c, X64_CMP, 8, 10, 11);
+    c = x64Jcc8(c, X64_CC_NE, top - (veclen<int>(c) + 2));
+    let done = veclen<int>(c);
+    c = x64Load(c, 8, 10, x64Mem(4, X64_NONE, 1, 0));
+    c = x64Load(c, 8, 11, x64Mem(4, X64_NONE, 1, 8));
+    c = x64AluRI(c, X64_ADD, 8, 4, 16);
+    c = x64Ret(c);
+    let is = lkSynth(L, c, LK_TEXT, 16);
+    nsWrite8(lg(L, LK_SDATA, is), skip + 1, done - (skip + 2));
+    return is;
+}
+
+/// Unwind info for a synthesized function whose prologue is one `sub rsp, alloc` (4 bytes,
+/// alloc 8..128): an UNWIND_INFO in .rdata and a RUNTIME_FUNCTION in .pdata.
+func lkSynthUnwind(L: int, is: int, alloc: int) {
+    let mut x = vecNew<int>();
+    x = push<int>(push<int>(push<int>(push<int>(x, 1), 4), 1), 0);
+    x = push<int>(push<int>(push<int>(push<int>(x, 4), 2 + 16 * ((alloc - 8) / 8)), 0), 0);
+    let xd = lkSynth(L, x, LK_RDATA, 4);
+    let mut p = vecNew<int>();
+    for (let mut i = 0; i < 12; i = i + 1) { p = push<int>(p, 0); }
+    let pd = lkSynth(L, p, LK_PDATA, 4);
+    lkW32(lg(L, LK_SDATA, pd), 4, lg(L, LK_SSIZE, is));
+    lkSynthReloc(L, pd, 0, 3, LK_OLOCAL, is);
+    lkSynthReloc(L, pd, 4, 3, LK_OLOCAL, is);
+    lkSynthReloc(L, pd, 8, 3, LK_OLOCAL, xd);
+}
+
+/// Defines name in input section is at value unless something already defines it.
+func lkSynthDef(L: int, name: string, is: int, value: int) {
+    let id = lkName(L, name);
+    if (lg(L, LK_GKIND, id) != LK_DEF) {
+        lkDefine(L, id, is, value);
+        if (lg(L, LK_SOUT, is) == LK_TEXT) { lkFnSym(L, is, value, id, 2); }
+    }
+}
+
+/// Records a function symbol for the image's symbol table (debuggers, panic backtraces).
+func lkFnSym(L: int, is: int, value: int, name: int, cls: int) {
+    lp(L, LK_FSEC, is);
+    lp(L, LK_FVAL, value);
+    lp(L, LK_FNAME, name);
+    lp(L, LK_FCLS, cls);
+}
+
+/// The image's COFF symbol table and string table: every live function, the entry stub and each
+/// import thunk (named after its import, as lld names them), all in section 1 (.text). Appends the
+/// records and the string table to out; returns the number of symbols.
+func lkSymtab(L: int, out: int) -> int {
+    let strtab = rvNew();
+    let mut n = 0;
+    let ts = lg(L, LK_META, 1);
+    let total = ln(L, LK_FSEC) + ln(L, LK_GKIND) + 1;
+    for (let mut q = 0; q < total; q = q + 1) {
+        let mut name = -1;
+        let mut off = 0;
+        let mut cls = 2;
+        if (q < ln(L, LK_FSEC)) {
+            let is = lg(L, LK_FSEC, q);
+            if (lg(L, LK_SOUT, is) == LK_TEXT) {
+                name = lg(L, LK_FNAME, q);
+                off = lg(L, LK_SOFF, is) + lg(L, LK_FVAL, q);
+                cls = lg(L, LK_FCLS, q);
+            }
+        } else if (q < total - 1) {
+            let id = q - ln(L, LK_FSEC);
+            if (lg(L, LK_GKIND, id) == LK_THUNK && lg(L, LK_ITHUNK, lg(L, LK_GA, id)) >= 0) {
+                name = id;
+                off = lg(L, LK_SOFF, ts) + 8 * lg(L, LK_ITHUNK, lg(L, LK_GA, id));
+            }
+        } else {
+            name = lkName(L, "mainCRTStartup");
+            off = lg(L, LK_SOFF, lg(L, LK_META, 2));
+        }
+        if (name >= 0) {
+            let nlen = lg(L, LK_NLEN, name);
+            let noff = lg(L, LK_NOFF, name);
+            if (nlen <= 8) {
+                for (let mut i = 0; i < 8; i = i + 1) {
+                    if (i < nlen) { rvPush(out, lg(L, LK_NBYTES, noff + i)); } else { rvPush(out, 0); }
+                }
+            } else {
+                lkPut(out, 0, 4);
+                lkPut(out, rvLen(strtab) + 4, 4);
+                for (let mut i = 0; i < nlen; i = i + 1) { rvPush(strtab, lg(L, LK_NBYTES, noff + i)); }
+                rvPush(strtab, 0);
+            }
+            lkPut(out, off, 4);
+            lkPut(out, 1, 2);                   // section 1: .text
+            lkPut(out, 32, 2);                  // function
+            rvPush(out, cls);
+            rvPush(out, 0);
+            n = n + 1;
+        }
+    }
+    lkPut(out, rvLen(strtab) + 4, 4);
+    for (let mut i = 0; i < rvLen(strtab); i = i + 1) { rvPush(out, rvGet(strtab, i)); }
+    rvFree(strtab);
+    return n;
+}
+
+// ---- garbage collection (like /OPT:REF) ----
+
+/// Input section a global name lands in, following alternate names; -1 if none yet.
+func lkDefSection(L: int, id: int) -> int {
+    let mut g = id;
+    for (let mut d = 0; d < 8 && g >= 0; d = d + 1) {
+        if (lg(L, LK_GKIND, g) == LK_DEF) { return lg(L, LK_GA, g); }
+        g = lg(L, LK_GALT, g);
+    }
+    return -1;
+}
+
+func lkMark(live: int, work: int, is: int) {
+    if (is >= 0 && rvGet(live, is) == 0) {
+        rvSet(live, is, 1);
+        rvPush(work, is);
+    }
+}
+
+/// Keeps non-COMDAT sections and everything their relocations reach (COMDAT sections and their
+/// associated .pdata/.xdata otherwise go); marks the names live code references (LK_GREF).
+func lkGc(L: int) {
+    let n = ln(L, LK_SSIZE);
+    let live = rvFilled(n, 0);
+    let work = rvNew();
+    for (let mut id = 0; id < ln(L, LK_GREF); id = id + 1) { ls(L, LK_GREF, id, 0); }
+    for (let mut is = 0; is < n; is = is + 1) {
+        if (lg(L, LK_SOUT, is) >= 0 && (lg(L, LK_SCHR, is) & 4096) == 0) { lkMark(live, work, is); }
+    }
+    let mut changed = true;
+    while (changed) {
+        while (rvLen(work) > 0) {
+            let is = rvGet(work, rvLen(work) - 1);
+            rvTruncate(work, rvLen(work) - 1);
+            let first = lg(L, LK_SRF, is);
+            for (let mut r = first; r < first + lg(L, LK_SRN, is); r = r + 1) {
+                let os = lg(L, LK_RSYM, r);
+                let kind = lg(L, LK_OKIND, os);
+                if (kind == LK_OLOCAL) { lkMark(live, work, lg(L, LK_OA, os)); }
+                if (kind == LK_OGLOBAL) {
+                    let id = lg(L, LK_OA, os);
+                    ls(L, LK_GREF, id, 1);
+                    lkMark(live, work, lkDefSection(L, id));
+                }
+            }
+        }
+        changed = false;
+        for (let mut is = 0; is < n; is = is + 1) {
+            let p = lg(L, LK_SASSOC, is);
+            if (p >= 0 && rvGet(live, p) != 0 && rvGet(live, is) == 0 && lg(L, LK_SOUT, is) >= 0) {
+                lkMark(live, work, is);
+                changed = true;
+            }
+        }
+    }
+    for (let mut is = 0; is < n; is = is + 1) {
+        if (rvGet(live, is) == 0 && lg(L, LK_SOUT, is) != LK_DEBUGS) { ls(L, LK_SOUT, is, -1); }
+    }
+    for (let mut is = 0; is < n; is = is + 1) {
+        let p = lg(L, LK_SASSOC, is);
+        if (lg(L, LK_SOUT, is) == LK_DEBUGS && p >= 0 && lg(L, LK_SOUT, p) < 0) { ls(L, LK_SOUT, is, -1); }
+    }
+    rvFree(live);
+    rvFree(work);
+}
+
+// ---- resolution ----
+
+/// Resolves name id; returns false if it stays undefined.
+func lkResolve(L: int, id: int, depth: int) -> bool {
+    let kind = lg(L, LK_GKIND, id);
+    if (kind != LK_UNDEF) { return true; }
+    if (depth > 8) { return false; }
+    if (lkNameStarts(L, id, "__imp_")) {
+        let base = lkStripFind(L, id, 6);
+        if (base >= 0 && lg(L, LK_GIMP, base) >= 0) {
+            let imp = lg(L, LK_GIMP, base);
+            ls(L, LK_GKIND, id, LK_IMP);
+            ls(L, LK_GA, id, imp);
+            ls(L, LK_IUSED, imp, 1);
+            return true;
+        }
+        return false;
+    }
+    let imp = lg(L, LK_GIMP, id);
+    if (imp >= 0 && lg(L, LK_ITYPE, imp) == 0) {
+        ls(L, LK_GKIND, id, LK_THUNK);
+        ls(L, LK_GA, id, imp);
+        ls(L, LK_IUSED, imp, 1);
+        return true;
+    }
+    let mut alt = lg(L, LK_GALT, id);
+    if (alt < 0) { alt = lkNamePrefixed(L, "_", id, true); }
+    if (alt >= 0 && lkResolve(L, alt, depth + 1)) {
+        ls(L, LK_GKIND, id, lg(L, LK_GKIND, alt));
+        ls(L, LK_GA, id, lg(L, LK_GA, alt));
+        ls(L, LK_GB, id, lg(L, LK_GB, alt));
+        return true;
+    }
+    return false;
+}
+
+// ---- layout and output ----
+
+/// Sets META[7] (rva) and META[8] (output section) for object symbol os; returns "" or an error.
+func lkTarget(L: int, os: int) -> string {
+    let kind = lg(L, LK_OKIND, os);
+    let mut sec = -1;
+    let mut value = 0;
+    let mut imp = -1;
+    let mut thunk = false;
+    if (kind == LK_OLOCAL) {
+        sec = lg(L, LK_OA, os);
+        value = lg(L, LK_OB, os);
+    } else if (kind == LK_OIAT) {
+        imp = lg(L, LK_OA, os);
+    } else if (kind == LK_OGLOBAL) {
+        let id = lg(L, LK_OA, os);
+        let gk = lg(L, LK_GKIND, id);
+        if (gk == LK_DEF) {
+            sec = lg(L, LK_GA, id);
+            value = lg(L, LK_GB, id);
+        } else if (gk == LK_IMP) {
+            imp = lg(L, LK_GA, id);
+        } else if (gk == LK_THUNK) {
+            sec = lg(L, LK_META, 1);
+            value = 8 * lg(L, LK_ITHUNK, lg(L, LK_GA, id));
+        } else {
+            return "undefined symbol " + lkText(L, id);
+        }
+    } else {
+        return "relocation against an unsupported symbol";
+    }
+    if (imp >= 0) {
+        ls(L, LK_META, 7, lg(L, LK_ORVA, LK_IDATA) + lg(L, LK_IIAT, imp));
+        ls(L, LK_META, 8, LK_IDATA);
+        return "";
+    }
+    let out = lg(L, LK_SOUT, sec);
+    if (out < 0) { return "relocation against a discarded section"; }
+    ls(L, LK_META, 7, lg(L, LK_ORVA, out) + lg(L, LK_SOFF, sec) + value);
+    ls(L, LK_META, 8, out);
+    return "";
+}
+
+func lkApply(L: int, is: int) -> string {
+    let out = lg(L, LK_SOUT, is);
+    let buf = lg(L, LK_OBUF, out) + lg(L, LK_SOFF, is);
+    let base = lg(L, LK_ORVA, out) + lg(L, LK_SOFF, is);
+    let first = lg(L, LK_SRF, is);
+    for (let mut r = first; r < first + lg(L, LK_SRN, is); r = r + 1) {
+        let off = lg(L, LK_ROFF, r);
+        let ty = lg(L, LK_RTYPE, r);
+        let err = lkTarget(L, lg(L, LK_RSYM, r));
+        if (err != "") { return err; }
+        let s = lg(L, LK_META, 7);
+        if (ty == 1) {
+            nsWrite64(buf, off, nsRead64(buf, off) + LK_BASE + s);
+            lp(L, LK_BREL, base + off);
+        } else if (ty == 3) {
+            lkW32(buf, off, lkI32(buf, off) + s);
+        } else if (ty >= 4 && ty <= 9) {
+            lkW32(buf, off, lkI32(buf, off) + s - (base + off + 4 + (ty - 4)));
+        } else if (ty == 11) {
+            lkW32(buf, off, lkI32(buf, off) + s - lg(L, LK_ORVA, lg(L, LK_META, 8)));
+        } else if (ty != 0 && ty != 10) {
+            return "unsupported relocation type " + intstr(ty);
+        }
+    }
+    return "";
+}
+
+/// Builds the import directory, lookup tables, IAT and hint/name table in .idata.
+/// Layout: descriptors | lookup tables | IAT | names. Fills LK_IIAT for each used import.
+func lkImportLayout(L: int, dlls: int, byDll: int) -> int {
+    let nd = rvLen(dlls);
+    let mut used = 0;
+    for (let mut k = 0; k < ln(L, LK_IDLL); k = k + 1) {
+        if (lg(L, LK_IUSED, k) != 0) { used = used + 1; }
+    }
+    let desc = 20 * (nd + 1);
+    let tables = 8 * (used + nd);
+    let mut iat = desc + tables;
+    ls(L, LK_META, 4, desc);
+    ls(L, LK_META, 5, iat);
+    ls(L, LK_META, 6, tables);
+    for (let mut d = 0; d < nd; d = d + 1) {
+        let list = rvGet(byDll, d);
+        for (let mut q = 0; q < rvLen(list); q = q + 1) {
+            ls(L, LK_IIAT, rvGet(list, q), iat);
+            iat = iat + 8;
+        }
+        iat = iat + 8;
+    }
+    let mut size = desc + 2 * tables;
+    for (let mut k = 0; k < ln(L, LK_IDLL); k = k + 1) {
+        if (lg(L, LK_IUSED, k) != 0 && lg(L, LK_INAME, k) >= 0) { size = size + lkAlign(2 + lg(L, LK_NLEN, lg(L, LK_INAME, k)) + 1, 2); }
+    }
+    for (let mut d = 0; d < nd; d = d + 1) { size = size + lg(L, LK_NLEN, rvGet(dlls, d)) + 1; }
+    return size;
+}
+
+func lkImportFill(L: int, dlls: int, byDll: int) {
+    let buf = lg(L, LK_OBUF, LK_IDATA);
+    let rva = lg(L, LK_ORVA, LK_IDATA);
+    let desc = lg(L, LK_META, 4);
+    let iatOff = lg(L, LK_META, 5);
+    let tables = lg(L, LK_META, 6);
+    let mut names = desc + 2 * tables;
+    let mut ilt = desc;
+    for (let mut d = 0; d < rvLen(dlls); d = d + 1) {
+        let list = rvGet(byDll, d);
+        let iat0 = ilt - desc + iatOff;
+        lkW32(buf, 20 * d, rva + ilt);          // OriginalFirstThunk
+        lkW32(buf, 20 * d + 16, rva + iat0);    // FirstThunk
+        for (let mut q = 0; q < rvLen(list); q = q + 1) {
+            let imp = rvGet(list, q);
+            let nm = lg(L, LK_INAME, imp);
+            let mut entry = 0;
+            if (nm < 0) {
+                entry = lg(L, LK_IHINT, imp);
+                nsWrite64(buf, ilt, entry);
+                nsWrite8(buf, ilt + 7, 128);   // ordinal flag
+                nsWrite64(buf, iat0 + 8 * q, nsRead64(buf, ilt));
+            } else {
+                lkW16(buf, names, lg(L, LK_IHINT, imp));
+                let off = lg(L, LK_NOFF, nm);
+                for (let mut i = 0; i < lg(L, LK_NLEN, nm); i = i + 1) { nsWrite8(buf, names + 2 + i, rvGet(lc(L, LK_NBYTES), off + i)); }
+                nsWrite64(buf, ilt, rva + names);
+                nsWrite64(buf, iat0 + 8 * q, rva + names);
+                names = names + lkAlign(2 + lg(L, LK_NLEN, nm) + 1, 2);
+            }
+            ilt = ilt + 8;
+        }
+        ilt = ilt + 8;
+    }
+    for (let mut d = 0; d < rvLen(dlls); d = d + 1) {
+        let id = rvGet(dlls, d);
+        lkW32(buf, 20 * d + 12, rva + names);
+        let off = lg(L, LK_NOFF, id);
+        for (let mut i = 0; i < lg(L, LK_NLEN, id); i = i + 1) { nsWrite8(buf, names + i, rvGet(lc(L, LK_NBYTES), off + i)); }
+        names = names + lg(L, LK_NLEN, id) + 1;
+    }
+}
+
+/// Sorts .pdata's 12-byte RUNTIME_FUNCTION entries by start address (insertion sort; input is
+/// nearly sorted already).
+func lkSortPdata(L: int) {
+    let buf = lg(L, LK_OBUF, LK_PDATA);
+    let n = lg(L, LK_OSIZE, LK_PDATA) / 12;
+    for (let mut i = 1; i < n; i = i + 1) {
+        let b = lkU32(buf, 12 * i);
+        let e = lkU32(buf, 12 * i + 4);
+        let u = lkU32(buf, 12 * i + 8);
+        let mut j = i - 1;
+        while (j >= 0 && lkU32(buf, 12 * j) > b) {
+            nsCopy(buf + 12 * j, buf + 12 * (j + 1), 12);
+            j = j - 1;
+        }
+        lkW32(buf, 12 * (j + 1), b);
+        lkW32(buf, 12 * (j + 1) + 4, e);
+        lkW32(buf, 12 * (j + 1) + 8, u);
+    }
+}
+
+func lkOutName(k: int) -> string {
+    if (k == LK_TEXT) { return ".text"; }
+    if (k == LK_RDATA) { return ".rdata"; }
+    if (k == LK_DATA) { return ".data"; }
+    if (k == LK_PDATA) { return ".pdata"; }
+    if (k == LK_TLS) { return ".tls"; }
+    if (k == LK_IDATA) { return ".idata"; }
+    if (k == LK_RELOC) { return ".reloc"; }
+    if (k == LK_LEDGER) { return ".ledger"; }
+    return ".bss";
+}
+
+func lkOutFlags(k: int) -> int {
+    if (k == LK_TEXT) { return 1610612768; }
+    if (k == LK_RDATA || k == LK_PDATA || k == LK_LEDGER) { return 1073741888; }
+    if (k == LK_BSS) { return 3221225600; }
+    if (k == LK_RELOC) { return 1107296320; }   // initialized data, discardable, read
+    return 3221225536;
+}
+
+func lkPut(b: int, v: int, n: int) {
+    let mut x = v;
+    for (let mut i = 0; i < n; i = i + 1) {
+        let lo = ((x % 256) + 256) % 256;
+        rvPush(b, lo);
+        x = (x - lo) / 256;
+    }
+}
+
+/// Pushes the space-separated decimal byte values in list.
+func lkPutList(b: int, list: string) {
+    let mut v = 0;
+    for (let mut i = 0; i < len(list); i = i + 1) {
+        let ch = rtcharat(list, i);
+        if (ch == 32) {
+            rvPush(b, v);
+            v = 0;
+        } else {
+            v = v * 10 + (ch - 48);
+        }
+    }
+    rvPush(b, v);
+}
+
+func lkPutName(b: int, s: string) {
+    for (let mut i = 0; i < 8; i = i + 1) {
+        if (i < len(s)) { rvPush(b, rtcharat(s, i)); } else { rvPush(b, 0); }
+    }
+}
+
+/// Writes the PE headers and section contents.
+func lkWritePe(L: int, path: string, entry: int, tlsDir: int, dbgDir: int) -> string {
+    let mut ns = 0;
+    for (let mut k = 0; k < LK_NOUT; k = k + 1) {
+        if (lg(L, LK_OSIZE, k) > 0) { ns = ns + 1; }
+    }
+    let hdrSize = lkAlign(128 + 4 + 20 + 240 + 40 * ns, 512);
+    let mut filePos = hdrSize;
+    let mut codeSize = 0;
+    let mut initSize = 0;
+    let mut imageEnd = 4096;
+    for (let mut k = 0; k < LK_NOUT; k = k + 1) {
+        let size = lg(L, LK_OSIZE, k);
+        if (size > 0) {
+            imageEnd = lkAlign(lg(L, LK_ORVA, k) + size, 4096);
+            if (k != LK_BSS) {
+                ls(L, LK_OFILE, k, filePos);
+                filePos = filePos + lkAlign(size, 512);
+                if (k == LK_TEXT) { codeSize = codeSize + lkAlign(size, 512); } else { initSize = initSize + lkAlign(size, 512); }
+            }
+        }
+    }
+    // the conventional DOS header and stub ("This program cannot be run in DOS mode."), as every
+    // Microsoft and LLVM linker writes them; PE headers at 0x80
+    let h = rvNew();
+    lkPutList(h, "77 90 144 0 3 0 0 0 4 0 0 0 255 255 0 0 184 0 0 0 0 0 0 0 64");
+    while (rvLen(h) < 60) { rvPush(h, 0); }
+    lkPut(h, 128, 4);                           // e_lfanew
+    lkPutList(h, "14 31 186 14 0 180 9 205 33 184 1 76 205 33");
+    let msg = "This program cannot be run in DOS mode.";
+    for (let mut i = 0; i < len(msg); i = i + 1) { rvPush(h, rtcharat(msg, i)); }
+    rvPush(h, 13);
+    rvPush(h, 13);
+    rvPush(h, 10);
+    rvPush(h, 36);
+    while (rvLen(h) < 128) { rvPush(h, 0); }
+    lkPut(h, 17744, 4);                         // "PE\0\0"
+    lkPut(h, 34404, 2);                         // x86-64
+    lkPut(h, ns, 2);
+    lkPut(h, 0, 12);                            // timestamp (set below from the content), symbols
+    lkPut(h, 240, 2);
+    lkPut(h, 34, 2);                            // executable, large address aware
+    lkPut(h, 523, 2);                           // PE32+
+    lkPut(h, 14, 2);                            // linker version
+    lkPut(h, codeSize, 4);
+    lkPut(h, initSize, 4);
+    lkPut(h, lg(L, LK_OSIZE, LK_BSS), 4);
+    lkPut(h, entry, 4);
+    lkPut(h, lg(L, LK_ORVA, LK_TEXT), 4);
+    lkPut(h, LK_BASE, 8);
+    lkPut(h, 4096, 4);                          // section alignment
+    lkPut(h, 512, 4);                           // file alignment
+    lkPut(h, 6, 2);                             // OS 6.0
+    lkPut(h, 0, 2);
+    lkPut(h, 0, 4);                             // image version
+    lkPut(h, 6, 2);                             // subsystem 6.0
+    lkPut(h, 0, 2);
+    lkPut(h, 0, 4);
+    lkPut(h, imageEnd, 4);
+    lkPut(h, hdrSize, 4);
+    lkPut(h, 0, 4);                             // checksum
+    lkPut(h, 3, 2);                             // console
+    lkPut(h, 33120, 2);                         // high entropy VA, dynamic base, NX, terminal server aware
+    lkPut(h, 8388608, 8);                       // stack reserve (8 MB: frame pointers cost stack, D6.3), commit
+    lkPut(h, 4096, 8);
+    lkPut(h, 1048576, 8);                       // heap reserve, commit
+    lkPut(h, 4096, 8);
+    lkPut(h, 0, 4);
+    lkPut(h, 16, 4);                            // data directories
+    for (let mut dd = 0; dd < 16; dd = dd + 1) {
+        let mut rva = 0;
+        let mut size = 0;
+        if (dd == 1 && lg(L, LK_OSIZE, LK_IDATA) > 0) {
+            rva = lg(L, LK_ORVA, LK_IDATA);
+            size = lg(L, LK_META, 4);
+        }
+        if (dd == 3 && lg(L, LK_OSIZE, LK_PDATA) > 0) {
+            rva = lg(L, LK_ORVA, LK_PDATA);
+            size = lg(L, LK_OSIZE, LK_PDATA);
+        }
+        if (dd == 5 && lg(L, LK_OSIZE, LK_RELOC) > 0) {
+            rva = lg(L, LK_ORVA, LK_RELOC);
+            size = lg(L, LK_OSIZE, LK_RELOC);
+        }
+        if (dd == 6 && dbgDir > 0) {
+            rva = dbgDir;
+            size = 28;
+        }
+        if (dd == 9 && tlsDir > 0) {
+            rva = tlsDir;
+            size = 40;
+        }
+        if (dd == 12 && lg(L, LK_OSIZE, LK_IDATA) > 0) {
+            rva = lg(L, LK_ORVA, LK_IDATA) + lg(L, LK_META, 5);
+            size = lg(L, LK_META, 6);
+        }
+        lkPut(h, rva, 4);
+        lkPut(h, size, 4);
+    }
+    for (let mut k = 0; k < LK_NOUT; k = k + 1) {
+        let size = lg(L, LK_OSIZE, k);
+        if (size > 0) {
+            lkPutName(h, lkOutName(k));
+            lkPut(h, size, 4);
+            lkPut(h, lg(L, LK_ORVA, k), 4);
+            if (k == LK_BSS) {
+                lkPut(h, 0, 8);
+            } else {
+                lkPut(h, lkAlign(size, 512), 4);
+                lkPut(h, lg(L, LK_OFILE, k), 4);
+            }
+            lkPut(h, 0, 12);
+            lkPut(h, lkOutFlags(k), 4);
+        }
+    }
+    // the COFF symbol table follows the sections (debuggers and panic backtraces read it);
+    // SALIVO_STRIP=1 leaves it out
+    let syms = rvNew();
+    let mut nsym = 0;
+    if (env("SALIVO_STRIP", "") != "1") { nsym = lkSymtab(L, syms); }
+    let symPos = filePos;
+    if (nsym > 0) { filePos = filePos + rvLen(syms); }
+    if (dbgDir > 0) {
+        // the CodeView record's file position (IMAGE_DEBUG_DIRECTORY.PointerToRawData)
+        let at = dbgDir - lg(L, LK_ORVA, LK_RDATA);
+        lkW32(lg(L, LK_OBUF, LK_RDATA), at + 24, lg(L, LK_OFILE, LK_RDATA) + at + 28);
+    }
+    let img = nsAllocZero(filePos + 16, 16);
+    for (let mut i = 0; i < rvLen(h); i = i + 1) { nsWrite8(img, i, rvGet(h, i)); }
+    for (let mut k = 0; k < LK_NOUT; k = k + 1) {
+        if (k != LK_BSS && lg(L, LK_OSIZE, k) > 0) { nsCopy(lg(L, LK_OBUF, k), img + lg(L, LK_OFILE, k), lg(L, LK_OSIZE, k)); }
+    }
+    if (nsym > 0) {
+        for (let mut i = 0; i < rvLen(syms); i = i + 1) { nsWrite8(img, symPos + i, rvGet(syms, i)); }
+        lkW32(img, 140, symPos);                // PointerToSymbolTable
+        lkW32(img, 144, nsym);                  // NumberOfSymbols
+    }
+    rvFree(syms);
+    rvFree(h);
+    // reproducible timestamp (a hash of the image, like /Brepro), then the PE checksum
+    let mut th = 2166136261;
+    for (let mut i = 0; i < filePos; i = i + 1) { th = ((th ^ nsRead8(img, i)) * 16777619) & 4294967295; }
+    lkW32(img, 136, th);
+    let mut sum = 0;
+    let mut i = 0;
+    while (i < filePos) {
+        if (i != 216 && i != 218) {
+            sum = sum + nsRead8(img, i) + nsRead8(img, i + 1) * 256;
+            sum = (sum & 65535) + (sum >> 16);
+        }
+        i = i + 2;
+    }
+    lkW32(img, 216, (sum & 65535) + filePos);
+    let f = nsFileOpen(path, "wb");
+    if (!nsFileOk(f)) { return "cannot write " + path; }
+    nsFileWrite(f, img, filePos);
+    nsFileClose(f);
+    nsDealloc(img, filePos + 16, 16);
+    return "";
+}
+
+/// Builds .reloc at rva from LK_BREL: one block per 4 KB page holding DIR64 entries, each block
+/// padded to 4 bytes with an ABSOLUTE entry. Pages are bucketed by counting, so no sort is needed.
+func lkRelocSection(L: int, rva: int) {
+    let brel = lc(L, LK_BREL);
+    let n = rvLen(brel);
+    if (n == 0) { return; }
+    let pages = rva / 4096;
+    let at = rvFilled(pages, 0);
+    for (let mut i = 0; i < n; i = i + 1) {
+        let p = rvGet(brel, i) / 4096;
+        rvSet(at, p, rvGet(at, p) + 1);
+    }
+    let mut size = 0;
+    for (let mut p = 0; p < pages; p = p + 1) {
+        let c = rvGet(at, p);
+        if (c > 0) { size = size + lkAlign(8 + 2 * c, 4); }
+    }
+    let buf = nsAllocZero(size + 16, 16);
+    let mut pos = 0;
+    for (let mut p = 0; p < pages; p = p + 1) {
+        let c = rvGet(at, p);
+        if (c > 0) {
+            lkW32(buf, pos, 4096 * p);
+            lkW32(buf, pos + 4, lkAlign(8 + 2 * c, 4));
+            rvSet(at, p, pos + 8);
+            pos = pos + lkAlign(8 + 2 * c, 4);
+        }
+    }
+    for (let mut i = 0; i < n; i = i + 1) {
+        let r = rvGet(brel, i);
+        let p = r / 4096;
+        lkW16(buf, rvGet(at, p), 40960 + r % 4096);    // IMAGE_REL_BASED_DIR64
+        rvSet(at, p, rvGet(at, p) + 2);
+    }
+    rvFree(at);
+    ls(L, LK_OSIZE, LK_RELOC, size);
+    ls(L, LK_ORVA, LK_RELOC, rva);
+    ls(L, LK_OBUF, LK_RELOC, buf);
+}
+
+// ---- capability enforcement (over the GC-live imports) ----
+
+func lkCapContains(hay: string, needle: string) -> bool {
+    let hn = len(hay);
+    let nn = len(needle);
+    if (nn == 0) { return true; }
+    let mut i = 0;
+    while (i + nn <= hn) {
+        if (slice(hay, i, i + nn) == needle) { return true; }
+        i = i + 1;
+    }
+    return false;
+}
+
+func lkCapPre(s: string, p: string) -> bool {
+    if (len(s) < len(p)) { return false; }
+    return slice(s, 0, len(p)) == p;
+}
+
+/// True when `name` is a space-delimited token of `list` (which has leading and trailing spaces).
+func lkCapWord(list: string, name: string) -> bool { return lkCapContains(list, " " + name + " "); }
+
+/// The capability category a reachable import name grants. "core" is never denied. Calls on an
+/// already-open handle or stream (ReadFile, WriteFile, fwrite, fflush...) are core: only the calls
+/// that open, create or name a file (CreateFile, fopen, DeleteFile...) grant "fs".
+pub func lkCapability(name: string) -> string {
+    if (lkCapPre(name, "WSA") || lkCapPre(name, "Pdh") || lkCapPre(name, "GetAdapters") || lkCapPre(name, "GetBestInterface") || lkCapWord(" socket bind listen accept connect send sendto recv recvfrom shutdown getaddrinfo freeaddrinfo getnameinfo getpeername getsockname getsockopt setsockopt inet_addr inet_pton inet_ntop ioctlsocket closesocket select htons htonl ntohs ntohl ", name)) { return "net"; }
+    if (lkCapPre(name, "Reg")) { return "registry"; }
+    if (lkCapPre(name, "gl") || lkCapPre(name, "wgl")) { return "gpu"; }
+    if (lkCapWord(" CreateProcessA CreateProcessW OpenProcess TerminateProcess ShellExecuteW system CreatePipe GetExitCodeProcess QueryFullProcessImageNameW ProcessIdToSessionId CreateToolhelp32Snapshot ", name)) { return "process"; }
+    if (lkCapWord(" CreateThread _beginthreadex _endthreadex ", name)) { return "thread"; }
+    if (lkCapWord(" LoadLibraryA LoadLibraryW GetProcAddress FreeLibrary ", name)) { return "dynload"; }
+    if (lkCapWord(" OpenSCManagerW OpenServiceW QueryServiceConfigW QueryServiceConfig2W EnumServicesStatusExW CloseServiceHandle ", name)) { return "service"; }
+    if (lkCapWord(" getenv _wgetenv _wputenv_s GetEnvironmentStringsW FreeEnvironmentStringsW ", name)) { return "env"; }
+    if (lkCapPre(name, "CreateFile") || lkCapPre(name, "DeleteFile") || lkCapPre(name, "FindFirstFile") || lkCapPre(name, "FindNextFile") || lkCapPre(name, "FindClose") || lkCapPre(name, "MoveFile") || lkCapPre(name, "SetFileAttributes") || lkCapPre(name, "GetFileAttributes") || lkCapPre(name, "GetFullPathName") || lkCapPre(name, "GetTempPath") || lkCapPre(name, "GetTempFileName") || lkCapPre(name, "GetDiskFreeSpace") || lkCapPre(name, "CreateDirectory") || lkCapPre(name, "RemoveDirectory") || lkCapPre(name, "CreateFileMapping") || lkCapPre(name, "ReadDirectoryChanges") || lkCapPre(name, "SHGetFileInfo") || lkCapPre(name, "SetCurrentDirectory") || lkCapWord(" fopen _wfopen freopen tmpfile remove rename _mkdir _rmdir _access _stat64 _fstat64 _chsize _commit _get_osfhandle _getcwd ", name)) { return "fs"; }
+    if (lkCapWord(" QueryPerformanceCounter QueryPerformanceFrequency GetSystemTime GetSystemTimeAsFileTime GetSystemTimePreciseAsFileTime SystemTimeToFileTime GetTickCount GetTickCount64 Sleep GetProcessTimes GetSystemTimes _localtime64_s ", name)) { return "time"; }
+    if (lkCapPre(name, "CreateWindow") || lkCapPre(name, "MessageBox") || lkCapPre(name, "RegisterClass") || lkCapPre(name, "DispatchMessage") || lkCapPre(name, "PeekMessage") || lkCapPre(name, "Clipboard") || lkCapWord(" OpenClipboard CloseClipboard GetClipboardData SetClipboardData EmptyClipboard ShowWindow DestroyWindow DefWindowProcW DefWindowProcA GetMessageW ", name)) { return "ui"; }
+    return "core";
+}
+
+/// Display name of import `imp` ("#ordinal" when it has no name).
+func lkImpName(L: int, imp: int) -> string {
+    let nm = lg(L, LK_INAME, imp);
+    if (nm < 0) { return "#" + intstr(lg(L, LK_IHINT, imp)); }
+    return lkText(L, nm);
+}
+
+/// A name defined in input section `sec`, or "" (the referencing function, for reach reporting).
+func lkSectionDef(L: int, sec: int) -> string {
+    for (let mut id = 0; id < ln(L, LK_GKIND); id = id + 1) {
+        if (lg(L, LK_GKIND, id) == LK_DEF && lg(L, LK_GA, id) == sec) { return lkText(L, id); }
+    }
+    return "";
+}
+
+/// True when input section `sec` refers to import `imp` (through __imp_X or a thunk).
+func lkSecRefsImp(L: int, sec: int, imp: int) -> bool {
+    let first = lg(L, LK_SRF, sec);
+    for (let mut r = first; r < first + lg(L, LK_SRN, sec); r = r + 1) {
+        let os = lg(L, LK_RSYM, r);
+        if (lg(L, LK_OKIND, os) == LK_OGLOBAL) {
+            let id = lg(L, LK_OA, os);
+            let gk = lg(L, LK_GKIND, id);
+            if ((gk == LK_IMP || gk == LK_THUNK) && lg(L, LK_GA, id) == imp) { return true; }
+        }
+    }
+    return false;
+}
+
+/// The call chain from the entry point to import `imp` ("main -> f -> (static) -> socket"), found by
+/// a breadth-first walk over the live sections' relocations; data-held references (function tables)
+/// are searched from the other roots when the entry point does not reach it.
+func lkReachChain(L: int, imp: int) -> string {
+    let n = ln(L, LK_SSIZE);
+    let parent = rvFilled(n, -2);
+    let queue = rvNew();
+    let entry = lg(L, LK_META, 2);
+    rvSet(parent, entry, -1);
+    rvPush(queue, entry);
+    let mut head = 0;
+    let mut found = -1;
+    let mut seeded = false;
+    while (found < 0) {
+        if (head >= rvLen(queue)) {
+            if (seeded) { break; }
+            seeded = true;
+            for (let mut sec = 0; sec < n; sec = sec + 1) {
+                if (lg(L, LK_SOUT, sec) >= 0 && (lg(L, LK_SCHR, sec) & 4096) == 0 && rvGet(parent, sec) == -2) {
+                    rvSet(parent, sec, -1);
+                    rvPush(queue, sec);
+                }
+            }
+            continue;
+        }
+        let sec = rvGet(queue, head);
+        head = head + 1;
+        if (lkSecRefsImp(L, sec, imp)) {
+            found = sec;
+        } else {
+            let first = lg(L, LK_SRF, sec);
+            for (let mut r = first; r < first + lg(L, LK_SRN, sec); r = r + 1) {
+                let os = lg(L, LK_RSYM, r);
+                let mut t = -1;
+                if (lg(L, LK_OKIND, os) == LK_OLOCAL) { t = lg(L, LK_OA, os); }
+                if (lg(L, LK_OKIND, os) == LK_OGLOBAL) { t = lkDefSection(L, lg(L, LK_OA, os)); }
+                if (t >= 0 && lg(L, LK_SOUT, t) >= 0 && rvGet(parent, t) == -2) {
+                    rvSet(parent, t, sec);
+                    rvPush(queue, t);
+                }
+            }
+        }
+    }
+    let mut path = lkImpName(L, imp);
+    let mut cur = found;
+    let mut last = "";
+    while (cur >= 0) {
+        let mut nm = lkSectionDef(L, cur);
+        if (nm == "") { nm = "(static)"; }
+        // the entry stub has no name; collapse runs of unnamed helpers
+        if (cur != entry && nm != last) { path = nm + " -> " + path; }
+        last = nm;
+        cur = rvGet(parent, cur);
+    }
+    rvFree(parent);
+    rvFree(queue);
+    return path;
+}
+
+/// True when category `cat` is listed in `deny` (comma- or space-separated).
+func lkCapDenied(deny: string, cat: string) -> bool {
+    let mut norm = " ";
+    for (let mut i = 0; i < len(deny); i = i + 1) {
+        let c = slice(deny, i, i + 1);
+        if (c == "," ) { norm = norm + " "; } else { norm = norm + c; }
+    }
+    return lkCapWord(norm + " ", cat);
+}
+
+/// Index of `cat` in `cats`, appending it (and a fresh member list to `members`) if new.
+func lkCapIndex(cats: Vec<string>, members: int, cat: string) -> int {
+    for (let mut ci = 0; ci < veclen<string>(cats); ci = ci + 1) {
+        if (get<string>(cats, ci) == cat) { return ci; }
+    }
+    rvPush(members, rvNew());
+    return 0 - 1;    // caller appends cat so cats and members stay parallel
+}
+
+/// Enforces `deny` and writes `manifestPath`, over the reachable imports (LK_IUSED, set by resolve
+/// over the GC-live names). Returns "" or a build-failing error naming each denied capability, the
+/// import that grants it and a function that reaches it.
+func lkCapCheck(L: int, deny: string, manifestPath: string) -> string {
+    let mut cats = vecNew<string>();    // categories seen, in first-use order
+    let members = rvNew();              // parallel: a rawvec per category, of import record ids
+    for (let mut imp = 0; imp < ln(L, LK_IDLL); imp = imp + 1) {
+        if (lg(L, LK_IUSED, imp) != 0) {
+            let cat = lkCapability(lkImpName(L, imp));
+            let mut idx = lkCapIndex(cats, members, cat);
+            if (idx < 0) {
+                idx = veclen<string>(cats);
+                cats = push<string>(cats, cat);
+            }
+            rvPush(rvGet(members, idx), imp);
+        }
+    }
+
+    // manifest: the capability set, then the imports granting each
+    if (manifestPath != "") {
+        let mut text = "capabilities:";
+        for (let mut c = 0; c < veclen<string>(cats); c = c + 1) { text = text + " " + get<string>(cats, c); }
+        text = text + "\n";
+        for (let mut c = 0; c < veclen<string>(cats); c = c + 1) {
+            text = text + get<string>(cats, c) + ":";
+            let list = rvGet(members, c);
+            for (let mut q = 0; q < rvLen(list); q = q + 1) { text = text + " " + lkImpName(L, rvGet(list, q)); }
+            text = text + "\n";
+        }
+        let werr = lkCapWrite(manifestPath, text);
+        if (werr != "") { return werr; }
+    }
+
+    // enforcement: fail on any denied category, naming one grant and reaching function
+    if (deny != "") {
+        let mut err = "";
+        for (let mut c = 0; c < veclen<string>(cats); c = c + 1) {
+            let cat = get<string>(cats, c);
+            if (lkCapDenied(deny, cat)) {
+                let imp = rvGet(rvGet(members, c), 0);
+                err = err + "\n  denied capability '" + cat + "': " + lkImpName(L, imp) + " (" + lkText(L, lg(L, LK_IDLL, imp)) + "), reached via " + lkReachChain(L, imp);
+            }
+        }
+        if (err != "") { return "capability policy violation:" + err; }
+    }
+    return "";
+}
+
+/// Writes `text` to `path`; returns "" or an error.
+func lkCapWrite(path: string, text: string) -> string {
+    let f = nsFileOpen(path, "wb");
+    if (!nsFileOk(f)) { return "cannot write " + path; }
+    let n = len(text);
+    let buf = nsAllocZero(n + 16, 16);
+    for (let mut i = 0; i < n; i = i + 1) { nsWrite8(buf, i, nsCharAt(text, i)); }
+    nsFileWrite(f, buf, n);
+    nsFileClose(f);
+    nsDealloc(buf, n + 16, 16);
+    return "";
+}
+
+/// Links objects (paths) with the import libraries (names, searched in dirs) into an .exe.
+/// deny (comma-separated categories) fails the link if live code can reach one; manifestPath, when
+/// set, receives the capability set of the reachable imports (D3.9).
+/// ledger, when not empty, is embedded as the `.ledger` section (the Ledger certificate).
+pub func linkPe(objs: Vec<string>, libs: Vec<string>, dirs: Vec<string>, outPath: string, deny: string, manifestPath: string, ledger: string) -> string {
+    let L = rvNew();
+    for (let mut c = 0; c < LK_NCOLS; c = c + 1) { rvPush(L, rvNew()); }
+    for (let mut i = 0; i < 1024; i = i + 1) { lp(L, LK_NHASH, 0); }
+    for (let mut i = 0; i < 9; i = i + 1) { lp(L, LK_META, 0); }
+    ls(L, LK_META, 0, nsAllocZero(65536, 16));
+    for (let mut k = 0; k < LK_NOUT; k = k + 1) {
+        lp(L, LK_OSIZE, 0);
+        lp(L, LK_ORVA, 0);
+        lp(L, LK_OFILE, 0);
+        lp(L, LK_OBUF, 0);
+    }
+    for (let mut i = 0; i < veclen<string>(objs); i = i + 1) {
+        let path = get<string>(objs, i);
+        let f = lkRead(path);
+        if (f.addr == 0) { return "cannot read " + path; }
+        let err = lkLoadObj(L, f.addr, path);
+        if (err != "") { return err; }
+    }
+    // libraries: the given ones first, then /DEFAULTLIB names in the order they appeared
+    let given = ln(L, LK_LIBS);
+    let order = rvNew();
+    for (let mut i = 0; i < veclen<string>(libs); i = i + 1) { rvPush(order, lkName(L, get<string>(libs, i))); }
+    for (let mut k = 0; k < given; k = k + 1) { rvPush(order, lg(L, LK_LIBS, k)); }
+    for (let mut k = 0; k < rvLen(order); k = k + 1) {
+        let mut name = lkText(L, rvGet(order, k));
+        if (!lkEndsLib(name)) { name = name + ".lib"; }
+        let mut found = "";
+        for (let mut d = 0; d < veclen<string>(dirs) && found == ""; d = d + 1) {
+            let p = get<string>(dirs, d) + "\\" + name;
+            if (pathExists(p)) { found = p; }
+        }
+        if (found == "") { return "library not found: " + name; }
+        let f = lkRead(found);
+        lkLoadLib(L, f.addr, f.size);
+    }
+
+    // synthesized pieces
+    lkEntry(L);
+    if (lg(L, LK_GKIND, lkName(L, "__chkstk")) != LK_DEF) {
+        let cs = lkChkstk(L);
+        lkSynthDef(L, "__chkstk", cs, 0);
+        lkSynthUnwind(L, cs, 16);
+    }
+    let data = vecNew<int>();
+    let mut zeros = data;
+    for (let mut i = 0; i < 64; i = i + 1) { zeros = push<int>(zeros, 0); }
+    let ds = lkSynth(L, zeros, LK_DATA, 16);
+    ls(L, LK_META, 3, ds);
+    lkSynthDef(L, "_tls_index", ds, 0);       // [0] _tls_index, [4] _fltused, [8] tls callbacks, [16] tls directory
+    lkSynthDef(L, "_fltused", ds, 4);
+    if (ledger != "") {
+        let mut lb = vecNew<int>();
+        for (let mut i = 0; i < len(ledger); i = i + 1) { lb = push<int>(lb, rtcharat(ledger, i)); }
+        lkSynth(L, lb, LK_LEDGER, 1);
+    }
+    let atexitId = lkName(L, "atexit");
+    if (lg(L, LK_GALT, atexitId) < 0) { ls(L, LK_GALT, atexitId, lkName(L, "_crt_atexit")); }
+
+    lkGc(L);
+    // CodeView in a live section: a PDB next to the executable (SALIVO_STRIP=1 leaves it out)
+    let mut pdbPath = "";
+    let mut dsec = -1;
+    if (env("SALIVO_STRIP", "") != "1") {
+        for (let mut is = 0; is < ln(L, LK_SSIZE) && pdbPath == ""; is = is + 1) {
+            if (lg(L, LK_SOUT, is) == LK_DEBUGS) { pdbPath = lkPdbPath(outPath); }
+        }
+    }
+    if (pdbPath != "") {
+        let mut zb = vecNew<int>();
+        for (let mut i = 0; i < 28 + 24 + len(pdbPath) + 1; i = i + 1) { zb = push<int>(zb, 0); }
+        dsec = lkSynth(L, zb, LK_RDATA, 4);
+    }
+
+    // resolve every name live code references; collect thunks
+    let mut missing = "";
+    let mut nmiss = 0;
+    for (let mut id = 0; id < ln(L, LK_GKIND); id = id + 1) {
+        if (lg(L, LK_GREF, id) != 0 && !lkResolve(L, id, 0)) {
+            nmiss = nmiss + 1;
+            if (nmiss <= 20) { missing = missing + " " + lkText(L, id); }
+        }
+    }
+    if (nmiss > 0) { return "undefined symbols (" + intstr(nmiss) + "):" + missing; }
+
+    // capability enforcement over the reachable imports (deny fails the build; manifest is advisory)
+    if (deny != "" || manifestPath != "") {
+        let caperr = lkCapCheck(L, deny, manifestPath);
+        if (caperr != "") { return caperr; }
+    }
+
+    let mut nthunk = 0;
+    let mut tcode = vecNew<int>();
+    for (let mut id = 0; id < ln(L, LK_GKIND); id = id + 1) {
+        if (lg(L, LK_GKIND, id) == LK_THUNK) {
+            let imp = lg(L, LK_GA, id);
+            if (lg(L, LK_ITHUNK, imp) < 0) {
+                ls(L, LK_ITHUNK, imp, nthunk);
+                nthunk = nthunk + 1;
+                tcode = push<int>(push<int>(tcode, 255), 37);       // jmp [rip + disp32]
+                tcode = push<int>(push<int>(push<int>(push<int>(tcode, 0), 0), 0), 0);
+                tcode = push<int>(push<int>(tcode, 204), 204);
+            }
+        }
+    }
+    let ts = lkSynth(L, tcode, LK_TEXT, 16);
+    ls(L, LK_META, 1, ts);
+    for (let mut imp = 0; imp < ln(L, LK_IDLL); imp = imp + 1) {
+        let t = lg(L, LK_ITHUNK, imp);
+        if (t >= 0) { lkSynthReloc(L, ts, 8 * t + 2, 4, LK_OIAT, imp); }
+    }
+
+    // imports grouped by dll, in first-use order
+    let dlls = rvNew();
+    let byDll = rvNew();
+    for (let mut imp = 0; imp < ln(L, LK_IDLL); imp = imp + 1) {
+        if (lg(L, LK_IUSED, imp) != 0) {
+            let dll = lg(L, LK_IDLL, imp);
+            let mut d = 0;
+            while (d < rvLen(dlls) && rvGet(dlls, d) != dll) { d = d + 1; }
+            if (d == rvLen(dlls)) {
+                rvPush(dlls, dll);
+                rvPush(byDll, rvNew());
+            }
+            rvPush(rvGet(byDll, d), imp);
+        }
+    }
+
+    // layout
+    for (let mut is = 0; is < ln(L, LK_SSIZE); is = is + 1) {
+        let out = lg(L, LK_SOUT, is);
+        if (out >= 0) {
+            let off = lkAlign(lg(L, LK_OSIZE, out), lg(L, LK_SALIGN, is));
+            ls(L, LK_SOFF, is, off);
+            ls(L, LK_OSIZE, out, off + lg(L, LK_SSIZE, is));
+        }
+    }
+    ls(L, LK_OSIZE, LK_IDATA, lkImportLayout(L, dlls, byDll));
+    let mut rva = 4096;
+    for (let mut k = 0; k < LK_NOUT; k = k + 1) {
+        if (lg(L, LK_OSIZE, k) > 0) {
+            ls(L, LK_ORVA, k, rva);
+            rva = lkAlign(rva + lg(L, LK_OSIZE, k), 4096);
+            if (k != LK_BSS) { ls(L, LK_OBUF, k, nsAllocZero(lg(L, LK_OSIZE, k) + 16, 16)); }
+        }
+    }
+    for (let mut is = 0; is < ln(L, LK_SSIZE); is = is + 1) {
+        let out = lg(L, LK_SOUT, is);
+        if (out >= 0 && out != LK_BSS && lg(L, LK_SDATA, is) != 0) {
+            nsCopy(lg(L, LK_SDATA, is), lg(L, LK_OBUF, out) + lg(L, LK_SOFF, is), lg(L, LK_SSIZE, is));
+        }
+    }
+    lkImportFill(L, dlls, byDll);
+    for (let mut is = 0; is < ln(L, LK_SSIZE); is = is + 1) {
+        let out = lg(L, LK_SOUT, is);
+        if (out >= 0 && out != LK_BSS && lg(L, LK_SRN, is) > 0) {
+            let err = lkApply(L, is);
+            if (err != "") { return err; }
+        }
+    }
+    if (lg(L, LK_OSIZE, LK_PDATA) > 0) { lkSortPdata(L); }
+
+    // TLS directory (in the synthesized data section): raw data range, index, callbacks
+    let mut tlsDir = 0;
+    if (lg(L, LK_OSIZE, LK_TLS) > 0) {
+        let dbuf = lg(L, LK_OBUF, LK_DATA) + lg(L, LK_SOFF, ds);
+        let drva = lg(L, LK_ORVA, LK_DATA) + lg(L, LK_SOFF, ds);
+        let start = LK_BASE + lg(L, LK_ORVA, LK_TLS);
+        nsWrite64(dbuf, 16, start);
+        nsWrite64(dbuf, 24, start + lg(L, LK_OSIZE, LK_TLS));
+        nsWrite64(dbuf, 32, LK_BASE + drva);
+        nsWrite64(dbuf, 40, LK_BASE + drva + 8);
+        tlsDir = drva + 16;
+        for (let mut k = 0; k < 4; k = k + 1) { lp(L, LK_BREL, tlsDir + 8 * k); }
+    }
+    lkRelocSection(L, rva);
+    let entry = lg(L, LK_ORVA, LK_TEXT) + lg(L, LK_SOFF, lg(L, LK_META, 2));
+    let mut dbgDir = 0;
+    let guid = rvNew();
+    if (dsec >= 0) {
+        dbgDir = lg(L, LK_ORVA, LK_RDATA) + lg(L, LK_SOFF, dsec);
+        lkGuid(L, guid);
+        let d = lg(L, LK_OBUF, LK_RDATA) + lg(L, LK_SOFF, dsec);
+        lkW32(d, 12, 2);                        // IMAGE_DEBUG_TYPE_CODEVIEW
+        lkW32(d, 16, 24 + len(pdbPath) + 1);
+        lkW32(d, 20, dbgDir + 28);
+        lkW32(d, 28, 1396986706);               // "RSDS"
+        for (let mut i = 0; i < 16; i = i + 1) { nsWrite8(d, 32 + i, rvGet(guid, i)); }
+        lkW32(d, 48, 1);                        // age
+        for (let mut i = 0; i < len(pdbPath); i = i + 1) { nsWrite8(d, 52 + i, rtcharat(pdbPath, i)); }
+    }
+    let werr = lkWritePe(L, outPath, entry, tlsDir, dbgDir);
+    if (werr != "" || dsec < 0) {
+        rvFree(guid);
+        return werr;
+    }
+    let perr = lkPdb(L, pdbPath, guid);
+    rvFree(guid);
+    return perr;
+}
+
+/// Output section k's number in the section table (1-based, header order), or 0.
+func lkSecNum(L: int, k: int) -> int {
+    let mut n = 0;
+    for (let mut q = 0; q <= k; q = q + 1) {
+        if (lg(L, LK_OSIZE, q) > 0) { n = n + 1; }
+    }
+    if (lg(L, LK_OSIZE, k) == 0) { return 0; }
+    return n;
+}
+
+/// Little-endian u16 / u32 from a byte rawvec.
+func lkV16(b: int, o: int) -> int { return rvGet(b, o) + rvGet(b, o + 1) * 256; }
+func lkV32(b: int, o: int) -> int { return lkV16(b, o) + lkV16(b, o + 2) * 65536; }
+func lkVSet32(b: int, o: int, v: int) {
+    rvSet(b, o, v % 256);
+    rvSet(b, o + 1, (v / 256) % 256);
+    rvSet(b, o + 2, (v / 65536) % 256);
+    rvSet(b, o + 3, (v / 16777216) % 256);
+}
+
+/// A .debug$S section's bytes with its SECREL and SECTION relocations applied.
+func lkDebugBytes(L: int, is: int) -> int {
+    let b = rvNew();
+    let src = lg(L, LK_SDATA, is);
+    for (let mut i = 0; i < lg(L, LK_SSIZE, is); i = i + 1) { rvPush(b, nsRead8(src, i)); }
+    let first = lg(L, LK_SRF, is);
+    for (let mut r = first; r < first + lg(L, LK_SRN, is); r = r + 1) {
+        let off = lg(L, LK_ROFF, r);
+        let ty = lg(L, LK_RTYPE, r);
+        if ((ty == 10 || ty == 11) && lkTarget(L, lg(L, LK_RSYM, r)) == "") {
+            let out = lg(L, LK_META, 8);
+            if (ty == 11) {
+                lkVSet32(b, off, lkV32(b, off) + lg(L, LK_META, 7) - lg(L, LK_ORVA, out));
+            } else {
+                let n = lkSecNum(L, out);
+                rvSet(b, off, n % 256);
+                rvSet(b, off + 1, n / 256);
+            }
+        }
+    }
+    return b;
+}
+
+/// A NUL-terminated string at b[o...].
+func lkVStr(b: int, o: int) -> string {
+    let mut s = "";
+    let mut i = o;
+    while (i < rvLen(b) && rvGet(b, i) != 0) {
+        s = s + nsChr(rvGet(b, i));
+        i = i + 1;
+    }
+    return s;
+}
+
+/// Writes the PDB for the image just written (pdb.sal): one module per object with CodeView, the
+/// image's functions as publics, its section headers. Returns "" or an error.
+func lkPdb(L: int, path: string, guid: int) -> string {
+    let mut modName = vecNew<string>();
+    let modSyms = rvNew();
+    let modC13 = rvNew();
+    let modFile0 = rvNew();
+    let modNFiles = rvNew();
+    let mut files = vecNew<string>();
+    let mut procName = vecNew<string>();
+    let procMod = rvNew();
+    let procOff = rvNew();
+    let procGlobal = rvNew();
+    let conMod = rvNew();
+    let conSec = rvNew();
+    let conOff = rvNew();
+    let conSize = rvNew();
+    let conChars = rvNew();
+    let textChars = lkOutFlags(LK_TEXT);
+    // /names offsets, as pdb.sal lays the table out: files in order from offset 1
+    let mut namesAt = 1;
+    let mods = rvNew();                          // object name ids, first-seen order
+    for (let mut is = 0; is < ln(L, LK_SSIZE); is = is + 1) {
+        if (lg(L, LK_SOUT, is) == LK_DEBUGS) {
+            let o = lg(L, LK_SOBJ, is);
+            let mut seen = false;
+            for (let mut k = 0; k < rvLen(mods); k = k + 1) {
+                if (rvGet(mods, k) == o) { seen = true; }
+            }
+            if (!seen) { rvPush(mods, o); }
+        }
+    }
+    for (let mut m = 0; m < rvLen(mods); m = m + 1) {
+        let o = rvGet(mods, m);
+        modName = push<string>(modName, lkText(L, o));
+        let syms = rvNew();
+        let c13 = rvNew();
+        let strs = rvNew();                      // the object's string table subsection
+        let cks = rvNew();                       // and its file checksums
+        let scope = rvNew();                     // open procedures: offsets in the module stream
+        for (let mut is = 0; is < ln(L, LK_SSIZE); is = is + 1) {
+            if (lg(L, LK_SOUT, is) == LK_DEBUGS && lg(L, LK_SOBJ, is) == o) {
+                let b = lkDebugBytes(L, is);
+                let mut q = 4;                   // after CV_SIGNATURE_C13
+                while (q + 8 <= rvLen(b)) {
+                    let kind = lkV32(b, q);
+                    let n = lkV32(b, q + 4);
+                    let d = q + 8;
+                    if (kind == 241) {
+                        let mut r = d;
+                        while (r + 4 <= d + n) {
+                            let rlen = lkV16(b, r);
+                            let rk = lkV16(b, r + 2);
+                            let at = 4 + rvLen(syms);
+                            for (let mut i = r; i < r + rlen + 2; i = i + 1) { rvPush(syms, rvGet(b, i)); }
+                            if (rk == 4367 || rk == 4368) {
+                                // S_LPROC32 / S_GPROC32: parent, end are filled in at S_END
+                                if (rvLen(scope) > 0) { lkVSet32(syms, at - 4 + 4, rvGet(scope, rvLen(scope) - 1)); }
+                                rvPush(scope, at);
+                                procName = push<string>(procName, lkVStr(b, r + 39));
+                                rvPush(procMod, m);
+                                rvPush(procOff, at);
+                                if (rk == 4368) { rvPush(procGlobal, 1); } else { rvPush(procGlobal, 0); }
+                                rvPush(conMod, m);
+                                rvPush(conSec, lkV16(b, r + 36));
+                                rvPush(conOff, lkV32(b, r + 32));
+                                rvPush(conSize, lkV32(b, r + 16));
+                                rvPush(conChars, textChars);
+                            } else if ((rk == 6 || rk == 4431) && rvLen(scope) > 0) {
+                                let open = rvGet(scope, rvLen(scope) - 1);
+                                lkVSet32(syms, open - 4 + 8, at);
+                                rvTruncate(scope, rvLen(scope) - 1);
+                            }
+                            r = r + rlen + 2;
+                        }
+                    } else if (kind == 243) {
+                        for (let mut i = d; i < d + n; i = i + 1) { rvPush(strs, rvGet(b, i)); }
+                    } else if (kind == 244) {
+                        for (let mut i = d; i < d + n; i = i + 1) { rvPush(cks, rvGet(b, i)); }
+                    } else {
+                        for (let mut i = q; i < d + n; i = i + 1) { rvPush(c13, rvGet(b, i)); }
+                        while (rvLen(c13) % 4 != 0) { rvPush(c13, 0); }
+                    }
+                    q = d + ((n + 3) / 4) * 4;
+                }
+                rvFree(b);
+            }
+        }
+        // file checksums: the object's string offsets become /names offsets
+        rvPush(modFile0, veclen<string>(files));
+        let mut nfiles = 0;
+        let mut q = 0;
+        while (q + 6 <= rvLen(cks)) {
+            let name = lkVStr(strs, lkV32(cks, q));
+            files = push<string>(files, name);
+            lkVSet32(cks, q, namesAt);
+            namesAt = namesAt + len(name) + 1;
+            nfiles = nfiles + 1;
+            q = q + ((6 + rvGet(cks, q + 4) + 3) / 4) * 4;
+        }
+        rvPush(modNFiles, nfiles);
+        if (rvLen(cks) > 0) {
+            lkPut(c13, 244, 4);
+            lkPut(c13, rvLen(cks), 4);
+            for (let mut i = 0; i < rvLen(cks); i = i + 1) { rvPush(c13, rvGet(cks, i)); }
+            while (rvLen(c13) % 4 != 0) { rvPush(c13, 0); }
+        }
+        rvPush(modSyms, syms);
+        rvPush(modC13, c13);
+        rvFree(strs);
+        rvFree(cks);
+        rvFree(scope);
+    }
+    // publics: the functions of the COFF symbol table
+    let mut pubName = vecNew<string>();
+    let pubSec = rvNew();
+    let pubOff = rvNew();
+    let text = lkSecNum(L, LK_TEXT);
+    let ts = lg(L, LK_META, 1);
+    for (let mut q = 0; q < ln(L, LK_FSEC); q = q + 1) {
+        let is = lg(L, LK_FSEC, q);
+        if (lg(L, LK_SOUT, is) == LK_TEXT) {
+            pubName = push<string>(pubName, lkText(L, lg(L, LK_FNAME, q)));
+            rvPush(pubSec, text);
+            rvPush(pubOff, lg(L, LK_SOFF, is) + lg(L, LK_FVAL, q));
+        }
+    }
+    for (let mut id = 0; id < ln(L, LK_GKIND); id = id + 1) {
+        if (lg(L, LK_GKIND, id) == LK_THUNK && lg(L, LK_ITHUNK, lg(L, LK_GA, id)) >= 0) {
+            pubName = push<string>(pubName, lkText(L, id));
+            rvPush(pubSec, text);
+            rvPush(pubOff, lg(L, LK_SOFF, ts) + 8 * lg(L, LK_ITHUNK, lg(L, LK_GA, id)));
+        }
+    }
+    pubName = push<string>(pubName, "mainCRTStartup");
+    rvPush(pubSec, text);
+    rvPush(pubOff, lg(L, LK_SOFF, lg(L, LK_META, 2)));
+    // the image's section headers, as lkWritePe wrote them
+    let hdrs = rvNew();
+    let secChars = rvNew();
+    let secSizes = rvNew();
+    for (let mut k = 0; k < LK_NOUT; k = k + 1) {
+        let size = lg(L, LK_OSIZE, k);
+        if (size > 0) {
+            lkPutName(hdrs, lkOutName(k));
+            lkPut(hdrs, size, 4);
+            lkPut(hdrs, lg(L, LK_ORVA, k), 4);
+            if (k == LK_BSS) {
+                lkPut(hdrs, 0, 8);
+            } else {
+                lkPut(hdrs, lkAlign(size, 512), 4);
+                lkPut(hdrs, lg(L, LK_OFILE, k), 4);
+            }
+            lkPut(hdrs, 0, 12);
+            lkPut(hdrs, lkOutFlags(k), 4);
+            rvPush(secChars, lkOutFlags(k));
+            rvPush(secSizes, size);
+        }
+    }
+    let inp = PdbIn {
+        modName: modName, modSyms: modSyms, modC13: modC13, modFile0: modFile0, modNFiles: modNFiles, files: files,
+        pubName: pubName, pubSec: pubSec, pubOff: pubOff,
+        procMod: procMod, procOff: procOff, procName: procName, procGlobal: procGlobal,
+        conMod: conMod, conSec: conSec, conOff: conOff, conSize: conSize, conChars: conChars,
+        secHdrs: hdrs, secChars: secChars, secSizes: secSizes,
+    };
+    let sig = lkV32(guid, 0);
+    let err = pdbWrite(path, inp, guid, sig);
+    for (let mut m = 0; m < rvLen(modSyms); m = m + 1) {
+        rvFree(rvGet(modSyms, m));
+        rvFree(rvGet(modC13, m));
+    }
+    rvFree(modSyms);
+    rvFree(modC13);
+    rvFree(modFile0);
+    rvFree(modNFiles);
+    rvFree(procMod);
+    rvFree(procOff);
+    rvFree(procGlobal);
+    rvFree(conMod);
+    rvFree(conSec);
+    rvFree(conOff);
+    rvFree(conSize);
+    rvFree(conChars);
+    rvFree(pubSec);
+    rvFree(pubOff);
+    rvFree(hdrs);
+    rvFree(secChars);
+    rvFree(secSizes);
+    rvFree(mods);
+    return err;
+}
+
+/// out.exe -> out.pdb
+func lkPdbPath(outPath: string) -> string {
+    let n = len(outPath);
+    if (n > 4 && rtcharat(outPath, n - 4) == 46) { return slice(outPath, 0, n - 4) + ".pdb"; }
+    return outPath + ".pdb";
+}
+
+/// 16 GUID bytes hashed from the image's sections (reproducible, and new whenever the code changes).
+func lkGuid(L: int, guid: int) {
+    let mut h0 = 2166136261;
+    let mut h1 = 84696351;
+    let mut h2 = 3735928559;
+    let mut h3 = 305419896;
+    for (let mut k = 0; k < LK_NOUT; k = k + 1) {
+        if (k != LK_BSS && lg(L, LK_OSIZE, k) > 0) {
+            let b = lg(L, LK_OBUF, k);
+            for (let mut i = 0; i < lg(L, LK_OSIZE, k); i = i + 1) {
+                let c = nsRead8(b, i);
+                h0 = ((h0 ^ c) * 16777619) & 4294967295;
+                h1 = ((h1 ^ c) * 16777619) & 4294967295;
+                h2 = ((h2 + c) * 16777619) & 4294967295;
+                h3 = ((h3 ^ (c + i % 251)) * 16777619) & 4294967295;
+            }
+        }
+    }
+    lkPut(guid, h0, 4);
+    lkPut(guid, h1, 4);
+    lkPut(guid, h2, 4);
+    lkPut(guid, h3, 4);
+}
+
+func lkEndsLib(s: string) -> bool {
+    let n = len(s);
+    if (n < 4) { return false; }
+    let t = slice(s, n - 4, n);
+    return t == ".lib" || t == ".LIB" || t == ".Lib";
+}

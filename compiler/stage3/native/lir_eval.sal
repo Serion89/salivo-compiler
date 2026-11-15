@@ -1,0 +1,466 @@
+module compiler.stage3.native.lir_eval;
+// SPDX-License-Identifier: FSL-1.1-Apache-2.0
+
+// Kiln's compile-time evaluator (D8.3). Two users:
+// - exact wrapping 64-bit arithmetic for the optimizer (Salivo's own + - * trap on overflow);
+// - levPure / levRun: a small interpreter over the integer subset of LIR, with an explicit frame
+//   stack and instruction budgets, used to replace a direct call with constant arguments by its
+//   result. A function is pure here when it uses only integer ops, constants, branches, select, checks,
+//   return and direct calls to pure functions (a call straight before `unreachable` is a panic path and
+//   aborts the evaluation when reached). Anything that would trap while evaluating (division by zero,
+//   MIN / -1, a reached panic path, `unreachable`) or run over budget aborts it: the call then stays
+//   and the program behaves as it did. This is not lir_interp.sal (dev and test only, sits outside
+//   native/, 16 MB memory image): there is no memory here at all.
+
+><compiler.stage3.native.rawvec::{rvNew, rvLen, rvGet, rvSet, rvPush, rvPop, rvFree, rvFilled, rvTruncate};
+><compiler.stage3.native.lir::{LirModule, LirFunc, lirNumFuncs, lirFunc, lirFindFuncSym, lirRetTy, lirNumVregs, lirNumLaid, lirLaid, lirEntry, lirFirst, lirNext, lirOp, lirTy, lirDst, lirNArgs, lirImm, lirSymOf, lirArg, lirVregType, lirBlockParam, lirBlockParamCount, lirBits, T_VOID, T_I1, T_I8, T_I16, T_I32, T_I64, OP_ICONST, OP_ADD, OP_SUB, OP_MUL, OP_SDIV, OP_UDIV, OP_SREM, OP_UREM, OP_AND, OP_OR, OP_XOR, OP_SHL, OP_LSHR, OP_ASHR, OP_NEG, OP_NOT, OP_CLZ, OP_ICMP, OP_SELECT, OP_CHK, OP_SEXT, OP_ZEXT, OP_TRUNC, OP_CALL, OP_BR, OP_CBR, OP_RET, OP_UNREACHABLE, OP_TRAP, P_EQ, P_NE, P_SLT, P_SLE, P_SGT, P_SGE, P_ULT, P_ULE, P_UGT, P_UGE};
+
+const LEV_M32: int = 4294967295;
+pub const LEV_STEPS: int = 2000000;     // evaluated instructions per call at most
+pub const LEV_MODULE: int = 20000000;   // evaluated instructions per module at most
+const LEV_DEPTH: int = 10000;           // call depth at most
+const LEV_REGS: int = 4000000;          // register slots of all live frames at most
+
+// ---------------------------------------------------------------- exact integer arithmetic
+
+/// Wrapping 64-bit add.
+pub func levWadd(a: int, b: int) -> int {
+    let lo = (a & LEV_M32) + (b & LEV_M32);
+    let hi = (a >> 32) + (b >> 32) + (lo >> 32);
+    return (hi << 32) | (lo & LEV_M32);
+}
+
+pub func levWneg(a: int) -> int { return levWadd(a ^ -1, 1); }
+
+/// Wrapping 64-bit subtract.
+pub func levWsub(a: int, b: int) -> int { return levWadd(a, levWneg(b)); }
+
+/// Wrapping 64-bit multiply by 16-bit limbs (the four partial sums stay below 2^35).
+pub func levWmul(a: int, b: int) -> int {
+    let mut res = 0;
+    let mut carry = 0;
+    for (let mut k = 0; k < 4; k = k + 1) {
+        let mut t = carry;
+        for (let mut i = 0; i <= k; i = i + 1) {
+            let ai = (a >> (16 * i)) & 65535;
+            let bj = (b >> (16 * (k - i))) & 65535;
+            t = t + ai * bj;
+        }
+        res = res | ((t & 65535) << (16 * k));
+        carry = t >> 16;
+    }
+    return res;
+}
+
+func levMask(bits: int) -> int {
+    if (bits >= 64) { return -1; }
+    return (1 << bits) - 1;
+}
+
+/// Canonical value of v at integer type ty: sign-extended (i1: 0 or 1).
+pub func levNorm(v: int, ty: int) -> int {
+    let bits = lirBits(ty);
+    if (bits >= 64) { return v; }
+    if (bits == 1) { return v & 1; }
+    let x = v & levMask(bits);
+    if (x >= (1 << (bits - 1))) { return x - (1 << bits); }
+    return x;
+}
+
+/// Zero-extended view of canonical v at type ty.
+func levZx(v: int, ty: int) -> int {
+    let bits = lirBits(ty);
+    if (bits >= 64) { return v; }
+    return v & levMask(bits);
+}
+
+func levUlt(a: int, b: int) -> bool { return (a ^ (1 << 63)) < (b ^ (1 << 63)); }
+
+func levLshr64(a: int, s: int) -> int {
+    if (s == 0) { return a; }
+    return (a >> s) & levMask(64 - s);
+}
+
+/// Unsigned 64-bit division or remainder (rem), b != 0.
+func levUdivrem(a: int, b: int, rem: bool) -> int {
+    if (a >= 0 && b > 0) {
+        if (rem) { return a % b; }
+        return a / b;
+    }
+    let mut q = 0;
+    let mut r = 0;
+    for (let mut i = 63; i >= 0; i = i - 1) {
+        let carry = r < 0;
+        r = (r << 1) | ((a >> i) & 1);
+        if (carry || !levUlt(r, b)) {
+            r = levWsub(r, b);
+            q = q | (1 << i);
+        }
+    }
+    if (rem) { return r; }
+    return q;
+}
+
+func levMinOf(ty: int) -> int {
+    let bits = lirBits(ty);
+    if (bits >= 64) { return 1 << 63; }
+    return 0 - (1 << (bits - 1));
+}
+
+func levMaxOf(ty: int) -> int {
+    let bits = lirBits(ty);
+    if (bits >= 64) { return (1 << 63) ^ -1; }
+    return (1 << (bits - 1)) - 1;
+}
+
+/// Signed overflow flag of a op b (kind 0 add, 1 sub, 2 mul) at type ty, values canonical.
+func levChk(kind: int, a: int, b: int, ty: int) -> int {
+    let bits = lirBits(ty);
+    let lo = levMinOf(ty);
+    let hi = levMaxOf(ty);
+    if (bits < 64) {
+        // exact in 64 bits: |a|, |b| < 2^31, so even the product fits
+        let mut r = a + b;
+        if (kind == 1) { r = a - b; }
+        if (kind == 2) { r = a * b; }
+        if (r < lo || r > hi) { return 1; }
+        return 0;
+    }
+    if (kind == 0) {
+        if ((b > 0 && a > hi - b) || (b < 0 && a < lo - b)) { return 1; }
+        return 0;
+    }
+    if (kind == 1) {
+        if ((b < 0 && a > hi + b) || (b > 0 && a < lo + b)) { return 1; }
+        return 0;
+    }
+    if (a == 0 || b == 0) { return 0; }
+    if (a == -1) {
+        if (b == lo) { return 1; }
+        return 0;
+    }
+    if (b == -1) {
+        if (a == lo) { return 1; }
+        return 0;
+    }
+    let p = levWmul(a, b);
+    if (p / a != b || p / b != a) { return 1; }
+    return 0;
+}
+
+/// Whether a op b traps on x86 (division by zero, MIN / -1) at type ty.
+func levTraps(op: int, ty: int, a: int, b: int) -> bool {
+    if (op != OP_SDIV && op != OP_SREM && op != OP_UDIV && op != OP_UREM) { return false; }
+    if (levZx(b, ty) == 0) { return true; }
+    return (op == OP_SDIV || op == OP_SREM) && b == -1 && a == levMinOf(ty);
+}
+
+func levBin(op: int, ty: int, a: int, b: int) -> int {
+    let bits = lirBits(ty);
+    if (op == OP_ADD) { return levNorm(levWadd(a, b), ty); }
+    if (op == OP_SUB) { return levNorm(levWsub(a, b), ty); }
+    if (op == OP_MUL) { return levNorm(levWmul(a, b), ty); }
+    if (op == OP_AND) { return a & b; }
+    if (op == OP_OR) { return a | b; }
+    if (op == OP_XOR) { return a ^ b; }
+    if (op == OP_SDIV) { return a / b; }
+    if (op == OP_SREM) { return a % b; }
+    if (op == OP_UDIV || op == OP_UREM) { return levNorm(levUdivrem(levZx(a, ty), levZx(b, ty), op == OP_UREM), ty); }
+    let s = b & (bits - 1);
+    if (op == OP_SHL) { return levNorm(a << s, ty); }
+    if (op == OP_LSHR) { return levNorm(levLshr64(levZx(a, ty), s), ty); }
+    return levNorm(a >> s, ty);
+}
+
+func levIcmp(p: int, ty: int, a: int, b: int) -> int {
+    let mut r = false;
+    if (p == P_EQ) { r = a == b; }
+    if (p == P_NE) { r = a != b; }
+    if (p == P_SLT) { r = a < b; }
+    if (p == P_SLE) { r = a <= b; }
+    if (p == P_SGT) { r = a > b; }
+    if (p == P_SGE) { r = a >= b; }
+    let ua = levZx(a, ty);
+    let ub = levZx(b, ty);
+    if (p == P_ULT) { r = levUlt(ua, ub); }
+    if (p == P_ULE) { r = !levUlt(ub, ua); }
+    if (p == P_UGT) { r = levUlt(ub, ua); }
+    if (p == P_UGE) { r = !levUlt(ua, ub); }
+    if (r) { return 1; }
+    return 0;
+}
+
+pub func levIntTy(ty: int) -> bool { return ty >= T_I1 && ty <= T_I64; }
+
+// ---------------------------------------------------------------- purity
+
+/// Whether the body of f stays inside the evaluator's subset: integer types, the ops above, direct
+/// calls (to defined functions, or straight before `unreachable`).
+func levLocalOk(m: LirModule, f: LirFunc) -> bool {
+    let rt = lirRetTy(f);
+    if (rt != T_VOID && !levIntTy(rt)) { return false; }
+    let entry = lirEntry(f);
+    for (let mut k = 0; k < lirNumLaid(f); k = k + 1) {
+        let b = lirLaid(f, k);
+        for (let mut q = 0; q < lirBlockParamCount(f, b); q = q + 1) {
+            if (!levIntTy(lirVregType(f, lirBlockParam(f, b, q)))) { return false; }
+        }
+        let mut i = lirFirst(f, b);
+        while (i >= 0) {
+            if (!levOpOk(m, f, i)) { return false; }
+            i = lirNext(f, i);
+        }
+    }
+    return entry >= 0;
+}
+
+/// Whether function fi of m is inside the evaluator's subset by its own body.
+pub func levLocal(m: LirModule, fi: int) -> bool { return levLocalOk(m, lirFunc(m, fi)); }
+
+func levOpOk(m: LirModule, f: LirFunc, i: int) -> bool {
+    let op = lirOp(f, i);
+    let d = lirDst(f, i);
+    if (d >= 0 && !levIntTy(lirVregType(f, d))) { return false; }
+    if (op == OP_BR || op == OP_CBR || op == OP_RET || op == OP_UNREACHABLE || op == OP_TRAP) { return true; }
+    if (op == OP_CALL) {
+        let nx = lirNext(f, i);
+        if (nx >= 0 && lirOp(f, nx) == OP_UNREACHABLE) { return true; }
+        return lirFindFuncSym(m, lirSymOf(f, i)) >= 0;
+    }
+    if (op == OP_ICONST || op == OP_NEG || op == OP_NOT || op == OP_CLZ) { return levIntTy(lirTy(f, i)); }
+    if (op >= OP_ADD && op <= OP_ASHR) { return levIntTy(lirTy(f, i)); }
+    if (op == OP_ICMP || op == OP_CHK) { return levIntTy(lirTy(f, i)) && levIntTy(lirVregType(f, lirArg(f, i, 0))); }
+    if (op == OP_SELECT) { return true; }
+    if (op == OP_SEXT || op == OP_ZEXT || op == OP_TRUNC) { return levIntTy(lirTy(f, i)) && levIntTy(lirVregType(f, lirArg(f, i, 0))); }
+    return false;
+}
+
+/// The direct callee of call instruction i of f that is not a panic path, or -1.
+func levCallee(m: LirModule, f: LirFunc, i: int) -> int {
+    if (lirOp(f, i) != OP_CALL) { return -1; }
+    let nx = lirNext(f, i);
+    if (nx >= 0 && lirOp(f, nx) == OP_UNREACHABLE) { return -1; }
+    return lirFindFuncSym(m, lirSymOf(f, i));
+}
+
+/// Pure flags (1) of every function reachable from the functions in roots, by direct calls: the
+/// greatest fixed point of "the body is in the subset and every callee is pure". Other entries are 0.
+pub func levPure(m: LirModule, roots: int) -> int {
+    let nf = lirNumFuncs(m);
+    let pure = rvFilled(nf, 0);
+    let seen = rvFilled(nf, 0);
+    let work = rvNew();
+    let all = rvNew();
+    for (let mut q = 0; q < rvLen(roots); q = q + 1) {
+        let r = rvGet(roots, q);
+        if (rvGet(seen, r) == 0) {
+            rvSet(seen, r, 1);
+            rvPush(work, r);
+        }
+    }
+    while (rvLen(work) > 0) {
+        let fi = rvPop(work);
+        let f = lirFunc(m, fi);
+        rvPush(all, fi);
+        if (levLocalOk(m, f)) {
+            rvSet(pure, fi, 1);
+            levPushCallees(m, f, seen, work);
+        }
+    }
+    let mut changed = true;
+    while (changed) {
+        changed = levDemote(m, pure, all);
+    }
+    rvFree(seen);
+    rvFree(work);
+    rvFree(all);
+    return pure;
+}
+
+func levPushCallees(m: LirModule, f: LirFunc, seen: int, work: int) {
+    for (let mut k = 0; k < lirNumLaid(f); k = k + 1) {
+        let mut i = lirFirst(f, lirLaid(f, k));
+        while (i >= 0) {
+            let c = levCallee(m, f, i);
+            if (c >= 0 && rvGet(seen, c) == 0) {
+                rvSet(seen, c, 1);
+                rvPush(work, c);
+            }
+            i = lirNext(f, i);
+        }
+    }
+}
+
+/// One round of the fixed point: a function that calls an impure one becomes impure.
+func levDemote(m: LirModule, pure: int, all: int) -> bool {
+    let mut changed = false;
+    for (let mut q = 0; q < rvLen(all); q = q + 1) {
+        let fi = rvGet(all, q);
+        if (rvGet(pure, fi) == 1 && levCallsImpure(m, lirFunc(m, fi), pure)) {
+            rvSet(pure, fi, 0);
+            changed = true;
+        }
+    }
+    return changed;
+}
+
+func levCallsImpure(m: LirModule, f: LirFunc, pure: int) -> bool {
+    for (let mut k = 0; k < lirNumLaid(f); k = k + 1) {
+        let mut i = lirFirst(f, lirLaid(f, k));
+        while (i >= 0) {
+            let c = levCallee(m, f, i);
+            if (c >= 0 && rvGet(pure, c) != 1) { return true; }
+            i = lirNext(f, i);
+        }
+    }
+    return false;
+}
+
+// ---------------------------------------------------------------- evaluation
+
+/// Moves branch arguments (pool offset off: target, nargs, args...) of terminator i into the
+/// target's parameters; returns the target's first instruction.
+func levJump(f: LirFunc, regs: int, base: int, tmp: int, i: int, off: int) -> int {
+    let t = lirArg(f, i, off);
+    let n = lirArg(f, i, off + 1);
+    rvTruncate(tmp, 0);
+    for (let mut k = 0; k < n; k = k + 1) { rvPush(tmp, rvGet(regs, base + lirArg(f, i, off + 2 + k))); }
+    for (let mut k = 0; k < n; k = k + 1) { rvSet(regs, base + lirBlockParam(f, t, k), rvGet(tmp, k)); }
+    return lirFirst(f, t);
+}
+
+/// The value of straight-line instruction i; cell[0] becomes 1 when it traps.
+func levExec(f: LirFunc, regs: int, base: int, i: int, cell: int) -> int {
+    let op = lirOp(f, i);
+    let ty = lirTy(f, i);
+    if (op == OP_ICONST) { return levNorm(lirImm(f, i), ty); }
+    if (op == OP_SELECT) {
+        if (rvGet(regs, base + lirArg(f, i, 0)) != 0) { return rvGet(regs, base + lirArg(f, i, 1)); }
+        return rvGet(regs, base + lirArg(f, i, 2));
+    }
+    let a = rvGet(regs, base + lirArg(f, i, 0));
+    if (op == OP_NEG) { return levNorm(levWneg(a), ty); }
+    if (op == OP_NOT) { return levNorm(a ^ -1, ty); }
+    if (op == OP_CLZ) {
+        let x = levZx(a, ty);
+        let mut n = 0;
+        let mut k = lirBits(ty) - 1;
+        while (k >= 0 && ((x >> k) & 1) == 0) {
+            n = n + 1;
+            k = k - 1;
+        }
+        return n;
+    }
+    if (op == OP_SEXT) {
+        if (lirVregType(f, lirArg(f, i, 0)) == T_I1 && a != 0) { return levNorm(-1, ty); }
+        return levNorm(a, ty);
+    }
+    if (op == OP_ZEXT) { return levNorm(levZx(a, lirVregType(f, lirArg(f, i, 0))), ty); }
+    if (op == OP_TRUNC) { return levNorm(a, ty); }
+    let b = rvGet(regs, base + lirArg(f, i, 1));
+    if (op == OP_ICMP) { return levIcmp(lirImm(f, i), ty, a, b); }
+    if (op == OP_CHK) { return levChk(lirImm(f, i), a, b, ty); }
+    if (levTraps(op, ty, a, b)) {
+        rvSet(cell, 0, 1);
+        return 0;
+    }
+    return levBin(op, ty, a, b);
+}
+
+func levFinish(regs: int, fr: int, tmp: int, cell: int) {
+    rvFree(regs);
+    rvFree(fr);
+    rvFree(tmp);
+    rvFree(cell);
+}
+
+/// Runs function fi0 (pure per levPure) on args (canonical values) for at most limit instructions.
+/// Returns 1 with out[0] the result and out[1] the instructions run, or 0 (a trap, a reached panic
+/// path, an impure callee, the call depth or register limit, or the budget) with out[1] set.
+pub func levRun(m: LirModule, pure: int, fi0: int, args: int, limit: int, out: int) -> int {
+    let regs = rvNew();
+    let fr = rvNew();
+    let tmp = rvNew();
+    let cell = rvFilled(1, 0);
+    let mut fi = fi0;
+    let mut f = lirFunc(m, fi);
+    let mut base = 0;
+    let mut steps = 0;
+    for (let mut k = 0; k < lirNumVregs(f); k = k + 1) { rvPush(regs, 0); }
+    let entry = lirEntry(f);
+    if (lirBlockParamCount(f, entry) != rvLen(args)) {
+        levFinish(regs, fr, tmp, cell);
+        return 0;
+    }
+    for (let mut k = 0; k < rvLen(args); k = k + 1) { rvSet(regs, lirBlockParam(f, entry, k), rvGet(args, k)); }
+    let mut i = lirFirst(f, entry);
+    while (steps < limit) {
+        steps = steps + 1;
+        let op = lirOp(f, i);
+        if (op == OP_BR) {
+            i = levJump(f, regs, base, tmp, i, 0);
+        } else if (op == OP_CBR) {
+            if (rvGet(regs, base + lirArg(f, i, 0)) != 0) {
+                i = levJump(f, regs, base, tmp, i, 1);
+            } else {
+                i = levJump(f, regs, base, tmp, i, 3 + lirArg(f, i, 2));
+            }
+        } else if (op == OP_RET) {
+            let mut v = 0;
+            if (lirNArgs(f, i) > 0) { v = rvGet(regs, base + lirArg(f, i, 0)); }
+            if (rvLen(fr) == 0) {
+                rvSet(out, 0, v);
+                rvSet(out, 1, steps);
+                levFinish(regs, fr, tmp, cell);
+                return 1;
+            }
+            rvTruncate(regs, base);
+            base = rvPop(fr);
+            let ci = rvPop(fr);
+            fi = rvPop(fr);
+            f = lirFunc(m, fi);
+            if (lirDst(f, ci) >= 0) { rvSet(regs, base + lirDst(f, ci), v); }
+            i = lirNext(f, ci);
+        } else if (op == OP_CALL) {
+            let callee = levCallee(m, f, i);
+            if (callee < 0 || rvGet(pure, callee) != 1 || rvLen(fr) >= 3 * LEV_DEPTH) {
+                rvSet(out, 1, steps);
+                levFinish(regs, fr, tmp, cell);
+                return 0;
+            }
+            let g = lirFunc(m, callee);
+            let ge = lirEntry(g);
+            if (lirBlockParamCount(g, ge) != lirNArgs(f, i) || rvLen(regs) + lirNumVregs(g) > LEV_REGS) {
+                rvSet(out, 1, steps);
+                levFinish(regs, fr, tmp, cell);
+                return 0;
+            }
+            rvPush(fr, fi);
+            rvPush(fr, i);
+            rvPush(fr, base);
+            let nb = rvLen(regs);
+            for (let mut k = 0; k < lirNumVregs(g); k = k + 1) { rvPush(regs, 0); }
+            for (let mut k = 0; k < lirNArgs(f, i); k = k + 1) { rvSet(regs, nb + lirBlockParam(g, ge, k), rvGet(regs, base + lirArg(f, i, k))); }
+            base = nb;
+            fi = callee;
+            f = g;
+            i = lirFirst(f, ge);
+        } else if (op == OP_UNREACHABLE || op == OP_TRAP) {
+            rvSet(out, 1, steps);
+            levFinish(regs, fr, tmp, cell);
+            return 0;
+        } else {
+            let v = levExec(f, regs, base, i, cell);
+            if (rvGet(cell, 0) != 0) {
+                rvSet(out, 1, steps);
+                levFinish(regs, fr, tmp, cell);
+                return 0;
+            }
+            if (lirDst(f, i) >= 0) { rvSet(regs, base + lirDst(f, i), v); }
+            i = lirNext(f, i);
+        }
+    }
+    rvSet(out, 1, steps);
+    levFinish(regs, fr, tmp, cell);
+    return 0;
+}

@@ -1,0 +1,90 @@
+// Runtime module (D8.14): the OS page layer under the allocator, ported from the IR text of D8.1.
+// Whole regions of pages come from the OS (salivo_os_map, in oswin / osposix / osmacos), with a per-thread
+// cache so a freed region is reused without a system call. A region's size is `salivo_os_round` of the request:
+// 64 KB, or up to 25% more in quarter-octave steps, or (above 64 MB, never cached) a multiple of 64 KB. A cached
+// region is linked through its first word; class `salivo_os_idx` holds the regions of one rounded size, up to
+// 64 MB in all. Every + - * here wraps (runtime module); sizes reach the cache positive (a negative request is refused by salivo_os_round), so signed compares match unsigned.
+// The allocator's emitted IR calls salivo_os_round / take / give / drain (runtimeRoots in main.sal).
+module runtime.os;
+// SPDX-License-Identifier: Apache-2.0
+
+threadlocal let mut salivo_osc: [int; 41];
+threadlocal let mut salivo_osc_bytes: int = 0;
+
+/// Bit length of x > 0 (64 minus the leading zeros)
+func salivo_os_bits(x: int) -> int {
+    let mut v = x;
+    let mut n = 0;
+    if (v >= 4294967296) { n = n + 32; v = v >> 32; }
+    if (v >= 65536) { n = n + 16; v = v >> 16; }
+    if (v >= 256) { n = n + 8; v = v >> 8; }
+    if (v >= 16) { n = n + 4; v = v >> 4; }
+    if (v >= 4) { n = n + 2; v = v >> 2; }
+    if (v >= 2) { n = n + 1; v = v >> 1; }
+    return n + v;
+}
+
+/// Mapped size of a request of b bytes
+func salivo_os_round(b: int) -> int {
+    // A request of 2^63 bytes or more (negative here, after a wrapped sum) is never satisfiable: -1 makes the OS refuse it
+    if (b < 0) { return 0 - 1; }
+    if (b <= 65536) { return 65536; }
+    if (b > 67108864) { return (b + 65535) & (0 - 65536); }
+    let step = 1 << (salivo_os_bits(b) - 3);
+    return (b + step - 1) & ((step - 1) ^ (0 - 1));
+}
+
+/// Cache class of a mapped size from 64 KB to 64 MB: 4 per octave, 0 for 64 KB, 40 for 64 MB
+func salivo_os_idx(m: int) -> int {
+    let e = salivo_os_bits(m);
+    return ((e - 17) << 2) + (m >> (e - 3)) - 4;
+}
+
+/// A region of m bytes (a rounded size): from this thread's cache, else new from the OS (0 on failure)
+func salivo_os_take(m: int) -> int {
+    if (m > 0 && m <= 67108864) {
+        let tab = salivo_osc;
+        let slot = salivo_os_idx(m) * 8;
+        let head = rtmemreadi64(tab, slot);
+        if (head != 0) {
+            rtmemwritei64(tab, slot, rtmemreadi64(head, 0));
+            salivo_osc_bytes = salivo_osc_bytes - m;
+            return head;
+        }
+    }
+    return salivo_os_map(m);
+}
+
+/// Gives a region of m bytes back: to this thread's cache while it holds at most 64 MB, else to the OS
+func salivo_os_give(raw: int, m: int) {
+    if (m <= 67108864) {
+        let total = salivo_osc_bytes + m;
+        if (total <= 67108864) {
+            let tab = salivo_osc;
+            let slot = salivo_os_idx(m) * 8;
+            rtmemwritei64(raw, 0, rtmemreadi64(tab, slot));
+            rtmemwritei64(tab, slot, raw);
+            salivo_osc_bytes = total;
+            return;
+        }
+    }
+    salivo_os_unmap(raw, m);
+}
+
+/// Returns every cached region of this thread to the OS (a class's size is rebuilt from its index)
+func salivo_os_drain() {
+    let tab = salivo_osc;
+    let mut i = 0;
+    while (i < 41) {
+        let mut p = rtmemreadi64(tab, i * 8);
+        rtmemwritei64(tab, i * 8, 0);
+        let size = ((i & 3) + 4) << ((i >> 2) + 14);
+        while (p != 0) {
+            let next = rtmemreadi64(p, 0);
+            salivo_os_unmap(p, size);
+            p = next;
+        }
+        i = i + 1;
+    }
+    salivo_osc_bytes = 0;
+}

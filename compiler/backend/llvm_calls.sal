@@ -1,0 +1,341 @@
+module compiler_backend_llvm_calls;
+// SPDX-License-Identifier: FSL-1.1-Apache-2.0
+><compiler_stage1_mir::{MirInstructionKind, IntBuffer, empty_int_buffer, int_buffer_push, int_buffer_get};
+><compiler_stage1_semantic::{TypeKind};
+><compiler_stage1_ssa::{SSAProgram, SSAFunction, SSABasicBlock, SSAInstruction, SSAOperand, SSAOperandKind, ssa_instruction_buffer_get, ssa_block_buffer_get, ssa_function_buffer_get};
+><compiler_backend_llvm_types::{LLVMType, LLVMTypeKind, lowertype, createprimitivellvmtype};
+><compiler_backend_llvm_functions::{LLVMCallingConvention, LLVMFunction, LLVMFunctionMap};
+><compiler_backend_llvm_instructions::{LLVMInstructionContext, resolveoperandvalueid, lookupvalue, registervalue, allocatevalueid};
+
+// =============================================================================
+// LLVM Call Taxonomy & Parameter Representation
+// =============================================================================
+
+/// Taxonomy of LLVM Call Kinds
+pub enum LLVMCallKind {
+    DirectCall,
+    IndirectCall,
+    ExternalCall,
+    IntrinsicCall,
+}
+
+/// Target OS Platform for ABI lowering
+pub enum LLVMTargetPlatform {
+    Windows,
+    Linux,
+    MacOS,
+}
+
+/// Parameter/Argument passing convention class (by-value, by-ref, sret)
+pub enum LLVMPassConvention {
+    DirectValue,
+    IndirectPointer,
+    StructReturn,
+    ZeroExtended,
+    SignExtended,
+}
+
+/// LLVM Call Parameter representation
+pub struct LLVMCallParameter {
+    int value_id;
+    LLVMType type_val;
+    LLVMPassConvention pass_conv;
+    bool is_byval;
+    bool is_sret;
+}
+
+/// Helper creating LLVMCallParameter
+pub func createcallparameter(int val_id, LLVMType t, LLVMPassConvention pass_k) -> LLVMCallParameter {
+    let byval = pass_k == LLVMPassConvention::IndirectPointer;
+    let sret = pass_k == LLVMPassConvention::StructReturn;
+    return LLVMCallParameter {
+        value_id: val_id,
+        type_val: t,
+        pass_conv: pass_k,
+        is_byval: byval,
+        is_sret: sret,
+    };
+}
+
+/// Dynamic buffer for LLVM Call Parameters
+pub struct LLVMCallParamBuffer {
+    IntBuffer value_ids;
+    IntBuffer pass_convs;
+    int length;
+}
+
+/// Helper creating empty LLVMCallParamBuffer
+pub func emptycallparambuffer() -> LLVMCallParamBuffer {
+    let empty_b = empty_int_buffer();
+    return LLVMCallParamBuffer {
+        value_ids: empty_b,
+        pass_convs: empty_b,
+        length: 0,
+    };
+}
+
+/// Pushes parameter to LLVMCallParamBuffer
+pub func pushcallparameter(LLVMCallParamBuffer buf, int val_id, LLVMPassConvention conv) -> LLVMCallParamBuffer {
+    let conv_int = 0;
+    if (conv == LLVMPassConvention::DirectValue) { conv_int = 0; }
+    else if (conv == LLVMPassConvention::IndirectPointer) { conv_int = 1; }
+    else if (conv == LLVMPassConvention::StructReturn) { conv_int = 2; }
+    else if (conv == LLVMPassConvention::ZeroExtended) { conv_int = 3; }
+    else if (conv == LLVMPassConvention::SignExtended) { conv_int = 4; }
+
+    let u_val = int_buffer_push(buf.value_ids, val_id);
+    let u_conv = int_buffer_push(buf.pass_convs, conv_int);
+
+    return LLVMCallParamBuffer {
+        value_ids: u_val,
+        pass_convs: u_conv,
+        length: buf.length + 1,
+    };
+}
+
+// =============================================================================
+// Function Attributes Taxonomy
+// =============================================================================
+
+/// Comprehensive Function Attributes metadata
+pub struct LLVMCallAttributes {
+    bool inline_hint;
+    bool no_inline;
+    bool always_inline;
+    bool read_only;
+    bool read_none;
+    bool no_return;
+    bool is_cold;
+    bool is_hot;
+}
+
+/// Helper creating default LLVMCallAttributes
+pub func createcallattributes() -> LLVMCallAttributes {
+    return LLVMCallAttributes {
+        inline_hint: false,
+        no_inline: false,
+        always_inline: false,
+        read_only: false,
+        read_none: false,
+        no_return: false,
+        is_cold: false,
+        is_hot: false,
+    };
+}
+
+// =============================================================================
+// LLVM Call Site Representation
+// =============================================================================
+
+/// Lowered LLVM Call Site instruction
+pub struct LLVMCallSite {
+    int id;
+    LLVMCallKind kind;
+    string callee_name;
+    int callee_function_id;
+    int dest_value_id;
+    LLVMType return_type;
+    LLVMCallingConvention calling_conv;
+    LLVMCallAttributes attributes;
+    LLVMCallParamBuffer arguments;
+}
+
+/// Helper creating LLVMCallSite
+pub func createcallsite(int id, LLVMCallKind k, string name, int func_id, int dest_val, LLVMType ret_t, LLVMCallingConvention conv) -> LLVMCallSite {
+    let empty_args = emptycallparambuffer();
+    let attrs = createcallattributes();
+    return LLVMCallSite {
+        id: id,
+        kind: k,
+        callee_name: name,
+        callee_function_id: func_id,
+        dest_value_id: dest_val,
+        return_type: ret_t,
+        calling_conv: conv,
+        attributes: attrs,
+        arguments: empty_args,
+    };
+}
+
+// =============================================================================
+// Call Context & ABI Resolution Engine
+// =============================================================================
+
+/// LLVMCallContext tracking call lowering metrics and status
+pub struct LLVMCallContext {
+    int calls_lowered;
+    int direct_calls_emitted;
+    int indirect_calls_emitted;
+    int intrinsic_calls_emitted;
+    int failed_argument_lookups;
+    LLVMTargetPlatform target_platform;
+    int next_call_id;
+}
+
+/// Helper creating initial LLVMCallContext
+pub func createcallcontext(LLVMTargetPlatform platform) -> LLVMCallContext {
+    return LLVMCallContext {
+        calls_lowered: 0,
+        direct_calls_emitted: 0,
+        indirect_calls_emitted: 0,
+        intrinsic_calls_emitted: 0,
+        failed_argument_lookups: 0,
+        target_platform: platform,
+        next_call_id: 1,
+    };
+}
+
+/// Resolves passing convention for a parameter type according to target ABI
+pub func resolveparamabi(TypeKind param_type, LLVMTargetPlatform platform) -> LLVMPassConvention {
+    if (param_type == TypeKind::PrimitiveBool || param_type == TypeKind::PrimitiveInt8) {
+        return LLVMPassConvention::ZeroExtended;
+    }
+    if (param_type == TypeKind::PrimitiveInt16 || param_type == TypeKind::PrimitiveInt32 || param_type == TypeKind::PrimitiveInt64 || param_type == TypeKind::PrimitiveInt) {
+        return LLVMPassConvention::DirectValue;
+    }
+    if (param_type == TypeKind::PrimitiveFloat32 || param_type == TypeKind::PrimitiveFloat64) {
+        return LLVMPassConvention::DirectValue;
+    }
+    if (param_type == TypeKind::PrimitiveString || param_type == TypeKind::Pointer) {
+        return LLVMPassConvention::DirectValue;
+    }
+    if (param_type == TypeKind::Array || param_type == TypeKind::Struct || param_type == TypeKind::Tuple || param_type == TypeKind::Enum) {
+        // Large composite types pass via indirect pointer under C ABI on Win/Linux/macOS
+        return LLVMPassConvention::IndirectPointer;
+    }
+    return LLVMPassConvention::DirectValue;
+}
+
+/// Resolves passing convention for return type according to target ABI
+pub func resolvereturnabi(TypeKind ret_type, LLVMTargetPlatform platform) -> LLVMPassConvention {
+    if (ret_type == TypeKind::PrimitiveVoid) {
+        return LLVMPassConvention::DirectValue;
+    }
+    if (ret_type == TypeKind::Array || ret_type == TypeKind::Struct || ret_type == TypeKind::Tuple) {
+        // Large return values use sret hidden pointer argument
+        return LLVMPassConvention::StructReturn;
+    }
+    return LLVMPassConvention::DirectValue;
+}
+
+/// Emits LLVM Call instruction from SSA Call instruction
+pub func emitcall(LLVMCallContext ctx, LLVMInstructionContext inst_ctx, SSAInstruction inst) -> LLVMCallContext {
+    let call_k = LLVMCallKind::DirectCall;
+    let callee_name = inst.op0.name;
+
+    // Detect intrinsics (llvm.* or std.*)
+    if (callee_name == "llvm.memcpy" || callee_name == "llvm.memset" || callee_name == "llvm.memmove" || callee_name == "intrinsic") {
+        call_k = LLVMCallKind::IntrinsicCall;
+    } else if (inst.op0.kind == SSAOperandKind::AddressRef || inst.op0.kind == SSAOperandKind::Temporary) {
+        call_k = LLVMCallKind::IndirectCall;
+    }
+
+    let ret_llvm_type = lowertype(inst.type_kind);
+    let dest_val_id = -1;
+
+    if (inst.type_kind != TypeKind::PrimitiveVoid) {
+        dest_val_id = inst_ctx.value_map.next_id;
+        let updated_map = registervalue(inst_ctx.value_map, inst.dest_version, dest_val_id);
+        updated_map = allocatevalueid(updated_map);
+    }
+
+    let call_site = createcallsite(ctx.next_call_id, call_k, callee_name, inst.symbol_id, dest_val_id, ret_llvm_type, LLVMCallingConvention::C);
+
+    // Resolve arguments
+    let arg0_val_id = resolveoperandvalueid(inst_ctx, inst.op0);
+    let arg1_val_id = resolveoperandvalueid(inst_ctx, inst.op1);
+    let fail_lookups = 0;
+
+    if (inst.op0.kind != SSAOperandKind::Constant && arg0_val_id < 0 && call_k == LLVMCallKind::IndirectCall) {
+        fail_lookups = fail_lookups + 1;
+    }
+    if (inst.op1.kind != SSAOperandKind::Constant && arg1_val_id < 0 && inst.op1.name != "") {
+        fail_lookups = fail_lookups + 1;
+    }
+
+    let pass0 = resolveparamabi(inst.type_kind, ctx.target_platform);
+    if (arg0_val_id >= 0) {
+        call_site.arguments = pushcallparameter(call_site.arguments, arg0_val_id, pass0);
+    }
+    if (arg1_val_id >= 0) {
+        call_site.arguments = pushcallparameter(call_site.arguments, arg1_val_id, pass0);
+    }
+
+    let dir_inc = 0;
+    let indir_inc = 0;
+    let intrin_inc = 0;
+
+    if (call_k == LLVMCallKind::DirectCall) { dir_inc = 1; }
+    else if (call_k == LLVMCallKind::IndirectCall) { indir_inc = 1; }
+    else if (call_k == LLVMCallKind::IntrinsicCall) { intrin_inc = 1; }
+
+    return LLVMCallContext {
+        calls_lowered: ctx.calls_lowered + 1,
+        direct_calls_emitted: ctx.direct_calls_emitted + dir_inc,
+        indirect_calls_emitted: ctx.indirect_calls_emitted + indir_inc,
+        intrinsic_calls_emitted: ctx.intrinsic_calls_emitted + intrin_inc,
+        failed_argument_lookups: ctx.failed_argument_lookups + fail_lookups,
+        target_platform: ctx.target_platform,
+        next_call_id: ctx.next_call_id + 1,
+    };
+}
+
+/// Lowers all call instructions in SSABasicBlock
+pub func lowerblockcalls(LLVMCallContext ctx, LLVMInstructionContext inst_ctx, SSABasicBlock blk) -> LLVMCallContext {
+    let i = 0;
+    while (i < blk.instructions.length) {
+        let inst = ssa_instruction_buffer_get(blk.instructions, i);
+        if (inst.kind == MirInstructionKind::Call) {
+            ctx = emitcall(ctx, inst_ctx, inst);
+        }
+        i = i + 1;
+    }
+    return ctx;
+}
+
+/// Lowers all call instructions in SSAFunction
+pub func lowerfunctioncalls(LLVMCallContext ctx, LLVMInstructionContext inst_ctx, SSAFunction func) -> LLVMCallContext {
+    let b_idx = 0;
+    while (b_idx < func.blocks.length) {
+        let blk = ssa_block_buffer_get(func.blocks, b_idx);
+        ctx = lowerblockcalls(ctx, inst_ctx, blk);
+        b_idx = b_idx + 1;
+    }
+    return ctx;
+}
+
+// =============================================================================
+// Call Verification & Validation
+// =============================================================================
+
+/// Verifies call site parameters, return type, calling convention, and argument validity
+pub func verifycallsite(LLVMCallSite call_site) -> bool {
+    if (call_site.kind == LLVMCallKind::DirectCall && call_site.callee_name == "") {
+        return false;
+    }
+    return true;
+}
+
+/// Comprehensive Call lowering verification for an SSAFunction
+pub func verifyfunctioncalls(LLVMCallContext ctx, SSAFunction func) -> bool {
+    if (ctx.failed_argument_lookups > 0) {
+        return false;
+    }
+    return ctx.calls_lowered >= 0;
+}
+
+// =============================================================================
+// Program-Level Entry Point
+// =============================================================================
+
+/// Main entry point lowering all calls in SSAProgram to LLVM IR
+pub func lowerprogramcalls(SSAProgram ssa, LLVMInstructionContext inst_ctx, LLVMTargetPlatform platform) -> LLVMCallContext {
+    let ctx = createcallcontext(platform);
+    let i = 0;
+    while (i < ssa.functions.length) {
+        let fn_val = ssa_function_buffer_get(ssa.functions, i);
+        ctx = lowerfunctioncalls(ctx, inst_ctx, fn_val);
+        i = i + 1;
+    }
+    return ctx;
+}

@@ -1,0 +1,1688 @@
+module compiler.stage3.parser;
+// SPDX-License-Identifier: FSL-1.1-Apache-2.0
+
+><salivo.std.core::{outln};
+><salivo.std.collections::{Vec, vecNew, push, get, set, veclen, truncate, HashMap, mapNew, put, has, lookupOr};
+><compiler.stage3.tokens::{Token, TokenKind, Span, intToStr, createToken};
+><compiler.stage3.ast::{AstNode, AstNodeKind, createAstNode, createAstNodeWithValue, createAstNodeFull};
+
+/// Stage 3 Production Recursive-Descent Parser
+pub struct Parser {
+    Vec<Token> tokens;
+    int cursor;
+    int next_node_id;
+    Vec<AstNode> nodes;
+    int current_fn_id;
+    HashMap<string, int> enum_discs;
+}
+
+/// Creates a new Parser instance
+pub func createParser(tokens: Vec<Token>) -> Parser {
+    return Parser {
+        tokens: tokens,
+        cursor: 0,
+        next_node_id: 1,
+        nodes: vecNew<AstNode>(),
+        current_fn_id: 0,
+        enum_discs: buildEnumDiscriminants(tokens),
+    };
+}
+
+pub func parserPeek(p: Parser) -> Token {
+    let len_toks = veclen<Token>(p.tokens);
+    if (p.cursor >= len_toks) {
+        return get<Token>(p.tokens, len_toks - 1);
+    }
+    return get<Token>(p.tokens, p.cursor);
+}
+
+pub func parserPeekNext(p: Parser) -> Token {
+    let len_toks = veclen<Token>(p.tokens);
+    if (p.cursor + 1 >= len_toks) {
+        return get<Token>(p.tokens, len_toks - 1);
+    }
+    return get<Token>(p.tokens, p.cursor + 1);
+}
+
+pub func parserIsEof(p: Parser) -> bool {
+    let len_toks = veclen<Token>(p.tokens);
+    if (p.cursor >= len_toks) {
+        return true;
+    }
+    let tok = parserPeek(p);
+    return tok.kind == TokenKind::Eof;
+}
+
+pub func parserAdvance(p: Parser) -> Parser {
+    return Parser {
+        tokens: p.tokens,
+        cursor: p.cursor + 1,
+        next_node_id: p.next_node_id,
+        nodes: p.nodes,
+        current_fn_id: p.current_fn_id,
+        enum_discs: p.enum_discs,
+    };
+}
+
+pub func parserSetFnId(p: Parser, fn_id: int) -> Parser {
+    return Parser {
+        tokens: p.tokens,
+        cursor: p.cursor,
+        next_node_id: p.next_node_id,
+        nodes: p.nodes,
+        current_fn_id: fn_id,
+        enum_discs: p.enum_discs,
+    };
+}
+
+pub func truncateAstVec(v: Vec<AstNode>, target_len: int) -> Vec<AstNode> {
+    let mut nv = vecNew<AstNode>();
+    let mut i = 0;
+    while (i < target_len) {
+        nv = push<AstNode>(nv, get<AstNode>(v, i));
+        i = i + 1;
+    }
+    return nv;
+}
+
+pub func parserSetNodes(p: Parser, nodes: Vec<AstNode>) -> Parser {
+    return Parser {
+        tokens: p.tokens,
+        cursor: p.cursor,
+        next_node_id: p.next_node_id,
+        nodes: nodes,
+        current_fn_id: p.current_fn_id,
+        enum_discs: p.enum_discs,
+    };
+}
+
+pub func parserEmitNode(p: Parser, node: AstNode) -> Parser {
+    return Parser {
+        tokens: p.tokens,
+        cursor: p.cursor,
+        next_node_id: p.next_node_id + 1,
+        nodes: push<AstNode>(p.nodes, node),
+        current_fn_id: p.current_fn_id,
+        enum_discs: p.enum_discs,
+    };
+}
+
+pub func parserEmit(p: Parser, kind: AstNodeKind, name: string, line: int, col: int, child_count: int, type_name: string) -> Parser {
+    let node = createAstNodeFull(p.next_node_id, kind, name, line, col, child_count, type_name, "", p.current_fn_id, "", 0, "");
+    return parserEmitNode(p, node);
+}
+
+pub func parserEmitVal(p: Parser, kind: AstNodeKind, name: string, line: int, col: int, child_count: int, type_name: string, val: string) -> Parser {
+    let node = createAstNodeFull(p.next_node_id, kind, name, line, col, child_count, type_name, val, p.current_fn_id, "", 0, val);
+    return parserEmitNode(p, node);
+}
+
+pub func parserEmitFull(p: Parser, kind: AstNodeKind, name: string, line: int, col: int, child_count: int, type_name: string, val: string, op: string, int_val: int) -> Parser {
+    let node = createAstNodeFull(p.next_node_id, kind, name, line, col, child_count, type_name, val, p.current_fn_id, op, int_val, val);
+    return parserEmitNode(p, node);
+}
+
+/// Returns the token index of the `)` closing a for-loop header, starting inside the update clause
+pub func findForHeaderEnd(p: Parser) -> int {
+    let t_len = veclen<Token>(p.tokens);
+    let mut idx = p.cursor;
+    let mut depth = 0;
+    while (idx < t_len) {
+        let k = get<Token>(p.tokens, idx).kind;
+        if (k == TokenKind::OpenParen) {
+            depth = depth + 1;
+        }
+        if (k == TokenKind::CloseParen) {
+            if (depth == 0) {
+                return idx;
+            }
+            depth = depth - 1;
+        }
+        idx = idx + 1;
+    }
+    return t_len;
+}
+
+/// Parses `for (init; cond; update) body` (the `for` keyword is consumed).
+/// The for scope holds the init binding; the loop lowers exactly like a while loop, with the
+/// update statement in its own block so `continue` runs it before re-testing the condition.
+pub func parseForStatement(p_in: Parser, line: int, col: int) -> Parser {
+    let mut cur_p = parserEmit(p_in, AstNodeKind::ForStmt, "for", line, col, 1, "loop");
+    if (parserIsEof(cur_p)) {
+        return parserEmit(cur_p, AstNodeKind::ForStmt, "for_end", line, col, 0, "loop_end");
+    }
+    if (parserPeek(cur_p).kind != TokenKind::OpenParen) {
+        cur_p = parseBlock(cur_p);
+        return parserEmit(cur_p, AstNodeKind::ForStmt, "for_end", line, col, 0, "loop_end");
+    }
+    cur_p = parserAdvance(cur_p);
+    if (parserPeek(cur_p).kind == TokenKind::Semicolon) {
+        cur_p = parserAdvance(cur_p);
+    } else {
+        cur_p = parseStatement(cur_p);
+    }
+    cur_p = parserEmit(cur_p, AstNodeKind::WhileStmt, "while_start", line, col, 1, "loop_start");
+    if (parserPeek(cur_p).kind == TokenKind::Semicolon) {
+        cur_p = parserEmitFull(cur_p, AstNodeKind::LiteralExpr, "bool", line, col, 0, "bool", "true", "", 1);
+    } else {
+        cur_p = parseExpression(cur_p);
+    }
+    if (parserPeek(cur_p).kind == TokenKind::Semicolon) {
+        cur_p = parserAdvance(cur_p);
+    }
+    cur_p = parserEmit(cur_p, AstNodeKind::WhileStmt, "while_cond", line, col, 1, "loop_cond");
+    let update_start = cur_p.cursor;
+    let header_end = findForHeaderEnd(cur_p);
+    cur_p = parserSetCursor(cur_p, header_end + 1);
+    cur_p = parseBlock(cur_p);
+    let after_body = cur_p.cursor;
+    cur_p = parserEmit(cur_p, AstNodeKind::ForStmt, "for_update", line, col, 0, "loop");
+    if (header_end > update_start) {
+        cur_p = parseStatement(parserSetCursor(cur_p, update_start));
+    }
+    cur_p = parserSetCursor(cur_p, after_body);
+    cur_p = parserEmit(cur_p, AstNodeKind::WhileStmt, "while_end", line, col, 0, "loop_end");
+    return parserEmit(cur_p, AstNodeKind::ForStmt, "for_end", line, col, 0, "loop_end");
+}
+
+/// Moves the parser cursor to an absolute token index (used to parse a for-loop update after its body)
+pub func parserSetCursor(p: Parser, target: int) -> Parser {
+    return Parser {
+        tokens: p.tokens,
+        cursor: target,
+        next_node_id: p.next_node_id,
+        nodes: p.nodes,
+        current_fn_id: p.current_fn_id,
+        enum_discs: p.enum_discs,
+    };
+}
+
+/// Advances the parser cursor to an absolute token index
+pub func parserAdvanceTo(p: Parser, target: int) -> Parser {
+    let mut cur_p = p;
+    while (cur_p.cursor < target && !parserIsEof(cur_p)) {
+        cur_p = parserAdvance(cur_p);
+    }
+    return cur_p;
+}
+
+/// Returns the token index just past a type annotation starting at the cursor,
+/// including balanced generic arguments (e.g. `Vec<String>`, `HashMap<string, Vec<int>>`)
+pub func scanTypeAnnotationEnd(p: Parser) -> int {
+    let t_len = veclen<Token>(p.tokens);
+    let mut idx = p.cursor + 1;
+    if (idx < t_len && get<Token>(p.tokens, idx).kind == TokenKind::Less) {
+        let mut depth = 0;
+        let mut scanning = true;
+        while (idx < t_len && scanning) {
+            let k = get<Token>(p.tokens, idx).kind;
+            if (k == TokenKind::Less) {
+                depth = depth + 1;
+            } else if (k == TokenKind::Greater) {
+                depth = depth - 1;
+                if (depth == 0) {
+                    scanning = false;
+                }
+            } else if (k != TokenKind::Identifier && k != TokenKind::Comma) {
+                // Not a well-formed generic argument list: keep only the base identifier
+                return p.cursor + 1;
+            }
+            idx = idx + 1;
+        }
+        if (scanning) {
+            return p.cursor + 1;
+        }
+    }
+    return idx;
+}
+
+/// With the cursor on the `<` after a callee name, returns the index of the matching `>` when the
+/// tokens in between form type arguments (identifiers, commas, nested `<...>`), otherwise -1
+pub func scanGenericCallArgsEnd(p: Parser) -> int {
+    let t_len = veclen<Token>(p.tokens);
+    let mut idx = p.cursor + 1;
+    let mut depth = 1;
+    while (idx < t_len) {
+        let k = get<Token>(p.tokens, idx).kind;
+        if (k == TokenKind::Less) {
+            depth = depth + 1;
+        } else if (k == TokenKind::Greater) {
+            depth = depth - 1;
+            if (depth == 0) {
+                return idx;
+            }
+        } else if (k != TokenKind::Identifier && k != TokenKind::Comma) {
+            return 0 - 1;
+        }
+        idx = idx + 1;
+    }
+    return 0 - 1;
+}
+
+/// Concatenates the canonical text of the tokens [cursor, end_idx) forming a type annotation
+pub func typeAnnotationText(p: Parser, end_idx: int) -> string {
+    let mut text = "";
+    let mut i = p.cursor;
+    while (i < end_idx) {
+        text = text + get<Token>(p.tokens, i).text;
+        i = i + 1;
+    }
+    return text;
+}
+
+/// Skips a balanced `{ ... }` block without emitting AST nodes
+pub func parserSkipBalancedBlock(p: Parser) -> Parser {
+    let mut cur_p = p;
+    if (parserIsEof(cur_p) || parserPeek(cur_p).kind != TokenKind::OpenBrace) {
+        return cur_p;
+    }
+    let mut depth = 0;
+    let mut scanning = true;
+    while (!parserIsEof(cur_p) && scanning) {
+        let k = parserPeek(cur_p).kind;
+        if (k == TokenKind::OpenBrace) {
+            depth = depth + 1;
+        } else if (k == TokenKind::CloseBrace) {
+            depth = depth - 1;
+            if (depth == 0) {
+                scanning = false;
+            }
+        }
+        cur_p = parserAdvance(cur_p);
+    }
+    return cur_p;
+}
+
+// -----------------------------------------------------------------------------
+// Precedence & Operator Helpers
+// -----------------------------------------------------------------------------
+
+pub func getBinaryPrecedence(k: TokenKind) -> int {
+    if (k == TokenKind::PipePipe) { return 1; }
+    if (k == TokenKind::AmpAmp) { return 2; }
+    if (k == TokenKind::Pipe) { return 3; }
+    if (k == TokenKind::Caret) { return 4; }
+    if (k == TokenKind::Amp) { return 5; }
+    if (k == TokenKind::EqualEqual || k == TokenKind::NotEqual) { return 6; }
+    if (k == TokenKind::Less || k == TokenKind::LessEqual ||
+        k == TokenKind::Greater || k == TokenKind::GreaterEqual) { return 7; }
+    if (k == TokenKind::Plus || k == TokenKind::Minus) { return 9; }
+    if (k == TokenKind::Star || k == TokenKind::Slash || k == TokenKind::Percent) { return 10; }
+    return 0;
+}
+
+/// `<<` / `>>` arrive as two adjacent `<` or `>` tokens so that nested generics (`Vec<Vec<int>>`) still close
+pub func isShiftAt(p: Parser) -> bool {
+    let tok = parserPeek(p);
+    if (tok.kind != TokenKind::Less && tok.kind != TokenKind::Greater) { return false; }
+    let next = parserPeekNext(p);
+    return next.kind == tok.kind && next.span.line == tok.span.line && next.span.column == tok.span.column + 1;
+}
+
+pub func parseIntLiteral(s: string) -> int {
+    let l = len(s);
+    let mut val = 0;
+    let mut i = 0;
+    let mut is_neg = false;
+    if (l > 0 && slice(s, 0, 1) == "-") {
+        is_neg = true;
+        i = 1;
+    }
+    while (i < l) {
+        let ch = slice(s, i, i + 1);
+        if (ch != "_") {
+            let mut d = 0;
+            if (ch == "1") { d = 1; }
+            else if (ch == "2") { d = 2; }
+            else if (ch == "3") { d = 3; }
+            else if (ch == "4") { d = 4; }
+            else if (ch == "5") { d = 5; }
+            else if (ch == "6") { d = 6; }
+            else if (ch == "7") { d = 7; }
+            else if (ch == "8") { d = 8; }
+            else if (ch == "9") { d = 9; }
+            val = val * 10 + d;
+        }
+        i = i + 1;
+    }
+    if (is_neg) {
+        return 0 - val;
+    }
+    return val;
+}
+
+// -----------------------------------------------------------------------------
+// Expression Parsing
+// -----------------------------------------------------------------------------
+
+pub func parsePrimary(p: Parser) -> Parser {
+    let tok = parserPeek(p);
+    let span = tok.span;
+
+    if (tok.kind == TokenKind::IntLiteral) {
+        let mut p_next = parserAdvance(p);
+        let parsed_val = parseIntLiteral(tok.text);
+        return parserEmitFull(p_next, AstNodeKind::LiteralExpr, "int", span.line, span.column, 0, "int", tok.text, "", parsed_val);
+    }
+    if (tok.kind == TokenKind::CharLiteral) {
+        // an int node whose type_name is "char" (the value is the code point)
+        let mut p_next = parserAdvance(p);
+        return parserEmitFull(p_next, AstNodeKind::LiteralExpr, "int", span.line, span.column, 0, "char", tok.text, "", parseIntLiteral(tok.text));
+    }
+    if (tok.kind == TokenKind::FloatLiteral) {
+        let mut p_next = parserAdvance(p);
+        return parserEmitVal(p_next, AstNodeKind::LiteralExpr, "float", span.line, span.column, 0, "float", tok.text);
+    }
+    if (tok.kind == TokenKind::StringLiteral) {
+        let mut p_next = parserAdvance(p);
+        return parserEmitVal(p_next, AstNodeKind::LiteralExpr, "string", span.line, span.column, 0, "string", tok.text);
+    }
+    if (tok.kind == TokenKind::BoolLiteral) {
+        let mut p_next = parserAdvance(p);
+        let mut b_val = 0;
+        if (tok.text == "true") { b_val = 1; }
+        return parserEmitFull(p_next, AstNodeKind::LiteralExpr, "bool", span.line, span.column, 0, "bool", tok.text, "", b_val);
+    }
+    if (tok.kind == TokenKind::OpenParen) {
+        let mut p_next = parserAdvance(p);
+        p_next = parseExpression(p_next);
+        if (!parserIsEof(p_next) && parserPeek(p_next).kind == TokenKind::CloseParen) {
+            p_next = parserAdvance(p_next);
+        }
+        return p_next;
+    }
+    if (tok.kind == TokenKind::Identifier) {
+        let ident_name = tok.text;
+        let mut p_next = parserAdvance(p);
+
+        // Check for struct instantiation: Foo { x: 1, y: 2 }
+        if (!parserIsEof(p_next) && parserPeek(p_next).kind == TokenKind::OpenBrace) {
+            let next_tok = parserPeekNext(p_next);
+            // A struct literal is `Name {}` or `Name { field :` (as the Rust parser); `if a != b { ... }` is a block.
+            let mut is_struct_lit = next_tok.kind == TokenKind::CloseBrace;
+            if (next_tok.kind == TokenKind::Identifier && p_next.cursor + 2 < veclen<Token>(p_next.tokens)) {
+                is_struct_lit = get<Token>(p_next.tokens, p_next.cursor + 2).kind == TokenKind::Colon;
+            }
+            if (is_struct_lit) {
+                p_next = parserAdvance(p_next); // past {
+                let mut field_count = 0;
+                while (!parserIsEof(p_next) && parserPeek(p_next).kind != TokenKind::CloseBrace) {
+                    if (parserPeek(p_next).kind == TokenKind::Identifier) {
+                        let fname = parserPeek(p_next).text;
+                        let fspan = parserPeek(p_next).span;
+                        p_next = parserAdvance(p_next);
+                        if (!parserIsEof(p_next) && parserPeek(p_next).kind == TokenKind::Colon) {
+                            p_next = parserAdvance(p_next);
+                            p_next = parseExpression(p_next);
+                        }
+                        field_count = field_count + 1;
+                        if (!parserIsEof(p_next) && parserPeek(p_next).kind == TokenKind::Comma) {
+                            p_next = parserAdvance(p_next);
+                        }
+                    } else {
+                        p_next = parserAdvance(p_next);
+                    }
+                }
+                if (!parserIsEof(p_next) && parserPeek(p_next).kind == TokenKind::CloseBrace) {
+                    p_next = parserAdvance(p_next);
+                }
+                let res_p = parserEmitFull(p_next, AstNodeKind::CallExpr, ident_name, span.line, span.column, field_count, ident_name, ident_name, "struct", field_count);
+                return res_p;
+            }
+        }
+
+        return parserEmitFull(p_next, AstNodeKind::IdentifierExpr, ident_name, span.line, span.column, 0, "ident", ident_name, "", 0);
+    }
+
+    if (tok.kind == TokenKind::Less) {
+        return parseTemplate(parserAdvance(p), span.line, span.column);
+    }
+
+    // Skip unhandled token
+    return parserAdvance(p);
+}
+
+// ---- Stage 37.3 templates (docs/STAGE_37_3_UI.md) -------------------------------------------
+// Same grammar and lowering as the host front end (crates/salivo_frontend parse_template):
+// `<tag a="v" b={e} on:click={h}>"text" {e} <child if={s}/></tag>` becomes salivo.std.ui calls
+// uiEl / uiAttr / uiBind / uiOn / uiText / uiAdd / uiAddIf, and `<Comp ctx={e}/>` uiComp(Comp, e).
+// Nodes are emitted in post-order, so each builder call takes the element built so far as its
+// first argument. `sf` rejects malformed templates with a diagnostic first; here they are fatal.
+
+pub func templateFail(msg: string, tok: Token) {
+    panic("template: " + msg + " (line " + intToStr(tok.span.line) + ", column " + intToStr(tok.span.column) + ")");
+}
+
+/// An identifier or keyword: `for`, `type` and `if` are valid attribute names
+pub func templateIsWord(t: Token) -> bool {
+    if (t.kind == TokenKind::StringLiteral || len(t.text) == 0) { return false; }
+    let c = rtcharat(t.text, 0);
+    return (c >= 65 && c <= 90) || (c >= 97 && c <= 122);
+}
+
+/// Token index just past a name at the cursor: words joined by '-' or ':' with no space
+pub func templateNameEnd(p: Parser) -> int {
+    let n = veclen<Token>(p.tokens);
+    let mut i = p.cursor;
+    if (i >= n || !templateIsWord(get<Token>(p.tokens, i))) {
+        templateFail("expected a tag or attribute name", parserPeek(p));
+    }
+    i = i + 1;
+    while (i + 1 < n) {
+        let sep = get<Token>(p.tokens, i);
+        let prev = get<Token>(p.tokens, i - 1);
+        let joined = sep.span.line == prev.span.line && sep.span.column == prev.span.column + len(prev.text);
+        if ((sep.kind == TokenKind::Minus || sep.kind == TokenKind::Colon) && joined && templateIsWord(get<Token>(p.tokens, i + 1))) {
+            i = i + 2;
+        } else {
+            return i;
+        }
+    }
+    return i;
+}
+
+pub func templateNameText(p: Parser, end: int) -> string {
+    let mut out = "";
+    let mut i = p.cursor;
+    while (i < end) {
+        out = out + get<Token>(p.tokens, i).text;
+        i = i + 1;
+    }
+    return out;
+}
+
+pub func templateExpect(p: Parser, kind: TokenKind, what: string) -> Parser {
+    if (parserIsEof(p) || parserPeek(p).kind != kind) {
+        templateFail("expected " + what, parserPeek(p));
+    }
+    return parserAdvance(p);
+}
+
+/// Consumes the `>` ending a tag. The lexer reads `><` between two tags as one token: it is
+/// rewritten in place to the `<` that follows, which is left for the caller.
+pub func templateCloseAngle(p: Parser) -> Parser {
+    let t = parserPeek(p);
+    if (t.kind == TokenKind::Greater) { return parserAdvance(p); }
+    if (t.kind == TokenKind::StreamImportOp) {
+        set<Token>(p.tokens, p.cursor, createToken(TokenKind::Less, "<", t.span.line, t.span.column + 1));
+        return p;
+    }
+    templateFail("expected '>' to end the tag", t);
+    return p;
+}
+
+/// Skips a balanced `{ ... }` at the cursor
+pub func templateSkipBraced(p: Parser) -> Parser {
+    let mut q = templateExpect(p, TokenKind::OpenBrace, "'{'");
+    let mut depth = 1;
+    while (!parserIsEof(q) && depth > 0) {
+        let k = parserPeek(q).kind;
+        if (k == TokenKind::OpenBrace) { depth = depth + 1; }
+        if (k == TokenKind::CloseBrace) { depth = depth - 1; }
+        q = parserAdvance(q);
+    }
+    return q;
+}
+
+/// Index of the `{` of an `if={...}` in the start tag at the cursor, or -1
+pub func templateFindIf(p: Parser) -> int {
+    let n = veclen<Token>(p.tokens);
+    let mut i = p.cursor;
+    let mut depth = 0;
+    while (i + 2 < n) {
+        let t = get<Token>(p.tokens, i);
+        if (t.kind == TokenKind::OpenBrace) { depth = depth + 1; }
+        if (t.kind == TokenKind::CloseBrace) { depth = depth - 1; }
+        if (depth == 0) {
+            if (t.kind == TokenKind::Greater || t.kind == TokenKind::Slash || t.kind == TokenKind::StreamImportOp) { return 0 - 1; }
+            if (t.text == "if" && get<Token>(p.tokens, i + 1).kind == TokenKind::Equal && get<Token>(p.tokens, i + 2).kind == TokenKind::OpenBrace) {
+                return i + 2;
+            }
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+pub func templateCall(p: Parser, name: string, argc: int, line: int, col: int) -> Parser {
+    return parserEmitFull(p, AstNodeKind::CallExpr, name, line, col, argc, "call", name, "call", argc);
+}
+
+pub func templateString(p: Parser, text: string, line: int, col: int) -> Parser {
+    return parserEmitVal(p, AstNodeKind::LiteralExpr, "string", line, col, 0, "string", text);
+}
+
+/// One element or component; the cursor is just past its `<`
+pub func parseTemplate(p_in: Parser, line: int, col: int) -> Parser {
+    let mut p = p_in;
+    let name_tok = parserPeek(p);
+    let name_end = templateNameEnd(p);
+    let name = templateNameText(p, name_end);
+    p = parserAdvanceTo(p, name_end);
+    let c0 = rtcharat(name, 0);
+    if (c0 >= 65 && c0 <= 90) {
+        // component: <Name ctx={expr}/>
+        // the component function's address, as main.sal functionValues spells a function value
+        p = templateCall(p, "fnaddr_" + name, 0, name_tok.span.line, name_tok.span.column);
+        let mut has_ctx = false;
+        while (!parserIsEof(p) && parserPeek(p).kind != TokenKind::Slash) {
+            let at = parserPeek(p);
+            let a_end = templateNameEnd(p);
+            let attr = templateNameText(p, a_end);
+            p = parserAdvanceTo(p, a_end);
+            p = templateExpect(p, TokenKind::Equal, "'=' after an attribute name");
+            if (attr == "if") {
+                p = templateSkipBraced(p);
+            } else if (attr == "ctx" && !has_ctx) {
+                p = templateExpect(p, TokenKind::OpenBrace, "ctx={expression}");
+                p = parseExpression(p);
+                p = templateExpect(p, TokenKind::CloseBrace, "'}'");
+                has_ctx = true;
+            } else {
+                templateFail("component <" + name + "> takes only ctx={expression}", at);
+            }
+        }
+        if (!has_ctx) {
+            p = parserEmitFull(p, AstNodeKind::LiteralExpr, "int", line, col, 0, "int", "0", "", 0);
+        }
+        p = templateExpect(p, TokenKind::Slash, "'/>': components are self-closing");
+        p = templateCloseAngle(p);
+        return templateCall(p, "uiComp", 2, line, col);
+    }
+    let mut ni = 0;
+    while (ni < len(name)) {
+        let c = rtcharat(name, ni);
+        if (!((c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 45)) {
+            templateFail("invalid element name '" + name + "'", name_tok);
+        }
+        ni = ni + 1;
+    }
+    p = templateString(p, name, line, col);
+    p = templateCall(p, "uiEl", 1, line, col);
+    while (!parserIsEof(p) && parserPeek(p).kind != TokenKind::Slash && parserPeek(p).kind != TokenKind::Greater && parserPeek(p).kind != TokenKind::StreamImportOp) {
+        let at = parserPeek(p);
+        let a_end = templateNameEnd(p);
+        let attr = templateNameText(p, a_end);
+        p = parserAdvanceTo(p, a_end);
+        p = templateExpect(p, TokenKind::Equal, "'=' after an attribute name");
+        let is_event = len(attr) > 3 && slice(attr, 0, 3) == "on:";
+        if (attr == "if") {
+            // the parent element emits the condition after this child (uiAddIf)
+            p = templateSkipBraced(p);
+        } else if (parserPeek(p).kind == TokenKind::OpenBrace) {
+            let mut builder = "uiBind";
+            let mut aname = attr;
+            if (is_event) {
+                builder = "uiOn";
+                aname = slice(attr, 3, len(attr));
+            }
+            p = templateString(p, aname, at.span.line, at.span.column);
+            p = parserAdvance(p);
+            p = parseExpression(p);
+            p = templateExpect(p, TokenKind::CloseBrace, "'}'");
+            p = templateCall(p, builder, 3, at.span.line, at.span.column);
+        } else if (parserPeek(p).kind == TokenKind::StringLiteral && !is_event) {
+            p = templateString(p, attr, at.span.line, at.span.column);
+            p = templateString(p, parserPeek(p).text, at.span.line, at.span.column);
+            p = parserAdvance(p);
+            p = templateCall(p, "uiAttr", 3, at.span.line, at.span.column);
+        } else {
+            templateFail("attribute '" + attr + "' needs \"text\" or {expression}", at);
+        }
+    }
+    if (!parserIsEof(p) && parserPeek(p).kind == TokenKind::Slash) {
+        p = parserAdvance(p);
+        return templateCloseAngle(p);
+    }
+    p = templateCloseAngle(p);
+    while (true) {
+        if (parserIsEof(p)) {
+            templateFail("unclosed <" + name + ">", name_tok);
+            return p;
+        }
+        let t = parserPeek(p);
+        if (t.kind == TokenKind::Less) {
+            p = parserAdvance(p);
+            if (!parserIsEof(p) && parserPeek(p).kind == TokenKind::Slash) {
+                p = parserAdvance(p);
+                let close_tok = parserPeek(p);
+                let c_end = templateNameEnd(p);
+                let close = templateNameText(p, c_end);
+                if (close != name) {
+                    templateFail("closing tag </" + close + "> does not match <" + name + ">", close_tok);
+                }
+                p = parserAdvanceTo(p, c_end);
+                return templateCloseAngle(p);
+            }
+            let if_at = templateFindIf(p);
+            p = parseTemplate(p, t.span.line, t.span.column);
+            if (if_at >= 0) {
+                let resume = p.cursor;
+                p = parserSetCursor(p, if_at + 1);
+                p = parseExpression(p);
+                p = parserSetCursor(p, resume);
+                p = templateCall(p, "uiAddIf", 3, t.span.line, t.span.column);
+            } else {
+                p = templateCall(p, "uiAdd", 2, t.span.line, t.span.column);
+            }
+        } else if (t.kind == TokenKind::StringLiteral) {
+            p = templateString(p, t.text, t.span.line, t.span.column);
+            p = parserAdvance(p);
+            p = templateCall(p, "uiText", 2, t.span.line, t.span.column);
+        } else if (t.kind == TokenKind::OpenBrace) {
+            p = parserAdvance(p);
+            p = parseExpression(p);
+            p = templateExpect(p, TokenKind::CloseBrace, "'}'");
+            p = templateCall(p, "uiAdd", 2, t.span.line, t.span.column);
+        } else {
+            templateFail("template text must be a \"string\" or {expression}", t);
+            return p;
+        }
+    }
+    return p;
+}
+
+/// Enum declaration tokens of this token stream (`enum Name { ... }`)
+pub func collectEnumDeclTokens(tokens: Vec<Token>) -> Vec<Token> {
+    let mut res = vecNew<Token>();
+    let n = veclen<Token>(tokens);
+    let mut i = 0;
+    while (i < n) {
+        if (get<Token>(tokens, i).kind == TokenKind::KeywordEnum) {
+            while (i < n && get<Token>(tokens, i).kind != TokenKind::CloseBrace) {
+                res = push<Token>(res, get<Token>(tokens, i));
+                i = i + 1;
+            }
+            if (i < n) {
+                res = push<Token>(res, get<Token>(tokens, i));
+            }
+        }
+        i = i + 1;
+    }
+    return res;
+}
+
+/// Token stream followed by extra tokens that sit after Eof: never parsed, only searched for declarations
+pub func appendTokens(tokens: Vec<Token>, extra: Vec<Token>) -> Vec<Token> {
+    let mut res = tokens;
+    let n = veclen<Token>(extra);
+    let mut i = 0;
+    while (i < n) {
+        res = push<Token>(res, get<Token>(extra, i));
+        i = i + 1;
+    }
+    return res;
+}
+
+/// `Enum::Variant` -> discriminant (position among its enum's identifiers), from each enum's last
+/// declaration in the stream (the parser's tokens end with every module's enum declarations)
+pub func buildEnumDiscriminants(tokens: Vec<Token>) -> HashMap<string, int> {
+    let mut discs = mapNew<string, int>();
+    let mut seen = mapNew<string, int>();
+    let n = veclen<Token>(tokens);
+    let mut i = n - 3;
+    while (i >= 0) {
+        if (get<Token>(tokens, i).kind == TokenKind::KeywordEnum && get<Token>(tokens, i + 2).kind == TokenKind::OpenBrace) {
+            let name = get<Token>(tokens, i + 1).text;
+            if (!has<string, int>(seen, name)) {
+                seen = put<string, int>(seen, name, 1);
+                let mut j = i + 3;
+                let mut idx = 0;
+                while (j < n && get<Token>(tokens, j).kind != TokenKind::CloseBrace) {
+                    let vt = get<Token>(tokens, j);
+                    if (vt.kind == TokenKind::Identifier) {
+                        let key = name + "::" + vt.text;
+                        if (!has<string, int>(discs, key)) {
+                            discs = put<string, int>(discs, key, idx);
+                        }
+                        idx = idx + 1;
+                    }
+                    j = j + 1;
+                }
+            }
+        }
+        i = i - 1;
+    }
+    return discs;
+}
+
+pub func parsePostfix(p: Parser) -> Parser {
+    let mut cur_p = parsePrimary(p);
+
+    while (!parserIsEof(cur_p)) {
+        let tok = parserPeek(cur_p);
+        let span = tok.span;
+
+        if (tok.kind == TokenKind::TryOp) {
+            cur_p = parserAdvance(cur_p);
+            cur_p = parserEmit(cur_p, AstNodeKind::TryExpr, "?", span.line, span.column, 1, "try");
+        } else if (tok.kind == TokenKind::Dot) {
+            cur_p = parserAdvance(cur_p);
+            if (!parserIsEof(cur_p) && parserPeek(cur_p).kind == TokenKind::Identifier) {
+                let member_tok = parserPeek(cur_p);
+                cur_p = parserAdvance(cur_p);
+                let mut obj_name = "";
+                let n_count = veclen<AstNode>(cur_p.nodes);
+                if (n_count > 0) {
+                    let prev_node = get<AstNode>(cur_p.nodes, n_count - 1);
+                    obj_name = prev_node.name;
+                }
+                let field_idx = 0 - 1;
+                if (!parserIsEof(cur_p) && parserPeek(cur_p).kind == TokenKind::OpenParen) {
+                    // Method call `recv.m(args)`: a call named `.m` whose first argument is the receiver;
+                    // semantic analysis resolves it to `Type.m` from the receiver's type
+                    cur_p = parserAdvance(cur_p);
+                    let mut arg_count = 1;
+                    while (!parserIsEof(cur_p) && parserPeek(cur_p).kind != TokenKind::CloseParen) {
+                        cur_p = parseExpression(cur_p);
+                        arg_count = arg_count + 1;
+                        if (!parserIsEof(cur_p) && parserPeek(cur_p).kind == TokenKind::Comma) {
+                            cur_p = parserAdvance(cur_p);
+                        }
+                    }
+                    if (!parserIsEof(cur_p) && parserPeek(cur_p).kind == TokenKind::CloseParen) {
+                        cur_p = parserAdvance(cur_p);
+                    }
+                    let mname = "." + member_tok.text;
+                    let call_node = createAstNodeFull(cur_p.next_node_id, AstNodeKind::CallExpr, mname, member_tok.span.line, member_tok.span.column, arg_count, "", "", cur_p.current_fn_id, "call", arg_count, mname);
+                    cur_p = parserEmitNode(cur_p, call_node);
+                } else {
+                    cur_p = parserEmitFull(cur_p, AstNodeKind::MemberAccessExpr, member_tok.text, member_tok.span.line, member_tok.span.column, 1, "member", member_tok.text, "get_field", field_idx);
+                }
+            }
+        } else if (tok.kind == TokenKind::ColonColon) {
+            cur_p = parserAdvance(cur_p);
+            if (!parserIsEof(cur_p) && parserPeek(cur_p).kind == TokenKind::Identifier) {
+                let variant_tok = parserPeek(cur_p);
+                cur_p = parserAdvance(cur_p);
+                let mut enum_name = "";
+                let n_count = veclen<AstNode>(cur_p.nodes);
+                if (n_count > 0) {
+                    let prev_node = get<AstNode>(cur_p.nodes, n_count - 1);
+                    enum_name = "" + prev_node.name;
+                    let trimmed_nodes = truncate<AstNode>(cur_p.nodes, n_count - 1);
+                    cur_p = parserSetNodes(cur_p, trimmed_nodes);
+                }
+                // Module builds append every module's enum declarations after Eof, so imported enums resolve too
+                let mut disc = lookupOr<string, int>(cur_p.enum_discs, enum_name + "::" + variant_tok.text, 0 - 1);
+                if (disc < 0) {
+                    cur_p = parserEmitFull(cur_p, AstNodeKind::LiteralExpr, enum_name + "::" + variant_tok.text, variant_tok.span.line, variant_tok.span.column, 0, "int", "0", "enum_unresolved", 0);
+                } else {
+                    cur_p = parserEmitFull(cur_p, AstNodeKind::LiteralExpr, "int", variant_tok.span.line, variant_tok.span.column, 0, "int", intToStr(disc), "", disc);
+                }
+            }
+        } else if (tok.kind == TokenKind::Less) {
+            // Check for generic function call: foo<T>(...)
+            // Generic call `callee<T, U<V>>(...)`: balanced type arguments followed by `(`
+            let generic_close = scanGenericCallArgsEnd(cur_p);
+            let t_len = veclen<Token>(cur_p.tokens);
+            let mut is_generic_call = false;
+            if (generic_close > cur_p.cursor + 1 && generic_close + 1 < t_len) {
+                if (get<Token>(cur_p.tokens, generic_close + 1).kind == TokenKind::OpenParen) {
+                    is_generic_call = true;
+                }
+            }
+
+            if (is_generic_call) {
+                // Find callee name from preceding node
+                let mut callee_name = "call";
+                let n_count = veclen<AstNode>(cur_p.nodes);
+                if (n_count > 0) {
+                    let prev_node = get<AstNode>(cur_p.nodes, n_count - 1);
+                    if (prev_node.kind == AstNodeKind::IdentifierExpr) {
+                        callee_name = "" + prev_node.name;
+                        let trimmed_nodes = truncate<AstNode>(cur_p.nodes, n_count - 1);
+                        cur_p = parserSetNodes(cur_p, trimmed_nodes);
+                    }
+                }
+
+                // Advance past < ... >
+                if (!parserIsEof(cur_p) && parserPeek(cur_p).kind == TokenKind::Less) {
+                    cur_p = parserAdvance(cur_p);
+                }
+                let mut type_arg = "";
+                let mut type_args_text = "";
+                while (!parserIsEof(cur_p) && cur_p.cursor < generic_close) {
+                    if (type_arg == "") {
+                        type_arg = parserPeek(cur_p).text;
+                    }
+                    type_args_text = type_args_text + parserPeek(cur_p).text;
+                    cur_p = parserAdvance(cur_p);
+                }
+                if (!parserIsEof(cur_p) && parserPeek(cur_p).kind == TokenKind::Greater) {
+                    cur_p = parserAdvance(cur_p);
+                }
+
+                // Now at '('
+                if (!parserIsEof(cur_p) && parserPeek(cur_p).kind == TokenKind::OpenParen) {
+                    cur_p = parserAdvance(cur_p);
+                    let mut arg_count = 0;
+                    while (!parserIsEof(cur_p) && parserPeek(cur_p).kind != TokenKind::CloseParen) {
+                        cur_p = parseExpression(cur_p);
+                        arg_count = arg_count + 1;
+                        if (!parserIsEof(cur_p) && parserPeek(cur_p).kind == TokenKind::Comma) {
+                            cur_p = parserAdvance(cur_p);
+                        }
+                    }
+                    if (!parserIsEof(cur_p) && parserPeek(cur_p).kind == TokenKind::CloseParen) {
+                        cur_p = parserAdvance(cur_p);
+                    }
+                    if (callee_name == "size_of" || callee_name == "sizeof" || callee_name == "stride_of" || callee_name == "strideof" || callee_name == "align_of" || callee_name == "alignof") {
+                        // Layout intrinsic: folded in lowerToHir from the semantic StructDef layout
+                        let mut intrinsic = "size_of";
+                        if (callee_name == "align_of" || callee_name == "alignof") { intrinsic = "align_of"; }
+                        // (the whole type: `size_of<Option<String>>` depends on its arguments)
+                        cur_p = parserEmitFull(cur_p, AstNodeKind::LiteralExpr, type_args_text, span.line, span.column, 0, "int", "0", intrinsic, 0);
+                    } else {
+                        let mut call_ty = type_arg;
+                        if (call_ty == "") { call_ty = "call"; }
+                        // type_name keeps the first type argument; value_text carries the full list (e.g. "string,int")
+                        let call_node = createAstNodeFull(cur_p.next_node_id, AstNodeKind::CallExpr, callee_name, span.line, span.column, arg_count, call_ty, type_args_text, cur_p.current_fn_id, "call", arg_count, callee_name);
+                        cur_p = parserEmitNode(cur_p, call_node);
+                    }
+                }
+            } else {
+                return cur_p;
+            }
+        } else if (tok.kind == TokenKind::OpenParen) {
+            // Standard function call: foo(...)
+            let mut callee_name = "call";
+            let n_count = veclen<AstNode>(cur_p.nodes);
+            if (n_count > 0) {
+                let prev_node = get<AstNode>(cur_p.nodes, n_count - 1);
+                if (prev_node.kind == AstNodeKind::IdentifierExpr) {
+                    callee_name = "" + prev_node.name;
+                    let trimmed_nodes = truncate<AstNode>(cur_p.nodes, n_count - 1);
+                    cur_p = parserSetNodes(cur_p, trimmed_nodes);
+                }
+            }
+
+            cur_p = parserAdvance(cur_p);
+            let mut arg_count = 0;
+            while (!parserIsEof(cur_p) && parserPeek(cur_p).kind != TokenKind::CloseParen) {
+                cur_p = parseExpression(cur_p);
+                arg_count = arg_count + 1;
+                if (!parserIsEof(cur_p) && parserPeek(cur_p).kind == TokenKind::Comma) {
+                    cur_p = parserAdvance(cur_p);
+                }
+            }
+            if (!parserIsEof(cur_p) && parserPeek(cur_p).kind == TokenKind::CloseParen) {
+                cur_p = parserAdvance(cur_p);
+            }
+            cur_p = parserEmitFull(cur_p, AstNodeKind::CallExpr, callee_name, span.line, span.column, arg_count, "call", callee_name, "call", arg_count);
+        } else {
+            return cur_p;
+        }
+    }
+    return cur_p;
+}
+
+pub func parseUnary(p: Parser) -> Parser {
+    let tok = parserPeek(p);
+    let span = tok.span;
+
+    if (tok.kind == TokenKind::Exclamation || tok.kind == TokenKind::Minus || tok.kind == TokenKind::Tilde) {
+        let mut p_next = parserAdvance(p);
+        p_next = parseUnary(p_next);
+        return parserEmitFull(p_next, AstNodeKind::UnaryExpr, tok.text, span.line, span.column, 1, "unary", tok.text, tok.text, 0);
+    }
+    return parsePostfix(p);
+}
+
+pub func parseBinary(p: Parser, min_prec: int) -> Parser {
+    let mut left_p = parseUnary(p);
+
+    while (!parserIsEof(left_p)) {
+        let tok = parserPeek(left_p);
+        let is_shift = isShiftAt(left_p);
+        let mut prec = getBinaryPrecedence(tok.kind);
+        let mut op_text = tok.text;
+        if (is_shift) {
+            prec = 8;
+            op_text = tok.text + tok.text;
+        }
+        if (prec < min_prec || prec == 0) {
+            return left_p;
+        }
+
+        let op_span = tok.span;
+        let mut next_p = parserAdvance(left_p);
+        if (is_shift) {
+            next_p = parserAdvance(next_p);
+        }
+        next_p = parseBinary(next_p, prec + 1);
+        left_p = parserEmitFull(next_p, AstNodeKind::BinaryExpr, op_text, op_span.line, op_span.column, 2, "binop", op_text, op_text, 0);
+    }
+    return left_p;
+}
+
+pub func parseExpression(p: Parser) -> Parser {
+    return parseBinary(p, 1);
+}
+
+// -----------------------------------------------------------------------------
+// Statement & Block Parsing
+// -----------------------------------------------------------------------------
+
+pub func parseBlock(p: Parser) -> Parser {
+    let mut cur_p = p;
+    if (!parserIsEof(cur_p) && parserPeek(cur_p).kind == TokenKind::OpenBrace) {
+        cur_p = parserAdvance(cur_p);
+    }
+
+    while (!parserIsEof(cur_p) && parserPeek(cur_p).kind != TokenKind::CloseBrace) {
+        cur_p = parseStatement(cur_p);
+    }
+
+    if (!parserIsEof(cur_p) && parserPeek(cur_p).kind == TokenKind::CloseBrace) {
+        cur_p = parserAdvance(cur_p);
+    }
+    return cur_p;
+}
+
+pub func parseStatement(p: Parser) -> Parser {
+    let tok = parserPeek(p);
+    let span = tok.span;
+    let k = tok.kind;
+
+    if (k == TokenKind::KeywordLet) {
+        let mut cur_p = parserAdvance(p);
+        let mut is_mut = false;
+        if (!parserIsEof(cur_p) && parserPeek(cur_p).kind == TokenKind::KeywordMut) {
+            is_mut = true;
+            cur_p = parserAdvance(cur_p);
+        }
+        let var_name = parserPeek(cur_p).text;
+        cur_p = parserAdvance(cur_p);
+
+        let mut var_type = "var";
+        if (!parserIsEof(cur_p) && parserPeek(cur_p).kind == TokenKind::Colon) {
+            cur_p = parserAdvance(cur_p);
+            let type_end = scanTypeAnnotationEnd(cur_p);
+            var_type = typeAnnotationText(cur_p, type_end);
+            cur_p = parserAdvanceTo(cur_p, type_end);
+        }
+
+        let mut node_kind = AstNodeKind::LetStmt;
+        if (is_mut) { node_kind = AstNodeKind::MutStmt; }
+
+        // op "=" marks a binding with an initializer; "" marks a declaration without one
+        let mut init_op = "";
+        if (!parserIsEof(cur_p) && parserPeek(cur_p).kind == TokenKind::Equal) {
+            cur_p = parserAdvance(cur_p);
+            cur_p = parseExpression(cur_p);
+            init_op = "=";
+        }
+
+        cur_p = parserEmitFull(cur_p, node_kind, var_name, span.line, span.column, 0, var_type, var_name, init_op, 0);
+
+        if (!parserIsEof(cur_p) && parserPeek(cur_p).kind == TokenKind::Semicolon) {
+            cur_p = parserAdvance(cur_p);
+        }
+        return cur_p;
+    }
+
+    if (k == TokenKind::KeywordIf) {
+        let mut cur_p = parserAdvance(p);
+        cur_p = parseExpression(cur_p);
+        cur_p = parserEmit(cur_p, AstNodeKind::IfStmt, "if", span.line, span.column, 1, "branch");
+        cur_p = parseBlock(cur_p);
+
+        if (!parserIsEof(cur_p) && parserPeek(cur_p).kind == TokenKind::KeywordElse) {
+            cur_p = parserAdvance(cur_p);
+            cur_p = parserEmit(cur_p, AstNodeKind::IfStmt, "else", span.line, span.column, 1, "branch_else");
+            if (!parserIsEof(cur_p) && parserPeek(cur_p).kind == TokenKind::KeywordIf) {
+                cur_p = parseStatement(cur_p);
+            } else {
+                cur_p = parseBlock(cur_p);
+            }
+        }
+        cur_p = parserEmit(cur_p, AstNodeKind::IfStmt, "if_end", span.line, span.column, 0, "branch_end");
+        return cur_p;
+    }
+
+    if (k == TokenKind::KeywordWhile) {
+        let mut cur_p = parserAdvance(p);
+        cur_p = parserEmit(cur_p, AstNodeKind::WhileStmt, "while_start", span.line, span.column, 1, "loop_start");
+        cur_p = parseExpression(cur_p);
+        cur_p = parserEmit(cur_p, AstNodeKind::WhileStmt, "while_cond", span.line, span.column, 1, "loop_cond");
+        cur_p = parseBlock(cur_p);
+        cur_p = parserEmit(cur_p, AstNodeKind::WhileStmt, "while_end", span.line, span.column, 0, "loop_end");
+        return cur_p;
+    }
+
+    if (k == TokenKind::KeywordFor) {
+        return parseForStatement(parserAdvance(p), span.line, span.column);
+    }
+
+    if (k == TokenKind::KeywordMatch) {
+        let mut cur_p = parserAdvance(p);
+        cur_p = parserEmit(cur_p, AstNodeKind::MatchStmt, "match", span.line, span.column, 1, "pattern");
+        cur_p = parseExpression(cur_p);
+        cur_p = parseBlock(cur_p);
+        return cur_p;
+    }
+
+    if (k == TokenKind::KeywordReturn) {
+        let mut cur_p = parserAdvance(p);
+        let mut expr_count = 0;
+        if (!parserIsEof(cur_p) && parserPeek(cur_p).kind != TokenKind::Semicolon && parserPeek(cur_p).kind != TokenKind::CloseBrace) {
+            cur_p = parseExpression(cur_p);
+            expr_count = 1;
+        }
+        cur_p = parserEmit(cur_p, AstNodeKind::ReturnStmt, "return", span.line, span.column, expr_count, "control");
+        if (!parserIsEof(cur_p) && parserPeek(cur_p).kind == TokenKind::Semicolon) {
+            cur_p = parserAdvance(cur_p);
+        }
+        return cur_p;
+    }
+
+    if (k == TokenKind::KeywordDrop) {
+        let mut cur_p = parserAdvance(p);
+        // `drop<T>(value)` (std.mem's generic spelling) is the same statement: skip the type arguments
+        if (!parserIsEof(cur_p) && parserPeek(cur_p).kind == TokenKind::Less) {
+            let mut depth = 0;
+            let mut skipping = true;
+            while (skipping && !parserIsEof(cur_p)) {
+                let tk = parserPeek(cur_p).kind;
+                if (tk == TokenKind::Less) { depth = depth + 1; }
+                if (tk == TokenKind::Greater) { depth = depth - 1; }
+                cur_p = parserAdvance(cur_p);
+                if (depth == 0) { skipping = false; }
+            }
+        }
+        let nodes_before = veclen<AstNode>(cur_p.nodes);
+        cur_p = parseExpression(cur_p);
+        let mut drop_target = "";
+        let mut drop_field = "";
+        let n_count = veclen<AstNode>(cur_p.nodes);
+        if (n_count == nodes_before + 1) {
+            let last_node = get<AstNode>(cur_p.nodes, n_count - 1);
+            if (last_node.kind == AstNodeKind::IdentifierExpr) {
+                drop_target = last_node.name;
+            }
+        }
+        if (n_count == nodes_before + 2) {
+            // `drop(binding.field)` destroys one owned field of a local struct
+            let base_node = get<AstNode>(cur_p.nodes, n_count - 2);
+            let member_node = get<AstNode>(cur_p.nodes, n_count - 1);
+            if (base_node.kind == AstNodeKind::IdentifierExpr) {
+                if (member_node.kind == AstNodeKind::MemberAccessExpr) {
+                    drop_target = base_node.name;
+                    drop_field = member_node.name;
+                }
+            }
+        }
+        cur_p = parserEmitVal(cur_p, AstNodeKind::DropStmt, drop_target, span.line, span.column, 1, "cleanup", drop_field);
+        if (!parserIsEof(cur_p) && parserPeek(cur_p).kind == TokenKind::Semicolon) {
+            cur_p = parserAdvance(cur_p);
+        }
+        return cur_p;
+    }
+
+    if (k == TokenKind::KeywordBreak) {
+        let mut cur_p = parserAdvance(p);
+        cur_p = parserEmit(cur_p, AstNodeKind::BreakStmt, "break", span.line, span.column, 0, "control");
+        if (!parserIsEof(cur_p) && parserPeek(cur_p).kind == TokenKind::Semicolon) {
+            cur_p = parserAdvance(cur_p);
+        }
+        return cur_p;
+    }
+
+    if (k == TokenKind::KeywordContinue) {
+        let mut cur_p = parserAdvance(p);
+        cur_p = parserEmit(cur_p, AstNodeKind::ContinueStmt, "continue", span.line, span.column, 0, "control");
+        if (!parserIsEof(cur_p) && parserPeek(cur_p).kind == TokenKind::Semicolon) {
+            cur_p = parserAdvance(cur_p);
+        }
+        return cur_p;
+    }
+
+    if (k == TokenKind::OpenBrace) {
+        // Bare block: its bindings go out of scope (and are destroyed) at the closing brace
+        let mut block_p = parserEmit(p, AstNodeKind::BlockStmt, "block_start", span.line, span.column, 0, "block");
+        block_p = parseBlock(block_p);
+        return parserEmit(block_p, AstNodeKind::BlockStmt, "block_end", span.line, span.column, 0, "block");
+    }
+
+    // Member assignment `x.a.b = expr;`: the value, then the object path, then a set_field node (post-order)
+    if (k == TokenKind::Identifier && parserPeekNext(p).kind == TokenKind::Dot) {
+        let n_toks = veclen<Token>(p.tokens);
+        let mut j = p.cursor + 1;
+        while (j + 1 < n_toks && get<Token>(p.tokens, j).kind == TokenKind::Dot && get<Token>(p.tokens, j + 1).kind == TokenKind::Identifier) {
+            j = j + 2;
+        }
+        if (j < n_toks && j > p.cursor + 1 && get<Token>(p.tokens, j).kind == TokenKind::Equal) {
+            let path_start = p.cursor;
+            let field_tok = get<Token>(p.tokens, j - 1);
+            let mut cur_p = parserAdvanceTo(p, j + 1);
+            cur_p = parseExpression(cur_p);
+            cur_p = parserEmitFull(cur_p, AstNodeKind::IdentifierExpr, tok.text, span.line, span.column, 0, "ident", tok.text, "", 0);
+            let mut q = path_start + 2;
+            while (q < j - 1) {
+                let mt = get<Token>(p.tokens, q);
+                cur_p = parserEmitFull(cur_p, AstNodeKind::MemberAccessExpr, mt.text, mt.span.line, mt.span.column, 1, "member", mt.text, "get_field", 0 - 1);
+                q = q + 2;
+            }
+            cur_p = parserEmitFull(cur_p, AstNodeKind::MemberAccessExpr, field_tok.text, field_tok.span.line, field_tok.span.column, 2, "member", field_tok.text, "set_field", 0 - 1);
+            if (!parserIsEof(cur_p) && parserPeek(cur_p).kind == TokenKind::Semicolon) {
+                cur_p = parserAdvance(cur_p);
+            }
+            return cur_p;
+        }
+    }
+
+    // Assignment or Expression Statement
+    if (k == TokenKind::Identifier) {
+        let next_tok = parserPeekNext(p);
+        if (next_tok.kind == TokenKind::Equal || next_tok.kind == TokenKind::PlusEqual ||
+            next_tok.kind == TokenKind::MinusEqual || next_tok.kind == TokenKind::StarEqual ||
+            next_tok.kind == TokenKind::SlashEqual) {
+            let var_name = tok.text;
+            let assign_op = next_tok.text;
+            let mut cur_p = parserAdvance(p);      // past id
+            cur_p = parserAdvance(cur_p);          // past assignment op
+            cur_p = parseExpression(cur_p);
+            cur_p = parserEmitFull(cur_p, AstNodeKind::AssignStmt, var_name, span.line, span.column, 1, "assign", var_name, assign_op, 0);
+            if (!parserIsEof(cur_p) && parserPeek(cur_p).kind == TokenKind::Semicolon) {
+                cur_p = parserAdvance(cur_p);
+            }
+            return cur_p;
+        }
+    }
+
+    // Default: Expression statement
+    let mut cur_p = parseExpression(p);
+    if (!parserIsEof(cur_p) && parserPeek(cur_p).kind == TokenKind::Semicolon) {
+        cur_p = parserAdvance(cur_p);
+    }
+    return cur_p;
+}
+
+// -----------------------------------------------------------------------------
+// `expr?` desugaring (on tokens, before parsing)
+// -----------------------------------------------------------------------------
+
+/// Rewrites every `expr?` into statements the rest of the pipeline already compiles:
+///   let a = f(x)?;  ->  let __try_0 = f(x); if (!__try_0.is_ok) { return err<T, E>(__try_0.error); } let a = __try_0.value;
+/// T, E come from the enclosing function's return type (Option<T> uses is_some and none<T>()). A `?`
+/// whose statement cannot have one placed before it (while/for headers, else-if conditions, match
+/// arms, struct literal fields) stays a TryOp, so the program falls back to the Rust pipeline
+pub func desugarTryTokens(toks: Vec<Token>) -> Vec<Token> {
+    let n = veclen<Token>(toks);
+    let mut any = false;
+    let mut i = 0;
+    while (i < n) {
+        if (get<Token>(toks, i).kind == TokenKind::TryOp) { any = true; }
+        i = i + 1;
+    }
+    if (!any) { return toks; }
+    let mut out = vecNew<Token>();
+    let mut ret = vecNew<Token>();
+    let mut stmt_start = 0;
+    let mut depth = 0;
+    let mut counter = 0;
+    i = 0;
+    while (i < n) {
+        let t = get<Token>(toks, i);
+        if (t.kind == TokenKind::KeywordFunc) {
+            ret = trydsReturnType(toks, i);
+        }
+        let mut ostart = 0;
+        let mut hoist = false;
+        if (t.kind == TokenKind::TryOp) {
+            ostart = trydsOperandStart(out);
+            hoist = trydsCanHoist(out, stmt_start, ostart, ret);
+        }
+        if (hoist) {
+            let line = t.span.line;
+            let col = t.span.column;
+            let name = "__try_" + intToStr(counter);
+            counter = counter + 1;
+            let is_result = get<Token>(ret, 0).text == "Result";
+            let mut flag = "is_some";
+            if (is_result) { flag = "is_ok"; }
+            let mut nw = vecNew<Token>();
+            let mut k = 0;
+            while (k < stmt_start) {
+                nw = push<Token>(nw, get<Token>(out, k));
+                k = k + 1;
+            }
+            // let NAME = operand;
+            nw = push<Token>(nw, createToken(TokenKind::KeywordLet, "let", line, col));
+            nw = push<Token>(nw, createToken(TokenKind::Identifier, name, line, col));
+            nw = push<Token>(nw, createToken(TokenKind::Equal, "=", line, col));
+            k = ostart;
+            while (k < veclen<Token>(out)) {
+                nw = push<Token>(nw, get<Token>(out, k));
+                k = k + 1;
+            }
+            nw = push<Token>(nw, createToken(TokenKind::Semicolon, ";", line, col));
+            // if (!NAME.flag) { return err<T, E>(NAME.error); }   /   { return none<T>(); }
+            nw = push<Token>(nw, createToken(TokenKind::KeywordIf, "if", line, col));
+            nw = push<Token>(nw, createToken(TokenKind::OpenParen, "(", line, col));
+            nw = push<Token>(nw, createToken(TokenKind::Exclamation, "!", line, col));
+            nw = push<Token>(nw, createToken(TokenKind::Identifier, name, line, col));
+            nw = push<Token>(nw, createToken(TokenKind::Dot, ".", line, col));
+            nw = push<Token>(nw, createToken(TokenKind::Identifier, flag, line, col));
+            nw = push<Token>(nw, createToken(TokenKind::CloseParen, ")", line, col));
+            nw = push<Token>(nw, createToken(TokenKind::OpenBrace, "{", line, col));
+            nw = push<Token>(nw, createToken(TokenKind::KeywordReturn, "return", line, col));
+            if (is_result) {
+                nw = push<Token>(nw, createToken(TokenKind::Identifier, "err", line, col));
+            } else {
+                nw = push<Token>(nw, createToken(TokenKind::Identifier, "none", line, col));
+            }
+            // the return type's own generic arguments: Result<T, E> -> <T, E>
+            k = 1;
+            while (k < veclen<Token>(ret)) {
+                nw = push<Token>(nw, get<Token>(ret, k));
+                k = k + 1;
+            }
+            nw = push<Token>(nw, createToken(TokenKind::OpenParen, "(", line, col));
+            if (is_result) {
+                nw = push<Token>(nw, createToken(TokenKind::Identifier, name, line, col));
+                nw = push<Token>(nw, createToken(TokenKind::Dot, ".", line, col));
+                nw = push<Token>(nw, createToken(TokenKind::Identifier, "error", line, col));
+            }
+            nw = push<Token>(nw, createToken(TokenKind::CloseParen, ")", line, col));
+            nw = push<Token>(nw, createToken(TokenKind::Semicolon, ";", line, col));
+            nw = push<Token>(nw, createToken(TokenKind::CloseBrace, "}", line, col));
+            let hoisted_end = veclen<Token>(nw);
+            // the statement itself, with NAME.value in place of `operand?`
+            k = stmt_start;
+            while (k < ostart) {
+                nw = push<Token>(nw, get<Token>(out, k));
+                k = k + 1;
+            }
+            nw = push<Token>(nw, createToken(TokenKind::Identifier, name, line, col));
+            nw = push<Token>(nw, createToken(TokenKind::Dot, ".", line, col));
+            nw = push<Token>(nw, createToken(TokenKind::Identifier, "value", line, col));
+            stmt_start = hoisted_end;
+            out = nw;
+        } else {
+            out = push<Token>(out, t);
+            if (t.kind == TokenKind::OpenParen || t.kind == TokenKind::OpenBracket) { depth = depth + 1; }
+            if (t.kind == TokenKind::CloseParen || t.kind == TokenKind::CloseBracket) { depth = depth - 1; }
+            if (depth == 0 && (t.kind == TokenKind::Semicolon || t.kind == TokenKind::OpenBrace || t.kind == TokenKind::CloseBrace)) {
+                stmt_start = veclen<Token>(out);
+            }
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+/// Return type tokens of the function whose `func` keyword is at index at ("" when it has none)
+func trydsReturnType(toks: Vec<Token>, at: int) -> Vec<Token> {
+    let mut res = vecNew<Token>();
+    let n = veclen<Token>(toks);
+    let mut j = at + 1;
+    let mut depth = 0;
+    let mut found = false;
+    let mut done = false;
+    while (j < n && !done) {
+        let t = get<Token>(toks, j);
+        if (t.kind == TokenKind::OpenParen) { depth = depth + 1; }
+        if (t.kind == TokenKind::CloseParen) { depth = depth - 1; }
+        if (depth == 0 && (t.kind == TokenKind::OpenBrace || t.kind == TokenKind::Semicolon)) {
+            done = true;
+        } else if (found) {
+            res = push<Token>(res, t);
+        } else if (depth == 0 && t.kind == TokenKind::Arrow) {
+            found = true;
+        }
+        j = j + 1;
+    }
+    return res;
+}
+
+/// Index in out where the postfix expression ending out begins (a call, member or index chain)
+func trydsOperandStart(out: Vec<Token>) -> int {
+    let mut j = veclen<Token>(out) - 1;
+    while (j >= 0) {
+        let t = get<Token>(out, j);
+        if (t.kind == TokenKind::CloseParen || t.kind == TokenKind::CloseBracket) {
+            j = trydsMatchBack(out, j) - 1;
+            // generic arguments of a call: f<int, string>(x)
+            if (j >= 0 && get<Token>(out, j).kind == TokenKind::Greater) {
+                j = trydsMatchBack(out, j) - 1;
+            }
+            if (j < 0 || !(get<Token>(out, j).kind == TokenKind::Identifier)) {
+                return j + 1;
+            }
+        } else if (t.kind == TokenKind::Identifier || t.kind == TokenKind::IntLiteral || t.kind == TokenKind::StringLiteral ||
+                   t.kind == TokenKind::FloatLiteral || t.kind == TokenKind::CharLiteral || t.kind == TokenKind::BoolLiteral) {
+            if (j >= 1 && (get<Token>(out, j - 1).kind == TokenKind::Dot || get<Token>(out, j - 1).kind == TokenKind::ColonColon)) {
+                j = j - 2;
+            } else {
+                return j;
+            }
+        } else {
+            return j + 1;
+        }
+    }
+    return 0;
+}
+
+/// Index of the opener matching the closing ), ] or > at index at (-1 when unbalanced)
+func trydsMatchBack(out: Vec<Token>, at: int) -> int {
+    let close = get<Token>(out, at).text;
+    let mut open = "(";
+    if (close == "]") { open = "["; }
+    if (close == ">") { open = "<"; }
+    let mut depth = 0;
+    let mut j = at;
+    while (j >= 0) {
+        let tx = get<Token>(out, j).text;
+        if (tx == close) { depth = depth + 1; }
+        if (tx == open) {
+            depth = depth - 1;
+            if (depth == 0) { return j; }
+        }
+        j = j - 1;
+    }
+    return 0 - 1;
+}
+
+/// True when the statement starting at stmt_start can have the early return placed before it
+func trydsCanHoist(out: Vec<Token>, stmt_start: int, ostart: int, ret: Vec<Token>) -> bool {
+    let len_out = veclen<Token>(out);
+    if (veclen<Token>(ret) < 4) { return false; }
+    let rname = get<Token>(ret, 0).text;
+    if (!(rname == "Result" || rname == "Option") || !(get<Token>(ret, 1).kind == TokenKind::Less)) { return false; }
+    if (ostart < stmt_start || ostart >= len_out || stmt_start >= len_out) { return false; }
+    let first = get<Token>(out, stmt_start);
+    if (first.kind == TokenKind::KeywordWhile || first.kind == TokenKind::KeywordFor || first.kind == TokenKind::KeywordElse ||
+        first.kind == TokenKind::KeywordMatch) {
+        return false;
+    }
+    // a struct literal field (`x: f()?`) is not a statement
+    if (first.kind == TokenKind::Identifier && stmt_start + 1 < len_out && get<Token>(out, stmt_start + 1).kind == TokenKind::Colon) {
+        return false;
+    }
+    let mut k = stmt_start;
+    while (k < ostart) {
+        if (get<Token>(out, k).kind == TokenKind::FatArrow) { return false; }
+        k = k + 1;
+    }
+    return true;
+}
+
+// -----------------------------------------------------------------------------
+// Top-Level Item Parsing
+// -----------------------------------------------------------------------------
+
+pub func parseProgram(tokens: Vec<Token>) -> Vec<AstNode> {
+    let mut p = createParser(desugarTryTokens(tokens));
+
+    while (!parserIsEof(p)) {
+        let tok = parserPeek(p);
+        let k = tok.kind;
+        let span = tok.span;
+
+        if (k == TokenKind::KeywordModule) {
+            p = parserAdvance(p);
+            let mut mod_path = "";
+            let mod_span = span;
+            while (!parserIsEof(p) && parserPeek(p).kind != TokenKind::Semicolon) {
+                let mtok = parserPeek(p);
+                mod_path = mod_path + mtok.text;
+                p = parserAdvance(p);
+            }
+            p = parserEmit(p, AstNodeKind::ModuleDecl, mod_path, mod_span.line, mod_span.column, 0, "module");
+            if (!parserIsEof(p) && parserPeek(p).kind == TokenKind::Semicolon) { p = parserAdvance(p); }
+        } else if (k == TokenKind::StreamImportOp) {
+            p = parserAdvance(p);
+            let mut import_path = "";
+            let imp_span = span;
+            while (!parserIsEof(p) && parserPeek(p).kind != TokenKind::Semicolon && parserPeek(p).span.line == imp_span.line) {
+                let itok = parserPeek(p);
+                import_path = import_path + itok.text;
+                p = parserAdvance(p);
+            }
+            p = parserEmitVal(p, AstNodeKind::HeaderImport, "import", imp_span.line, imp_span.column, 0, "import", import_path);
+            if (!parserIsEof(p) && parserPeek(p).kind == TokenKind::Semicolon) { p = parserAdvance(p); }
+        } else if (k == TokenKind::KeywordPub) {
+            p = parserAdvance(p);
+        } else if (k == TokenKind::KeywordStruct) {
+            p = parserAdvance(p);
+            let struct_name = parserPeek(p).text;
+            let struct_span = parserPeek(p).span;
+            p = parserAdvance(p);
+
+            let mut field_names = vecNew<string>();
+            let mut field_spans = vecNew<Span>();
+            let mut field_types = vecNew<string>();
+            if (!parserIsEof(p) && parserPeek(p).kind == TokenKind::OpenBrace) {
+                p = parserAdvance(p);
+                while (!parserIsEof(p) && parserPeek(p).kind != TokenKind::CloseBrace) {
+                    if (parserPeek(p).kind == TokenKind::Identifier) {
+                        let mut fname = parserPeek(p).text;
+                        let mut fspan = parserPeek(p).span;
+                        let mut ftype = "int";
+                        if (parserPeekNext(p).kind == TokenKind::Colon) {
+                            // `name: Type`
+                            p = parserAdvance(p);
+                            p = parserAdvance(p);
+                            let ftype_end = scanTypeAnnotationEnd(p);
+                            ftype = typeAnnotationText(p, ftype_end);
+                            p = parserAdvanceTo(p, ftype_end);
+                        } else {
+                            // C-style `Type name;`
+                            let ctype_end = scanTypeAnnotationEnd(p);
+                            ftype = typeAnnotationText(p, ctype_end);
+                            p = parserAdvanceTo(p, ctype_end);
+                            if (!parserIsEof(p) && parserPeek(p).kind == TokenKind::Identifier) {
+                                fname = parserPeek(p).text;
+                                fspan = parserPeek(p).span;
+                                p = parserAdvance(p);
+                            }
+                        }
+                        field_names = push<string>(field_names, fname);
+                        field_spans = push<Span>(field_spans, fspan);
+                        field_types = push<string>(field_types, ftype);
+                        if (!parserIsEof(p)) {
+                            let sep_kind = parserPeek(p).kind;
+                            if (sep_kind == TokenKind::Comma || sep_kind == TokenKind::Semicolon) {
+                                p = parserAdvance(p);
+                            }
+                        }
+                    } else {
+                        p = parserAdvance(p);
+                    }
+                }
+                if (!parserIsEof(p) && parserPeek(p).kind == TokenKind::CloseBrace) {
+                    p = parserAdvance(p);
+                }
+            }
+            let field_count = veclen<string>(field_names);
+            let struct_id = p.next_node_id + field_count;
+            let mut fi = 0;
+            while (fi < field_count) {
+                let fname = get<string>(field_names, fi);
+                let fspan = get<Span>(field_spans, fi);
+                let ftype = get<string>(field_types, fi);
+                let fnode = createAstNodeFull(p.next_node_id, AstNodeKind::VarDecl, fname, fspan.line, fspan.column, 0, ftype, struct_name, struct_id, "", 0, "");
+                p = parserEmitNode(p, fnode);
+                fi = fi + 1;
+            }
+            p = parserEmit(p, AstNodeKind::StructDecl, struct_name, struct_span.line, struct_span.column, field_count, "struct");
+        } else if (k == TokenKind::KeywordEnum) {
+            p = parserAdvance(p);
+            let enum_name = parserPeek(p).text;
+            let enum_span = parserPeek(p).span;
+            p = parserAdvance(p);
+
+            let mut variant_names = vecNew<string>();
+            let mut variant_spans = vecNew<Span>();
+            if (!parserIsEof(p) && parserPeek(p).kind == TokenKind::OpenBrace) {
+                p = parserAdvance(p);
+                while (!parserIsEof(p) && parserPeek(p).kind != TokenKind::CloseBrace) {
+                    if (parserPeek(p).kind == TokenKind::Identifier) {
+                        let vname = parserPeek(p).text;
+                        let vspan = parserPeek(p).span;
+                        p = parserAdvance(p);
+                        variant_names = push<string>(variant_names, vname);
+                        variant_spans = push<Span>(variant_spans, vspan);
+                        if (!parserIsEof(p) && parserPeek(p).kind == TokenKind::Comma) {
+                            p = parserAdvance(p);
+                        }
+                    } else {
+                        p = parserAdvance(p);
+                    }
+                }
+                if (!parserIsEof(p) && parserPeek(p).kind == TokenKind::CloseBrace) {
+                    p = parserAdvance(p);
+                }
+            }
+            let variant_count = veclen<string>(variant_names);
+            let enum_id = p.next_node_id + variant_count;
+            let mut vi = 0;
+            while (vi < variant_count) {
+                let vname = get<string>(variant_names, vi);
+                let vspan = get<Span>(variant_spans, vi);
+                let vnode = createAstNodeFull(p.next_node_id, AstNodeKind::VarDecl, vname, vspan.line, vspan.column, 0, "enum_variant", enum_name, enum_id, "", 0, "");
+                p = parserEmitNode(p, vnode);
+                vi = vi + 1;
+            }
+            p = parserEmit(p, AstNodeKind::EnumDecl, enum_name, enum_span.line, enum_span.column, variant_count, "enum");
+        } else if (k == TokenKind::KeywordTrait) {
+            p = parserAdvance(p);
+            let trait_name = parserPeek(p).text;
+            let trait_span = parserPeek(p).span;
+            p = parserAdvance(p);
+            p = parserSkipBalancedBlock(p);
+            p = parserEmit(p, AstNodeKind::TraitDecl, trait_name, trait_span.line, trait_span.column, 0, "trait");
+        } else if (k == TokenKind::KeywordImpl) {
+            p = parserAdvance(p);
+            let first_name = parserPeek(p).text;
+            let impl_span = parserPeek(p).span;
+            p = parserAdvance(p);
+            let mut trait_name = "";
+            let mut type_name = first_name;
+
+            if (!parserIsEof(p) && parserPeek(p).text == "for") {
+                p = parserAdvance(p);
+                trait_name = first_name;
+                type_name = parserPeek(p).text;
+                p = parserAdvance(p);
+            }
+            // Methods are compiled as functions named `Type.method` (Drop hooks as `Type.drop(self)`)
+            p = parseImplMethods(p, type_name);
+            p = parserEmitVal(p, AstNodeKind::ImplBlock, type_name, impl_span.line, impl_span.column, 0, trait_name, trait_name);
+        } else if (k == TokenKind::KeywordFunc) {
+            p = parserAdvance(p);
+            p = parseFunctionDecl(p, "");
+        } else {
+            p = parserAdvance(p);
+        }
+    }
+
+    return p.nodes;
+}
+
+/// Parses a function declaration starting at its name token; owner_type is set for impl methods
+pub func parseFunctionDecl(p_in: Parser, owner_type: string) -> Parser {
+    let mut p = p_in;
+    let mut fn_name = parserPeek(p).text;
+    if (owner_type != "") {
+        // Methods of an impl block are lowered as functions named `Type.method`
+        fn_name = owner_type + "." + fn_name;
+    }
+    let fn_span = parserPeek(p).span;
+    p = parserAdvance(p);
+
+    // Parameters
+    let mut param_count = 0;
+    let mut param_names = vecNew<string>();
+    let mut param_types = vecNew<string>();
+
+    if (!parserIsEof(p) && parserPeek(p).kind == TokenKind::OpenParen) {
+        p = parserAdvance(p);
+        while (!parserIsEof(p) && parserPeek(p).kind != TokenKind::CloseParen) {
+            if (parserPeek(p).kind == TokenKind::Identifier) {
+                // C-style `Type name` parameters (`int n`, `Vec<T> v`) put the type first
+                let c_type_end = scanTypeAnnotationEnd(p);
+                let mut c_type = "";
+                if (c_type_end < veclen<Token>(p.tokens) && get<Token>(p.tokens, c_type_end).kind == TokenKind::Identifier) {
+                    c_type = typeAnnotationText(p, c_type_end);
+                    p = parserAdvanceTo(p, c_type_end);
+                }
+                let pname = parserPeek(p).text;
+                p = parserAdvance(p);
+                let mut ptype = "int";
+                if (c_type != "") {
+                    ptype = c_type;
+                } else if (pname == "self" && owner_type != "") {
+                    ptype = owner_type;
+                }
+                if (!parserIsEof(p) && parserPeek(p).kind == TokenKind::Colon) {
+                    p = parserAdvance(p);
+                    let ptype_end = scanTypeAnnotationEnd(p);
+                    ptype = typeAnnotationText(p, ptype_end);
+                    p = parserAdvanceTo(p, ptype_end);
+                }
+                param_names = push<string>(param_names, pname);
+                param_types = push<string>(param_types, ptype);
+                param_count = param_count + 1;
+                if (!parserIsEof(p) && parserPeek(p).kind == TokenKind::Comma) {
+                    p = parserAdvance(p);
+                }
+            } else {
+                p = parserAdvance(p);
+            }
+        }
+        if (!parserIsEof(p) && parserPeek(p).kind == TokenKind::CloseParen) {
+            p = parserAdvance(p);
+        }
+    }
+
+    // Return type
+    let mut ret_type = "void";
+    if (!parserIsEof(p) && parserPeek(p).kind == TokenKind::Arrow) {
+        p = parserAdvance(p);
+        let ret_end = scanTypeAnnotationEnd(p);
+        ret_type = typeAnnotationText(p, ret_end);
+        p = parserAdvanceTo(p, ret_end);
+    }
+
+    let fn_id = p.next_node_id;
+    p = parserEmit(p, AstNodeKind::FunctionDecl, fn_name, fn_span.line, fn_span.column, param_count, ret_type);
+    p = parserSetFnId(p, fn_id);
+
+    let p_len = veclen<string>(param_names);
+    let mut pi = 0;
+    while (pi < p_len) {
+        let pname = get<string>(param_names, pi);
+        let ptype = get<string>(param_types, pi);
+        p = parserEmitFull(p, AstNodeKind::Parameter, pname, fn_span.line, fn_span.column, 0, ptype, pname, "param", pi);
+        pi = pi + 1;
+    }
+
+    p = parseBlock(p);
+    p = parserSetFnId(p, 0);
+    return p;
+}
+
+
+/// Parses the methods of an impl block body as functions owned by type_name
+pub func parseImplMethods(p_in: Parser, type_name: string) -> Parser {
+    let mut p = p_in;
+    if (parserIsEof(p) || parserPeek(p).kind != TokenKind::OpenBrace) {
+        return p;
+    }
+    p = parserAdvance(p);
+    while (!parserIsEof(p) && parserPeek(p).kind != TokenKind::CloseBrace) {
+        if (parserPeek(p).kind == TokenKind::KeywordFunc) {
+            p = parserAdvance(p);
+            p = parseFunctionDecl(p, type_name);
+        } else {
+            p = parserAdvance(p);
+        }
+    }
+    if (!parserIsEof(p) && parserPeek(p).kind == TokenKind::CloseBrace) {
+        p = parserAdvance(p);
+    }
+    return p;
+}

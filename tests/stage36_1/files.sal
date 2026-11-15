@@ -1,0 +1,164 @@
+module main;
+
+// Stage 36.1 file I/O: open/read/write/seek/flush/close, concurrent files, copy, cancellation,
+// and the blocking detector (a legacy blocking call made on an async worker is reported).
+
+><salivo.std.core::{Result, ok, err, panic};
+><salivo.std.runtime::{
+    AioError, Runtime, Task, AsyncFile, Buffer,
+    runtimeCreate, runtimeRun, runtimeShutdown, runtimeJoin, runtimeDestroy, runtimeStat,
+    spawn, join, awaitTask, release, cancel, sleep, blocking,
+    fileOpen, fileRead, fileWrite, fileWriteText, fileSeek, fileFlush, fileClose,
+    modeRead, modeCreate, modeAppend, modeReadWrite,
+    bufferNew, bufferFree, bufferGet, bufferSet, bufferText
+};
+
+func must(r: Result<int, AioError>, what: string) -> int {
+    if (!r.is_ok) { panic("FAIL: " + what); }
+    return r.value;
+}
+
+func mustTask(r: Result<Task, AioError>) -> Task {
+    if (!r.is_ok) { panic("FAIL: spawn"); }
+    return r.value;
+}
+
+func mustFile(r: Result<AsyncFile, AioError>) -> AsyncFile {
+    if (!r.is_ok) { panic("FAIL: open"); }
+    return r.value;
+}
+
+func mustBuf(n: int) -> Buffer {
+    let r = bufferNew(n);
+    if (!r.is_ok) { panic("FAIL: buffer"); }
+    return r.value;
+}
+
+func expectErr(r: Result<int, AioError>, e: AioError, what: string) {
+    if (r.is_ok) { panic("FAIL (expected error): " + what); }
+    if (r.error != e) { panic("FAIL (wrong error): " + what); }
+}
+
+func pathFor(i: int) -> string {
+    return $"stage36_1_file_{i}.tmp";
+}
+
+// Writes 64 KiB of pattern i, reads it back through a second handle, verifies, deletes.
+func fileWorker(i: int) -> int {
+    let size = 65536;
+    let path = pathFor(i);
+    let b = mustBuf(size);
+    let mut k = 0;
+    while (k < size) {
+        must(bufferSet(b, k, (k + i) % 251), "fill");
+        k = k + 1;
+    }
+    let w = mustFile(fileOpen(path, modeCreate()));
+    if (must(fileWrite(w, b, size), "write") != size) { panic("FAIL: short file write"); }
+    must(fileFlush(w), "flush");
+    must(fileClose(w), "close w");
+    let r = mustFile(fileOpen(path, modeRead()));
+    let rb = mustBuf(size);
+    let mut got = 0;
+    let mut open = true;
+    while (open) {
+        let n = fileRead(r, rb, 4099);
+        if (n.is_ok) {
+            let mut j = 0;
+            while (j < n.value) {
+                if (bufferGet(rb, j) != (got + j + i) % 251) { panic("FAIL: file data corrupted"); }
+                j = j + 1;
+            }
+            got = got + n.value;
+        } else {
+            if (n.error != AioError::Eof) { panic("FAIL: read error"); }
+            open = false;
+        }
+    }
+    if (got != size) { panic("FAIL: file length"); }
+    must(fileClose(r), "close r");
+    must(bufferFree(b), "f1");
+    must(bufferFree(rb), "f2");
+    return got;
+}
+
+func legacySleeper(ms: int) -> int {
+    rtsleepms(ms);
+    return 0;
+}
+
+func blockingJob(ms: int) -> int {
+    rtsleepms(ms);
+    return ms * 2;
+}
+
+func filesRoot(arg: int) -> int {
+    // basics: write, seek, overwrite, append, read back
+    let f = mustFile(fileOpen("stage36_1_basic.tmp", modeReadWrite()));
+    must(fileWriteText(f, "hello async world"), "write text");
+    if (must(fileSeek(f, 6, 0), "seek") != 6) { panic("FAIL: seek position"); }
+    must(fileWriteText(f, "ASYNC"), "overwrite");
+    if (must(fileSeek(f, 0, 2), "seek end") != 17) { panic("FAIL: file size"); }
+    must(fileSeek(f, 0, 0), "rewind");
+    let b = mustBuf(64);
+    let n = must(fileRead(f, b, 64), "read back");
+    if (bufferText(b, n) != "hello ASYNC world") { panic("FAIL: file contents"); }
+    expectErr(fileRead(f, b, 64), AioError::Eof, "read at end");
+    expectErr(fileSeek(f, -100, 1), AioError::InvalidArgument, "negative position");
+    must(fileClose(f), "close");
+    let ap = mustFile(fileOpen("stage36_1_basic.tmp", modeAppend()));
+    must(fileWriteText(ap, "!"), "append");
+    must(fileClose(ap), "close append");
+    let rd = mustFile(fileOpen("stage36_1_basic.tmp", modeRead()));
+    let n2 = must(fileRead(rd, b, 64), "read appended");
+    if (bufferText(b, n2) != "hello ASYNC world!") { panic("FAIL: append"); }
+    must(fileClose(rd), "close rd");
+    expectErr(fileClose(rd), AioError::InvalidHandle, "double close");
+    expectErr(fileRead(rd, b, 1), AioError::InvalidHandle, "read after close");
+    let missing = fileOpen("stage36_1_does_not_exist.tmp", modeRead());
+    if (missing.is_ok || missing.error != AioError::Os) { panic("FAIL: missing file"); }
+    if (rtaiolastoserror() != 2) { panic("FAIL: expected OS error 2 (file not found)"); }
+    rtcfileremove("stage36_1_basic.tmp");
+    must(bufferFree(b), "free");
+    outln("PASS file-basics");
+
+    // 8 files concurrently
+    let mut i = 0;
+    let mut hs = 0;
+    let t1 = mustTask(spawn(fileWorker, 1));
+    let t2 = mustTask(spawn(fileWorker, 2));
+    let t3 = mustTask(spawn(fileWorker, 3));
+    let t4 = mustTask(spawn(fileWorker, 4));
+    let t5 = mustTask(spawn(fileWorker, 5));
+    let t6 = mustTask(spawn(fileWorker, 6));
+    let t7 = mustTask(spawn(fileWorker, 7));
+    let t8 = mustTask(spawn(fileWorker, 8));
+    let total = must(join(t1), "1") + must(join(t2), "2") + must(join(t3), "3") + must(join(t4), "4")
+        + must(join(t5), "5") + must(join(t6), "6") + must(join(t7), "7") + must(join(t8), "8");
+    if (total != 8 * 65536) { panic("FAIL: concurrent files"); }
+    while (i < 8) {
+        rtcfileremove(pathFor(i + 1));
+        i = i + 1;
+    }
+    if (runtimeStat(Runtime { handle: arg }, 22) != 0) { panic("FAIL: file handles leaked"); }
+    outln("PASS file-concurrency");
+
+    // blocking work belongs on the blocking pool: it does not tie up an async worker
+    if (must(blocking(blockingJob, 20), "blocking pool") != 40) { panic("FAIL: blocking result"); }
+    if (runtimeStat(Runtime { handle: arg }, 16) != 0) { panic("FAIL: pool thread flagged as worker"); }
+    // ... while a legacy blocking sleep on a worker is detected
+    must(join(mustTask(spawn(legacySleeper, 5))), "legacy sleeper");
+    if (runtimeStat(Runtime { handle: arg }, 16) < 1) { panic("FAIL: blocking call on worker not detected"); }
+    outln("PASS blocking-detector");
+    return 0;
+}
+
+pub func main() -> int {
+    let rt = runtimeCreate(0).value;
+    must(runtimeRun(rt, filesRoot, rt.handle), "files");
+    must(runtimeShutdown(rt), "shutdown");
+    must(runtimeJoin(rt, 10000), "join");
+    must(runtimeDestroy(rt), "destroy");
+    outln("FILES OK");
+    return 0;
+}

@@ -1,0 +1,324 @@
+module compiler.stage3.optimizer.licm;
+// SPDX-License-Identifier: FSL-1.1-Apache-2.0
+
+><salivo.std.collections::{Vec, vecNew, veccap, push, get, set, veclen, HashMap, mapNew, put, has, lookupOr};
+><compiler.stage3.ssa::{SsaInstruction};
+><compiler.stage3.optimizer.optimizer_verifier::{optCopyText, optIsValueRef, DomInfo, computeDominators, domDominates, optRewriteOperands, optMinId, optMaxId, optIdTable};
+><compiler.stage3.optimizer.sccp::{storeCounts};
+
+/// Integer operations that cannot trap, so executing them before the loop is always safe
+/// (division and remainder may trap on zero and are never hoisted)
+pub func isHoistableOpcode(inst: SsaInstruction) -> bool {
+    let ty = inst.type_name;
+    if (ty != "int" && ty != "i64" && ty != "bool" && ty != "") {
+        return false;
+    }
+    let op = inst.opcode;
+    if (op == "const") {
+        return inst.str_val == "";
+    }
+    return op == "add" || op == "sub" || op == "mul" || op == "and" || op == "&&" || op == "or" || op == "||" ||
+        op == "not" || op == "!" || op == "icmp_eq" || op == "icmp_ne" || op == "icmp_slt" || op == "icmp_sgt" ||
+        op == "icmp_sle" || op == "icmp_sge";
+}
+
+/// Loop-invariant code motion: a hoistable computation inside a natural loop whose operands are all
+/// defined outside the loop moves to the loop's preheader (the single block entering the header
+/// from outside, ending in an unconditional jump to it). A second round lets nested loops move
+/// computations one level further out.
+pub func hoistLoopInvariants(insts: Vec<SsaInstruction>) -> Vec<SsaInstruction> {
+    // Phi nodes are listed program-wide by instruction id; renumbering would orphan them
+    let mut p = 0;
+    while (p < veclen<SsaInstruction>(insts)) {
+        if (get<SsaInstruction>(insts, p).opcode == "phi") { return insts; }
+        p = p + 1;
+    }
+    let first = hoistOnce(insts);
+    if (veclen<SsaInstruction>(first) == 0) {
+        return insts;
+    }
+    let second = hoistOnce(first);
+    if (veclen<SsaInstruction>(second) == 0) {
+        return first;
+    }
+    return second;
+}
+
+/// True when every value operand of inst is defined outside the loop (or already hoisted)
+func operandsInvariant(inst: SsaInstruction, base: int, def_block: HashMap<int, int>, in_loop: Vec<int>, loop_id: int, hoisted: HashMap<int, int>) -> bool {
+    return operandInvariant(inst.op1, inst, base, def_block, in_loop, loop_id, hoisted) &&
+        operandInvariant(inst.op2, inst, base, def_block, in_loop, loop_id, hoisted) &&
+        operandInvariant(inst.op3, inst, base, def_block, in_loop, loop_id, hoisted);
+}
+
+func operandInvariant(val: int, inst: SsaInstruction, base: int, def_block: HashMap<int, int>, in_loop: Vec<int>, loop_id: int, hoisted: HashMap<int, int>) -> bool {
+    if (!optIsValueRef(val, base, inst.id)) {
+        return true;
+    }
+    let db = lookupOr<int, int>(def_block, val, 0 - 1);
+    if (db < 0) {
+        return false;
+    }
+    if (get<int>(in_loop, db) != loop_id) {
+        return true;
+    }
+    // defined inside the loop: invariant only once hoisted to a preheader outside this loop
+    let pre = lookupOr<int, int>(hoisted, val, 0 - 1);
+    return pre >= 0 && get<int>(in_loop, pre) != loop_id;
+}
+
+/// One pass over every loop; returns an empty vector when nothing was hoisted
+func hoistOnce(insts: Vec<SsaInstruction>) -> Vec<SsaInstruction> {
+    let n = veclen<SsaInstruction>(insts);
+    let none = vecNew<SsaInstruction>();
+    if (n == 0) {
+        return none;
+    }
+    let dom = computeDominators(insts);
+    if (!dom.ok || dom.nblocks < 2) {
+        return none;
+    }
+    let base = get<SsaInstruction>(insts, 0).id;
+    let stores = storeCounts(insts);
+    let mut def_block = mapNew<int, int>();
+    let mut blk_begin = veccap<int>(dom.nblocks + 1);
+    let mut b = 0 - 1;
+    let mut k = 0;
+    while (k < n) {
+        let kb = get<int>(dom.block_of, k);
+        while (b < kb) {
+            blk_begin = push<int>(blk_begin, k);
+            b = b + 1;
+        }
+        def_block = put<int, int>(def_block, get<SsaInstruction>(insts, k).id, kb);
+        k = k + 1;
+    }
+    blk_begin = push<int>(blk_begin, n);
+
+    // in_loop[block] == loop_id marks membership of the loop being processed (no per-loop maps)
+    let mut in_loop = veccap<int>(dom.nblocks + 1);
+    let mut stack = veccap<int>(dom.nblocks + 1);
+    k = 0;
+    while (k < dom.nblocks) {
+        in_loop = push<int>(in_loop, 0 - 1);
+        stack = push<int>(stack, 0);
+        k = k + 1;
+    }
+    let mut hoisted = mapNew<int, int>();
+    let mut any = false;
+    let mut loop_id = 0;
+    let mut blk = 0;
+    while (blk < dom.nblocks) {
+        if (get<int>(dom.rpo_num, blk) >= 0) {
+            let mut s = get<int>(dom.succ_start, blk);
+            while (s < get<int>(dom.succ_start, blk + 1)) {
+                let h = get<int>(dom.succ, s);
+                if (h == blk || domDominates(dom, h, blk)) {
+                    // Back edge blk -> h: the loop is h plus every block reaching blk without passing h
+                    loop_id = loop_id + 1;
+                    set<int>(in_loop, h, loop_id);
+                    let mut members = vecNew<int>();
+                    members = push<int>(members, h);
+                    let mut top = 0;
+                    if (blk != h) {
+                        set<int>(in_loop, blk, loop_id);
+                        members = push<int>(members, blk);
+                        set<int>(stack, 0, blk);
+                        top = 1;
+                    }
+                    while (top > 0) {
+                        top = top - 1;
+                        let x = get<int>(stack, top);
+                        let mut p = get<int>(dom.pred_start, x);
+                        while (p < get<int>(dom.pred_start, x + 1)) {
+                            let pb = get<int>(dom.preds, p);
+                            if (get<int>(in_loop, pb) != loop_id && get<int>(dom.rpo_num, pb) >= 0) {
+                                set<int>(in_loop, pb, loop_id);
+                                members = push<int>(members, pb);
+                                set<int>(stack, top, pb);
+                                top = top + 1;
+                            }
+                            p = p + 1;
+                        }
+                    }
+                    let pre = uniquePreheader(dom, h, in_loop, loop_id);
+                    if (pre >= 0) {
+                        let mut changed = true;
+                        while (changed) {
+                            changed = false;
+                            let mut m = 0;
+                            while (m < veclen<int>(members)) {
+                                let mb = get<int>(members, m);
+                                let mut i = get<int>(blk_begin, mb);
+                                while (i < get<int>(blk_begin, mb + 1)) {
+                                    let inst = get<SsaInstruction>(insts, i);
+                                    // a parameter never assigned in the function is a load of a slot that never changes
+                                    let fixed_param = inst.opcode == "param" && inst.callee != "" && lookupOr<string, int>(stores, inst.callee, 0) == 0;
+                                    if (!has<int, int>(hoisted, inst.id) && (fixed_param || (inst.str_val == "" && isHoistableOpcode(inst))) &&
+                                        operandsInvariant(inst, base, def_block, in_loop, loop_id, hoisted)) {
+                                        hoisted = put<int, int>(hoisted, inst.id, pre);
+                                        changed = true;
+                                        any = true;
+                                    }
+                                    i = i + 1;
+                                }
+                                m = m + 1;
+                            }
+                        }
+                    }
+                }
+                s = s + 1;
+            }
+        }
+        blk = blk + 1;
+    }
+    if (!any) {
+        return none;
+    }
+    // Per preheader, the hoisted instruction indices in original order (linked through `next_of`)
+    let mut first_of = mapNew<int, int>();
+    let mut last_of = mapNew<int, int>();
+    let mut next_of = veccap<int>(n + 1);
+    k = 0;
+    while (k < n) {
+        next_of = push<int>(next_of, 0 - 1);
+        let pre = lookupOr<int, int>(hoisted, get<SsaInstruction>(insts, k).id, 0 - 1);
+        if (pre >= 0) {
+            if (has<int, int>(last_of, pre)) {
+                set<int>(next_of, lookupOr<int, int>(last_of, pre, 0), k);
+            } else {
+                first_of = put<int, int>(first_of, pre, k);
+            }
+            last_of = put<int, int>(last_of, pre, k);
+        }
+        k = k + 1;
+    }
+    // Rebuild: hoisted instructions leave their blocks and are placed before the preheader's
+    // terminating jump (or at its end when it falls through)
+    let mut res = veccap<SsaInstruction>(n);
+    let mut blk2 = 0;
+    while (blk2 < dom.nblocks) {
+        let from = get<int>(blk_begin, blk2);
+        let to = get<int>(blk_begin, blk2 + 1);
+        let block_label = get<SsaInstruction>(insts, from).label;
+        let mut i = from;
+        while (i < to) {
+            let inst = get<SsaInstruction>(insts, i);
+            let is_last = i == to - 1;
+            let is_term = is_last && (inst.opcode == "br" || inst.opcode == "cond_br" || inst.opcode == "ret");
+            if (is_term) {
+                res = placeHoisted(res, insts, first_of, next_of, blk2, block_label);
+            }
+            if (!has<int, int>(hoisted, inst.id)) {
+                res = push<SsaInstruction>(res, inst);
+            }
+            if (is_last && !is_term) {
+                res = placeHoisted(res, insts, first_of, next_of, blk2, block_label);
+            }
+            i = i + 1;
+        }
+        blk2 = blk2 + 1;
+    }
+    return renumberAscending(res);
+}
+
+/// Codegen requires instruction ids to ascend with position. After hoisting, the same set of ids is
+/// reassigned in positional order and every reference rewritten (defs still precede uses, so each
+/// operand stays below its user).
+func renumberAscending(insts: Vec<SsaInstruction>) -> Vec<SsaInstruction> {
+    let n = veclen<SsaInstruction>(insts);
+    let lo = optMinId(insts);
+    let hi = optMaxId(insts);
+    let mut present = optIdTable(lo, hi);
+    let mut k = 0;
+    while (k < n) {
+        set<int>(present, get<SsaInstruction>(insts, k).id - lo, 1);
+        k = k + 1;
+    }
+    // table[old - lo] = new id, in positional order over the ascending id set
+    let mut table = optIdTable(lo, hi);
+    let mut next = lo;
+    k = 0;
+    while (k < n) {
+        while (get<int>(present, next - lo) == 0) { next = next + 1; }
+        set<int>(table, get<SsaInstruction>(insts, k).id - lo, next);
+        next = next + 1;
+        k = k + 1;
+    }
+    let base = get<SsaInstruction>(insts, 0).id;
+    let mut res = veccap<SsaInstruction>(n);
+    k = 0;
+    while (k < n) {
+        let inst = get<SsaInstruction>(insts, k);
+        let rw = optRewriteOperands(inst, base, lo, table);
+        let new_id = get<int>(table, inst.id - lo);
+        let mut dest = rw.dest_var;
+        if (inst.dest_var == inst.id) { dest = new_id; }
+        res = push<SsaInstruction>(res, SsaInstruction {
+            id: new_id,
+            opcode: rw.opcode,
+            dest_var: dest,
+            op1: rw.op1,
+            op2: rw.op2,
+            op3: rw.op3,
+            fn_name: optCopyText(rw.fn_name),
+            callee: optCopyText(rw.callee),
+            str_val: optCopyText(rw.str_val),
+            label: optCopyText(rw.label),
+            type_name: optCopyText(rw.type_name),
+            nest: rw.nest,
+            nest_ty: optCopyText(rw.nest_ty),
+            line: rw.line,
+        });
+        k = k + 1;
+    }
+    return res;
+}
+
+/// The single block outside the loop that jumps to header h, when it has no other successor
+func uniquePreheader(dom: DomInfo, h: int, in_loop: Vec<int>, loop_id: int) -> int {
+    let mut pre = 0 - 1;
+    let mut count = 0;
+    let mut p = get<int>(dom.pred_start, h);
+    while (p < get<int>(dom.pred_start, h + 1)) {
+        let pb = get<int>(dom.preds, p);
+        if (get<int>(in_loop, pb) != loop_id) {
+            pre = pb;
+            count = count + 1;
+        }
+        p = p + 1;
+    }
+    if (count != 1) {
+        return 0 - 1;
+    }
+    if (get<int>(dom.succ_start, pre + 1) - get<int>(dom.succ_start, pre) != 1) {
+        return 0 - 1;
+    }
+    return pre;
+}
+
+func placeHoisted(res_in: Vec<SsaInstruction>, insts: Vec<SsaInstruction>, first_of: HashMap<int, int>, next_of: Vec<int>, blk: int, block_label: string) -> Vec<SsaInstruction> {
+    let mut res = res_in;
+    let mut k = lookupOr<int, int>(first_of, blk, 0 - 1);
+    while (k >= 0) {
+        let inst = get<SsaInstruction>(insts, k);
+        res = push<SsaInstruction>(res, SsaInstruction {
+            id: inst.id,
+            opcode: inst.opcode,
+            dest_var: inst.dest_var,
+            op1: inst.op1,
+            op2: inst.op2,
+            op3: inst.op3,
+            fn_name: optCopyText(inst.fn_name),
+            callee: optCopyText(inst.callee),
+            str_val: optCopyText(inst.str_val),
+            label: optCopyText(block_label),
+            type_name: optCopyText(inst.type_name),
+            nest: inst.nest,
+            nest_ty: inst.nest_ty,
+            line: inst.line,
+        });
+        k = get<int>(next_of, k);
+    }
+    return res;
+}

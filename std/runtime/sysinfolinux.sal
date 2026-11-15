@@ -1,0 +1,541 @@
+module runtime.sysinfolinux;
+// SPDX-License-Identifier: Apache-2.0
+
+// Linux OS implementation of the system-information layer (Phase 8, Module 3d, Linux port): process snapshots, memory,
+// CPU time and uptime from /proc, executable paths, mount and power. Ported line by line from
+// crates/salivo_backend/src/salivo_sys_runtime.c (the __linux__ section and the lock wrappers); the C code is the
+// specification. The Windows-only calls (performance counters, registry, services, icons, hardware facts, heap walks)
+// keep the C stubs' results on Linux. macOS keeps the C runtime.
+//
+// Layouts and constants (Linux x86-64 and arm64, musl and glibc):
+//   struct dirent (musl dirent.h, glibc bits/dirent.h): d_ino +0, d_off +8, d_reclen u16 +16, d_type +18, d_name +19
+//   struct timespec: tv_sec +0, tv_nsec +8; CLOCK_BOOTTIME 7
+//   sysconf: _SC_CLK_TCK 2, _SC_PAGESIZE 30, _SC_NPROCESSORS_ONLN 84
+//   reboot: RB_AUTOBOOT 0x01234567, RB_POWER_OFF 0x4321FEDC
+//   SYS_INVALID_ARG -7, SYS_OS -8, SYS_INVALID_HANDLE -10, no free handle -11, SYS_UNSUPPORTED -12
+//
+// Statics: the snapshot table (16 slots) is a lazily allocated block published with atomicCas, with a pthread mutex
+// initialised on the block (C: g_lx_snaps under the re-entrant sys_lock). The C entry points proc_snap, count, int, text
+// and free hold that lock; proc_path, mem, cpu, uptime, mount and power do not, and neither do these.
+
+extern "c" func salivo_sysinfo_x_malloc(size: int) -> int = "malloc";
+extern "c" func salivo_sysinfo_x_calloc(count: int, size: int) -> int = "calloc";
+extern "c" func salivo_sysinfo_x_realloc(ptr: int, size: int) -> int = "realloc";
+extern "c" func salivo_sysinfo_x_free(ptr: int) = "free";
+extern "c" func salivo_sysinfo_x_errno_location() -> int = "__errno_location";
+extern "c" func salivo_sysinfo_x_open(path: int, flags: i32) -> i32 = "open";
+extern "c" func salivo_sysinfo_x_read(fd: i32, buf: int, n: int) -> int = "read";
+extern "c" func salivo_sysinfo_x_close(fd: i32) -> i32 = "close";
+extern "c" func salivo_sysinfo_x_readlink(path: int, buf: int, n: int) -> int = "readlink";
+extern "c" func salivo_sysinfo_x_opendir(path: int) -> int = "opendir";
+extern "c" func salivo_sysinfo_x_readdir(dir: int) -> int = "readdir";
+extern "c" func salivo_sysinfo_x_closedir(dir: int) -> i32 = "closedir";
+extern "c" func salivo_sysinfo_x_sysconf(name: i32) -> int = "sysconf";
+extern "c" func salivo_sysinfo_x_clock_gettime(clk: i32, ts: int) -> i32 = "clock_gettime";
+extern "c" func salivo_sysinfo_x_mount(src: int, target: int, fstype: int, flags: int, data: int) -> i32 = "mount";
+extern "c" func salivo_sysinfo_x_sync() = "sync";
+extern "c" func salivo_sysinfo_x_reboot(cmd: i32) -> i32 = "reboot";
+extern "c" func salivo_sysinfo_x_pthread_mutex_init(m: int, attr: int) -> i32 = "pthread_mutex_init";
+extern "c" func salivo_sysinfo_x_pthread_mutex_lock(m: int) -> i32 = "pthread_mutex_lock";
+extern "c" func salivo_sysinfo_x_pthread_mutex_unlock(m: int) -> i32 = "pthread_mutex_unlock";
+
+// -----------------------------------------------------------------------------
+// C string and number helpers (NUL-terminated buffers, never read past the NUL)
+// -----------------------------------------------------------------------------
+
+func salivo_sysinfo_errno() -> int {
+    let p = salivo_sysinfo_x_errno_location();
+    let raw = (rtmemreadbyte(p, 0) & 255) | ((rtmemreadbyte(p, 1) & 255) << 8) | ((rtmemreadbyte(p, 2) & 255) << 16) | ((rtmemreadbyte(p, 3) & 255) << 24);
+    if ((raw & 2147483648) != 0) { return raw | (0 - 4294967296); }
+    return raw;
+}
+
+func salivo_sysinfo_cstrlen(p: int) -> int {
+    let mut n = 0;
+    while (rtmemreadbyte(p, n) != 0) { n = n + 1; }
+    return n;
+}
+
+func salivo_sysinfo_isspace(c: int) -> bool {
+    return c == 32 || (c >= 9 && c <= 13);
+}
+
+/// strtoll(p, &end, 10). mode 0 returns the value (saturating like strtoll), mode 1 the end pointer (p when there are no digits)
+func salivo_sysinfo_numscan(p: int, mode: int) -> int {
+    let mut i = p;
+    while (salivo_sysinfo_isspace(rtmemreadbyte(i, 0))) { i = i + 1; }
+    let mut neg = false;
+    let c0 = rtmemreadbyte(i, 0);
+    if (c0 == 45) { neg = true; i = i + 1; }
+    else if (c0 == 43) { i = i + 1; }
+    let ds = i;
+    // accumulate negatively so that -2^63 is representable; -922337203685477580 = LLONG_MIN / 10
+    let mut v = 0;
+    let mut over = false;
+    while (rtmemreadbyte(i, 0) >= 48 && rtmemreadbyte(i, 0) <= 57) {
+        let d = rtmemreadbyte(i, 0) - 48;
+        if (!over) {
+            if (v < (0 - 922337203685477580) || (v == (0 - 922337203685477580) && d > 8)) {
+                over = true;
+            } else {
+                v = v * 10 - d;
+            }
+        }
+        i = i + 1;
+    }
+    if (i == ds) {
+        if (mode == 1) { return p; }
+        return 0;
+    }
+    if (mode == 1) { return i; }
+    if (neg) {
+        if (over) { return 0 - 9223372036854775807 - 1; }
+        return v;
+    }
+    if (over || v == (0 - 9223372036854775807 - 1)) { return 9223372036854775807; }
+    return 0 - v;
+}
+
+func salivo_sysinfo_atoll(p: int) -> int {
+    return salivo_sysinfo_numscan(p, 0);
+}
+
+/// sscanf(p, "%lld %lld ...") for up to k numbers into out (i64 each); stops at the first failure like sscanf
+func salivo_sysinfo_scan(p: int, k: int, out: int) {
+    let mut q = p;
+    let mut i = 0;
+    while (i < k) {
+        let e = salivo_sysinfo_numscan(q, 1);
+        if (e == q) { return; }
+        rtmemwritei64(out, i * 8, salivo_sysinfo_numscan(q, 0));
+        q = e;
+        i = i + 1;
+    }
+}
+
+/// strstr: address of the first occurrence of the literal lit (n bytes) in the C string hay, or 0
+func salivo_sysinfo_strstr(hay: int, lit: int, n: int) -> int {
+    let mut i = 0;
+    while (rtmemreadbyte(hay, i) != 0) {
+        let mut k = 0;
+        while (k < n && rtmemreadbyte(hay, i + k) == rtmemreadbyte(lit, k)) { k = k + 1; }
+        if (k == n) { return hay + i; }
+        i = i + 1;
+    }
+    return 0;
+}
+
+/// Reads a small text file into buf (capacity cap >= 1); returns the length (0 when unreadable); buf is NUL-terminated
+func salivo_sysinfo_slurp(path: int, buf: int, cap: int) -> int {
+    let fd: int = salivo_sysinfo_x_open(path, 0);
+    if (fd < 0) { rtmemwritebyte(buf, 0, 0); return 0; }
+    let mut n = 0;
+    while (n < cap - 1) {
+        let r = salivo_sysinfo_x_read(fd, buf + n, cap - 1 - n);
+        if (r < 0) {
+            if (salivo_sysinfo_errno() == 4) { continue; }
+            break;
+        }
+        if (r == 0) { break; }
+        n = n + r;
+    }
+    let c: int = salivo_sysinfo_x_close(fd);
+    rtmemwritebyte(buf, n, 0);
+    return n;
+}
+
+/// sysconf(_SC_CLK_TCK), 100 when it is not positive
+func salivo_sysinfo_hz() -> int {
+    let t = salivo_sysinfo_x_sysconf(2);
+    if (t > 0) { return t; }
+    return 100;
+}
+
+/// Writes "/proc/" + the C string mid (or the decimal number num when mid is 0) + the C string tail into path
+/// (capacity cap), clamped; returns the length
+func salivo_sysinfo_procpath(path: int, cap: int, mid: int, num: int, tail: int) -> int {
+    let mut n = 0;
+    let head = rtstrtoptr("/proc/");
+    let mut i = 0;
+    while (rtmemreadbyte(head, i) != 0 && n < cap - 1) { rtmemwritebyte(path, n, rtmemreadbyte(head, i)); n = n + 1; i = i + 1; }
+    if (mid != 0) {
+        i = 0;
+        while (rtmemreadbyte(mid, i) != 0 && n < cap - 1) { rtmemwritebyte(path, n, rtmemreadbyte(mid, i)); n = n + 1; i = i + 1; }
+    } else {
+        let mut x = num;
+        if (num < 0 && n < cap - 1) { rtmemwritebyte(path, n, 45); n = n + 1; }
+        // decimal digits of |num|, built backwards in a small scratch
+        let tmp = salivo_sysinfo_x_malloc(24);
+        if (tmp != 0) {
+            let mut d = 0;
+            if (x == 0) { rtmemwritebyte(tmp, 0, 48); d = 1; }
+            while (x != 0) {
+                let mut dig = x % 10;
+                if (dig < 0) { dig = 0 - dig; }
+                rtmemwritebyte(tmp, d, 48 + dig);
+                d = d + 1;
+                x = x / 10;
+            }
+            while (d > 0 && n < cap - 1) { d = d - 1; rtmemwritebyte(path, n, rtmemreadbyte(tmp, d)); n = n + 1; }
+            salivo_sysinfo_x_free(tmp);
+        }
+    }
+    i = 0;
+    while (rtmemreadbyte(tail, i) != 0 && n < cap - 1) { rtmemwritebyte(path, n, rtmemreadbyte(tail, i)); n = n + 1; i = i + 1; }
+    rtmemwritebyte(path, n, 0);
+    return n;
+}
+
+// -----------------------------------------------------------------------------
+// Process snapshots from /proc (16 live at most)
+// State block: mutex +0 (64 bytes); slot h (1..16) at 64 + h * 32: used +0, n +8, ints +16 (15 i64 per process),
+// names +24 (64 bytes per process)
+// -----------------------------------------------------------------------------
+
+shared let mut salivo_sysinfo_snap_cell: [int; 1];
+
+func salivo_sysinfo_snap_state() -> int {
+    let cell = salivo_sysinfo_snap_cell;
+    let cur = atomicLoad(cell);
+    if (cur != 0) { return cur; }
+    let fresh = salivo_sysinfo_x_calloc(1, 64 + 17 * 32);
+    if (fresh == 0) { return 0; }
+    let m: int = salivo_sysinfo_x_pthread_mutex_init(fresh, 0);
+    let prev = atomicCas(cell, 0, fresh);
+    if (prev == 0) { return fresh; }
+    salivo_sysinfo_x_free(fresh);
+    return prev;
+}
+
+/// Fills the 15 ints v and the name (64 bytes) of the process whose /proc entry is de_name; false when it vanished
+func salivo_sysinfo_snap_one(de_name: int, v: int, name: int, path: int, buf: int, hz: int, page: int) -> bool {
+    salivo_sysinfo_procpath(path, 320, de_name, 0, rtstrtoptr("/stat"));
+    if (salivo_sysinfo_slurp(path, buf, 1024) == 0) { return false; }
+    // strchr(buf, '(') and strrchr(buf, ')')
+    let mut open = 0 - 1;
+    let mut close = 0 - 1;
+    let mut i = 0;
+    while (rtmemreadbyte(buf, i) != 0) {
+        let c = rtmemreadbyte(buf, i);
+        if (c == 40 && open < 0) { open = i; }
+        if (c == 41) { close = i; }
+        i = i + 1;
+    }
+    if (open < 0 || close < 0 || close < open) { return false; }
+    rtmemfill(v, 0, 120);
+    let mut len = close - open - 1;
+    if (len > 63) { len = 63; }
+    if (len > 0) { rtmemcopy(buf + open + 1, name, len); }
+    rtmemwritebyte(name, len, 0);
+    // fields after ") ": state ppid pgrp session tty tpgid flags minflt cminflt majflt cmajflt utime stime cutime cstime
+    // priority nice threads itreal starttime vsize rss
+    let state = rtmemreadbyte(buf, close + 1);
+    let mut st = 0;
+    if (state != 0) { st = rtmemreadbyte(buf, close + 2); } // "%c" reads the byte at close + 2 as is
+    let nums = salivo_sysinfo_x_calloc(21, 8);
+    if (nums == 0) { return false; }
+    if (st != 0) { salivo_sysinfo_scan(buf + close + 3, 21, nums); }
+    let ppid = rtmemreadi64(nums, 0);
+    let session = rtmemreadi64(nums, 16);
+    let utime = rtmemreadi64(nums, 80);
+    let stime = rtmemreadi64(nums, 88);
+    let threads = rtmemreadi64(nums, 128);
+    let start = rtmemreadi64(nums, 144);
+    let rss = rtmemreadi64(nums, 160);
+    salivo_sysinfo_x_free(nums);
+    rtmemwritei64(v, 0, salivo_sysinfo_atoll(de_name));
+    rtmemwritei64(v, 8, ppid);
+    rtmemwritei64(v, 16, threads);
+    rtmemwritei64(v, 32, session);
+    rtmemwritei64(v, 40, rss * page);
+    rtmemwritei64(v, 48, rss * page);
+    rtmemwritei64(v, 56, (utime + stime) * (10000000 / hz)); // 100 ns units, like Windows
+    rtmemwritei64(v, 64, start * (10000000 / hz));
+    if (st == 84 || st == 116) { rtmemwritei64(v, 72, 1); } // 'T' or 't'
+    rtmemwritei64(v, 112, st);
+    // storage traffic (needs task I/O accounting; stays 0 without it)
+    salivo_sysinfo_procpath(path, 320, de_name, 0, rtstrtoptr("/io"));
+    if (salivo_sysinfo_slurp(path, buf, 1024) != 0) {
+        let r = salivo_sysinfo_strstr(buf, rtstrtoptr("\nread_bytes:"), 12);
+        let w = salivo_sysinfo_strstr(buf, rtstrtoptr("\nwrite_bytes:"), 13);
+        if (r != 0) { rtmemwritei64(v, 88, salivo_sysinfo_atoll(r + 12)); }
+        if (w != 0) { rtmemwritei64(v, 96, salivo_sysinfo_atoll(w + 13)); }
+    }
+    return true;
+}
+
+func salivo_sysinfo_snap_scan(st: int, h: int) -> int {
+    let d = salivo_sysinfo_x_opendir(rtstrtoptr("/proc"));
+    if (d == 0) { return 0 - 8; } // SYS_OS
+    let mut cap = 256;
+    let mut n = 0;
+    let mut ints = salivo_sysinfo_x_calloc(cap * 15, 8);
+    let mut names = salivo_sysinfo_x_calloc(cap, 64);
+    let path = salivo_sysinfo_x_malloc(320);
+    let buf = salivo_sysinfo_x_malloc(1024 + 8);
+    if (ints == 0 || names == 0 || path == 0 || buf == 0) {
+        salivo_sysinfo_x_free(ints);
+        salivo_sysinfo_x_free(names);
+        salivo_sysinfo_x_free(path);
+        salivo_sysinfo_x_free(buf);
+        let cl: int = salivo_sysinfo_x_closedir(d);
+        return 0 - 8;
+    }
+    let hz = salivo_sysinfo_hz();
+    let page = salivo_sysinfo_x_sysconf(30); // _SC_PAGESIZE
+    let mut de = salivo_sysinfo_x_readdir(d);
+    while (de != 0) {
+        let name0 = rtmemreadbyte(de + 19, 0);
+        if (name0 >= 49 && name0 <= 57) {
+            if (n == cap) {
+                let nc = cap * 2;
+                let ni = salivo_sysinfo_x_realloc(ints, nc * 15 * 8);
+                if (ni == 0) { break; }
+                ints = ni;
+                let nn = salivo_sysinfo_x_realloc(names, nc * 64);
+                if (nn == 0) { break; }
+                names = nn;
+                cap = nc;
+            }
+            if (salivo_sysinfo_snap_one(de + 19, ints + n * 120, names + n * 64, path, buf, hz, page)) {
+                n = n + 1;
+            }
+        }
+        de = salivo_sysinfo_x_readdir(d);
+    }
+    let cl: int = salivo_sysinfo_x_closedir(d);
+    salivo_sysinfo_x_free(path);
+    salivo_sysinfo_x_free(buf);
+    let s = st + 64 + h * 32;
+    rtmemwritei64(s, 8, n);
+    rtmemwritei64(s, 16, ints);
+    rtmemwritei64(s, 24, names);
+    rtmemwritei64(s, 0, 1);
+    return h;
+}
+
+func salivo_sysinfo_os_proc_snap() -> int {
+    let st = salivo_sysinfo_snap_state();
+    if (st == 0) { return 0 - 8; }
+    let lk: int = salivo_sysinfo_x_pthread_mutex_lock(st);
+    let mut h = 0;
+    let mut i = 1;
+    while (i <= 16) {
+        if (rtmemreadi64(st + 64 + i * 32, 0) == 0) { h = i; break; }
+        i = i + 1;
+    }
+    let mut r = 0 - 11;
+    if (h != 0) { r = salivo_sysinfo_snap_scan(st, h); }
+    let u: int = salivo_sysinfo_x_pthread_mutex_unlock(st);
+    return r;
+}
+
+/// The slot of snapshot h while it is live, else 0 (the caller holds the lock)
+func salivo_sysinfo_snap_get(st: int, h: int) -> int {
+    if (h < 1 || h > 16) { return 0; }
+    let s = st + 64 + h * 32;
+    if (rtmemreadi64(s, 0) == 0) { return 0; }
+    return s;
+}
+
+func salivo_sysinfo_os_proc_count(h: int) -> int {
+    let st = salivo_sysinfo_snap_state();
+    if (st == 0) { return 0 - 10; }
+    let lk: int = salivo_sysinfo_x_pthread_mutex_lock(st);
+    let s = salivo_sysinfo_snap_get(st, h);
+    let mut r = 0 - 10; // SYS_INVALID_HANDLE
+    if (s != 0) { r = rtmemreadi64(s, 8); }
+    let u: int = salivo_sysinfo_x_pthread_mutex_unlock(st);
+    return r;
+}
+
+func salivo_sysinfo_os_proc_int(h: int, i: int, field: int) -> int {
+    let st = salivo_sysinfo_snap_state();
+    if (st == 0) { return 0 - 10; }
+    let lk: int = salivo_sysinfo_x_pthread_mutex_lock(st);
+    let s = salivo_sysinfo_snap_get(st, h);
+    let mut r = 0 - 10;
+    if (s != 0) {
+        if (i < 0 || i >= rtmemreadi64(s, 8) || field < 0 || field >= 15) {
+            r = 0 - 7; // SYS_INVALID_ARG
+        } else {
+            r = rtmemreadi64(rtmemreadi64(s, 16), (i * 15 + field) * 8);
+        }
+    }
+    let u: int = salivo_sysinfo_x_pthread_mutex_unlock(st);
+    return r;
+}
+
+func salivo_sysinfo_os_proc_text(h: int, i: int, field: int) -> string {
+    let st = salivo_sysinfo_snap_state();
+    if (st == 0) { return ""; }
+    let lk: int = salivo_sysinfo_x_pthread_mutex_lock(st);
+    let s = salivo_sysinfo_snap_get(st, h);
+    let mut r = "";
+    if (s != 0 && i >= 0 && i < rtmemreadi64(s, 8) && field == 0) {
+        r = salivo_sysinfo_out_cstr(rtmemreadi64(s, 24) + i * 64);
+    }
+    let u: int = salivo_sysinfo_x_pthread_mutex_unlock(st);
+    return r;
+}
+
+func salivo_sysinfo_os_proc_free(h: int) -> int {
+    let st = salivo_sysinfo_snap_state();
+    if (st == 0) { return 0 - 10; }
+    let lk: int = salivo_sysinfo_x_pthread_mutex_lock(st);
+    let s = salivo_sysinfo_snap_get(st, h);
+    let mut r = 0 - 10;
+    if (s != 0) {
+        salivo_sysinfo_x_free(rtmemreadi64(s, 16));
+        salivo_sysinfo_x_free(rtmemreadi64(s, 24));
+        rtmemfill(s, 0, 32);
+        r = 0;
+    }
+    let u: int = salivo_sysinfo_x_pthread_mutex_unlock(st);
+    return r;
+}
+
+/// Full executable path from /proc/<pid>/exe, "" when unreadable
+func salivo_sysinfo_os_proc_path(pid: int) -> string {
+    let link = salivo_sysinfo_x_malloc(64);
+    let target = salivo_sysinfo_x_malloc(1024);
+    if (link == 0 || target == 0) {
+        salivo_sysinfo_x_free(link);
+        salivo_sysinfo_x_free(target);
+        return "";
+    }
+    salivo_sysinfo_procpath(link, 64, 0, pid, rtstrtoptr("/exe"));
+    let mut n = salivo_sysinfo_x_readlink(link, target, 1023);
+    if (n < 0) { n = 0; }
+    rtmemwritebyte(target, n, 0);
+    let res = salivo_sysinfo_out_cstr(target);
+    salivo_sysinfo_x_free(link);
+    salivo_sysinfo_x_free(target);
+    return res;
+}
+
+// -----------------------------------------------------------------------------
+// Memory, uptime, CPU time
+// -----------------------------------------------------------------------------
+
+/// The number after key (e.g. "MemTotal:") in /proc/meminfo, in bytes; 0 when absent
+func salivo_sysinfo_meminfo(key: int) -> int {
+    let buf = salivo_sysinfo_x_malloc(8192);
+    if (buf == 0) { return 0; }
+    let mut r = 0;
+    if (salivo_sysinfo_slurp(rtstrtoptr("/proc/meminfo"), buf, 8192) != 0) {
+        let p = salivo_sysinfo_strstr(buf, key, salivo_sysinfo_cstrlen(key));
+        if (p != 0) { r = salivo_sysinfo_atoll(p + salivo_sysinfo_cstrlen(key)) * 1024; }
+    }
+    salivo_sysinfo_x_free(buf);
+    return r;
+}
+
+/// 0 physical 1 available 2 installed 3 committed 4 commit limit 5 page cache (bytes) 9 processes 10 threads
+func salivo_sysinfo_os_mem(f: int) -> int {
+    if (f == 0 || f == 2) { return salivo_sysinfo_meminfo(rtstrtoptr("MemTotal:")); }
+    if (f == 1) { return salivo_sysinfo_meminfo(rtstrtoptr("MemAvailable:")); }
+    if (f == 3) { return salivo_sysinfo_meminfo(rtstrtoptr("Committed_AS:")); }
+    if (f == 4) { return salivo_sysinfo_meminfo(rtstrtoptr("CommitLimit:")); }
+    if (f == 5) { return salivo_sysinfo_meminfo(rtstrtoptr("Cached:")); }
+    if (f == 6 || f == 7 || f == 8) { return 0; }
+    if (f == 9 || f == 10) {
+        let buf = salivo_sysinfo_x_malloc(128);
+        if (buf == 0) { return 0; }
+        let mut r = 0;
+        if (salivo_sysinfo_slurp(rtstrtoptr("/proc/loadavg"), buf, 128) != 0) {
+            let mut i = 0;
+            while (rtmemreadbyte(buf, i) != 0 && rtmemreadbyte(buf, i) != 47) { i = i + 1; } // strchr(buf, '/')
+            if (rtmemreadbyte(buf, i) == 47) { r = salivo_sysinfo_atoll(buf + i + 1); }
+        }
+        salivo_sysinfo_x_free(buf);
+        return r;
+    }
+    return 0 - 7; // SYS_INVALID_ARG
+}
+
+func salivo_sysinfo_os_uptime_ms() -> int {
+    let ts = salivo_sysinfo_x_calloc(1, 16);
+    if (ts == 0) { return 0; }
+    let r: int = salivo_sysinfo_x_clock_gettime(7, ts); // CLOCK_BOOTTIME
+    let ms = rtmemreadi64(ts, 0) * 1000 + rtmemreadi64(ts, 8) / 1000000;
+    salivo_sysinfo_x_free(ts);
+    return ms;
+}
+
+/// All CPUs since boot in 1/100 s: 0 busy, 1 idle; 2 logical CPUs
+func salivo_sysinfo_os_cpu(which: int) -> int {
+    if (which == 2) {
+        let n = salivo_sysinfo_x_sysconf(84); // _SC_NPROCESSORS_ONLN
+        if (n > 0) { return n; }
+        return 1;
+    }
+    let buf = salivo_sysinfo_x_malloc(512);
+    if (buf == 0) { return 0 - 8; }
+    if (salivo_sysinfo_slurp(rtstrtoptr("/proc/stat"), buf, 512) == 0) {
+        salivo_sysinfo_x_free(buf);
+        return 0 - 8; // SYS_OS
+    }
+    let v = salivo_sysinfo_x_calloc(8, 8);
+    if (v == 0) {
+        salivo_sysinfo_x_free(buf);
+        return 0 - 8;
+    }
+    // sscanf(buf, "cpu %lld %lld ...": the literal "cpu", then numbers
+    if (rtmemreadbyte(buf, 0) == 99 && rtmemreadbyte(buf, 1) == 112 && rtmemreadbyte(buf, 2) == 117) {
+        salivo_sysinfo_scan(buf + 3, 8, v);
+    }
+    let hz = salivo_sysinfo_hz();
+    let idle = rtmemreadi64(v, 24) + rtmemreadi64(v, 32);
+    let busy = rtmemreadi64(v, 0) + rtmemreadi64(v, 8) + rtmemreadi64(v, 16) + rtmemreadi64(v, 40) + rtmemreadi64(v, 48) + rtmemreadi64(v, 56);
+    salivo_sysinfo_x_free(buf);
+    salivo_sysinfo_x_free(v);
+    if (which == 0) { return busy * 100 / hz; }
+    if (which == 1) { return idle * 100 / hz; }
+    return 0 - 7;
+}
+
+// -----------------------------------------------------------------------------
+// mount, power
+// -----------------------------------------------------------------------------
+
+func salivo_sysinfo_os_mount(src_ptr: int, target_ptr: int, fs_type_ptr: int, flags: int) -> int {
+    let r: int = salivo_sysinfo_x_mount(src_ptr, target_ptr, fs_type_ptr, flags, 0);
+    if (r == 0) { return 0; }
+    return 0 - salivo_sysinfo_errno();
+}
+
+func salivo_sysinfo_os_power(mode: int) -> int {
+    salivo_sysinfo_x_sync();
+    // RB_AUTOBOOT 0x01234567 = 19088743, RB_POWER_OFF 0x4321FEDC = 1126301404
+    let mut cmd = 1126301404;
+    if (mode == 1) { cmd = 19088743; }
+    let r: int = salivo_sysinfo_x_reboot(cmd);
+    if (r == 0) { return 0; }
+    return 0 - salivo_sysinfo_errno();
+}
+
+// -----------------------------------------------------------------------------
+// Windows-only calls: the results of the C stubs on Linux
+// -----------------------------------------------------------------------------
+
+func salivo_sysinfo_os_pdh_open() -> int { return 0 - 12; }
+func salivo_sysinfo_os_pdh_add(q: int, path_ptr: int) -> int { return 0 - 12; }
+func salivo_sysinfo_os_pdh_collect(q: int) -> int { return 0 - 12; }
+func salivo_sysinfo_os_pdh_count(c: int) -> int { return 0 - 12; }
+func salivo_sysinfo_os_pdh_name(c: int, i: int) -> string { return ""; }
+func salivo_sysinfo_os_pdh_value(c: int, i: int) -> int { return 0; }
+func salivo_sysinfo_os_pdh_close(q: int) -> int { return 0 - 12; }
+func salivo_sysinfo_os_reg_names(root: int, path_ptr: int) -> string { return ""; }
+func salivo_sysinfo_os_reg_keys(root: int, path_ptr: int) -> string { return ""; }
+func salivo_sysinfo_os_reg_str(root: int, path_ptr: int, name_ptr: int) -> string { return ""; }
+func salivo_sysinfo_os_reg_byte(root: int, path_ptr: int, name_ptr: int, index: int) -> int { return 0 - 1; }
+func salivo_sysinfo_os_icon_png(exe_ptr: int, out_path_ptr: int) -> int { return 0 - 12; }
+func salivo_sysinfo_os_svc_snap() -> int { return 0 - 12; }
+func salivo_sysinfo_os_svc_count(h: int) -> int { return 0 - 12; }
+func salivo_sysinfo_os_svc_int(h: int, i: int, field: int) -> int { return 0 - 12; }
+func salivo_sysinfo_os_svc_text(h: int, i: int, field: int) -> string { return ""; }
+func salivo_sysinfo_os_svc_free(h: int) -> int { return 0 - 12; }
+func salivo_sysinfo_os_info(key_ptr: int) -> string { return ""; }
+func salivo_sysinfo_os_info_int(key_ptr: int) -> int { return 0 - 12; }
+func salivo_sysinfo_os_heap_blocks(min_size: int, max_size: int, which: int) -> int { return 0 - 12; }

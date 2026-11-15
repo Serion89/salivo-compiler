@@ -1,0 +1,331 @@
+module main;
+
+// Stage 36.2 HTTP/1.1 end to end: basic GET (A), streaming POST with fragmented delivery (B),
+// keep-alive (C), fragmented chunked body with trailers (D), 100 concurrent clients / 1000
+// requests (E), pipelining, target forms, response streaming, zero-copy and pool counters.
+
+><salivo.std.core::{Result, ok, err, panic};
+><salivo.std.runtime::{
+    AioError, Runtime, Task, TcpListener, TcpStream, Buffer,
+    runtimeCreate, runtimeRun, runtimeShutdown, runtimeJoin, runtimeDestroy, runtimeStat,
+    spawn, join, release, sleep, Channel, channel, send, recv, freeChannel, tcpListen, listenerPort, tcpAccept, listenerClose, tcpConnect,
+    tcpRead, tcpWriteText, tcpClose, bufferNew, bufferFree, bufferText, bufferSet, bufferGet
+};
+><salivo.std.http::{
+    HttpError, HttpConn, HttpStream, httpServer, httpClient, nextRequest, request, addHeader,
+    respond, sendRequest, writeBody, writeText, finish, respondText, awaitResponse, readBody,
+    nextChunk, chunkByte, readAll, method, target, path, query, header, headerCount, trailer,
+    targetForm, contentLength, freeStream, httpClose, httpStat, protoAuto, protoHttp1, requestsServed,
+    httpConnect, enableHttpStats, HttpMethod, HttpRequest, HttpResponse, requestOf, responseOf,
+    requestMethod, requestPath, requestHeaders, headersGet, headersHas, responseStatus, isSuccess, statusClass
+};
+
+func must(r: Result<int, AioError>, what: string) -> int {
+    if (!r.is_ok) { panic("FAIL: " + what); }
+    return r.value;
+}
+
+func mh(r: Result<int, HttpError>, what: string) -> int {
+    if (!r.is_ok) { panic("FAIL: " + what); }
+    return r.value;
+}
+
+func buf(n: int) -> Buffer {
+    let r = bufferNew(n);
+    if (!r.is_ok) { panic("FAIL: buffer"); }
+    return r.value;
+}
+
+func check(c: bool, what: string) {
+    if (!c) { panic("FAIL: " + what); }
+}
+
+global let g_port = 0;
+global let g_done = 0;
+
+// ---- server ---------------------------------------------------------------------------------
+func handle(s: HttpStream) {
+    let p = path(s);
+    if (p == "/") {
+        mh(respondText(s, 200, "hello"), "respond /");
+    } else if (p == "/echo") {
+        // zero-copy consumption: every body piece is a view into the receive buffer
+        let mut total = 0;
+        let mut sum = 0;
+        let mut open = true;
+        while (open) {
+            let r = nextChunk(s);
+            if (r.is_ok) {
+                total = total + r.value;
+                sum = (sum + chunkByte(s, 0) + chunkByte(s, r.value - 1)) % 1000000007;
+            } else {
+                if (r.error != HttpError::Eof) { panic("FAIL: echo body"); }
+                open = false;
+            }
+        }
+        mh(respondText(s, 200, $"{sum}:{total}:" + trailer(s, "x-check")), "respond echo");
+    } else if (p == "/stream") {
+        let n = 50;
+        mh(respond(s, 200, -1), "stream head");
+        let b = buf(1000);
+        let mut f = 0;
+        while (f < 1000) {
+            must(bufferSet(b, f, 97), "fill");
+            f = f + 1;
+        }
+        let mut i = 0;
+        while (i < n) {
+            mh(writeBody(s, b, 1000), "stream chunk");
+            i = i + 1;
+        }
+        must(bufferFree(b), "free");
+        mh(finish(s), "stream finish");
+    } else if (p == "/typed") {
+        // the spec's typed views over the same exchange
+        let rq = requestOf(s);
+        let hs = requestHeaders(rq);
+        let mut m = "other";
+        if (requestMethod(rq) == HttpMethod::Get) { m = "get"; }
+        mh(respondText(s, 200, m + " " + requestPath(rq) + " " + headersGet(hs, "Host")), "typed");
+    } else if (p == "/info") {
+        mh(respondText(s, 200, method(s) + " " + target(s) + " " + query(s) + $" form={targetForm(s)} host=" + header(s, "HOST")), "info");
+    } else {
+        mh(respondText(s, 404, "missing"), "404");
+    }
+}
+
+func serveConn(h: int) -> int {
+    let cr = httpServer(TcpStream { handle: h }, protoAuto());
+    if (!cr.is_ok) { panic("FAIL: httpServer"); }
+    let c = cr.value;
+    let mut open = true;
+    while (open) {
+        let r = nextRequest(c);
+        if (r.is_ok) {
+            handle(r.value);
+            mh(freeStream(r.value), "free stream");
+        } else {
+            open = false;
+        }
+    }
+    mh(httpClose(c), "close conn");
+    return 0;
+}
+
+func acceptLoop(lh: int) -> int {
+    let l = TcpListener { handle: lh };
+    let mut running = true;
+    while (running) {
+        let r = tcpAccept(l);
+        if (r.is_ok) {
+            must(release(spawn(serveConn, r.value.handle).value), "release");
+        } else {
+            running = false;
+        }
+    }
+    return 0;
+}
+
+// ---- client helpers -------------------------------------------------------------------------
+func connect1() -> HttpConn {
+    let s = tcpConnect("127.0.0.1", g_port);
+    if (!s.is_ok) { panic("FAIL: connect"); }
+    let c = httpClient(s.value, protoHttp1());
+    if (!c.is_ok) { panic("FAIL: httpClient"); }
+    return c.value;
+}
+
+// GET and return "status body".
+func get(c: HttpConn, t: string) -> string {
+    let s = request(c, "GET", t).value;
+    mh(addHeader(s, "host", "localhost"), "host");
+    mh(sendRequest(s, 0), "send");
+    let st = mh(awaitResponse(s), "response");
+    let b = buf(65536);
+    let n = mh(readAll(s, b), "read all");
+    let text = $"{st} " + bufferText(b, n);
+    must(bufferFree(b), "free");
+    mh(freeStream(s), "free");
+    return text;
+}
+
+// Raw TCP: send text in pieces of `step` bytes with a pause, return everything until EOF.
+func rawExchange(text: string, step: int) -> string {
+    let s = tcpConnect("127.0.0.1", g_port).value;
+    let mut i = 0;
+    let n = len(text);
+    while (i < n) {
+        let mut j = i + step;
+        if (j > n) { j = n; }
+        must(tcpWriteText(s, slice(text, i, j)), "raw write");
+        if (step < n) { must(sleep(1), "sleep"); }
+        i = j;
+    }
+    let b = buf(65536);
+    let mut acc = "";
+    let mut open = true;
+    while (open) {
+        let r = tcpRead(s, b, 65536);
+        if (r.is_ok) {
+            acc = acc + bufferText(b, r.value);
+        } else {
+            open = false;
+        }
+    }
+    must(tcpClose(s), "raw close");
+    must(bufferFree(b), "free");
+    return acc;
+}
+
+func endsWith(s: string, t: string) -> bool {
+    return len(s) >= len(t) && slice(s, len(s) - len(t), len(s)) == t;
+}
+
+func clientBatch(n: int) -> int {
+    let c = connect1();
+    let mut i = 0;
+    while (i < n) {
+        check(get(c, "/") == "200 hello", "batch get");
+        i = i + 1;
+    }
+    mh(httpClose(c), "close");
+    must(send(Channel { handle: g_done }, 1), "done");
+    return n;
+}
+
+func rootTask(arg: int) -> int {
+    mh(enableHttpStats(true), "instrumentation mode");
+    let l = tcpListen("127.0.0.1", 0, 512).value;
+    g_port = listenerPort(l);
+    let acc = spawn(acceptLoop, l.handle).value;
+
+    // A: basic GET
+    let c = connect1();
+    check(get(c, "/") == "200 hello", "A basic GET");
+    outln("A basic GET ok");
+
+    // default Host from httpConnect; typed request/response views
+    let ac = httpConnect("127.0.0.1", g_port, protoHttp1()).value;
+    let ts = request(ac, "GET", "/typed?x=1").value;
+    mh(sendRequest(ts, 0), "typed send");
+    mh(awaitResponse(ts), "typed response");
+    let tr = responseOf(ts);
+    check(isSuccess(responseStatus(tr)) && statusClass(responseStatus(tr)) == 2, "typed status");
+    let tb = buf(256);
+    let tn = mh(readAll(ts, tb), "typed body");
+    check(bufferText(tb, tn) == "get /typed 127.0.0.1:" + $"{g_port}", "typed views + automatic host: " + bufferText(tb, tn));
+    mh(freeStream(ts), "free");
+    mh(httpClose(ac), "close");
+    must(bufferFree(tb), "free");
+    outln("typed API + automatic Host ok");
+
+    // C: keep-alive, 20 sequential requests on one connection
+    let mut i = 0;
+    while (i < 20) {
+        check(get(c, "/") == "200 hello", "C keep-alive");
+        i = i + 1;
+    }
+    check(get(c, "/nope") == "404 missing", "404");
+    check(get(c, "/info?a=1") == "200 GET /info?a=1 a=1 form=0 host=localhost", "info");
+    outln("C keep-alive ok");
+
+    // response streaming (chunked)
+    let sr = get(c, "/stream");
+    check(len(sr) == 4 + 50000, "streamed response length");
+    outln("streamed response ok");
+
+    // B: large streaming POST (8 MiB in 64 KiB writes), consumed as views
+    let copies0 = httpStat(6);
+    let views0 = httpStat(8);
+    let allocs0 = httpStat(0);
+    let s = request(c, "POST", "/echo").value;
+    mh(addHeader(s, "host", "localhost"), "host");
+    let total = 8 * 1024 * 1024;
+    mh(sendRequest(s, total), "post head");
+    let b = buf(65536);
+    let mut k = 0;
+    while (k < 65536) {
+        must(bufferSet(b, k, k % 251), "fill");
+        k = k + 1;
+    }
+    let mut sent = 0;
+    while (sent < total) {
+        mh(writeBody(s, b, 65536), "post body");
+        sent = sent + 65536;
+    }
+    mh(finish(s), "post finish");
+    check(mh(awaitResponse(s), "post response") == 200, "post status");
+    let rb = buf(256);
+    let rn = mh(readAll(s, rb), "post read");
+    let echo = bufferText(rb, rn);
+    mh(freeStream(s), "free");
+    check(endsWith(echo, ":8388608:"), "B byte count: " + echo);
+    let bodyViews = httpStat(8) - views0;
+    let bodyCopies = httpStat(6) - copies0;
+    let segAllocs = httpStat(0) - allocs0;
+    outln($"B streaming POST ok views={bodyViews} copies={bodyCopies} segment_allocs={segAllocs}");
+    check(bodyViews >= total, "server consumed the body as views");
+    check(bodyCopies < 1024, "no body copies on the view path");
+    check(segAllocs < 64, "receive buffers are reused, not allocated per read");
+
+    // B': fragmented delivery of head and body (7-byte pieces)
+    let frag = rawExchange("POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 26\r\nConnection: close\r\n\r\nabcdefghijklmnopqrstuvwxyz", 7);
+    check(slice(frag, 0, 15) == "HTTP/1.1 200 OK", "B fragmented: " + frag);
+    check(endsWith(frag, ":26:"), "B fragmented body: " + frag);
+    outln("B fragmented delivery ok");
+
+    // D: chunked body, split at every byte, with an extension and a trailer
+    let chunked = "POST /echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n4;ext=1\r\nWiki\r\n5\r\npedia\r\n0\r\nX-Check: done\r\n\r\n";
+    let dr = rawExchange(chunked, 1);
+    check(slice(dr, 0, 15) == "HTTP/1.1 200 OK", "D chunked status: " + dr);
+    check(endsWith(dr, ":9:done"), "D chunked body and trailer: " + dr);
+    outln("D chunked ok");
+
+    // pipelining: two requests in one write, answered in order
+    let pr = rawExchange("GET / HTTP/1.1\r\nHost: x\r\n\r\nGET /nope HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n", 1000);
+    check(slice(pr, 0, 15) == "HTTP/1.1 200 OK" && endsWith(pr, "missing"), "pipelining: " + pr);
+    outln("pipelining ok");
+
+    // target forms
+    let af = rawExchange("GET http://example.com/info?q HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n", 1000);
+    check(endsWith(af, "form=1 host=example.com"), "absolute form: " + af);
+    let star = rawExchange("OPTIONS * HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n", 1000);
+    check(slice(star, 0, 12) == "HTTP/1.1 404", "asterisk form");
+    outln("target forms ok");
+
+    // E: 100 concurrent clients x 10 requests
+    let served0 = httpStat(14);
+    let done = channel(0).value;
+    g_done = done.handle;
+    let mut j = 0;
+    while (j < 100) {
+        must(release(spawn(clientBatch, 10).value), "detach");
+        j = j + 1;
+    }
+    let mut finished = 0;
+    while (finished < 100) {
+        finished = finished + must(recv(done), "batch done");
+    }
+    must(freeChannel(done), "free channel");
+    check(httpStat(14) - served0 >= 1000, "E 1000 requests served");
+    outln("E concurrent clients ok");
+
+    mh(httpClose(c), "close client");
+    must(listenerClose(l), "listener close");
+    must(join(acc), "accept loop");
+    must(bufferFree(b), "free");
+    must(bufferFree(rb), "free");
+    return 42;
+}
+
+pub func main() -> int {
+    let rt = runtimeCreate(4).value;
+    let r = must(runtimeRun(rt, rootTask, 0), "run");
+    check(r == 42, "root result");
+    must(runtimeShutdown(rt), "shutdown");
+    must(runtimeJoin(rt, 10000), "join");
+    must(runtimeDestroy(rt), "destroy");
+    outln($"live conns={httpStat(10)} exchanges={httpStat(11)} segments={httpStat(3)}");
+    outln("HTTP1 OK");
+    return 0;
+}

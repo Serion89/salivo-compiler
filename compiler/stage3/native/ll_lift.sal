@@ -1,0 +1,1599 @@
+module compiler.stage3.native.ll_lift;
+// SPDX-License-Identifier: FSL-1.1-Apache-2.0
+
+// Lowers the LLVM IR text that Stage 3 emits into LIR (DECISIONS D2.1). Covers the subset the
+// emitter produces: allocas, loads/stores (incl. atomic), getelementptr over scalar, array and
+// struct types, integer/float arithmetic, compares, casts, select, phi (to block parameters),
+// direct/indirect/variadic calls, memcpy/memmove/memset/sqrt/ctlz/threadlocal/s*.with.overflow intrinsics,
+// br/ret/unreachable, globals with string/array/struct/pointer initializers, and declares.
+// Anything else stops with "unsupported" and the offending line.
+
+><salivo.std.collections::{Vec, vecNew, push, get, veclen, HashMap, mapNew, put, lookupOr};
+
+
+><compiler.stage3.native.rawvec::{rvNew, rvLen, rvGet, rvSet, rvPush, rvFree, rvFilled};
+><compiler.stage3.native.lir::{LirModule, LirFunc, lirModuleNew, lirFuncNew, lirAddFunc, lirSym, lirFindSym, lirAddGlobal, lirSetGlobalExport, lirAddReloc, lirAddExtern, lirFindGlobal, lirFindExtern, lirDefVreg, lirNewVreg, lirVregType, lirNewBlock, lirLayoutBlock, lirSetBlockParams, lirAddSlot, lirAppend, lirSetLine, lirSetDeclLine, lirAddDebugFile, mget, M_GKIND, M_ERET, M_EPCNT, M_EPOFF, M_EPOOL, M_EVAR, T_VOID, T_I1, T_I8, T_I16, T_I32, T_I64, T_F32, T_F64, T_PTR, OP_ICONST, OP_FCONST, OP_ADD, OP_SUB, OP_MUL, OP_SDIV, OP_UDIV, OP_SREM, OP_UREM, OP_AND, OP_OR, OP_XOR, OP_SHL, OP_LSHR, OP_ASHR, OP_NEG, OP_CLZ, OP_FADD, OP_FSUB, OP_FMUL, OP_FDIV, OP_FNEG, OP_FSQRT, OP_ICMP, OP_FCMP, OP_SELECT, OP_CHK, OP_SEXT, OP_ZEXT, OP_TRUNC, OP_SITOFP, OP_UITOFP, OP_FPTOSI, OP_FPTOUI, OP_FPEXT, OP_FPTRUNC, OP_BITCAST, OP_LOAD, OP_STORE, OP_ADDRSLOT, OP_ADDRSYM, OP_GEP, OP_MEMCPY, OP_MEMSET, OP_MEMMOVE, OP_ATOMIC, OP_TLSADDR, OP_CALL, OP_CALLIND, OP_BR, OP_CBR, OP_RET, OP_UNREACHABLE, P_EQ, P_NE, P_SLT, P_SLE, P_SGT, P_SGE, P_ULT, P_ULE, P_UGT, P_UGE, F_OEQ, F_ONE, F_OLT, F_OLE, F_OGT, F_OGE, F_UNO, F_UNE, A_LOAD, A_STORE, G_DATA, G_RODATA, G_BSS, G_TLS, FN_EXPORT};
+><compiler.stage3.native.sys::{nsAllocZero, nsCharAt, nsChr, nsDealloc, nsRead64, nsWriteF64};
+
+/// Result: the module, or err = "unsupported LLVM IR at line N: <line>".
+pub struct LlLift { m: LirModule, err: string }
+
+// ---------------------------------------------------------------- lexing
+
+func llIsNameByte(c: int) -> bool {
+    return (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c == 95 || c == 46 || c == 36 || c == 45;
+}
+
+func llIsWordByte(c: int) -> bool {
+    return (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c == 95 || c == 46;
+}
+
+/// Tokens of bytes[start, end): %names and @names (quotes stripped), numbers (incl. 1.5e+00 and
+/// 0x hex), words, c"..." strings (as "c\"" + raw content), "...", and single punctuation.
+/// Stops at ';' comments and at metadata attachments (", !..."). text holds the same bytes as
+/// bytes: tokens are sliced out of it whole, not built a character at a time.
+func llLex(text: string, bytes: int, start: int, end: int) -> Vec<string> {
+    let mut toks = vecNew<string>();
+    let mut i = start;
+    while (i < end) {
+        let c = rvGet(bytes, i);
+        if (c == 59) { return toks; }
+        if (c == 32 || c == 9 || c == 13) {
+            i = i + 1;
+        } else if (c == 33) {
+            // metadata: drop a preceding comma and the rest of the line
+            if (veclen<string>(toks) > 0 && get<string>(toks, veclen<string>(toks) - 1) == ",") { return llDropLast(toks); }
+            return toks;
+        } else if ((c == 37 || c == 64) && i + 1 < end && rvGet(bytes, i + 1) == 34) {
+            let a = i + 2;
+            i = a;
+            while (i < end && rvGet(bytes, i) != 34) { i = i + 1; }
+            toks = push<string>(toks, nsChr(c) + slice(text, a, i));
+            i = i + 1;
+        } else if (c == 37 || c == 64 || c == 35) {
+            let a = i;
+            i = i + 1;
+            while (i < end && llIsNameByte(rvGet(bytes, i))) { i = i + 1; }
+            toks = push<string>(toks, slice(text, a, i));
+        } else if (c == 99 && i + 1 < end && rvGet(bytes, i + 1) == 34) {
+            let a = i + 2;
+            i = a;
+            while (i < end && rvGet(bytes, i) != 34) { i = i + 1; }
+            toks = push<string>(toks, "c\"" + slice(text, a, i));
+            i = i + 1;
+        } else if (c == 46 && i + 2 < end && rvGet(bytes, i + 1) == 46 && rvGet(bytes, i + 2) == 46) {
+            toks = push<string>(toks, "...");
+            i = i + 3;
+        } else if ((c >= 48 && c <= 57) || (c == 45 && i + 1 < end && rvGet(bytes, i + 1) >= 48 && rvGet(bytes, i + 1) <= 57)) {
+            let a = i;
+            i = i + 1;
+            while (i < end) {
+                let d = rvGet(bytes, i);
+                let prev = rvGet(bytes, i - 1);
+                if (llIsWordByte(d) || ((d == 43 || d == 45) && (prev == 101 || prev == 69))) {
+                    i = i + 1;
+                } else {
+                    break;
+                }
+            }
+            toks = push<string>(toks, slice(text, a, i));
+        } else if (llIsWordByte(c)) {
+            let a = i;
+            i = i + 1;
+            while (i < end && llIsWordByte(rvGet(bytes, i))) { i = i + 1; }
+            toks = push<string>(toks, slice(text, a, i));
+        } else {
+            toks = push<string>(toks, nsChr(c));
+            i = i + 1;
+        }
+    }
+    return toks;
+}
+
+func llDropLast(v: Vec<string>) -> Vec<string> {
+    let mut out = vecNew<string>();
+    for (let mut k = 0; k + 1 < veclen<string>(v); k = k + 1) { out = push<string>(out, get<string>(v, k)); }
+    return out;
+}
+
+func llTk(t: Vec<string>, i: int) -> string {
+    if (i < 0 || i >= veclen<string>(t)) { return ""; }
+    return get<string>(t, i);
+}
+
+func llFirst(w: string) -> int {
+    if (len(w) == 0) { return 0; }
+    return nsCharAt(w, 0);
+}
+
+func llRest(w: string) -> string { return slice(w, 1, len(w)); }
+
+/// Whether w starts with prefix p.
+func llStarts(w: string, p: string) -> bool {
+    let n = len(p);
+    if (len(w) < n) { return false; }
+    return slice(w, 0, n) == p;
+}
+
+func llIsIntWord(w: string) -> bool {
+    let n = len(w);
+    if (n == 0) { return false; }
+    let mut i = 0;
+    if (nsCharAt(w, 0) == 45) { i = 1; }
+    if (i >= n) { return false; }
+    for (let mut k = i; k < n; k = k + 1) {
+        let c = nsCharAt(w, k);
+        if (c < 48 || c > 57) { return false; }
+    }
+    return true;
+}
+
+func llInt(w: string) -> int {
+    let n = len(w);
+    let neg = nsCharAt(w, 0) == 45;
+    let mut i = 0;
+    if (neg) { i = 1; }
+    let mut v = 0;
+    for (let mut k = i; k < n; k = k + 1) { v = v * 10 - (nsCharAt(w, k) - 48); }
+    if (neg) { return v; }
+    return 0 - v;
+}
+
+func llHexDigit(c: int) -> int {
+    if (c >= 48 && c <= 57) { return c - 48; }
+    if (c >= 97 && c <= 102) { return c - 87; }
+    if (c >= 65 && c <= 70) { return c - 55; }
+    return -1;
+}
+
+// ---------------------------------------------------------------- state
+
+// s (rawvec): error line (-1 = ok), current function handle, current block, line count,
+// scratch native address for float conversions.
+const LLS_ERR: int = 0;
+const LLS_FH: int = 1;
+const LLS_CUR: int = 2;
+const LLS_SCRATCH: int = 3;
+const LLS_AGG: int = 4;        // rawvec of (aggregate vreg, overflow flag vreg) pairs, see llIntrinsic
+const LLS_N: int = 5;
+
+// types (rawvec of column handles): kind, size, align, lir type, elem, count, field offset, nfields;
+// fields: field type and byte offset pools.
+const LLTY_KIND: int = 0;
+const LLTY_SIZE: int = 1;
+const LLTY_ALIGN: int = 2;
+const LLTY_LIR: int = 3;
+const LLTY_ELEM: int = 4;
+const LLTY_COUNT: int = 5;
+const LLTY_FOFF: int = 6;
+const LLTY_NF: int = 7;
+const LLTY_FTYPE: int = 8;
+const LLTY_FBYTE: int = 9;
+const LLTY_NCOLS: int = 10;
+
+const LLK_SCALAR: int = 0;
+const LLK_ARRAY: int = 1;
+const LLK_STRUCT: int = 2;
+const LLK_VOID: int = 3;
+
+/// Lowering context. names maps value names (%x) to vregs, blocks maps labels to LIR blocks,
+/// tyNames maps named struct types to type ids; all three are read-only during emission.
+struct LlCtx { m: LirModule, s: int, ty: int, bytes: int, lineStart: int, lineEnd: int, tyNames: HashMap<string, int>, names: HashMap<string, int>, blocks: HashMap<string, int> }
+
+func llS(c: LlCtx, k: int) -> int { return rvGet(c.s, k); }
+func llSSet(c: LlCtx, k: int, v: int) { rvSet(c.s, k, v); }
+func llOk(c: LlCtx) -> bool { return rvGet(c.s, LLS_ERR) < 0; }
+func llF(c: LlCtx) -> LirFunc { return LirFunc { h: rvGet(c.s, LLS_FH) }; }
+
+func llFail(c: LlCtx, line: int) -> int {
+    if (rvGet(c.s, LLS_ERR) < 0) { rvSet(c.s, LLS_ERR, line); }
+    return -1;
+}
+
+func llTcol(c: LlCtx, k: int) -> int { return rvGet(c.ty, k); }
+func llTget(c: LlCtx, k: int, t: int) -> int { return rvGet(rvGet(c.ty, k), t); }
+
+func llNewType(tyt: int, kind: int, size: int, align: int, lir: int) -> int {
+    let id = rvLen(rvGet(tyt, LLTY_KIND));
+    rvPush(rvGet(tyt, LLTY_KIND), kind);
+    rvPush(rvGet(tyt, LLTY_SIZE), size);
+    rvPush(rvGet(tyt, LLTY_ALIGN), align);
+    rvPush(rvGet(tyt, LLTY_LIR), lir);
+    rvPush(rvGet(tyt, LLTY_ELEM), -1);
+    rvPush(rvGet(tyt, LLTY_COUNT), 0);
+    rvPush(rvGet(tyt, LLTY_FOFF), rvLen(rvGet(tyt, LLTY_FTYPE)));
+    rvPush(rvGet(tyt, LLTY_NF), 0);
+    return id;
+}
+
+// fixed scalar type ids
+const LLTY_VOID: int = 0;
+const LLTY_I1: int = 1;
+const LLTY_I8: int = 2;
+const LLTY_I16: int = 3;
+const LLTY_I32: int = 4;
+const LLTY_I64: int = 5;
+const LLTY_FLOAT: int = 6;
+const LLTY_DOUBLE: int = 7;
+const LLTY_PTR: int = 8;
+
+func llTypeTable() -> int {
+    let t = rvNew();
+    for (let mut k = 0; k < LLTY_NCOLS; k = k + 1) { rvPush(t, rvNew()); }
+    llNewType(t, LLK_VOID, 0, 1, T_VOID);
+    llNewType(t, LLK_SCALAR, 1, 1, T_I1);
+    llNewType(t, LLK_SCALAR, 1, 1, T_I8);
+    llNewType(t, LLK_SCALAR, 2, 2, T_I16);
+    llNewType(t, LLK_SCALAR, 4, 4, T_I32);
+    llNewType(t, LLK_SCALAR, 8, 8, T_I64);
+    llNewType(t, LLK_SCALAR, 4, 4, T_F32);
+    llNewType(t, LLK_SCALAR, 8, 8, T_F64);
+    llNewType(t, LLK_SCALAR, 8, 8, T_PTR);
+    return t;
+}
+
+func llScalarType(w: string) -> int {
+    if (w == "void") { return LLTY_VOID; }
+    if (w == "i1") { return LLTY_I1; }
+    if (w == "i8") { return LLTY_I8; }
+    if (w == "i16") { return LLTY_I16; }
+    if (w == "i32") { return LLTY_I32; }
+    if (w == "i64") { return LLTY_I64; }
+    if (w == "float") { return LLTY_FLOAT; }
+    if (w == "double") { return LLTY_DOUBLE; }
+    if (w == "ptr") { return LLTY_PTR; }
+    return -1;
+}
+
+/// Parses a type at token k. Returns the type id; the index after it goes to out[0].
+/// Unknown types return -1.
+func llType(tyt: int, tyNames: HashMap<string, int>, t: Vec<string>, k: int, out: int) -> int {
+    let w = llTk(t, k);
+    let sc = llScalarType(w);
+    if (sc >= 0) {
+        rvSet(out, 0, k + 1);
+        return sc;
+    }
+    if (llFirst(w) == 37) {
+        rvSet(out, 0, k + 1);
+        return lookupOr<string, int>(tyNames, w, -1);
+    }
+    if (w == "[") {
+        let n = llInt(llTk(t, k + 1));
+        let elem = llType(tyt, tyNames, t, k + 3, out);
+        if (elem < 0) { return -1; }
+        let es = rvGet(rvGet(tyt, LLTY_SIZE), elem);
+        let id = llNewType(tyt, LLK_ARRAY, es * n, rvGet(rvGet(tyt, LLTY_ALIGN), elem), -1);
+        rvSet(rvGet(tyt, LLTY_ELEM), id, elem);
+        rvSet(rvGet(tyt, LLTY_COUNT), id, n);
+        rvSet(out, 0, rvGet(out, 0) + 1);
+        return id;
+    }
+    if (w == "{" || (w == "<" && llTk(t, k + 1) == "{")) {
+        let packed = w == "<";
+        let mut q = k + 1;
+        if (packed) { q = k + 2; }
+        let fieldsT = rvNew();
+        while (llTk(t, q) != "}" && llTk(t, q) != "") {
+            let ft = llType(tyt, tyNames, t, q, out);
+            if (ft < 0) {
+                rvFree(fieldsT);
+                return -1;
+            }
+            rvPush(fieldsT, ft);
+            q = rvGet(out, 0);
+            if (llTk(t, q) == ",") { q = q + 1; }
+        }
+        q = q + 1;
+        if (packed) { q = q + 1; }
+        let id = llStructType(tyt, fieldsT, packed);
+        rvFree(fieldsT);
+        rvSet(out, 0, q);
+        return id;
+    }
+    return -1;
+}
+
+/// Struct type from field type ids (natural alignment unless packed).
+func llStructType(tyt: int, fieldsT: int, packed: bool) -> int {
+    let mut off = 0;
+    let mut align = 1;
+    let foff = rvLen(rvGet(tyt, LLTY_FTYPE));
+    for (let mut i = 0; i < rvLen(fieldsT); i = i + 1) {
+        let ft = rvGet(fieldsT, i);
+        let fa = rvGet(rvGet(tyt, LLTY_ALIGN), ft);
+        if (!packed && fa > 1) { off = ((off + fa - 1) / fa) * fa; }
+        if (fa > align) { align = fa; }
+        rvPush(rvGet(tyt, LLTY_FTYPE), ft);
+        rvPush(rvGet(tyt, LLTY_FBYTE), off);
+        off = off + rvGet(rvGet(tyt, LLTY_SIZE), ft);
+    }
+    if (packed) { align = 1; }
+    if (align > 1) { off = ((off + align - 1) / align) * align; }
+    let id = llNewType(tyt, LLK_STRUCT, off, align, -1);
+    rvSet(rvGet(tyt, LLTY_FOFF), id, foff);
+    rvSet(rvGet(tyt, LLTY_NF), id, rvLen(fieldsT));
+    return id;
+}
+
+func llSize(c: LlCtx, t: int) -> int { return llTget(c, LLTY_SIZE, t); }
+func llAlign(c: LlCtx, t: int) -> int { return llTget(c, LLTY_ALIGN, t); }
+func llLirTy(c: LlCtx, t: int) -> int { return llTget(c, LLTY_LIR, t); }
+
+func llTy(c: LlCtx, t: Vec<string>, k: int, out: int) -> int { return llType(c.ty, c.tyNames, t, k, out); }
+
+// ---------------------------------------------------------------- emission helpers
+
+func llCur(c: LlCtx) -> int { return llS(c, LLS_CUR); }
+
+func llEmit(c: LlCtx, op: int, ty: int, dst: int, args: Vec<int>, imm: int, imm2: int, sym: int) {
+    lirAppend(llF(c), llCur(c), op, ty, dst, args, imm, imm2, sym);
+}
+
+/// New vreg of LIR type ty defined by op.
+func llValue(c: LlCtx, op: int, ty: int, resTy: int, args: Vec<int>, imm: int, imm2: int, sym: int) -> int {
+    let v = lirNewVreg(llF(c), resTy);
+    llEmit(c, op, ty, v, args, imm, imm2, sym);
+    return v;
+}
+
+func llA1(x: int) -> Vec<int> { return push<int>(vecNew<int>(), x); }
+func llA2(x: int, y: int) -> Vec<int> { return push<int>(push<int>(vecNew<int>(), x), y); }
+func llA3(x: int, y: int, z: int) -> Vec<int> { return push<int>(push<int>(push<int>(vecNew<int>(), x), y), z); }
+
+func llIconst(c: LlCtx, lty: int, v: int) -> int { return llValue(c, OP_ICONST, lty, lty, vecNew<int>(), v, 0, -1); }
+
+/// f64 bits of a decimal literal.
+func llFloatBits(c: LlCtx, w: string) -> int {
+    let p = llS(c, LLS_SCRATCH);
+    nsWriteF64(p, 0, rtstrfloat(w));
+    return nsRead64(p, 0);
+}
+
+/// f64 bit pattern to f32 bits (LLVM writes float constants in double format; they are exact).
+func llF64ToF32(b: int) -> int {
+    let sign = ((b >> 63) & 1) << 31;
+    let e = (b >> 52) & 2047;
+    let m = b & 4503599627370495;
+    if (e == 2047) { return sign | 2139095040 | (m >> 29); }
+    if (e == 0) { return sign; }
+    let ex = e - 1023;
+    if (ex < -126) {
+        let shift = 29 + (-126 - ex);
+        if (shift > 52) { return sign; }
+        return sign | ((m | (1 << 52)) >> shift);
+    }
+    return sign | ((ex + 127) << 23) | (m >> 29);
+}
+
+func llIsTls(c: LlCtx, name: string) -> bool {
+    let sym = lirFindSym(c.m, name);
+    let g = lirFindGlobal(c.m, sym);
+    return g >= 0 && mget(c.m, M_GKIND, g) == G_TLS;
+}
+
+/// Address of @name (thread-local globals through tls_addr).
+func llSymAddr(c: LlCtx, name: string) -> int {
+    let sym = lirSym(c.m, name);
+    if (llIsTls(c, name)) { return llValue(c, OP_TLSADDR, T_VOID, T_PTR, vecNew<int>(), 0, 0, sym); }
+    return llValue(c, OP_ADDRSYM, T_VOID, T_PTR, vecNew<int>(), 0, 0, sym);
+}
+
+/// ptr + constant byte offset.
+func llOffset(c: LlCtx, base: int, off: int) -> int {
+    if (off == 0) { return base; }
+    let k = llIconst(c, T_I64, off);
+    return llValue(c, OP_GEP, T_VOID, T_PTR, llA2(base, k), 0, 1, -1);
+}
+
+/// Value operand at token k of LLVM type ty. Returns a vreg; out[0] = index after it.
+func llOperand(c: LlCtx, t: Vec<string>, k: int, ty: int, out: int, line: int) -> int {
+    let w = llTk(t, k);
+    rvSet(out, 0, k + 1);
+    let lty = llLirTy(c, ty);
+    let f0 = llFirst(w);
+    if (f0 == 37) {
+        let v = lookupOr<string, int>(c.names, w, -1);
+        if (v < 0) { return llFail(c, line); }
+        return v;
+    }
+    if (f0 == 64) { return llSymAddr(c, llRest(w)); }
+    if (w == "true") { return llIconst(c, T_I1, 1); }
+    if (w == "false") { return llIconst(c, T_I1, 0); }
+    if (w == "null") { return llIconst(c, T_PTR, 0); }
+    if (w == "undef" || w == "poison" || w == "zeroinitializer") {
+        if (lty == T_F32 || lty == T_F64) { return llValue(c, OP_FCONST, lty, lty, vecNew<int>(), 0, 0, -1); }
+        if (lty < 0) { return llFail(c, line); }
+        return llIconst(c, lty, 0);
+    }
+    if (lty == T_F32 || lty == T_F64) {
+        let mut bits = 0;
+        if (len(w) > 2 && nsCharAt(w, 0) == 48 && nsCharAt(w, 1) == 120) {
+            for (let mut q = 2; q < len(w); q = q + 1) { bits = (bits << 4) | llHexDigit(nsCharAt(w, q)); }
+        } else {
+            bits = llFloatBits(c, w);
+        }
+        if (lty == T_F32) { bits = llF64ToF32(bits); }
+        return llValue(c, OP_FCONST, lty, lty, vecNew<int>(), bits, 0, -1);
+    }
+    if (llIsIntWord(w)) { return llIconst(c, lty, llInt(w)); }
+    if (w == "getelementptr" || w == "ptrtoint" || w == "inttoptr" || w == "bitcast") { return llConstExpr(c, t, k, out, line); }
+    return llFail(c, line);
+}
+
+/// Constant expressions: getelementptr [inbounds] (T, ptr @g, idx...), ptrtoint (ptr @f to i64),
+/// inttoptr (i64 N to ptr), bitcast (ptr @x to ptr).
+func llConstExpr(c: LlCtx, t: Vec<string>, k: int, out: int, line: int) -> int {
+    let w = llTk(t, k);
+    let mut q = k + 1;
+    if (llTk(t, q) == "inbounds") { q = q + 1; }
+    if (llTk(t, q) != "(") { return llFail(c, line); }
+    q = q + 1;
+    if (w == "getelementptr") {
+        let base = llTy(c, t, q, out);
+        q = rvGet(out, 0) + 1;
+        let pty = llTy(c, t, q, out);
+        let p = llOperand(c, t, rvGet(out, 0), pty, out, line);
+        let v = llGepIndices(c, base, p, t, rvGet(out, 0), out, line);
+        rvSet(out, 0, rvGet(out, 0) + 1);
+        return v;
+    }
+    let sty = llTy(c, t, q, out);
+    let x = llOperand(c, t, rvGet(out, 0), sty, out, line);
+    q = rvGet(out, 0);
+    if (llTk(t, q) != "to") { return llFail(c, line); }
+    let dty = llTy(c, t, q + 1, out);
+    rvSet(out, 0, rvGet(out, 0) + 1);
+    return llCastValue(c, w, x, sty, dty, line);
+}
+
+/// Applies GEP indices starting at token q (", T idx, T idx ..." up to ")" or end). base is the
+/// source element type. Returns the resulting pointer; out[0] = index of the closing token.
+func llGepIndices(c: LlCtx, base: int, ptr: int, t: Vec<string>, q0: int, out: int, line: int) -> int {
+    let mut q = q0;
+    let mut cur = ptr;
+    let mut cty = base;
+    let mut first = true;
+    let mut constOff = 0;
+    while (llTk(t, q) == ",") {
+        let ity = llTy(c, t, q + 1, out);
+        let iq = rvGet(out, 0);
+        let iw = llTk(t, iq);
+        let mut stride = llSize(c, cty);
+        let mut next = cty;
+        if (!first) {
+            let kind = llTget(c, LLTY_KIND, cty);
+            if (kind == LLK_STRUCT) {
+                if (!llIsIntWord(iw)) { return llFail(c, line); }
+                let fi = llInt(iw);
+                constOff = constOff + llTget(c, LLTY_FBYTE, llTget(c, LLTY_FOFF, cty) + fi);
+                next = llTget(c, LLTY_FTYPE, llTget(c, LLTY_FOFF, cty) + fi);
+                rvSet(out, 0, iq + 1);
+                q = iq + 1;
+                cty = next;
+                first = false;
+                continue;
+            }
+            if (kind != LLK_ARRAY) { return llFail(c, line); }
+            next = llTget(c, LLTY_ELEM, cty);
+            stride = llSize(c, next);
+        }
+        if (llIsIntWord(iw)) {
+            constOff = constOff + llInt(iw) * stride;
+            q = iq + 1;
+        } else {
+            let mut idx = llOperand(c, t, iq, ity, out, line);
+            q = rvGet(out, 0);
+            if (llLirTy(c, ity) != T_I64) { idx = llValue(c, OP_SEXT, T_I64, T_I64, llA1(idx), 0, 0, -1); }
+            cur = llValue(c, OP_GEP, T_VOID, T_PTR, llA2(cur, idx), 0, stride, -1);
+        }
+        cty = next;
+        first = false;
+    }
+    rvSet(out, 0, q);
+    return llOffset(c, cur, constOff);
+}
+
+/// Cast of x from LLVM type sty to dty by the named LLVM cast.
+func llCastValue(c: LlCtx, w: string, x: int, sty: int, dty: int, line: int) -> int {
+    let s = llLirTy(c, sty);
+    let d = llLirTy(c, dty);
+    if (w == "ptrtoint" || w == "inttoptr" || w == "bitcast") {
+        if (s == d) { return x; }
+        if (w == "ptrtoint" && d != T_I64) {
+            let i = llValue(c, OP_BITCAST, T_I64, T_I64, llA1(x), 0, 0, -1);
+            return llValue(c, OP_TRUNC, d, d, llA1(i), 0, 0, -1);
+        }
+        if (w == "inttoptr" && s != T_I64) {
+            let i = llValue(c, OP_ZEXT, T_I64, T_I64, llA1(x), 0, 0, -1);
+            return llValue(c, OP_BITCAST, T_PTR, T_PTR, llA1(i), 0, 0, -1);
+        }
+        return llValue(c, OP_BITCAST, d, d, llA1(x), 0, 0, -1);
+    }
+    let op = llCastOp(w);
+    if (op < 0) { return llFail(c, line); }
+    return llValue(c, op, d, d, llA1(x), 0, 0, -1);
+}
+
+func llCastOp(w: string) -> int {
+    if (w == "zext") { return OP_ZEXT; }
+    if (w == "sext") { return OP_SEXT; }
+    if (w == "trunc") { return OP_TRUNC; }
+    if (w == "sitofp") { return OP_SITOFP; }
+    if (w == "uitofp") { return OP_UITOFP; }
+    if (w == "fptosi") { return OP_FPTOSI; }
+    if (w == "fptoui") { return OP_FPTOUI; }
+    if (w == "fpext") { return OP_FPEXT; }
+    if (w == "fptrunc") { return OP_FPTRUNC; }
+    return -1;
+}
+
+func llBinOp(w: string) -> int {
+    if (w == "add") { return OP_ADD; }
+    if (w == "sub") { return OP_SUB; }
+    if (w == "mul") { return OP_MUL; }
+    if (w == "sdiv") { return OP_SDIV; }
+    if (w == "udiv") { return OP_UDIV; }
+    if (w == "srem") { return OP_SREM; }
+    if (w == "urem") { return OP_UREM; }
+    if (w == "and") { return OP_AND; }
+    if (w == "or") { return OP_OR; }
+    if (w == "xor") { return OP_XOR; }
+    if (w == "shl") { return OP_SHL; }
+    if (w == "lshr") { return OP_LSHR; }
+    if (w == "ashr") { return OP_ASHR; }
+    if (w == "fadd") { return OP_FADD; }
+    if (w == "fsub") { return OP_FSUB; }
+    if (w == "fmul") { return OP_FMUL; }
+    if (w == "fdiv") { return OP_FDIV; }
+    return -1;
+}
+
+func llIsFlag(w: string) -> bool {
+    return w == "nsw" || w == "nuw" || w == "exact" || w == "disjoint" || w == "fast" || w == "nnan" || w == "ninf" || w == "nsz" || w == "arcp" || w == "contract" || w == "reassoc" || w == "afn" || w == "inbounds" || w == "nneg";
+}
+
+func llIcmpPred(w: string) -> int {
+    if (w == "eq") { return P_EQ; }
+    if (w == "ne") { return P_NE; }
+    if (w == "slt") { return P_SLT; }
+    if (w == "sle") { return P_SLE; }
+    if (w == "sgt") { return P_SGT; }
+    if (w == "sge") { return P_SGE; }
+    if (w == "ult") { return P_ULT; }
+    if (w == "ule") { return P_ULE; }
+    if (w == "ugt") { return P_UGT; }
+    if (w == "uge") { return P_UGE; }
+    return -1;
+}
+
+/// fcmp predicate as LIR predicate; negated predicates return pred + 100 (emit then invert).
+func llFcmpPred(w: string) -> int {
+    if (w == "oeq") { return F_OEQ; }
+    if (w == "one") { return F_ONE; }
+    if (w == "olt") { return F_OLT; }
+    if (w == "ole") { return F_OLE; }
+    if (w == "ogt") { return F_OGT; }
+    if (w == "oge") { return F_OGE; }
+    if (w == "uno") { return F_UNO; }
+    if (w == "une") { return F_UNE; }
+    if (w == "ord") { return F_UNO + 100; }
+    if (w == "ueq") { return F_ONE + 100; }
+    if (w == "ult") { return F_OGE + 100; }
+    if (w == "ule") { return F_OGT + 100; }
+    if (w == "ugt") { return F_OLE + 100; }
+    if (w == "uge") { return F_OLT + 100; }
+    return -1;
+}
+
+// ---------------------------------------------------------------- instructions
+
+/// Index of the first token after attribute words (noundef, nonnull, align N, ...).
+func llSkipAttrs(t: Vec<string>, k: int) -> int {
+    let mut q = k;
+    while (true) {
+        let w = llTk(t, q);
+        if (w == "noundef" || w == "nonnull" || w == "zeroext" || w == "signext" || w == "noalias" || w == "nocapture" || w == "readonly" || w == "writeonly" || w == "returned" || w == "inreg" || w == "immarg" || w == "nofree" || w == "tail" || w == "musttail" || w == "notail" || w == "fastcc" || w == "ccc") {
+            q = q + 1;
+        } else if (w == "align" || w == "dereferenceable" || w == "dereferenceable_or_null") {
+            q = q + 2;
+            if (llTk(t, q - 1) == "(") { q = q + 2; }
+        } else {
+            return q;
+        }
+    }
+    return q;
+}
+
+/// Emits the instruction on line `line` (tokens t). Phis are skipped (they became block params).
+func llInst(c: LlCtx, t: Vec<string>, line: int, out: int) {
+    let mut k = 0;
+    let mut dst = -1;
+    if (llTk(t, 1) == "=") {
+        dst = lookupOr<string, int>(c.names, llTk(t, 0), -1);
+        k = 2;
+    }
+    let op = llTk(t, k);
+    let f = llF(c);
+    if (op == "phi") { return; }
+    if (op == "alloca") {
+        let ty = llTy(c, t, k + 1, out);
+        if (ty < 0) { llFail(c, line); return; }
+        let mut al = llAlign(c, ty);
+        let q = rvGet(out, 0);
+        if (llTk(t, q) == "," && llTk(t, q + 1) == "align" && llInt(llTk(t, q + 2)) > al) { al = llInt(llTk(t, q + 2)); }
+        let s = lirAddSlot(f, llSize(c, ty), al);
+        llDef(c, dst, T_PTR);
+        llEmit(c, OP_ADDRSLOT, T_VOID, dst, vecNew<int>(), s, 0, -1);
+        return;
+    }
+    if (op == "load") {
+        let mut q = k + 1;
+        let atomic = llTk(t, q) == "atomic";
+        if (atomic) { q = q + 1; }
+        if (llTk(t, q) == "volatile") { q = q + 1; }
+        let ty = llTy(c, t, q, out);
+        let lty = llLirTy(c, ty);
+        if (lty < 0) { llFail(c, line); return; }
+        q = rvGet(out, 0) + 1;
+        let pty = llTy(c, t, q, out);
+        let p = llOperand(c, t, rvGet(out, 0), pty, out, line);
+        llDef(c, dst, lty);
+        if (atomic) { llEmit(c, OP_ATOMIC, lty, dst, llA1(p), A_LOAD, 0, -1); } else { llEmit(c, OP_LOAD, lty, dst, llA1(p), 0, 0, -1); }
+        return;
+    }
+    if (op == "store") {
+        let mut q = k + 1;
+        let atomic = llTk(t, q) == "atomic";
+        if (atomic) { q = q + 1; }
+        if (llTk(t, q) == "volatile") { q = q + 1; }
+        let ty = llTy(c, t, q, out);
+        if (ty < 0) { llFail(c, line); return; }
+        let lty = llLirTy(c, ty);
+        let vq = rvGet(out, 0);
+        if (lty < 0) {
+            // aggregate store: only zero fills occur (memset)
+            if (llTk(t, vq) != "zeroinitializer") { llFail(c, line); return; }
+            let pty = llTy(c, t, vq + 2, out);
+            let p = llOperand(c, t, rvGet(out, 0), pty, out, line);
+            let zero = llIconst(c, T_I8, 0);
+            let n = llIconst(c, T_I64, llSize(c, ty));
+            llEmit(c, OP_MEMSET, T_VOID, -1, llA3(p, zero, n), 0, 0, -1);
+            return;
+        }
+        let v = llOperand(c, t, vq, ty, out, line);
+        let pty = llTy(c, t, rvGet(out, 0) + 1, out);
+        let p = llOperand(c, t, rvGet(out, 0), pty, out, line);
+        // imm2 1: monotonic, unordered or release, which x86-64 stores with a plain mov (seq_cst needs xchg)
+        let ord = llTk(t, rvGet(out, 0));
+        let mut weak = 0;
+        if (ord == "monotonic" || ord == "unordered" || ord == "release") { weak = 1; }
+        if (atomic) { llEmit(c, OP_ATOMIC, lty, -1, llA2(v, p), A_STORE, weak, -1); } else { llEmit(c, OP_STORE, lty, -1, llA2(v, p), 0, 0, -1); }
+        return;
+    }
+    if (op == "atomicrmw") {
+        // atomicrmw [volatile] add|xchg|and|or ptr %p, T %v ordering (D8.14)
+        let mut q = k + 1;
+        if (llTk(t, q) == "volatile") { q = q + 1; }
+        let rmw = llTk(t, q);
+        let mut kind = -1;
+        if (rmw == "add") { kind = A_ADD; }
+        if (rmw == "xchg") { kind = A_XCHG; }
+        if (rmw == "and") { kind = A_AND; }
+        if (rmw == "or") { kind = A_OR; }
+        if (kind < 0) { llFail(c, line); return; }
+        let pty = llTy(c, t, q + 1, out);
+        let p = llOperand(c, t, rvGet(out, 0), pty, out, line);
+        let vty = llTy(c, t, rvGet(out, 0) + 1, out);
+        let lty = llLirTy(c, vty);
+        if (lty < 0) { llFail(c, line); return; }
+        let v = llOperand(c, t, rvGet(out, 0), vty, out, line);
+        llDef(c, dst, lty);
+        llEmit(c, OP_ATOMIC, lty, dst, llA2(p, v), kind, 0, -1);
+        return;
+    }
+    if (op == "cmpxchg") {
+        // cmpxchg [weak] [volatile] ptr %p, T %expected, T %new success failure: the { T, i1 } result is the old value
+        // (an A_CAS) and the flag old == expected, which a following `extractvalue` reads like a with.overflow pair
+        let mut q = k + 1;
+        if (llTk(t, q) == "weak") { q = q + 1; }
+        if (llTk(t, q) == "volatile") { q = q + 1; }
+        let pty = llTy(c, t, q, out);
+        let p = llOperand(c, t, rvGet(out, 0), pty, out, line);
+        let ety = llTy(c, t, rvGet(out, 0) + 1, out);
+        let lty = llLirTy(c, ety);
+        if (lty < 0) { llFail(c, line); return; }
+        let ex = llOperand(c, t, rvGet(out, 0), ety, out, line);
+        let nty = llTy(c, t, rvGet(out, 0) + 1, out);
+        let nw = llOperand(c, t, rvGet(out, 0), nty, out, line);
+        // Stage 3 always names the result; an unnamed cmpxchg would lose its store, so refuse it
+        if (dst < 0) { llFail(c, line); return; }
+        llDef(c, dst, lty);
+        llEmit(c, OP_ATOMIC, lty, dst, llA3(p, ex, nw), A_CAS, 0, -1);
+        let fl = llValue(c, OP_ICMP, lty, T_I1, llA2(dst, ex), llIcmpPred("eq"), 0, -1);
+        rvPush(llS(c, LLS_AGG), dst);
+        rvPush(llS(c, LLS_AGG), fl);
+        return;
+    }
+    if (op == "fence") {
+        llEmit(c, OP_FENCE, T_VOID, -1, vecNew<int>(), 0, 0, -1);
+        return;
+    }
+    if (op == "getelementptr") {
+        let mut q = k + 1;
+        if (llTk(t, q) == "inbounds") { q = q + 1; }
+        let base = llTy(c, t, q, out);
+        let pty = llTy(c, t, rvGet(out, 0) + 1, out);
+        let p = llOperand(c, t, rvGet(out, 0), pty, out, line);
+        let r = llGepIndices(c, base, p, t, rvGet(out, 0), out, line);
+        llBind(c, dst, r, T_PTR);
+        return;
+    }
+    let bin = llBinOp(op);
+    if (bin >= 0) {
+        // imm 1 = nsw: the front end proved the signed result does not wrap (lir_opt's ranges use it)
+        let mut q = k + 1;
+        let mut nsw = 0;
+        while (llIsFlag(llTk(t, q))) {
+            if (llTk(t, q) == "nsw" && (bin == OP_ADD || bin == OP_SUB || bin == OP_MUL)) { nsw = 1; }
+            q = q + 1;
+        }
+        let ty = llTy(c, t, q, out);
+        let lty = llLirTy(c, ty);
+        let x = llOperand(c, t, rvGet(out, 0), ty, out, line);
+        let y = llOperand(c, t, rvGet(out, 0) + 1, ty, out, line);
+        llDef(c, dst, lty);
+        llEmit(c, bin, lty, dst, llA2(x, y), nsw, 0, -1);
+        return;
+    }
+    if (op == "fneg") {
+        let mut q = k + 1;
+        while (llIsFlag(llTk(t, q))) { q = q + 1; }
+        let ty = llTy(c, t, q, out);
+        let x = llOperand(c, t, rvGet(out, 0), ty, out, line);
+        llDef(c, dst, llLirTy(c, ty));
+        llEmit(c, OP_FNEG, llLirTy(c, ty), dst, llA1(x), 0, 0, -1);
+        return;
+    }
+    if (op == "icmp" || op == "fcmp") {
+        let mut q = k + 1;
+        while (llIsFlag(llTk(t, q))) { q = q + 1; }
+        let mut pred = llIcmpPred(llTk(t, q));
+        if (op == "fcmp") { pred = llFcmpPred(llTk(t, q)); }
+        if (pred < 0) { llFail(c, line); return; }
+        let ty = llTy(c, t, q + 1, out);
+        let x = llOperand(c, t, rvGet(out, 0), ty, out, line);
+        let y = llOperand(c, t, rvGet(out, 0) + 1, ty, out, line);
+        let lop = llIf(op == "icmp", OP_ICMP, OP_FCMP);
+        if (pred >= 100) {
+            let raw = llValue(c, lop, llLirTy(c, ty), T_I1, llA2(x, y), pred - 100, 0, -1);
+            let one = llIconst(c, T_I1, 1);
+            llDef(c, dst, T_I1);
+            llEmit(c, OP_XOR, T_I1, dst, llA2(raw, one), 0, 0, -1);
+            return;
+        }
+        llDef(c, dst, T_I1);
+        llEmit(c, lop, llLirTy(c, ty), dst, llA2(x, y), pred, 0, -1);
+        return;
+    }
+    if (op == "select") {
+        let mut q = k + 1;
+        while (llIsFlag(llTk(t, q))) { q = q + 1; }
+        let cty = llTy(c, t, q, out);
+        let cv = llOperand(c, t, rvGet(out, 0), cty, out, line);
+        let ty = llTy(c, t, rvGet(out, 0) + 1, out);
+        let x = llOperand(c, t, rvGet(out, 0), ty, out, line);
+        let ty2 = llTy(c, t, rvGet(out, 0) + 1, out);
+        let y = llOperand(c, t, rvGet(out, 0), ty2, out, line);
+        llDef(c, dst, llLirTy(c, ty));
+        llEmit(c, OP_SELECT, llLirTy(c, ty), dst, llA3(cv, x, y), 0, 0, -1);
+        return;
+    }
+    if (llCastOp(op) >= 0 || op == "ptrtoint" || op == "inttoptr" || op == "bitcast") {
+        let mut q = k + 1;
+        while (llIsFlag(llTk(t, q))) { q = q + 1; }
+        let sty = llTy(c, t, q, out);
+        let x = llOperand(c, t, rvGet(out, 0), sty, out, line);
+        let dty = llTy(c, t, rvGet(out, 0) + 1, out);
+        let r = llCastValue(c, op, x, sty, dty, line);
+        llBind(c, dst, r, llLirTy(c, dty));
+        return;
+    }
+    if (op == "call" || op == "tail" || op == "musttail" || op == "notail") {
+        llCall(c, t, k, dst, out, line);
+        return;
+    }
+    if (op == "extractvalue") {
+        // only the { iN, i1 } results of llvm.s*.with.overflow: field 0 is the value, 1 the flag
+        llTy(c, t, k + 1, out);
+        let q = rvGet(out, 0);
+        let agg = lookupOr<string, int>(c.names, llTk(t, q), -1);
+        let fl = llAggFlag(c, agg);
+        if (fl < 0 || llTk(t, q + 1) != ",") { llFail(c, line); return; }
+        if (llTk(t, q + 2) == "0") {
+            llBind(c, dst, agg, lirVregType(f, agg));
+        } else {
+            llBind(c, dst, fl, T_I1);
+        }
+        return;
+    }
+    llFail(c, line);
+}
+
+/// Overflow flag vreg of a with.overflow aggregate, or -1.
+func llAggFlag(c: LlCtx, agg: int) -> int {
+    let pairs = llS(c, LLS_AGG);
+    let mut i = rvLen(pairs) - 2;
+    while (i >= 0) {
+        if (rvGet(pairs, i) == agg) { return rvGet(pairs, i + 1); }
+        i = i - 2;
+    }
+    return -1;
+}
+
+func llIf(cond: bool, a: int, b: int) -> int {
+    if (cond) { return a; }
+    return b;
+}
+
+/// Defines dst with type ty (dst may be -1 for unnamed results).
+func llDef(c: LlCtx, dst: int, ty: int) {
+    if (dst >= 0) { lirDefVreg(llF(c), dst, ty); }
+}
+
+/// Makes dst equal to an already computed vreg r (a copy through bitcast-free select-free path:
+/// LIR has no move, so re-derive with an add of zero for ints, or a gep of zero for pointers).
+func llBind(c: LlCtx, dst: int, r: int, ty: int) {
+    if (dst < 0) { return; }
+    lirDefVreg(llF(c), dst, ty);
+    if (ty == T_PTR) {
+        let z = llIconst(c, T_I64, 0);
+        llEmit(c, OP_GEP, T_VOID, dst, llA2(r, z), 0, 1, -1);
+        return;
+    }
+    if (ty == T_F32 || ty == T_F64) {
+        llEmit(c, OP_SELECT, ty, dst, llA3(llIconst(c, T_I1, 1), r, r), 0, 0, -1);
+        return;
+    }
+    let z = llIconst(c, ty, 0);
+    llEmit(c, OP_OR, ty, dst, llA2(r, z), 0, 0, -1);
+}
+
+func llCall(c: LlCtx, t: Vec<string>, k0: int, dst: int, out: int, line: int) {
+    let mut k = k0;
+    while (llTk(t, k) != "call") { k = k + 1; }
+    k = llSkipAttrs(t, k + 1);
+    let rty = llTy(c, t, k, out);
+    if (rty < 0) { llFail(c, line); return; }
+    k = rvGet(out, 0);
+    // optional function type "(T, T, ...)"
+    if (llTk(t, k) == "(") {
+        let mut depth = 0;
+        while (true) {
+            if (llTk(t, k) == "(") { depth = depth + 1; }
+            if (llTk(t, k) == ")") { depth = depth - 1; }
+            k = k + 1;
+            if (depth == 0 || llTk(t, k) == "") { break; }
+        }
+    }
+    let callee = llTk(t, k);
+    if (llTk(t, k + 1) != "(") { llFail(c, line); return; }
+    let mut args = vecNew<int>();
+    let mut q = k + 2;
+    while (llTk(t, q) != ")" && llTk(t, q) != "") {
+        let aty = llTy(c, t, q, out);
+        if (aty < 0) { llFail(c, line); return; }
+        let vq = llSkipAttrs(t, rvGet(out, 0));
+        let v = llOperand(c, t, vq, aty, out, line);
+        args = push<int>(args, v);
+        q = rvGet(out, 0);
+        if (llTk(t, q) == ",") { q = q + 1; }
+    }
+    let lrt = llLirTy(c, rty);
+    if (llFirst(callee) == 64) {
+        let name = llRest(callee);
+        if (llStarts(name, "llvm.")) {
+            llIntrinsic(c, name, args, dst, lrt, line);
+            return;
+        }
+        let sym = lirSym(c.m, name);
+        if (llSigMismatch(c, sym, lrt, args)) {
+            // LLVM allows a call site whose type differs from the declaration (pointers are
+            // opaque); LIR checks direct calls, so call through the address instead
+            let fpv = llValue(c, OP_ADDRSYM, T_VOID, T_PTR, vecNew<int>(), 0, 0, sym);
+            let mut all2 = llA1(fpv);
+            for (let mut i = 0; i < veclen<int>(args); i = i + 1) { all2 = push<int>(all2, get<int>(args, i)); }
+            llDef(c, dst, lrt);
+            llEmit(c, OP_CALLIND, lrt, dst, all2, 0, 0, -1);
+            return;
+        }
+        llDef(c, dst, lrt);
+        llEmit(c, OP_CALL, lrt, dst, args, 0, 0, sym);
+        return;
+    }
+    let fp = lookupOr<string, int>(c.names, callee, -1);
+    if (fp < 0) { llFail(c, line); return; }
+    let mut all = llA1(fp);
+    for (let mut i = 0; i < veclen<int>(args); i = i + 1) { all = push<int>(all, get<int>(args, i)); }
+    llDef(c, dst, lrt);
+    llEmit(c, OP_CALLIND, lrt, dst, all, 0, 0, -1);
+}
+
+/// Whether a direct call to extern sym with these argument vregs and result type would not match
+/// its declaration (defined functions are checked by the verifier as usual).
+func llSigMismatch(c: LlCtx, sym: int, lrt: int, args: Vec<int>) -> bool {
+    let e = lirFindExtern(c.m, sym);
+    if (e < 0) { return false; }
+    if (mget(c.m, M_ERET, e) != lrt) { return true; }
+    let np = mget(c.m, M_EPCNT, e);
+    let n = veclen<int>(args);
+    if (n < np || (n > np && mget(c.m, M_EVAR, e) == 0)) { return true; }
+    let off = mget(c.m, M_EPOFF, e);
+    for (let mut k = 0; k < np; k = k + 1) {
+        if (lirVregType(llF(c), get<int>(args, k)) != mget(c.m, M_EPOOL, off + k)) { return true; }
+    }
+    return false;
+}
+
+func llIntrinsic(c: LlCtx, name: string, args: Vec<int>, dst: int, lrt: int, line: int) {
+    if (llStarts(name, "llvm.memcpy") || llStarts(name, "llvm.memmove")) {
+        let mut op = OP_MEMCPY;
+        if (llStarts(name, "llvm.memmove")) { op = OP_MEMMOVE; }
+        llEmit(c, op, T_VOID, -1, llA3(get<int>(args, 0), get<int>(args, 1), get<int>(args, 2)), 0, 0, -1);
+        return;
+    }
+    if (llStarts(name, "llvm.memset")) {
+        llEmit(c, OP_MEMSET, T_VOID, -1, llA3(get<int>(args, 0), get<int>(args, 1), get<int>(args, 2)), 0, 0, -1);
+        return;
+    }
+    if (llStarts(name, "llvm.sqrt")) {
+        llDef(c, dst, lrt);
+        llEmit(c, OP_FSQRT, lrt, dst, llA1(get<int>(args, 0)), 0, 0, -1);
+        return;
+    }
+    if (llStarts(name, "llvm.ctlz")) {
+        llDef(c, dst, lrt);
+        llEmit(c, OP_CLZ, lrt, dst, llA1(get<int>(args, 0)), 0, 0, -1);
+        return;
+    }
+    if (llStarts(name, "llvm.sadd.with.overflow") || llStarts(name, "llvm.ssub.with.overflow") || llStarts(name, "llvm.smul.with.overflow")) {
+        // the aggregate's vreg holds the wrapping result; a chk computes the flag (D1.4)
+        let a = get<int>(args, 0);
+        let b = get<int>(args, 1);
+        let ty = lirVregType(llF(c), a);
+        let mut op = OP_ADD;
+        let mut kind = 0;
+        if (llStarts(name, "llvm.ssub")) {
+            op = OP_SUB;
+            kind = 1;
+        }
+        if (llStarts(name, "llvm.smul")) {
+            op = OP_MUL;
+            kind = 2;
+        }
+        if (dst < 0) { return; }
+        llDef(c, dst, ty);
+        llEmit(c, op, ty, dst, llA2(a, b), 0, 0, -1);
+        let fl = llValue(c, OP_CHK, ty, T_I1, llA2(a, b), kind, 0, -1);
+        rvPush(llS(c, LLS_AGG), dst);
+        rvPush(llS(c, LLS_AGG), fl);
+        return;
+    }
+    if (llStarts(name, "llvm.threadlocal.address")) {
+        // the argument is already the thread's address (llOperand lowers @tls to tls_addr)
+        llBind(c, dst, get<int>(args, 0), T_PTR);
+        return;
+    }
+    llFail(c, line);
+}
+
+// ---------------------------------------------------------------- terminators and phis
+
+/// Phi lines of the block starting at line b0 (until the first non-phi), as line numbers.
+/// For predecessor label `pred`, appends each phi's incoming value (as a vreg) to args.
+func llPhiArgs(c: LlCtx, text: string, blockLine: int, pred: string, out: int, line: int) -> Vec<int> {
+    let mut args = vecNew<int>();
+    let mut ln = blockLine + 1;
+    while (ln < rvLen(c.lineStart)) {
+        let t = llLex(text, c.bytes, rvGet(c.lineStart, ln), rvGet(c.lineEnd, ln));
+        if (veclen<string>(t) > 0) {
+            if (llTk(t, 2) != "phi") { return args; }
+            let ty = llTy(c, t, 3, out);
+            let mut q = rvGet(out, 0);
+            let mut found = false;
+            while (!found && llTk(t, q) == "[") {
+                // [ value, %label ]
+                let close = llFind(t, q, "]");
+                if (llTk(t, close - 1) == pred) {
+                    args = push<int>(args, llOperand(c, t, q + 1, ty, out, line));
+                    found = true;
+                }
+                q = close + 1;
+                if (llTk(t, q) == ",") { q = q + 1; }
+            }
+            if (!found) {
+                llFail(c, line);
+                return args;
+            }
+        }
+        ln = ln + 1;
+    }
+    return args;
+}
+
+func llFind(t: Vec<string>, from: int, w: string) -> int {
+    let mut q = from;
+    while (q < veclen<string>(t) && llTk(t, q) != w) { q = q + 1; }
+    return q;
+}
+
+/// Pool entries for a branch to label lab (target, nargs, phi args...), emitting constants in
+/// the current block.
+func llTargetPool(c: LlCtx, text: string, pool: Vec<int>, lab: string, pred: string, out: int, line: int) -> Vec<int> {
+    let b = lookupOr<string, int>(c.blocks, lab, -1);
+    if (b < 0) {
+        llFail(c, line);
+        return pool;
+    }
+    let blockLine = lookupOr<string, int>(c.blocks, "#line" + lab, -1);
+    let args = llPhiArgs(c, text, blockLine, pred, out, line);
+    let mut p = push<int>(push<int>(pool, b), veclen<int>(args));
+    for (let mut i = 0; i < veclen<int>(args); i = i + 1) { p = push<int>(p, get<int>(args, i)); }
+    return p;
+}
+
+/// Emits a terminator; returns true if the line was one.
+func llTerm(c: LlCtx, text: string, t: Vec<string>, pred: string, line: int, out: int) -> bool {
+    let op = llTk(t, 0);
+    let f = llF(c);
+    if (op == "ret") {
+        if (llTk(t, 1) == "void") {
+            llEmit(c, OP_RET, T_VOID, -1, vecNew<int>(), 0, 0, -1);
+            return true;
+        }
+        let ty = llTy(c, t, 1, out);
+        let v = llOperand(c, t, rvGet(out, 0), ty, out, line);
+        llEmit(c, OP_RET, llLirTy(c, ty), -1, llA1(v), 0, 0, -1);
+        return true;
+    }
+    if (op == "unreachable") {
+        llEmit(c, OP_UNREACHABLE, T_VOID, -1, vecNew<int>(), 0, 0, -1);
+        return true;
+    }
+    if (op == "br") {
+        if (llTk(t, 1) == "label") {
+            let pool = llTargetPool(c, text, vecNew<int>(), llTk(t, 2), pred, out, line);
+            llEmit(c, OP_BR, T_VOID, -1, pool, 0, 0, -1);
+            return true;
+        }
+        let cv = llOperand(c, t, 2, LLTY_I1, out, line);
+        let mut pool = llA1(cv);
+        pool = llTargetPool(c, text, pool, llTk(t, 5), pred, out, line);
+        pool = llTargetPool(c, text, pool, llTk(t, 8), pred, out, line);
+        llEmit(c, OP_CBR, T_VOID, -1, pool, 0, 0, -1);
+        return true;
+    }
+    return false;
+}
+
+// ---------------------------------------------------------------- functions
+
+func llLineToks(c: LlCtx, text: string, ln: int) -> Vec<string> { return llLex(text, c.bytes, rvGet(c.lineStart, ln), rvGet(c.lineEnd, ln)); }
+
+/// "name:" block label of a line's tokens, or "".
+func llLabelOf(t: Vec<string>) -> string {
+    if (veclen<string>(t) == 2 && llTk(t, 1) == ":") { return llTk(t, 0); }
+    return "";
+}
+
+/// Lowers the function whose "define" is on line d (body until the line "}"); returns the line after.
+func llFunction(m: LirModule, s: int, tyt: int, tyNames: HashMap<string, int>, text: string, bytes: int, ls: int, le: int, d: int, out: int, dbg: int) -> int {
+    let head = llLex(text, bytes, rvGet(ls, d), rvGet(le, d));
+    // header: define [linkage...] RET @name(T [attrs] %p, ...) [attrs] {
+    let mut q = 1;
+    let mut exported = true;
+    while (llScalarType(llTk(head, q)) < 0 && llFirst(llTk(head, q)) != 37 && llTk(head, q) != "{" && llTk(head, q) != "[" && llTk(head, q) != "<") {
+        let w = llTk(head, q);
+        if (w == "internal" || w == "private") { exported = false; }
+        q = q + 1;
+    }
+    let rty = llType(tyt, tyNames, head, q, out);
+    q = llSkipAttrs(head, rvGet(out, 0));
+    let fname = llRest(llTk(head, q));
+    q = q + 2;
+    let mut ptys = vecNew<int>();
+    let mut pnames = vecNew<string>();
+    while (llTk(head, q) != ")" && llTk(head, q) != "") {
+        let pt = llType(tyt, tyNames, head, q, out);
+        let nq = llSkipAttrs(head, rvGet(out, 0));
+        ptys = push<int>(ptys, rvGet(rvGet(tyt, LLTY_LIR), pt));
+        pnames = push<string>(pnames, llTk(head, nq));
+        q = nq + 1;
+        if (llTk(head, q) == ",") { q = q + 1; }
+    }
+    let mut flags = 0;
+    if (exported) { flags = FN_EXPORT; }
+    let f = lirFuncNew(m, fname, flags, rvGet(rvGet(tyt, LLTY_LIR), rty), ptys);
+    let sp = llDbgRef(bytes, rvGet(ls, d), rvGet(le, d));
+    if (sp >= 0) {
+        lirSetDeclLine(f, llDbgLine(dbg, sp));
+        lirSetLine(f, llDbgLine(dbg, sp));
+    }
+    // pass 1: blocks and value names
+    let mut names = mapNew<string, int>();
+    let mut blocks = mapNew<string, int>();
+    for (let mut i = 0; i < veclen<string>(pnames); i = i + 1) {
+        names = put<string, int>(names, get<string>(pnames, i), lirNewVreg(f, get<int>(ptys, i)));
+    }
+    let mut end = d + 1;
+    let mut firstLabel = true;
+    while (end < rvLen(ls)) {
+        let t = llLex(text, bytes, rvGet(ls, end), rvGet(le, end));
+        if (llTk(t, 0) == "}") { break; }
+        let lab = llLabelOf(t);
+        if (lab != "" || (firstLabel && veclen<string>(t) > 0)) {
+            let mut name = "%" + lab;
+            if (lab == "") { name = "%entry.implicit"; }
+            let b = lirNewBlock(f);
+            lirLayoutBlock(f, b);
+            blocks = put<string, int>(blocks, name, b);
+            blocks = put<string, int>(blocks, "#line" + name, end);
+            firstLabel = false;
+        }
+        if (llTk(t, 1) == "=" && llFirst(llTk(t, 0)) == 37) { names = put<string, int>(names, llTk(t, 0), lirNewVreg(f, -1)); }
+        end = end + 1;
+    }
+    let c = LlCtx { m: m, s: s, ty: tyt, bytes: bytes, lineStart: ls, lineEnd: le, tyNames: tyNames, names: names, blocks: blocks };
+    rvSet(s, LLS_FH, f.h);
+    // pass 2: emit
+    let mut cur = "";
+    let mut ln = d + 1;
+    let mut started = false;
+    while (ln < end && llOk(c)) {
+        let t = llLex(text, bytes, rvGet(ls, ln), rvGet(le, ln));
+        if (veclen<string>(t) > 0) {
+            let lab = llLabelOf(t);
+            if (lab != "" || !started) {
+                let mut name = "%" + lab;
+                if (lab == "") { name = "%entry.implicit"; }
+                cur = name;
+                started = true;
+                let b = lookupOr<string, int>(blocks, name, -1);
+                llSSet(c, LLS_CUR, b);
+                llBlockParams(c, text, f, b, ln, out);
+                if (b == 0) { lirSetBlockParams(f, 0, llParamVregs(c, pnames)); }
+            }
+            if (lab == "") {
+                let dref = llDbgRef(bytes, rvGet(ls, ln), rvGet(le, ln));
+                if (dref >= 0) { lirSetLine(f, llDbgLine(dbg, dref)); }
+                if (!llTerm(c, text, t, cur, ln, out)) { llInst(c, t, ln, out); }
+            }
+        }
+        ln = ln + 1;
+    }
+    lirAddFunc(m, f);
+    return end + 1;
+}
+
+func llParamVregs(c: LlCtx, pnames: Vec<string>) -> Vec<int> {
+    let mut vs = vecNew<int>();
+    for (let mut i = 0; i < veclen<string>(pnames); i = i + 1) { vs = push<int>(vs, lookupOr<string, int>(c.names, get<string>(pnames, i), -1)); }
+    return vs;
+}
+
+/// Defines the phis at the top of block b (starting after line ln) as its parameters.
+func llBlockParams(c: LlCtx, text: string, f: LirFunc, b: int, ln: int, out: int) {
+    let mut ps = vecNew<int>();
+    let mut q = ln + 1;
+    while (q < rvLen(c.lineStart)) {
+        let t = llLineToks(c, text, q);
+        if (veclen<string>(t) > 0) {
+            if (llTk(t, 2) != "phi") { q = rvLen(c.lineStart); } else {
+                let v = lookupOr<string, int>(c.names, llTk(t, 0), -1);
+                let ty = llTy(c, t, 3, out);
+                lirDefVreg(f, v, llLirTy(c, ty));
+                ps = push<int>(ps, v);
+            }
+        }
+        q = q + 1;
+    }
+    if (veclen<int>(ps) > 0) { lirSetBlockParams(f, b, ps); }
+}
+
+// ---------------------------------------------------------------- globals and declarations
+
+/// Appends the bytes of constant at token k of type ty to data (a rawvec), recording pointer
+/// relocations (offset, symbol, addend) in relOff/relSym/relAdd. Returns the index after it.
+func llConstBytes(m: LirModule, tyt: int, tyNames: HashMap<string, int>, t: Vec<string>, k: int, ty: int, data: int, relOff: int, relSym: Vec<string>, out: int) -> Vec<string> {
+    let w = llTk(t, k);
+    let size = rvGet(rvGet(tyt, LLTY_SIZE), ty);
+    let kind = rvGet(rvGet(tyt, LLTY_KIND), ty);
+    let lir = rvGet(rvGet(tyt, LLTY_LIR), ty);
+    let mut syms = relSym;
+    rvSet(out, 0, k + 1);
+    if (w == "zeroinitializer" || w == "undef" || w == "poison" || w == "null") {
+        for (let mut i = 0; i < size; i = i + 1) { rvPush(data, 0); }
+        return syms;
+    }
+    if (llFirst(w) == 99 && len(w) >= 2 && nsCharAt(w, 1) == 34) {
+        let n = len(w);
+        let mut i = 2;
+        while (i < n) {
+            let ch = nsCharAt(w, i);
+            if (ch == 92 && i + 2 < n && llHexDigit(nsCharAt(w, i + 1)) >= 0) {
+                rvPush(data, llHexDigit(nsCharAt(w, i + 1)) * 16 + llHexDigit(nsCharAt(w, i + 2)));
+                i = i + 3;
+            } else if (ch == 92 && i + 1 < n && nsCharAt(w, i + 1) == 92) {
+                rvPush(data, 92);
+                i = i + 2;
+            } else {
+                rvPush(data, ch);
+                i = i + 1;
+            }
+        }
+        return syms;
+    }
+    if (llFirst(w) == 64) {
+        rvPush(relOff, rvLen(data));
+        rvPush(relOff, 0);
+        syms = push<string>(syms, llRest(w));
+        for (let mut i = 0; i < 8; i = i + 1) { rvPush(data, 0); }
+        return syms;
+    }
+    if (w == "getelementptr") {
+        // getelementptr [inbounds] (T, ptr @g, i64 a, i64 b...): constant offset only
+        let mut q = k + 1;
+        if (llTk(t, q) == "inbounds") { q = q + 1; }
+        let base = llType(tyt, tyNames, t, q + 1, out);
+        q = rvGet(out, 0) + 2;
+        let g = llTk(t, q);
+        q = q + 1;
+        let mut off = 0;
+        let mut cty = base;
+        let mut first = true;
+        while (llTk(t, q) == ",") {
+            let iq = q + 2;
+            let idx = llInt(llTk(t, iq));
+            if (first) {
+                off = off + idx * rvGet(rvGet(tyt, LLTY_SIZE), cty);
+            } else if (rvGet(rvGet(tyt, LLTY_KIND), cty) == LLK_STRUCT) {
+                let fo = rvGet(rvGet(tyt, LLTY_FOFF), cty) + idx;
+                off = off + rvGet(rvGet(tyt, LLTY_FBYTE), fo);
+                cty = rvGet(rvGet(tyt, LLTY_FTYPE), fo);
+            } else {
+                cty = rvGet(rvGet(tyt, LLTY_ELEM), cty);
+                off = off + idx * rvGet(rvGet(tyt, LLTY_SIZE), cty);
+            }
+            first = false;
+            q = iq + 1;
+        }
+        rvPush(relOff, rvLen(data));
+        rvPush(relOff, off);
+        syms = push<string>(syms, llRest(g));
+        for (let mut i = 0; i < 8; i = i + 1) { rvPush(data, 0); }
+        rvSet(out, 0, q + 1);
+        return syms;
+    }
+    if (kind == LLK_ARRAY || kind == LLK_STRUCT) {
+        let mut q = k + 1;
+        if (w == "<") { q = k + 2; }
+        let mut i = 0;
+        let start = rvLen(data);
+        while (llTk(t, q) != "]" && llTk(t, q) != "}" && llTk(t, q) != "") {
+            let ety = llType(tyt, tyNames, t, q, out);
+            let mut want = 0;
+            if (kind == LLK_STRUCT) { want = rvGet(rvGet(tyt, LLTY_FBYTE), rvGet(rvGet(tyt, LLTY_FOFF), ty) + i); } else { want = i * rvGet(rvGet(tyt, LLTY_SIZE), ety); }
+            while (rvLen(data) - start < want) { rvPush(data, 0); }
+            syms = llConstBytes(m, tyt, tyNames, t, rvGet(out, 0), ety, data, relOff, syms, out);
+            q = rvGet(out, 0);
+            if (llTk(t, q) == ",") { q = q + 1; }
+            i = i + 1;
+        }
+        while (rvLen(data) - start < size) { rvPush(data, 0); }
+        q = q + 1;
+        if (w == "<") { q = q + 1; }
+        rvSet(out, 0, q);
+        return syms;
+    }
+    // scalar
+    let mut bits = 0;
+    if (w == "true") { bits = 1; }
+    if (llIsIntWord(w)) { bits = llInt(w); }
+    if (llIsDecimalFloat(w)) {
+        // a decimal float initializer (a `threadlocal let mut x: float = 1.5;`): its f64 bits
+        let scratch = nsAllocZero(16, 16);
+        nsWriteF64(scratch, 0, rtstrfloat(w));
+        bits = nsRead64(scratch, 0);
+        nsDealloc(scratch, 16, 16);
+        if (lir == T_F32) { bits = llF64ToF32(bits); }
+    }
+    if (len(w) > 2 && nsCharAt(w, 0) == 48 && nsCharAt(w, 1) == 120) {
+        for (let mut q2 = 2; q2 < len(w); q2 = q2 + 1) { bits = (bits << 4) | llHexDigit(nsCharAt(w, q2)); }
+        if (lir == T_F32) { bits = llF64ToF32(bits); }
+    }
+    for (let mut i = 0; i < size; i = i + 1) { rvPush(data, (bits >> (8 * i)) & 255); }
+    return syms;
+}
+
+/// True for a decimal float literal word ("1.5", "-0.25"): digits around one '.'
+func llIsDecimalFloat(w: string) -> bool {
+    let n = len(w);
+    let mut dots = 0;
+    let mut digits = 0;
+    for (let mut i = 0; i < n; i = i + 1) {
+        let ch = nsCharAt(w, i);
+        if (ch == 46) { dots = dots + 1; } else if (ch >= 48 && ch <= 57) { digits = digits + 1; } else if (!(i == 0 && ch == 45)) { return false; }
+    }
+    return dots == 1 && digits > 0;
+}
+
+/// "@name = [linkage...] [thread_local] (global|constant) T init[, align N]"
+func llGlobalLine(m: LirModule, tyt: int, tyNames: HashMap<string, int>, t: Vec<string>, out: int) -> bool {
+    let name = llRest(llTk(t, 0));
+    let mut q = 2;
+    let mut exported = true;
+    let mut tls = false;
+    let mut isConst = false;
+    while (llTk(t, q) != "global" && llTk(t, q) != "constant" && llTk(t, q) != "") {
+        let w = llTk(t, q);
+        if (w == "internal" || w == "private") { exported = false; }
+        if (w == "thread_local") { tls = true; }
+        if (w == "external") { return true; }
+        q = q + 1;
+    }
+    if (llTk(t, q) == "constant") { isConst = true; }
+    let ty = llType(tyt, tyNames, t, q + 1, out);
+    if (ty < 0) { return false; }
+    let data = rvNew();
+    let relOff = rvNew();
+    let syms = llConstBytes(m, tyt, tyNames, t, rvGet(out, 0), ty, data, relOff, vecNew<string>(), out);
+    let mut align = rvGet(rvGet(tyt, LLTY_ALIGN), ty);
+    let aq = rvGet(out, 0);
+    if (llTk(t, aq) == "," && llTk(t, aq + 1) == "align") { align = llInt(llTk(t, aq + 2)); }
+    let mut allZero = veclen<string>(syms) == 0;
+    let mut bytes = vecNew<int>();
+    for (let mut i = 0; i < rvLen(data); i = i + 1) {
+        bytes = push<int>(bytes, rvGet(data, i));
+        if (rvGet(data, i) != 0) { allZero = false; }
+    }
+    let mut kind = G_DATA;
+    if (isConst) { kind = G_RODATA; } else if (allZero) { kind = G_BSS; }
+    if (tls) { kind = G_TLS; }
+    let g = lirAddGlobal(m, name, kind, align, bytes);
+    if (exported) { lirSetGlobalExport(m, g); }
+    for (let mut r = 0; r < veclen<string>(syms); r = r + 1) { lirAddReloc(m, g, rvGet(relOff, r * 2), get<string>(syms, r), rvGet(relOff, r * 2 + 1)); }
+    rvFree(data);
+    rvFree(relOff);
+    return true;
+}
+
+/// "declare [attrs] RET @name(T [attrs], ..., ...) [attrs]"
+func llDeclare(m: LirModule, tyt: int, tyNames: HashMap<string, int>, t: Vec<string>, out: int) -> bool {
+    let mut q = llSkipAttrs(t, 1);
+    while (llScalarType(llTk(t, q)) < 0 && llFirst(llTk(t, q)) != 37 && llTk(t, q) != "" && llTk(t, q) != "{") { q = llSkipAttrs(t, q + 1); }
+    let rty = llType(tyt, tyNames, t, q, out);
+    q = llSkipAttrs(t, rvGet(out, 0));
+    let name = llRest(llTk(t, q));
+    if (llStarts(name, "llvm.")) { return true; }
+    q = q + 2;
+    let mut ptys = vecNew<int>();
+    let mut variadic = false;
+    while (llTk(t, q) != ")" && llTk(t, q) != "") {
+        if (llTk(t, q) == "...") {
+            variadic = true;
+            q = q + 1;
+        } else {
+            let pt = llType(tyt, tyNames, t, q, out);
+            if (pt < 0) { return false; }
+            ptys = push<int>(ptys, rvGet(rvGet(tyt, LLTY_LIR), pt));
+            q = llSkipAttrs(t, rvGet(out, 0));
+            if (llFirst(llTk(t, q)) == 37) { q = q + 1; }
+        }
+        if (llTk(t, q) == ",") { q = q + 1; }
+    }
+    if (rty < 0) { return false; }
+    lirAddExtern(m, name, rvGet(rvGet(tyt, LLTY_LIR), rty), ptys, variadic, "");
+    return true;
+}
+
+// ---------------------------------------------------------------- debug info (Stage 3's -g records)
+
+/// Index of pat in bytes[start, end), or -1.
+func llRawFind(bytes: int, start: int, end: int, pat: string) -> int {
+    let n = len(pat);
+    let mut i = start;
+    while (i + n <= end) {
+        let mut k = 0;
+        while (k < n && rvGet(bytes, i + k) == rtcharat(pat, k)) { k = k + 1; }
+        if (k == n) { return i; }
+        i = i + 1;
+    }
+    return -1;
+}
+
+/// The decimal number at bytes[i...], or -1 when there is none.
+func llRawInt(bytes: int, i: int, end: int) -> int {
+    let mut v = -1;
+    let mut k = i;
+    while (k < end && rvGet(bytes, k) >= 48 && rvGet(bytes, k) <= 57) {
+        if (v < 0) { v = 0; }
+        v = v * 10 + rvGet(bytes, k) - 48;
+        k = k + 1;
+    }
+    return v;
+}
+
+/// The number after the field "key" (e.g. "line: ", "scope: !") of a metadata line, or -1.
+func llRawField(bytes: int, start: int, end: int, key: string) -> int {
+    let at = llRawFind(bytes, start, end, key);
+    if (at < 0) { return -1; }
+    return llRawInt(bytes, at + len(key), end);
+}
+
+/// The quoted text after key (e.g. "filename: \"").
+func llRawText(bytes: int, start: int, end: int, key: string) -> string {
+    let at = llRawFind(bytes, start, end, key);
+    if (at < 0) { return ""; }
+    let mut s = "";
+    let mut i = at + len(key);
+    while (i < end && rvGet(bytes, i) != 34) {
+        s = s + nsChr(rvGet(bytes, i));
+        i = i + 1;
+    }
+    return s;
+}
+
+/// The metadata id a line attaches with ", !dbg !N", or -1.
+func llDbgRef(bytes: int, start: int, end: int) -> int { return llRawField(bytes, start, end, "!dbg !"); }
+
+/// Reads the DIFile, DISubprogram, DILexicalBlockFile and DILocation records. Returns a rawvec
+/// indexed by metadata id: the encoded line (file << 20 | line, lir.sal) of each location and
+/// subprogram, 0 elsewhere (empty without debug info). Files are added to m in order.
+func llDebugInfo(m: LirModule, bytes: int, ls: int, le: int) -> int {
+    let nl = rvLen(ls);
+    let mut maxId = -1;
+    for (let mut ln = 0; ln < nl; ln = ln + 1) {
+        let s = rvGet(ls, ln);
+        let e = rvGet(le, ln);
+        if (e > s + 1 && rvGet(bytes, s) == 33 && rvGet(bytes, s + 1) >= 48 && rvGet(bytes, s + 1) <= 57) {
+            let id = llRawInt(bytes, s + 1, e);
+            if (id > maxId) { maxId = id; }
+        }
+    }
+    let lines = rvFilled(maxId + 1, 0);
+    if (maxId < 0) { return lines; }
+    let files = rvFilled(maxId + 1, 0);
+    let scopeFile = rvFilled(maxId + 1, 0);
+    for (let mut pass = 0; pass < 3; pass = pass + 1) {
+        for (let mut ln = 0; ln < nl; ln = ln + 1) {
+            let s = rvGet(ls, ln);
+            let e = rvGet(le, ln);
+            if (e > s + 1 && rvGet(bytes, s) == 33 && rvGet(bytes, s + 1) >= 48 && rvGet(bytes, s + 1) <= 57) {
+                let id = llRawInt(bytes, s + 1, e);
+                if (pass == 0 && llRawFind(bytes, s, e, "!DIFile(") >= 0) {
+                    let dir = llRawText(bytes, s, e, "directory: \"");
+                    let mut path = llRawText(bytes, s, e, "filename: \"");
+                    if (dir != "" && dir != ".") { path = dir + "/" + path; }
+                    rvSet(files, id, lirAddDebugFile(m, path));
+                } else if (pass == 1 && (llRawFind(bytes, s, e, "!DISubprogram(") >= 0 || llRawFind(bytes, s, e, "!DILexicalBlockFile(") >= 0)) {
+                    let fid = llRawField(bytes, s, e, "file: !");
+                    let mut fk = 0;
+                    if (fid >= 0 && fid <= maxId) { fk = rvGet(files, fid); }
+                    rvSet(scopeFile, id, fk);
+                    let l = llRawField(bytes, s, e, "line: ");
+                    if (l > 0) { rvSet(lines, id, fk * 1048576 + l); }
+                } else if (pass == 2 && llRawFind(bytes, s, e, "!DILocation(") >= 0) {
+                    let l = llRawField(bytes, s, e, "line: ");
+                    let sc = llRawField(bytes, s, e, "scope: !");
+                    let mut fk = 0;
+                    if (sc >= 0 && sc <= maxId) { fk = rvGet(scopeFile, sc); }
+                    if (l > 0) { rvSet(lines, id, fk * 1048576 + l); }
+                }
+            }
+        }
+    }
+    rvFree(files);
+    rvFree(scopeFile);
+    return lines;
+}
+
+/// The encoded line of metadata id ref (0 when unknown).
+func llDbgLine(dbg: int, mid: int) -> int {
+    if (mid < 0 || mid >= rvLen(dbg)) { return 0; }
+    return rvGet(dbg, mid);
+}
+
+// ---------------------------------------------------------------- driver
+
+func llLines(bytes: int, ls: int, le: int) {
+    let n = rvLen(bytes);
+    let mut start = 0;
+    for (let mut i = 0; i <= n; i = i + 1) {
+        if (i == n || rvGet(bytes, i) == 10) {
+            rvPush(ls, start);
+            rvPush(le, i);
+            start = i + 1;
+        }
+    }
+}
+
+/// First byte of line ln (-1 when empty): lets the whole-file passes skip lines without lexing them
+func llLineHead(bytes: int, ls: int, le: int, ln: int) -> int {
+    if (rvGet(ls, ln) >= rvGet(le, ln)) { return -1; }
+    return rvGet(bytes, rvGet(ls, ln));
+}
+
+/// Lowers LLVM IR text (as emitted by Stage 3) to a LIR module.
+pub func llLift(text: string) -> LlLift {
+    let n = len(text);
+    let bytes = rvNew();
+    for (let mut i = 0; i < n; i = i + 1) { rvPush(bytes, nsCharAt(text, i)); }
+    let ls = rvNew();
+    let le = rvNew();
+    llLines(bytes, ls, le);
+    let m = lirModuleNew();
+    let s = rvFilled(LLS_N, 0);
+    rvSet(s, LLS_ERR, -1);
+    rvSet(s, LLS_SCRATCH, nsAllocZero(16, 16));
+    rvSet(s, LLS_AGG, rvNew());
+    let tyt = llTypeTable();
+    let out = rvFilled(1, 0);
+    let mut tyNames = mapNew<string, int>();
+    let nl = rvLen(ls);
+    // named struct types (repeat until all resolve: a type may use one defined later)
+    let mut pending = true;
+    let mut rounds = 0;
+    while (pending && rounds < 32) {
+        pending = false;
+        for (let mut ln = 0; ln < nl; ln = ln + 1) {
+            if (llLineHead(bytes, ls, le, ln) != 37) { continue; }
+            let t = llLex(text, bytes, rvGet(ls, ln), rvGet(le, ln));
+            if (llTk(t, 1) == "="&& llTk(t, 2) == "type" && llFirst(llTk(t, 0)) == 37 && lookupOr<string, int>(tyNames, llTk(t, 0), -1) < 0) {
+                let ty = llType(tyt, tyNames, t, 3, out);
+                if (ty >= 0) { tyNames = put<string, int>(tyNames, llTk(t, 0), ty); } else { pending = true; }
+            }
+        }
+        rounds = rounds + 1;
+    }
+    let mut err = -1;
+    // globals and declarations first, so functions can tell thread-local symbols apart
+    for (let mut ln = 0; ln < nl; ln = ln + 1) {
+        let head = llLineHead(bytes, ls, le, ln);
+        if (head != 64 && head != 100) { continue; }
+        let t = llLex(text, bytes, rvGet(ls, ln), rvGet(le, ln));
+        if (err < 0 && llFirst(llTk(t, 0)) == 64 && llTk(t, 1) == "=") {
+            if (!llGlobalLine(m, tyt, tyNames, t, out)) { err = ln; }
+        }
+        if (err < 0 && llTk(t, 0) == "declare") {
+            if (!llDeclare(m, tyt, tyNames, t, out)) { err = ln; }
+        }
+    }
+    let dbg = llDebugInfo(m, bytes, ls, le);
+    let mut ln = 0;
+    while (err < 0 && ln < nl) {
+        let t = llLex(text, bytes, rvGet(ls, ln), rvGet(le, ln));
+        if (llTk(t, 0) == "define") {
+            ln = llFunction(m, s, tyt, tyNames, text, bytes, ls, le, ln, out, dbg);
+            if (rvGet(s, LLS_ERR) >= 0) { err = rvGet(s, LLS_ERR); }
+        } else {
+            ln = ln + 1;
+        }
+    }
+    let mut msg = "";
+    if (err >= 0) {
+        let mut lt = "";
+        for (let mut i = rvGet(ls, err); i < rvGet(le, err) && i < rvGet(ls, err) + 200; i = i + 1) { lt = lt + nsChr(rvGet(bytes, i)); }
+        msg = "unsupported LLVM IR at line " + intstr(err + 1) + ": " + lt;
+    }
+    nsDealloc(rvGet(s, LLS_SCRATCH), 16, 16);
+    rvFree(rvGet(s, LLS_AGG));
+    rvFree(s);
+    rvFree(out);
+    rvFree(dbg);
+    rvFree(bytes);
+    rvFree(ls);
+    rvFree(le);
+    for (let mut k = 0; k < LLTY_NCOLS; k = k + 1) { rvFree(rvGet(tyt, k)); }
+    rvFree(tyt);
+    return LlLift { m: m, err: msg };
+}

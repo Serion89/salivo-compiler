@@ -1,0 +1,1546 @@
+module compiler.stage3.native.link_elf;
+// SPDX-License-Identifier: FSL-1.1-Apache-2.0
+
+// Kiln's ELF linker: ELF64 relocatable objects plus static archives (musl libc.a, libgcc.a, ...)
+// -> a static, non-PIE Linux executable for x86-64 or AArch64. It runs on any host, so a Windows
+// machine with a musl sysroot links Linux programs too.
+// - Archives: members are pulled for strong undefined symbols, repeatedly over all archives
+//   (start-group semantics); weak references never pull a member.
+// - Symbols: strong beats weak, COMDAT groups keep the first copy, common symbols get .bss space,
+//   unresolved weak symbols are 0; a few names are linker-defined (__init_array_start, _end, ...).
+// - Section GC from _start, .init/.fini and the init/fini arrays; .eh_frame, notes and non-alloc
+//   sections are dropped (the C runtime never unwinds).
+// - Layout: headers + .rodata (R) | .init .fini .text (RX) | .tdata .tbss arrays .data .got .bss (RW),
+//   plus PT_TLS, PT_PHDR and PT_GNU_STACK. GOT entries hold absolute addresses (no dynamic relocs).
+// - Capability enforcement (D3.9) over the live sections, by the libc functions they define.
+
+><salivo.std.collections::{Vec, vecNew, push, get, veclen};
+><salivo.std.fs::{pathExists};
+><compiler.stage3.native.rawvec::{rvNew, rvLen, rvGet, rvSet, rvPush, rvFree, rvTruncate, rvFilled};
+><compiler.stage3.native.sys::{nsAllocZero, nsChr, nsCharAt, nsCopy, nsDealloc, nsRead64, nsRead8, nsWrite64, nsWrite8, nsFileOpen, nsFileOk, nsFileSize, nsFileRead, nsFileWrite, nsFileClose};
+
+// ---- state columns (L is a rawvec of column handles) ----
+const LE_NOFF: int = 0;        // names: offset/length into LE_NBYTES, open-addressing hash
+const LE_NLEN: int = 1;
+const LE_NBYTES: int = 2;
+const LE_NHASH: int = 3;
+const LE_GKIND: int = 4;       // per name: kind, section, value, size, weak definition, strong
+const LE_GSEC: int = 5;        // reference, any reference, GOT slot, first archive entry
+const LE_GVAL: int = 6;
+const LE_GSIZE: int = 7;
+const LE_GWEAK: int = 8;
+const LE_GSREF: int = 9;
+const LE_GREF: int = 10;
+const LE_GGOT: int = 11;
+const LE_GAR: int = 12;
+const LE_SDATA: int = 13;      // input sections: bytes, size, flags, output (-1 dropped), offset,
+const LE_SSIZE: int = 14;      // alignment, relocations, group signature (-1 none)
+const LE_SFLAGS: int = 15;
+const LE_SOUT: int = 16;
+const LE_SOFF: int = 17;
+const LE_SALIGN: int = 18;
+const LE_SRF: int = 19;
+const LE_SRN: int = 20;
+const LE_ROFF: int = 21;       // relocations: offset, type, object symbol, addend
+const LE_RTYPE: int = 22;
+const LE_RSYM: int = 23;
+const LE_RADD: int = 24;
+const LE_OKIND: int = 25;      // object symbols: kind, a, b
+const LE_OA: int = 26;
+const LE_OB: int = 27;
+const LE_AARC: int = 28;       // archive symbol index: archive address, member offset, name, loaded
+const LE_AMEM: int = 29;
+const LE_ANAME: int = 30;
+const LE_ALOAD: int = 31;
+const LE_OSIZE: int = 32;      // output sections: size, address, alignment
+const LE_OADDR: int = 33;
+const LE_OALIGN: int = 34;
+const LE_GOTS: int = 35;       // GOT slots: object symbol each
+const LE_SEEN: int = 36;       // COMDAT signatures seen (name ids)
+const LE_META: int = 37;       // [scratch, x64, base, page, tls start, tls memsz, tls align, image]
+const LE_FSEC: int = 38;       // named function, object and TLS symbols (locals too): input section,
+const LE_FVAL: int = 39;       // value, name id, size, st_info; written to the executable's .symtab
+const LE_FNAME: int = 40;
+const LE_FSIZE: int = 41;
+const LE_FINFO: int = 42;
+const LE_EHREC: int = 43;      // kept .eh_frame records: input section, offset, length, output offset
+const LE_EHOFF: int = 44;
+const LE_EHLEN: int = 45;
+const LE_EHOUT: int = 46;
+const LE_NCOLS: int = 47;
+
+// name kinds
+const LE_UNDEF: int = 0;
+const LE_DEF: int = 1;         // section LE_GSEC (-1 = absolute), value LE_GVAL
+const LE_COMMON: int = 2;      // size LE_GSIZE, alignment LE_GVAL (gets a .bss section)
+const LE_LINKER: int = 3;      // defined by the linker after layout
+
+// object symbol kinds
+const LE_OLOCAL: int = 0;      // a = input section, b = value
+const LE_OGLOBAL: int = 1;     // a = name id
+const LE_OABS: int = 2;        // b = value
+const LE_ONONE: int = 3;
+
+// output sections, in image order
+const LE_RODATA: int = 0;
+const LE_INIT: int = 1;
+const LE_FINI: int = 2;
+const LE_TEXT: int = 3;
+const LE_TDATA: int = 4;
+const LE_TBSS: int = 5;
+const LE_PREINIT: int = 6;
+const LE_INITARR: int = 7;
+const LE_FINIARR: int = 8;
+const LE_DATA: int = 9;
+const LE_GOT: int = 10;
+const LE_BSS: int = 11;
+const LE_EHFRAME: int = 12;    // not laid out like the others: records are kept one by one
+const LE_DABBREV: int = 13;    // debug sections: not loaded, their "addresses" are offsets
+const LE_DINFO: int = 14;
+const LE_DLINE: int = 15;
+const LE_DRANGES: int = 16;
+const LE_DSTR: int = 17;
+const LE_NOUT: int = 18;
+
+const LE_NPH: int = 6;         // program headers: PHDR, 3 LOAD, TLS, GNU_STACK
+
+func elc(L: int, c: int) -> int { return rvGet(L, c); }
+func elg(L: int, c: int, i: int) -> int { return rvGet(rvGet(L, c), i); }
+func els(L: int, c: int, i: int, v: int) { rvSet(rvGet(L, c), i, v); }
+func elp(L: int, c: int, v: int) { rvPush(rvGet(L, c), v); }
+func eln(L: int, c: int) -> int { return rvLen(rvGet(L, c)); }
+
+func leU16(a: int, o: int) -> int { return nsRead8(a, o) + nsRead8(a, o + 1) * 256; }
+func leU32(a: int, o: int) -> int { return leU16(a, o) + leU16(a, o + 2) * 65536; }
+func leBE32(a: int, o: int) -> int { return ((nsRead8(a, o) * 256 + nsRead8(a, o + 1)) * 256 + nsRead8(a, o + 2)) * 256 + nsRead8(a, o + 3); }
+func leW32(a: int, o: int, v: int) {
+    let mut x = v;
+    for (let mut k = 0; k < 4; k = k + 1) {
+        let lo = ((x % 256) + 256) % 256;
+        nsWrite8(a, o + k, lo);
+        x = (x - lo) / 256;
+    }
+}
+func leAlign(v: int, a: int) -> int {
+    if (a <= 1) { return v; }
+    return ((v + a - 1) / a) * a;
+}
+
+// ---- names ----
+
+func leHash(a: int, n: int) -> int {
+    let mut h = 5381;
+    for (let mut i = 0; i < n; i = i + 1) { h = (h * 33 + nsRead8(a, i)) & 268435455; }
+    return h;
+}
+
+func leSame(L: int, id: int, a: int, n: int) -> bool {
+    if (elg(L, LE_NLEN, id) != n) { return false; }
+    let off = elg(L, LE_NOFF, id);
+    let bytes = elc(L, LE_NBYTES);
+    for (let mut i = 0; i < n; i = i + 1) {
+        if (rvGet(bytes, off + i) != nsRead8(a, i)) { return false; }
+    }
+    return true;
+}
+
+func leFindAt(L: int, a: int, n: int) -> int {
+    let cap = eln(L, LE_NHASH);
+    let mut k = leHash(a, n) & (cap - 1);
+    while (true) {
+        let e = elg(L, LE_NHASH, k);
+        if (e == 0) { return -1; }
+        if (leSame(L, e - 1, a, n)) { return e - 1; }
+        k = (k + 1) & (cap - 1);
+    }
+    return -1;
+}
+
+func leHashPut(L: int, id: int) {
+    let cap = eln(L, LE_NHASH);
+    let off = elg(L, LE_NOFF, id);
+    let bytes = elc(L, LE_NBYTES);
+    let mut h = 5381;
+    for (let mut i = 0; i < elg(L, LE_NLEN, id); i = i + 1) { h = (h * 33 + rvGet(bytes, off + i)) & 268435455; }
+    let mut k = h & (cap - 1);
+    while (elg(L, LE_NHASH, k) != 0) { k = (k + 1) & (cap - 1); }
+    els(L, LE_NHASH, k, id + 1);
+}
+
+/// Interns the n bytes at address a; returns the name id.
+func leIntern(L: int, a: int, n: int) -> int {
+    let found = leFindAt(L, a, n);
+    if (found >= 0) { return found; }
+    let id = eln(L, LE_NOFF);
+    elp(L, LE_NOFF, eln(L, LE_NBYTES));
+    elp(L, LE_NLEN, n);
+    for (let mut i = 0; i < n; i = i + 1) { elp(L, LE_NBYTES, nsRead8(a, i)); }
+    elp(L, LE_GKIND, LE_UNDEF);
+    elp(L, LE_GSEC, -1);
+    elp(L, LE_GVAL, 0);
+    elp(L, LE_GSIZE, 0);
+    elp(L, LE_GWEAK, 0);
+    elp(L, LE_GSREF, 0);
+    elp(L, LE_GREF, 0);
+    elp(L, LE_GGOT, -1);
+    elp(L, LE_GAR, -1);
+    if ((id + 1) * 2 > eln(L, LE_NHASH)) {
+        let cap = eln(L, LE_NHASH) * 2;
+        let t = elc(L, LE_NHASH);
+        rvTruncate(t, 0);
+        for (let mut i = 0; i < cap; i = i + 1) { rvPush(t, 0); }
+        for (let mut q = 0; q < id; q = q + 1) { leHashPut(L, q); }
+    }
+    leHashPut(L, id);
+    return id;
+}
+
+func leCLen(a: int, o: int) -> int {
+    let mut n = 0;
+    while (nsRead8(a, o + n) != 0) { n = n + 1; }
+    return n;
+}
+
+func leName(L: int, s: string) -> int {
+    let a = elg(L, LE_META, 0);
+    let n = len(s);
+    for (let mut i = 0; i < n; i = i + 1) { nsWrite8(a, i, rtcharat(s, i)); }
+    return leIntern(L, a, n);
+}
+
+func leText(L: int, id: int) -> string {
+    let off = elg(L, LE_NOFF, id);
+    let bytes = elc(L, LE_NBYTES);
+    let mut s = "";
+    for (let mut i = 0; i < elg(L, LE_NLEN, id); i = i + 1) { s = s + nsChr(rvGet(bytes, off + i)); }
+    return s;
+}
+
+func leStarts(a: int, o: int, p: string) -> bool {
+    for (let mut i = 0; i < len(p); i = i + 1) {
+        if (nsRead8(a, o + i) != rtcharat(p, i)) { return false; }
+    }
+    return true;
+}
+
+func leIs(a: int, o: int, p: string) -> bool { return leStarts(a, o, p) && nsRead8(a, o + len(p)) == 0; }
+
+// ---- files ----
+
+pub struct LeFile { addr: int, size: int }
+
+func leRead(path: string) -> LeFile {
+    let f = nsFileOpen(path, "rb");
+    if (!nsFileOk(f)) { return LeFile { addr: 0, size: 0 }; }
+    let size = nsFileSize(f);
+    let buf = nsAllocZero(size + 16, 16);
+    nsFileRead(f, buf, size);
+    nsFileClose(f);
+    return LeFile { addr: buf, size: size };
+}
+
+// ---- objects ----
+
+/// Output section of an input section from its name, type and flags, or -1 to drop it.
+func leClassify(a: int, nm: int, ty: int, flags: int) -> int {
+    if (leIs(a, nm, ".debug_abbrev")) { return LE_DABBREV; }
+    if (leIs(a, nm, ".debug_info")) { return LE_DINFO; }
+    if (leIs(a, nm, ".debug_line")) { return LE_DLINE; }
+    if (leIs(a, nm, ".debug_ranges")) { return LE_DRANGES; }
+    if (leIs(a, nm, ".debug_str")) { return LE_DSTR; }
+    if ((flags & 2) == 0 || ty == 17 || ty == 7) { return -1; }
+    if (leIs(a, nm, ".eh_frame")) { return LE_EHFRAME; }
+    if (leStarts(a, nm, ".note") || leStarts(a, nm, ".eh_frame") || leStarts(a, nm, ".ctors") || leStarts(a, nm, ".dtors")) { return -1; }
+    if ((flags & 1024) != 0) {
+        if (ty == 8) { return LE_TBSS; }
+        return LE_TDATA;
+    }
+    if (ty == 16 || leStarts(a, nm, ".preinit_array")) { return LE_PREINIT; }
+    if (ty == 14 || leStarts(a, nm, ".init_array")) { return LE_INITARR; }
+    if (ty == 15 || leStarts(a, nm, ".fini_array")) { return LE_FINIARR; }
+    if (leIs(a, nm, ".init")) { return LE_INIT; }
+    if (leIs(a, nm, ".fini")) { return LE_FINI; }
+    if ((flags & 4) != 0) { return LE_TEXT; }
+    if ((flags & 1) != 0) {
+        if (ty == 8) { return LE_BSS; }
+        return LE_DATA;
+    }
+    return LE_RODATA;
+}
+
+/// Loads one ELF64 relocatable object at address a; returns "" or an error.
+func leLoadObj(L: int, a: int, path: string, keepDebug: bool) -> string {
+    if (nsRead8(a, 0) != 127 || nsRead8(a, 1) != 69 || nsRead8(a, 4) != 2) { return path + ": not an ELF64 object"; }
+    let mut want = 183;
+    if (elg(L, LE_META, 1) != 0) { want = 62; }
+    if (leU16(a, 16) != 1 || leU16(a, 18) != want) { return path + ": wrong ELF type or machine"; }
+    let shoff = nsRead64(a, 40);
+    let shnum = leU16(a, 60);
+    let shstr = shoff + 64 * leU16(a, 62);
+    let strBase = nsRead64(a, shstr + 24);
+    let isBase = eln(L, LE_SSIZE);
+    let osBase = eln(L, LE_OKIND);
+    let mut symtab = -1;
+    // sections
+    for (let mut i = 0; i < shnum; i = i + 1) {
+        let h = shoff + 64 * i;
+        let ty = leU32(a, h + 4);
+        let flags = nsRead64(a, h + 8);
+        let off = nsRead64(a, h + 24);
+        let size = nsRead64(a, h + 32);
+        let mut out = -1;
+        if (i > 0) { out = leClassify(a, strBase + leU32(a, h), ty, flags); }
+        // debug info only from the program's own objects (crt files and libc members carry their
+        // own, often compressed or DWARF 5 with sections this linker does not keep)
+        if (out >= LE_DABBREV && (!keepDebug || (flags & 2048) != 0)) { out = -1; }
+        if (ty == 2) { symtab = i; }
+        if (ty == 8 || out < 0) { elp(L, LE_SDATA, 0); } else { elp(L, LE_SDATA, a + off); }
+        elp(L, LE_SSIZE, size);
+        elp(L, LE_SFLAGS, flags);
+        elp(L, LE_SOUT, out);
+        elp(L, LE_SOFF, 0);
+        let al = nsRead64(a, h + 48);
+        if (al < 1) { elp(L, LE_SALIGN, 1); } else { elp(L, LE_SALIGN, al); }
+        elp(L, LE_SRF, 0);
+        elp(L, LE_SRN, 0);
+    }
+    if (symtab < 0) { return ""; }
+    let sh = shoff + 64 * symtab;
+    let symOff = nsRead64(a, sh + 24);
+    let nsym = nsRead64(a, sh + 32) / 24;
+    let strtab = nsRead64(a, shoff + 64 * leU32(a, sh + 40) + 24);
+    // COMDAT groups: a signature seen before drops the group's sections
+    for (let mut i = 0; i < shnum; i = i + 1) {
+        let h = shoff + 64 * i;
+        if (leU32(a, h + 4) == 17) {
+            let off = nsRead64(a, h + 24);
+            let size = nsRead64(a, h + 32);
+            let sigSym = symOff + 24 * leU32(a, h + 44);
+            let so = strtab + leU32(a, sigSym);
+            let sig = leIntern(L, a + so, leCLen(a, so));
+            let mut seen = false;
+            for (let mut k = 0; k < eln(L, LE_SEEN); k = k + 1) {
+                if (elg(L, LE_SEEN, k) == sig) { seen = true; }
+            }
+            if (seen && (leU32(a, off) & 1) != 0) {
+                for (let mut q = 4; q < size; q = q + 4) { els(L, LE_SOUT, isBase + leU32(a, off + q), -1); }
+            } else {
+                elp(L, LE_SEEN, sig);
+            }
+        }
+    }
+    // symbols
+    for (let mut s = 0; s < nsym; s = s + 1) {
+        let o = symOff + 24 * s;
+        let info = nsRead8(a, o + 4);
+        let bind = info / 16;
+        let shndx = leU16(a, o + 6);
+        let value = nsRead64(a, o + 8);
+        let sty = info % 16;
+        if (s > 0 && (sty == 1 || sty == 2 || sty == 6) && shndx > 0 && shndx < 65280 && leU32(a, o) != 0) {
+            let fso = strtab + leU32(a, o);
+            elp(L, LE_FSEC, isBase + shndx);
+            elp(L, LE_FVAL, value);
+            elp(L, LE_FNAME, leIntern(L, a + fso, leCLen(a, fso)));
+            elp(L, LE_FSIZE, nsRead64(a, o + 16));
+            elp(L, LE_FINFO, info);
+        }
+        if (bind == 0 || s == 0) {
+            if (shndx > 0 && shndx < 65280) {
+                elp(L, LE_OKIND, LE_OLOCAL);
+                elp(L, LE_OA, isBase + shndx);
+                elp(L, LE_OB, value);
+            } else if (shndx == 65521) {
+                elp(L, LE_OKIND, LE_OABS);
+                elp(L, LE_OA, 0);
+                elp(L, LE_OB, value);
+            } else {
+                elp(L, LE_OKIND, LE_ONONE);
+                elp(L, LE_OA, 0);
+                elp(L, LE_OB, 0);
+            }
+        } else {
+            let so = strtab + leU32(a, o);
+            let id = leIntern(L, a + so, leCLen(a, so));
+            elp(L, LE_OKIND, LE_OGLOBAL);
+            elp(L, LE_OA, id);
+            elp(L, LE_OB, 0);
+            let weak = bind == 2;
+            if (shndx == 0) {
+                els(L, LE_GREF, id, 1);
+                if (!weak) { els(L, LE_GSREF, id, 1); }
+            } else if (shndx == 65522) {
+                if (elg(L, LE_GKIND, id) == LE_UNDEF) {
+                    els(L, LE_GKIND, id, LE_COMMON);
+                    els(L, LE_GSIZE, id, nsRead64(a, o + 16));
+                    els(L, LE_GVAL, id, value);
+                } else if (elg(L, LE_GKIND, id) == LE_COMMON && nsRead64(a, o + 16) > elg(L, LE_GSIZE, id)) {
+                    els(L, LE_GSIZE, id, nsRead64(a, o + 16));
+                }
+            } else {
+                let mut sec = -1;
+                let mut live = true;
+                if (shndx != 65521) {
+                    sec = isBase + shndx;
+                    live = elg(L, LE_SOUT, sec) >= 0;
+                }
+                let kind = elg(L, LE_GKIND, id);
+                if (live) {
+                    let mut take = kind == LE_UNDEF || kind == LE_COMMON;
+                    if (kind == LE_DEF && elg(L, LE_GWEAK, id) != 0 && !weak) { take = true; }
+                    if (kind == LE_DEF && elg(L, LE_GWEAK, id) == 0 && !weak) { return path + ": duplicate symbol " + leText(L, id); }
+                    if (take) {
+                        els(L, LE_GKIND, id, LE_DEF);
+                        els(L, LE_GSEC, id, sec);
+                        els(L, LE_GVAL, id, value);
+                        els(L, LE_GSIZE, id, nsRead64(a, o + 16));
+                        if (weak) { els(L, LE_GWEAK, id, 1); } else { els(L, LE_GWEAK, id, 0); }
+                    }
+                }
+            }
+        }
+    }
+    // relocations of kept sections
+    for (let mut i = 0; i < shnum; i = i + 1) {
+        let h = shoff + 64 * i;
+        if (leU32(a, h + 4) == 4) {
+            let t = isBase + leU32(a, h + 44);
+            if (elg(L, LE_SOUT, t) >= 0) {
+                let off = nsRead64(a, h + 24);
+                let n = nsRead64(a, h + 32) / 24;
+                els(L, LE_SRF, t, eln(L, LE_ROFF));
+                els(L, LE_SRN, t, n);
+                for (let mut r = 0; r < n; r = r + 1) {
+                    let ro = off + 24 * r;
+                    elp(L, LE_ROFF, nsRead64(a, ro));
+                    elp(L, LE_RTYPE, leU32(a, ro + 8));
+                    elp(L, LE_RSYM, osBase + leU32(a, ro + 12));
+                    elp(L, LE_RADD, nsRead64(a, ro + 16));
+                }
+            }
+        }
+    }
+    return "";
+}
+
+// ---- archives ----
+
+/// Registers the archive's symbol index (the "/" member).
+func leLoadArchive(L: int, a: int, size: int) -> string {
+    if (!leStarts(a, 0, "!<arch>")) { return "not an archive"; }
+    let pos = 8;
+    if (nsRead8(a, pos) != 47 || nsRead8(a, pos + 1) != 32) { return ""; }
+    let d = pos + 60;
+    let n = leBE32(a, d);
+    let mut so = d + 4 + 4 * n;
+    for (let mut k = 0; k < n; k = k + 1) {
+        let nl = leCLen(a, so);
+        let id = leIntern(L, a + so, nl);
+        let e = eln(L, LE_AARC);
+        elp(L, LE_AARC, a);
+        elp(L, LE_AMEM, leBE32(a, d + 4 + 4 * k));
+        elp(L, LE_ANAME, id);
+        elp(L, LE_ALOAD, 0);
+        if (elg(L, LE_GAR, id) < 0) { els(L, LE_GAR, id, e); }
+        so = so + nl + 1;
+    }
+    return "";
+}
+
+/// Pulls archive members for strong undefined names until nothing changes; returns "" or an error.
+func lePullMembers(L: int) -> string {
+    let mut changed = true;
+    while (changed) {
+        changed = false;
+        let n = eln(L, LE_GKIND);
+        for (let mut id = 0; id < n; id = id + 1) {
+            let e = elg(L, LE_GAR, id);
+            if (e >= 0 && elg(L, LE_GKIND, id) == LE_UNDEF && elg(L, LE_GSREF, id) != 0 && elg(L, LE_ALOAD, e) == 0) {
+                let arc = elg(L, LE_AARC, e);
+                let mem = elg(L, LE_AMEM, e);
+                for (let mut q = 0; q < eln(L, LE_AARC); q = q + 1) {
+                    if (elg(L, LE_AARC, q) == arc && elg(L, LE_AMEM, q) == mem) { els(L, LE_ALOAD, q, 1); }
+                }
+                let err = leLoadObj(L, arc + mem + 60, "archive member", false);
+                if (err != "") { return err; }
+                changed = true;
+            }
+        }
+    }
+    return "";
+}
+
+// ---- GC ----
+
+/// Input section a name lives in (-1 when absolute, undefined or linker-defined).
+func leDefSection(L: int, id: int) -> int {
+    if (elg(L, LE_GKIND, id) == LE_DEF || elg(L, LE_GKIND, id) == LE_COMMON) { return elg(L, LE_GSEC, id); }
+    return -1;
+}
+
+func leMark(live: int, work: int, is: int) {
+    if (is >= 0 && rvGet(live, is) == 0) {
+        rvSet(live, is, 1);
+        rvPush(work, is);
+    }
+}
+
+/// Keeps the sections reachable from _start, .init/.fini and the init/fini arrays.
+func leGc(L: int, start: int) {
+    let n = eln(L, LE_SSIZE);
+    let live = rvFilled(n, 0);
+    let work = rvNew();
+    leMark(live, work, leDefSection(L, start));
+    for (let mut is = 0; is < n; is = is + 1) {
+        let out = elg(L, LE_SOUT, is);
+        if (out == LE_INIT || out == LE_FINI || out == LE_PREINIT || out == LE_INITARR || out == LE_FINIARR || (out >= 0 && (elg(L, LE_SFLAGS, is) & 2097152) != 0)) { leMark(live, work, is); }
+    }
+    while (rvLen(work) > 0) {
+        let is = rvGet(work, rvLen(work) - 1);
+        rvTruncate(work, rvLen(work) - 1);
+        let first = elg(L, LE_SRF, is);
+        for (let mut r = first; r < first + elg(L, LE_SRN, is); r = r + 1) {
+            let os = elg(L, LE_RSYM, r);
+            let kind = elg(L, LE_OKIND, os);
+            if (kind == LE_OLOCAL) { leMark(live, work, elg(L, LE_OA, os)); }
+            if (kind == LE_OGLOBAL) { leMark(live, work, leDefSection(L, elg(L, LE_OA, os))); }
+        }
+    }
+    for (let mut is = 0; is < n; is = is + 1) {
+        if (rvGet(live, is) == 0 && elg(L, LE_SOUT, is) < LE_EHFRAME) { els(L, LE_SOUT, is, -1); }
+    }
+    rvFree(live);
+    rvFree(work);
+}
+
+// ---- .eh_frame (kept record by record) and the debug sections ----
+
+/// True when object symbol os is defined in a live section (or absolute).
+func leLiveSym(L: int, os: int) -> bool {
+    let kind = elg(L, LE_OKIND, os);
+    if (kind == LE_OLOCAL) {
+        let out = elg(L, LE_SOUT, elg(L, LE_OA, os));
+        return out >= 0 && out < LE_EHFRAME;
+    }
+    if (kind == LE_OABS) { return true; }
+    if (kind == LE_OGLOBAL) {
+        let id = elg(L, LE_OA, os);
+        let gk = elg(L, LE_GKIND, id);
+        if (gk == LE_LINKER) { return true; }
+        if (gk == LE_DEF || gk == LE_COMMON) {
+            let is = elg(L, LE_GSEC, id);
+            if (is < 0) { return true; }
+            let out = elg(L, LE_SOUT, is);
+            return out >= 0 && out < LE_EHFRAME;
+        }
+    }
+    return false;
+}
+
+/// The relocation of input section is at offset off, or -1.
+func leRelocAt(L: int, is: int, off: int) -> int {
+    let first = elg(L, LE_SRF, is);
+    for (let mut r = first; r < first + elg(L, LE_SRN, is); r = r + 1) {
+        if (elg(L, LE_ROFF, r) == off) { return r; }
+    }
+    return -1;
+}
+
+/// Picks the .eh_frame records to keep: every CIE, and each FDE whose function is live. Assigns
+/// their offsets in the output .eh_frame; returns its size.
+func leEhSelect(L: int) -> int {
+    let mut size = 0;
+    for (let mut is = 0; is < eln(L, LE_SSIZE); is = is + 1) {
+        if (elg(L, LE_SOUT, is) == LE_EHFRAME && elg(L, LE_SDATA, is) != 0) {
+            let a = elg(L, LE_SDATA, is);
+            let n = elg(L, LE_SSIZE, is);
+            let mut q = 0;
+            while (q + 4 <= n) {
+                let len0 = leU32(a, q);
+                if (len0 == 0 || len0 == 4294967295) { q = n; } else {
+                    let total = 4 + len0;
+                    let isCie = leU32(a, q + 4) == 0;
+                    let mut keep = isCie;
+                    if (!isCie) {
+                        let r = leRelocAt(L, is, q + 8);
+                        keep = r >= 0 && leLiveSym(L, elg(L, LE_RSYM, r));
+                    }
+                    if (keep) {
+                        elp(L, LE_EHREC, is);
+                        elp(L, LE_EHOFF, q);
+                        elp(L, LE_EHLEN, total);
+                        elp(L, LE_EHOUT, size);
+                        size = size + total;
+                    }
+                    q = q + total;
+                }
+            }
+        }
+    }
+    return size;
+}
+
+/// The output offset of the kept record at input (is, off), or -1.
+func leEhOut(L: int, is: int, off: int) -> int {
+    for (let mut k = 0; k < eln(L, LE_EHREC); k = k + 1) {
+        if (elg(L, LE_EHREC, k) == is && elg(L, LE_EHOFF, k) == off) { return elg(L, LE_EHOUT, k); }
+    }
+    return -1;
+}
+
+/// A pointer of DWARF encoding enc at img + p (address pAddr); its value (pc-relative resolved).
+func leEhPtr(img: int, p: int, pAddr: int, enc: int) -> int {
+    let fmt = enc % 16;
+    let mut v = 0;
+    if (fmt == 0 || fmt == 4 || fmt == 12) { v = nsRead64(img, p); }
+    if (fmt == 3) { v = leU32(img, p); }
+    if (fmt == 11) {
+        v = leU32(img, p);
+        if (v >= 2147483648) { v = v - 4294967296; }
+    }
+    if ((enc / 16) % 8 == 1) { v = v + pAddr; }
+    return v;
+}
+
+/// The FDE pointer encoding of the CIE at img + c ("zR..." augmentation), else absolute.
+func leCieEnc(img: int, c: int) -> int {
+    let mut q = c + 9;
+    let aug = c + 9;
+    while (nsRead8(img, q) != 0) { q = q + 1; }
+    q = q + 1;
+    if (nsRead8(img, aug) != 122) { return 0; }
+    while (nsRead8(img, q) >= 128) { q = q + 1; }      // code alignment
+    q = q + 1;
+    while (nsRead8(img, q) >= 128) { q = q + 1; }      // data alignment
+    q = q + 1;
+    if (nsRead8(img, c + 8) == 1) { q = q + 1; } else {
+        while (nsRead8(img, q) >= 128) { q = q + 1; }
+        q = q + 1;
+    }
+    while (nsRead8(img, q) >= 128) { q = q + 1; }      // augmentation length
+    q = q + 1;
+    let mut k = aug + 1;
+    while (nsRead8(img, k) != 0) {
+        let ch = nsRead8(img, k);
+        if (ch == 82) { return nsRead8(img, q); }
+        if (ch == 76) { q = q + 1; }
+        if (ch == 80) {
+            let pe = nsRead8(img, q);
+            let fmt = pe % 16;
+            q = q + 1;
+            if (fmt == 0 || fmt == 4 || fmt == 12) { q = q + 8; } else if (fmt == 2 || fmt == 10) { q = q + 2; } else { q = q + 4; }
+        }
+        k = k + 1;
+    }
+    return 0;
+}
+
+/// Writes the kept .eh_frame records at ehAddr (image img, base address base): copies them,
+/// rewrites each FDE's CIE pointer, applies their relocations, and fills .eh_frame_hdr at hdrAddr
+/// (a table of FDE start addresses, sorted). Returns "" or an error.
+func leEhWrite(L: int, img: int, base: int, ehAddr: int, hdrAddr: int) -> string {
+    let nrec = eln(L, LE_EHREC);
+    let fdeAt = rvNew();
+    let fdeLoc = rvNew();
+    for (let mut k = 0; k < nrec; k = k + 1) {
+        let is = elg(L, LE_EHREC, k);
+        let off = elg(L, LE_EHOFF, k);
+        let total = elg(L, LE_EHLEN, k);
+        let dst = ehAddr + elg(L, LE_EHOUT, k);
+        nsCopy(elg(L, LE_SDATA, is) + off, img + dst - base, total);
+        let first = elg(L, LE_SRF, is);
+        for (let mut r = first; r < first + elg(L, LE_SRN, is); r = r + 1) {
+            let ro = elg(L, LE_ROFF, r);
+            if (ro >= off && ro < off + total && leLiveSym(L, elg(L, LE_RSYM, r))) {
+                let pAddr = dst + ro - off;
+                let p = pAddr - base;
+                let s = leSymAddr(L, elg(L, LE_RSYM, r)) + elg(L, LE_RADD, r);
+                let ty = elg(L, LE_RTYPE, r);
+                if (ty == 2 || ty == 261) {
+                    leW32(img, p, s - pAddr);
+                } else if (ty == 24 || ty == 260) {
+                    nsWrite64(img, p, s - pAddr);
+                } else if (ty == 1 || ty == 257) {
+                    nsWrite64(img, p, s);
+                } else if (ty == 10 || ty == 258) {
+                    leW32(img, p, s);
+                } else {
+                    return ".eh_frame: unsupported relocation type " + intstr(ty);
+                }
+            }
+        }
+        if (leU32(img, dst - base + 4) != 0) {
+            // FDE: its CIE is the record the CIE pointer named in the input
+            let cieIn = off + 4 - leU32(img, dst - base + 4);
+            let cieOut = leEhOut(L, is, cieIn);
+            if (cieOut < 0) { return ".eh_frame: an FDE without its CIE"; }
+            leW32(img, dst - base + 4, elg(L, LE_EHOUT, k) + 4 - cieOut);
+            let enc = leCieEnc(img, ehAddr + cieOut - base);
+            rvPush(fdeAt, dst);
+            rvPush(fdeLoc, leEhPtr(img, dst - base + 8, dst + 8, enc));
+        }
+    }
+    // .eh_frame_hdr: version 1, eh_frame_ptr pcrel sdata4, count udata4, table datarel sdata4
+    let h = hdrAddr - base;
+    nsWrite8(img, h, 1);
+    nsWrite8(img, h + 1, 27);
+    nsWrite8(img, h + 2, 3);
+    nsWrite8(img, h + 3, 59);
+    leW32(img, h + 4, ehAddr - (hdrAddr + 4));
+    let n = rvLen(fdeAt);
+    leW32(img, h + 8, n);
+    // insertion of each FDE into place (sorted by start address)
+    let order = rvNew();
+    for (let mut i = 0; i < n; i = i + 1) {
+        let mut j = rvLen(order);
+        rvPush(order, i);
+        while (j > 0 && rvGet(fdeLoc, rvGet(order, j - 1)) > rvGet(fdeLoc, i)) {
+            rvSet(order, j, rvGet(order, j - 1));
+            j = j - 1;
+        }
+        rvSet(order, j, i);
+    }
+    for (let mut i = 0; i < n; i = i + 1) {
+        let x = rvGet(order, i);
+        leW32(img, h + 12 + 8 * i, rvGet(fdeLoc, x) - hdrAddr);
+        leW32(img, h + 16 + 8 * i, rvGet(fdeAt, x) - hdrAddr);
+    }
+    rvFree(order);
+    rvFree(fdeAt);
+    rvFree(fdeLoc);
+    return "";
+}
+
+/// Output debug section k's bytes: its inputs concatenated (offsets assigned in leLayoutDebug),
+/// relocated; references into dropped code become 0 (in .debug_ranges 1, an empty range, since
+/// 0, 0 ends a range list).
+func leDebugBytes(L: int, k: int) -> int {
+    let b = nsAllocZero(elg(L, LE_OSIZE, k) + 16, 16);
+    let x64 = elg(L, LE_META, 1) != 0;
+    for (let mut is = 0; is < eln(L, LE_SSIZE); is = is + 1) {
+        if (elg(L, LE_SOUT, is) == k && elg(L, LE_SDATA, is) != 0) {
+            let at = elg(L, LE_SOFF, is);
+            nsCopy(elg(L, LE_SDATA, is), b + at, elg(L, LE_SSIZE, is));
+            let first = elg(L, LE_SRF, is);
+            for (let mut r = first; r < first + elg(L, LE_SRN, is); r = r + 1) {
+                let os = elg(L, LE_RSYM, r);
+                let p = at + elg(L, LE_ROFF, r);
+                let ty = elg(L, LE_RTYPE, r);
+                let mut v = 0;
+                if (k == LE_DRANGES) { v = 1; }
+                let kind = elg(L, LE_OKIND, os);
+                let mut target = -1;
+                if (kind == LE_OLOCAL) { target = elg(L, LE_SOUT, elg(L, LE_OA, os)); }
+                if (target >= LE_DABBREV) {
+                    v = elg(L, LE_SOFF, elg(L, LE_OA, os)) + elg(L, LE_OB, os) + elg(L, LE_RADD, r);
+                } else if (leLiveSym(L, os)) {
+                    v = leSymAddr(L, os) + elg(L, LE_RADD, r);
+                }
+                if ((x64 && ty == 1) || (!x64 && ty == 257)) { nsWrite64(b, p, v); }
+                if ((x64 && (ty == 10 || ty == 11)) || (!x64 && ty == 258)) { leW32(b, p, v); }
+            }
+        }
+    }
+    return b;
+}
+
+func leSecName(k: int) -> string {
+    if (k == LE_RODATA) { return ".rodata"; }
+    if (k == LE_INIT) { return ".init"; }
+    if (k == LE_FINI) { return ".fini"; }
+    if (k == LE_TEXT) { return ".text"; }
+    if (k == LE_TDATA) { return ".tdata"; }
+    if (k == LE_TBSS) { return ".tbss"; }
+    if (k == LE_PREINIT) { return ".preinit_array"; }
+    if (k == LE_INITARR) { return ".init_array"; }
+    if (k == LE_FINIARR) { return ".fini_array"; }
+    if (k == LE_DATA) { return ".data"; }
+    if (k == LE_GOT) { return ".got"; }
+    if (k == LE_BSS) { return ".bss"; }
+    if (k == LE_EHFRAME) { return ".eh_frame"; }
+    if (k == LE_DABBREV) { return ".debug_abbrev"; }
+    if (k == LE_DINFO) { return ".debug_info"; }
+    if (k == LE_DLINE) { return ".debug_line"; }
+    if (k == LE_DRANGES) { return ".debug_ranges"; }
+    return ".debug_str";
+}
+
+/// Section header fields (type, flags) of output section k.
+func leSecType(k: int) -> int {
+    if (k == LE_TBSS || k == LE_BSS) { return 8; }
+    if (k == LE_PREINIT) { return 16; }
+    if (k == LE_INITARR) { return 14; }
+    if (k == LE_FINIARR) { return 15; }
+    return 1;
+}
+
+func leSecFlags(k: int) -> int {
+    if (k == LE_RODATA || k == LE_EHFRAME) { return 2; }
+    if (k == LE_INIT || k == LE_FINI || k == LE_TEXT) { return 6; }
+    if (k == LE_TDATA || k == LE_TBSS) { return 1027; }
+    if (k >= LE_DABBREV) { return 0; }
+    return 3;
+}
+
+func leShdr(h: int, name: int, ty: int, flags: int, addr: int, off: int, size: int, link: int, info: int, align: int, entsize: int) {
+    lePut(h, name, 4);
+    lePut(h, ty, 4);
+    lePut(h, flags, 8);
+    lePut(h, addr, 8);
+    lePut(h, off, 8);
+    lePut(h, size, 8);
+    lePut(h, link, 4);
+    lePut(h, info, 4);
+    lePut(h, align, 8);
+    lePut(h, entsize, 8);
+}
+
+func leStrAdd(tab: int, s: string) -> int {
+    let at = rvLen(tab);
+    for (let mut i = 0; i < len(s); i = i + 1) { rvPush(tab, rtcharat(s, i)); }
+    rvPush(tab, 0);
+    return at;
+}
+
+// ---- layout and relocation ----
+
+/// Address of object symbol os (0 for undefined weak); sets META[8] to 1 when os is an undefined weak.
+func leSymAddr(L: int, os: int) -> int {
+    rvSet(elc(L, LE_META), 8, 0);
+    let kind = elg(L, LE_OKIND, os);
+    if (kind == LE_OLOCAL) {
+        let is = elg(L, LE_OA, os);
+        return elg(L, LE_OADDR, elg(L, LE_SOUT, is)) + elg(L, LE_SOFF, is) + elg(L, LE_OB, os);
+    }
+    if (kind == LE_OABS) { return elg(L, LE_OB, os); }
+    if (kind == LE_OGLOBAL) {
+        let id = elg(L, LE_OA, os);
+        let gk = elg(L, LE_GKIND, id);
+        if (gk == LE_DEF || gk == LE_COMMON) {
+            let is = elg(L, LE_GSEC, id);
+            if (is < 0) { return elg(L, LE_GVAL, id); }
+            let mut v = elg(L, LE_GVAL, id);
+            if (gk == LE_COMMON) { v = 0; }
+            return elg(L, LE_OADDR, elg(L, LE_SOUT, is)) + elg(L, LE_SOFF, is) + v;
+        }
+        if (gk == LE_LINKER) { return elg(L, LE_GVAL, id); }
+        rvSet(elc(L, LE_META), 8, 1);
+    }
+    return 0;
+}
+
+/// GOT slot address for relocation r's symbol (slots are created before layout).
+func leGotAddr(L: int, r: int) -> int {
+    let os = elg(L, LE_RSYM, r);
+    let mut slot = -1;
+    if (elg(L, LE_OKIND, os) == LE_OGLOBAL) { slot = elg(L, LE_GGOT, elg(L, LE_OA, os)); }
+    if (slot < 0) {
+        for (let mut k = 0; k < eln(L, LE_GOTS); k = k + 1) {
+            if (elg(L, LE_GOTS, k) == os) { slot = k; }
+        }
+    }
+    return elg(L, LE_OADDR, LE_GOT) + 8 * slot;
+}
+
+func leIsGotType(x64: bool, ty: int) -> bool {
+    if (x64) { return ty == 9 || ty == 41 || ty == 42; }
+    return ty == 311 || ty == 312;
+}
+
+/// Patches the 32-bit instruction at p with bits (field & mask) << shift.
+func leInsn(img: int, p: int, field: int, mask: int, shift: int) {
+    let w = leU32(img, p);
+    let cleared = w - (w & (mask << shift));
+    leW32(img, p, cleared + ((field & mask) << shift));
+}
+
+/// Applies relocation r of input section is (its bytes are at img + fileOff). Returns "" or an error.
+func leApply(L: int, is: int, r: int, img: int, base: int) -> string {
+    let x64 = elg(L, LE_META, 1) != 0;
+    let secAddr = elg(L, LE_OADDR, elg(L, LE_SOUT, is)) + elg(L, LE_SOFF, is);
+    let off = elg(L, LE_ROFF, r);
+    let pAddr = secAddr + off;
+    let p = pAddr - base;
+    let ty = elg(L, LE_RTYPE, r);
+    let a = elg(L, LE_RADD, r);
+    let s = leSymAddr(L, elg(L, LE_RSYM, r));
+    let weakUndef = elg(L, LE_META, 8) != 0;
+    let tlsStart = elg(L, LE_META, 4);
+    let tlsSize = elg(L, LE_META, 5);
+    let tlsAlign = elg(L, LE_META, 6);
+    if (x64) {
+        if (ty == 1) { nsWrite64(img, p, s + a); return ""; }
+        if (ty == 2 || ty == 4) { leW32(img, p, s + a - pAddr); return ""; }
+        if (ty == 10 || ty == 11) { leW32(img, p, s + a); return ""; }
+        if (ty == 9 || ty == 41 || ty == 42) { leW32(img, p, leGotAddr(L, r) + a - pAddr); return ""; }
+        if (ty == 23) { leW32(img, p, s + a - tlsStart - leAlign(tlsSize, tlsAlign)); return ""; }
+        if (ty == 24) { nsWrite64(img, p, s + a - pAddr); return ""; }
+        return "unsupported x86-64 relocation type " + intstr(ty);
+    }
+    let v = s + a;
+    if (ty == 257) { nsWrite64(img, p, v); return ""; }
+    if (ty == 258) { leW32(img, p, v); return ""; }
+    if (ty == 261) { leW32(img, p, v - pAddr); return ""; }
+    if (ty == 282 || ty == 283) {
+        if (weakUndef) {
+            leW32(img, p, 3573751839);    // a call to an absent weak function becomes a nop
+            return "";
+        }
+        leInsn(img, p, (v - pAddr) >> 2, 67108863, 0);
+        return "";
+    }
+    if (ty == 280) { leInsn(img, p, (v - pAddr) >> 2, 524287, 5); return ""; }
+    if (ty == 279) { leInsn(img, p, (v - pAddr) >> 2, 16383, 5); return ""; }
+    if (ty == 275 || ty == 311) {
+        let mut target = v;
+        if (ty == 311) { target = leGotAddr(L, r) + a; }
+        let pages = (target >> 12) - (pAddr >> 12);
+        leInsn(img, p, pages & 3, 3, 29);
+        leInsn(img, p, (pages >> 2) & 524287, 524287, 5);
+        return "";
+    }
+    if (ty == 274) {
+        let d = v - pAddr;
+        leInsn(img, p, d & 3, 3, 29);
+        leInsn(img, p, (d >> 2) & 524287, 524287, 5);
+        return "";
+    }
+    if (ty == 277) { leInsn(img, p, v & 4095, 4095, 10); return ""; }
+    if (ty == 278) { leInsn(img, p, v & 4095, 4095, 10); return ""; }
+    if (ty == 284) { leInsn(img, p, (v & 4095) >> 1, 4095, 10); return ""; }
+    if (ty == 285) { leInsn(img, p, (v & 4095) >> 2, 4095, 10); return ""; }
+    if (ty == 286) { leInsn(img, p, (v & 4095) >> 3, 4095, 10); return ""; }
+    if (ty == 299) { leInsn(img, p, (v & 4095) >> 4, 4095, 10); return ""; }
+    if (ty == 312) { leInsn(img, p, ((leGotAddr(L, r) + a) & 4095) >> 3, 4095, 10); return ""; }
+    if (ty == 549 || ty == 551) {
+        let tp = v - tlsStart + leAlign(16, tlsAlign);
+        if (ty == 549) { leInsn(img, p, (tp >> 12) & 4095, 4095, 10); } else { leInsn(img, p, tp & 4095, 4095, 10); }
+        return "";
+    }
+    return "unsupported AArch64 relocation type " + intstr(ty);
+}
+
+/// Linker-defined names (after layout): array bounds, segment ends, the ELF header.
+func leLinkerValue(L: int, nm: string, base: int) -> int {
+    if (nm == "__preinit_array_start") { return elg(L, LE_OADDR, LE_PREINIT); }
+    if (nm == "__preinit_array_end") { return elg(L, LE_OADDR, LE_PREINIT) + elg(L, LE_OSIZE, LE_PREINIT); }
+    if (nm == "__init_array_start") { return elg(L, LE_OADDR, LE_INITARR); }
+    if (nm == "__init_array_end") { return elg(L, LE_OADDR, LE_INITARR) + elg(L, LE_OSIZE, LE_INITARR); }
+    if (nm == "__fini_array_start") { return elg(L, LE_OADDR, LE_FINIARR); }
+    if (nm == "__fini_array_end") { return elg(L, LE_OADDR, LE_FINIARR) + elg(L, LE_OSIZE, LE_FINIARR); }
+    if (nm == "_etext" || nm == "etext" || nm == "__etext") { return elg(L, LE_OADDR, LE_TEXT) + elg(L, LE_OSIZE, LE_TEXT); }
+    if (nm == "_edata" || nm == "edata" || nm == "__bss_start") { return elg(L, LE_OADDR, LE_BSS); }
+    if (nm == "_end" || nm == "end") { return elg(L, LE_OADDR, LE_BSS) + elg(L, LE_OSIZE, LE_BSS); }
+    if (nm == "_GLOBAL_OFFSET_TABLE_") { return elg(L, LE_OADDR, LE_GOT); }
+    return base;    // __ehdr_start, __executable_start
+}
+
+func leIsLinkerName(nm: string) -> bool {
+    return nm == "__preinit_array_start" || nm == "__preinit_array_end" || nm == "__init_array_start" || nm == "__init_array_end" || nm == "__fini_array_start" || nm == "__fini_array_end" || nm == "_etext" || nm == "etext" || nm == "__etext" || nm == "_edata" || nm == "edata" || nm == "__bss_start" || nm == "_end" || nm == "end" || nm == "_GLOBAL_OFFSET_TABLE_" || nm == "__ehdr_start" || nm == "__executable_start";
+}
+
+func lePut(b: int, v: int, n: int) {
+    let mut x = v;
+    for (let mut i = 0; i < n; i = i + 1) {
+        let lo = ((x % 256) + 256) % 256;
+        rvPush(b, lo);
+        x = (x - lo) / 256;
+    }
+}
+
+func lePhdr(h: int, ty: int, flags: int, off: int, va: int, filesz: int, memsz: int, align: int) {
+    lePut(h, ty, 4);
+    lePut(h, flags, 4);
+    lePut(h, off, 8);
+    lePut(h, va, 8);
+    lePut(h, va, 8);
+    lePut(h, filesz, 8);
+    lePut(h, memsz, 8);
+    lePut(h, align, 8);
+}
+
+// ---- capabilities ----
+
+func leWord(list: string, name: string) -> bool {
+    let hay = list;
+    let needle = " " + name + " ";
+    let hn = len(hay);
+    let nn = len(needle);
+    let mut i = 0;
+    while (i + nn <= hn) {
+        if (slice(hay, i, i + nn) == needle) { return true; }
+        i = i + 1;
+    }
+    return false;
+}
+
+/// The capability category a libc (musl) function name grants; "" for none. Only calls that open,
+/// create or name something grant a category (D3.9): read/write on an open descriptor are core.
+pub func leCapability(name: string) -> string {
+    if (leWord(" socket socketpair connect bind listen accept accept4 send sendto sendmsg recv recvfrom recvmsg shutdown getaddrinfo getnameinfo gethostbyname gethostbyname2 gethostbyname_r gethostbyaddr getpeername getsockname getsockopt setsockopt res_query res_search ", name)) { return "net"; }
+    if (leWord(" fork vfork _Fork execve execv execvp execvpe execl execlp execle fexecve posix_spawn posix_spawnp system popen ", name)) { return "process"; }
+    if (leWord(" pthread_create thrd_create ", name)) { return "thread"; }
+    if (leWord(" dlopen dlsym dlclose ", name)) { return "dynload"; }
+    if (leWord(" getenv secure_getenv setenv unsetenv putenv clearenv ", name)) { return "env"; }
+    if (leWord(" open open64 openat creat fopen fopen64 freopen tmpfile mkstemp mkdtemp remove rename renameat unlink unlinkat mkdir mkdirat rmdir opendir stat stat64 lstat fstatat access faccessat chdir chmod chown truncate realpath symlink link readlink utime utimes utimensat statvfs mknod getcwd ", name)) { return "fs"; }
+    if (leWord(" clock_gettime gettimeofday time clock nanosleep clock_nanosleep sleep usleep localtime localtime_r ", name)) { return "time"; }
+    return "";
+}
+
+func leDenied(deny: string, cat: string) -> bool {
+    let mut norm = " ";
+    for (let mut i = 0; i < len(deny); i = i + 1) {
+        let c = slice(deny, i, i + 1);
+        if (c == ",") { norm = norm + " "; } else { norm = norm + c; }
+    }
+    return leWord(norm + " ", cat);
+}
+
+/// A global name defined in input section sec, or "".
+func leSectionDef(L: int, sec: int) -> string {
+    for (let mut id = 0; id < eln(L, LE_GKIND); id = id + 1) {
+        if (elg(L, LE_GKIND, id) == LE_DEF && elg(L, LE_GSEC, id) == sec) { return leText(L, id); }
+    }
+    return "";
+}
+
+/// The call chain from main to input section target, by a breadth-first walk over live relocations
+/// (then from every other live section when main does not reach it).
+func leChain(L: int, mainSec: int, target: int, last: string) -> string {
+    let n = eln(L, LE_SSIZE);
+    let parent = rvFilled(n, -2);
+    let queue = rvNew();
+    if (mainSec >= 0) {
+        rvSet(parent, mainSec, -1);
+        rvPush(queue, mainSec);
+    }
+    let mut head = 0;
+    let mut found = -1;
+    let mut seeded = false;
+    while (found < 0) {
+        if (head >= rvLen(queue)) {
+            if (seeded) { break; }
+            seeded = true;
+            for (let mut sec = 0; sec < n; sec = sec + 1) {
+                if (elg(L, LE_SOUT, sec) >= 0 && rvGet(parent, sec) == -2) {
+                    rvSet(parent, sec, -1);
+                    rvPush(queue, sec);
+                }
+            }
+            continue;
+        }
+        let sec = rvGet(queue, head);
+        head = head + 1;
+        if (sec == target) {
+            found = sec;
+        } else {
+            let first = elg(L, LE_SRF, sec);
+            for (let mut r = first; r < first + elg(L, LE_SRN, sec); r = r + 1) {
+                let os = elg(L, LE_RSYM, r);
+                let mut t = -1;
+                if (elg(L, LE_OKIND, os) == LE_OLOCAL) { t = elg(L, LE_OA, os); }
+                if (elg(L, LE_OKIND, os) == LE_OGLOBAL) { t = leDefSection(L, elg(L, LE_OA, os)); }
+                if (t >= 0 && elg(L, LE_SOUT, t) >= 0 && rvGet(parent, t) == -2) {
+                    rvSet(parent, t, sec);
+                    rvPush(queue, t);
+                }
+            }
+        }
+    }
+    let mut path = last;
+    let mut cur = rvGet(parent, found);
+    let mut prev = last;
+    while (found >= 0 && cur >= 0) {
+        let mut nm = leSectionDef(L, cur);
+        if (nm == "") { nm = "(static)"; }
+        if (nm != prev) { path = nm + " -> " + path; }
+        prev = nm;
+        cur = rvGet(parent, cur);
+    }
+    rvFree(parent);
+    rvFree(queue);
+    return path;
+}
+
+/// Capability set of the live code; fails on a denied category, writes the manifest when asked.
+func leCapCheck(L: int, deny: string, manifestPath: string) -> string {
+    let mut cats = vecNew<string>();
+    let mut text = "";
+    let mut lists = vecNew<string>();
+    let mut firstSec = vecNew<int>();
+    let mut firstName = vecNew<string>();
+    for (let mut id = 0; id < eln(L, LE_GKIND); id = id + 1) {
+        let sec = leDefSection(L, id);
+        if (elg(L, LE_GKIND, id) == LE_DEF && sec >= 0 && elg(L, LE_SOUT, sec) >= 0) {
+            let nm = leText(L, id);
+            let cat = leCapability(nm);
+            if (cat != "") {
+                let mut idx = -1;
+                for (let mut c = 0; c < veclen<string>(cats); c = c + 1) {
+                    if (get<string>(cats, c) == cat) { idx = c; }
+                }
+                if (idx < 0) {
+                    cats = push<string>(cats, cat);
+                    lists = push<string>(lists, nm);
+                    firstSec = push<int>(firstSec, sec);
+                    firstName = push<string>(firstName, nm);
+                } else {
+                    lists = leSetStr(lists, idx, get<string>(lists, idx) + " " + nm);
+                }
+            }
+        }
+    }
+    if (manifestPath != "") {
+        text = "capabilities: core";
+        for (let mut c = 0; c < veclen<string>(cats); c = c + 1) { text = text + " " + get<string>(cats, c); }
+        text = text + "\n";
+        for (let mut c = 0; c < veclen<string>(cats); c = c + 1) { text = text + get<string>(cats, c) + ": " + get<string>(lists, c) + "\n"; }
+        let f = nsFileOpen(manifestPath, "wb");
+        if (!nsFileOk(f)) { return "cannot write " + manifestPath; }
+        let n = len(text);
+        let buf = nsAllocZero(n + 16, 16);
+        for (let mut i = 0; i < n; i = i + 1) { nsWrite8(buf, i, nsCharAt(text, i)); }
+        nsFileWrite(f, buf, n);
+        nsFileClose(f);
+        nsDealloc(buf, n + 16, 16);
+    }
+    if (deny != "") {
+        let mainSec = leDefSection(L, leName(L, "main"));
+        let mut err = "";
+        for (let mut c = 0; c < veclen<string>(cats); c = c + 1) {
+            let cat = get<string>(cats, c);
+            if (leDenied(deny, cat)) {
+                err = err + "\n  denied capability '" + cat + "': " + get<string>(firstName, c) + " (libc), reached via " + leChain(L, mainSec, get<int>(firstSec, c), get<string>(firstName, c));
+            }
+        }
+        if (err != "") { return "capability policy violation:" + err; }
+    }
+    return "";
+}
+
+func leSetStr(v: Vec<string>, i: int, s: string) -> Vec<string> {
+    let mut out = vecNew<string>();
+    for (let mut k = 0; k < veclen<string>(v); k = k + 1) {
+        if (k == i) { out = push<string>(out, s); } else { out = push<string>(out, get<string>(v, k)); }
+    }
+    return out;
+}
+
+// ---- driver ----
+
+/// Whether the archive at path is musl's libc.a (its symbol index names __init_libc).
+pub func leIsMusl(path: string) -> bool {
+    let f = leRead(path);
+    if (f.addr == 0 || f.size < 68 || !leStarts(f.addr, 0, "!<arch>")) { return false; }
+    let mut found = false;
+    let d = 68;
+    let n = leBE32(f.addr, d);
+    let mut so = d + 4 + 4 * n;
+    let mut k = 0;
+    while (k < n && so < f.size && !found) {
+        if (leIs(f.addr, so, "__init_libc")) { found = true; }
+        so = so + leCLen(f.addr, so) + 1;
+        k = k + 1;
+    }
+    nsDealloc(f.addr, f.size + 16, 16);
+    return found;
+}
+
+/// Finds file name in dirs; "" when absent.
+func leFind(dirs: Vec<string>, name: string) -> string {
+    for (let mut d = 0; d < veclen<string>(dirs); d = d + 1) {
+        let p = get<string>(dirs, d) + "/" + name;
+        if (pathExists(p)) { return p; }
+    }
+    return "";
+}
+
+/// Links objs (Kiln's object and the runtime objects) with musl's crt1.o crti.o crtn.o and the
+/// archives libc.a libgcc.a libucontext.a libssp_nonshared.a found in dirs, into a static Linux
+/// executable (x86-64 when x64, else AArch64). deny/manifestPath as in linkPe (D3.9).
+/// ledger, when not empty, is embedded as a PT_NOTE ("Salivo", type 1: the Ledger certificate).
+pub func linkElf(objs: Vec<string>, dirs: Vec<string>, x64: bool, outPath: string, deny: string, manifestPath: string, ledger: string) -> string {
+    let L = rvNew();
+    for (let mut c = 0; c < LE_NCOLS; c = c + 1) { rvPush(L, rvNew()); }
+    for (let mut i = 0; i < 1024; i = i + 1) { elp(L, LE_NHASH, 0); }
+    for (let mut i = 0; i < 10; i = i + 1) { elp(L, LE_META, 0); }
+    els(L, LE_META, 0, nsAllocZero(65536, 16));
+    if (x64) { els(L, LE_META, 1, 1); }
+    let base = 4194304;
+    let mut page = 65536;
+    if (x64) { page = 4096; }
+    for (let mut k = 0; k < LE_NOUT; k = k + 1) {
+        elp(L, LE_OSIZE, 0);
+        elp(L, LE_OADDR, 0);
+        elp(L, LE_OALIGN, 1);
+    }
+    // inputs: crt1.o crti.o, the objects, archive members, crtn.o
+    let mut inputs = vecNew<string>();
+    let crt1 = leFind(dirs, "crt1.o");
+    let crti = leFind(dirs, "crti.o");
+    let crtn = leFind(dirs, "crtn.o");
+    if (crt1 == "" || crti == "" || crtn == "") { return "crt1.o, crti.o or crtn.o not found (musl)"; }
+    inputs = push<string>(push<string>(inputs, crt1), crti);
+    for (let mut i = 0; i < veclen<string>(objs); i = i + 1) { inputs = push<string>(inputs, get<string>(objs, i)); }
+    for (let mut i = 0; i < veclen<string>(inputs); i = i + 1) {
+        let path = get<string>(inputs, i);
+        let f = leRead(path);
+        if (f.addr == 0) { return "cannot read " + path; }
+        let err = leLoadObj(L, f.addr, path, i >= 2);
+        if (err != "") { return err; }
+    }
+    let archives = vecNew<string>();
+    let libs = push<string>(push<string>(push<string>(push<string>(archives, "libucontext.a"), "libssp_nonshared.a"), "libgcc.a"), "libc.a");
+    for (let mut i = 0; i < veclen<string>(libs); i = i + 1) {
+        let p = leFind(dirs, get<string>(libs, i));
+        if (p == "" && get<string>(libs, i) == "libc.a") { return "libc.a not found (musl)"; }
+        if (p != "") {
+            let f = leRead(p);
+            let err = leLoadArchive(L, f.addr, f.size);
+            if (err != "") { return p + ": " + err; }
+        }
+    }
+    let perr = lePullMembers(L);
+    if (perr != "") { return perr; }
+    let cf = leRead(crtn);
+    let cerr = leLoadObj(L, cf.addr, crtn, false);
+    if (cerr != "") { return cerr; }
+    // common symbols get .bss sections; linker names; undefined names
+    let mut missing = "";
+    let mut nmiss = 0;
+    for (let mut id = 0; id < eln(L, LE_GKIND); id = id + 1) {
+        let kind = elg(L, LE_GKIND, id);
+        if (kind == LE_COMMON) {
+            let is = eln(L, LE_SSIZE);
+            elp(L, LE_SDATA, 0);
+            elp(L, LE_SSIZE, elg(L, LE_GSIZE, id));
+            elp(L, LE_SFLAGS, 3);
+            elp(L, LE_SOUT, LE_BSS);
+            elp(L, LE_SOFF, 0);
+            let mut al = elg(L, LE_GVAL, id);
+            if (al < 1) { al = 1; }
+            elp(L, LE_SALIGN, al);
+            elp(L, LE_SRF, 0);
+            elp(L, LE_SRN, 0);
+            els(L, LE_GSEC, id, is);
+        } else if (kind == LE_UNDEF && elg(L, LE_GREF, id) != 0) {
+            let nm = leText(L, id);
+            if (leIsLinkerName(nm)) {
+                els(L, LE_GKIND, id, LE_LINKER);
+            } else if (elg(L, LE_GSREF, id) != 0) {
+                nmiss = nmiss + 1;
+                if (nmiss <= 20) { missing = missing + " " + nm; }
+            }
+        }
+    }
+    if (nmiss > 0) { return "undefined symbols (" + intstr(nmiss) + "):" + missing; }
+    let start = leName(L, "_start");
+    if (elg(L, LE_GKIND, start) != LE_DEF) { return "no _start"; }
+    leGc(L, start);
+    if (deny != "" || manifestPath != "") {
+        let caperr = leCapCheck(L, deny, manifestPath);
+        if (caperr != "") { return caperr; }
+    }
+    // GOT slots for every symbol a GOT relocation names
+    for (let mut is = 0; is < eln(L, LE_SSIZE); is = is + 1) {
+        if (elg(L, LE_SOUT, is) >= 0 && elg(L, LE_SOUT, is) < LE_EHFRAME) {
+            let first = elg(L, LE_SRF, is);
+            for (let mut r = first; r < first + elg(L, LE_SRN, is); r = r + 1) {
+                if (leIsGotType(x64, elg(L, LE_RTYPE, r))) {
+                    let os = elg(L, LE_RSYM, r);
+                    if (elg(L, LE_OKIND, os) == LE_OGLOBAL) {
+                        let id = elg(L, LE_OA, os);
+                        if (elg(L, LE_GGOT, id) < 0) {
+                            els(L, LE_GGOT, id, eln(L, LE_GOTS));
+                            elp(L, LE_GOTS, os);
+                        }
+                    } else {
+                        elp(L, LE_GOTS, os);
+                    }
+                }
+            }
+        }
+    }
+    // layout: offsets inside each output section, then section addresses by segment
+    for (let mut is = 0; is < eln(L, LE_SSIZE); is = is + 1) {
+        let out = elg(L, LE_SOUT, is);
+        if (out >= 0 && out < LE_EHFRAME) {
+            let al = elg(L, LE_SALIGN, is);
+            if (al > elg(L, LE_OALIGN, out)) { els(L, LE_OALIGN, out, al); }
+            let off = leAlign(elg(L, LE_OSIZE, out), al);
+            els(L, LE_SOFF, is, off);
+            els(L, LE_OSIZE, out, off + elg(L, LE_SSIZE, is));
+        }
+    }
+    els(L, LE_OSIZE, LE_GOT, 8 * eln(L, LE_GOTS));
+    els(L, LE_OALIGN, LE_GOT, 8);
+    // .eh_frame keeps the CIEs and the FDEs of live code; debug sections are laid out from offset 0
+    let ehSize = leEhSelect(L);
+    let mut nfde = 0;
+    for (let mut k = 0; k < eln(L, LE_EHREC); k = k + 1) {
+        let is = elg(L, LE_EHREC, k);
+        if (leU32(elg(L, LE_SDATA, is), elg(L, LE_EHOFF, k) + 4) != 0) { nfde = nfde + 1; }
+    }
+    els(L, LE_OSIZE, LE_EHFRAME, 0);
+    for (let mut k = LE_DABBREV; k < LE_NOUT; k = k + 1) { els(L, LE_OSIZE, k, 0); }
+    for (let mut is = 0; is < eln(L, LE_SSIZE); is = is + 1) {
+        let out = elg(L, LE_SOUT, is);
+        if (out >= LE_DABBREV) {
+            let off = elg(L, LE_OSIZE, out);
+            els(L, LE_SOFF, is, off);
+            els(L, LE_OSIZE, out, off + elg(L, LE_SSIZE, is));
+        }
+    }
+    let mut nph = LE_NPH;
+    if (ledger != "") { nph = nph + 1; }
+    if (eln(L, LE_EHREC) > 0) { nph = nph + 1; }
+    let hdr = 64 + 56 * nph;
+    let mut va = base + hdr;
+    va = leAlign(va, elg(L, LE_OALIGN, LE_RODATA));
+    els(L, LE_OADDR, LE_RODATA, va);
+    va = va + elg(L, LE_OSIZE, LE_RODATA);
+    // the note: namesz, descsz, type, "Salivo\0" (8 bytes), the JSON padded to 4
+    va = leAlign(va, 4);
+    let noteAt = va;
+    let mut noteSize = 0;
+    if (ledger != "") { noteSize = 12 + 8 + leAlign(len(ledger), 4); }
+    va = va + noteSize;
+    va = leAlign(va, 8);
+    let ehAddr = va;
+    els(L, LE_OADDR, LE_EHFRAME, va);
+    els(L, LE_OSIZE, LE_EHFRAME, ehSize);
+    va = va + ehSize;
+    va = leAlign(va, 4);
+    let hdrAddr = va;
+    let mut hdrSize = 0;
+    if (ehSize > 0) { hdrSize = 12 + 8 * nfde; }
+    va = va + hdrSize;
+    let rEnd = va;
+    va = leAlign(va, page);
+    let xStart = va;
+    for (let mut k = LE_INIT; k <= LE_TEXT; k = k + 1) {
+        va = leAlign(va, elg(L, LE_OALIGN, k));
+        els(L, LE_OADDR, k, va);
+        va = va + elg(L, LE_OSIZE, k);
+    }
+    let xEnd = va;
+    va = leAlign(va, page);
+    let wStart = va;
+    let mut tlsAlign = elg(L, LE_OALIGN, LE_TDATA);
+    if (elg(L, LE_OALIGN, LE_TBSS) > tlsAlign) { tlsAlign = elg(L, LE_OALIGN, LE_TBSS); }
+    va = leAlign(va, tlsAlign);
+    let tlsStart = va;
+    els(L, LE_OADDR, LE_TDATA, va);
+    va = va + elg(L, LE_OSIZE, LE_TDATA);
+    let tdataEnd = va;
+    els(L, LE_OADDR, LE_TBSS, leAlign(va, elg(L, LE_OALIGN, LE_TBSS)));
+    let tlsEnd = elg(L, LE_OADDR, LE_TBSS) + elg(L, LE_OSIZE, LE_TBSS);
+    for (let mut k = LE_PREINIT; k <= LE_BSS; k = k + 1) {
+        va = leAlign(va, elg(L, LE_OALIGN, k));
+        els(L, LE_OADDR, k, va);
+        va = va + elg(L, LE_OSIZE, k);
+    }
+    let wFileEnd = elg(L, LE_OADDR, LE_BSS);
+    let wEnd = va;
+    els(L, LE_META, 4, tlsStart);
+    els(L, LE_META, 5, tlsEnd - tlsStart);
+    els(L, LE_META, 6, tlsAlign);
+    for (let mut id = 0; id < eln(L, LE_GKIND); id = id + 1) {
+        if (elg(L, LE_GKIND, id) == LE_LINKER) { els(L, LE_GVAL, id, leLinkerValue(L, leText(L, id), base)); }
+    }
+    // image: section bytes at their file offsets (file offset = address - base)
+    let fileSize = wFileEnd - base;
+    let img = nsAllocZero(fileSize + 16, 16);
+    for (let mut is = 0; is < eln(L, LE_SSIZE); is = is + 1) {
+        let out = elg(L, LE_SOUT, is);
+        if (out >= 0 && out < LE_EHFRAME && elg(L, LE_SDATA, is) != 0 && out != LE_TBSS && out != LE_BSS) {
+            nsCopy(elg(L, LE_SDATA, is), img + elg(L, LE_OADDR, out) + elg(L, LE_SOFF, is) - base, elg(L, LE_SSIZE, is));
+        }
+    }
+    for (let mut k = 0; k < eln(L, LE_GOTS); k = k + 1) {
+        nsWrite64(img, elg(L, LE_OADDR, LE_GOT) - base + 8 * k, leSymAddr(L, elg(L, LE_GOTS, k)));
+    }
+    for (let mut is = 0; is < eln(L, LE_SSIZE); is = is + 1) {
+        let out = elg(L, LE_SOUT, is);
+        if (out >= 0 && out < LE_EHFRAME && out != LE_TBSS && out != LE_BSS) {
+            let first = elg(L, LE_SRF, is);
+            for (let mut r = first; r < first + elg(L, LE_SRN, is); r = r + 1) {
+                let err = leApply(L, is, r, img, base);
+                if (err != "") { return err; }
+            }
+        }
+    }
+    if (ehSize > 0) {
+        let eerr = leEhWrite(L, img, base, ehAddr, hdrAddr);
+        if (eerr != "") { return eerr; }
+    }
+    if (ledger != "") {
+        let nb = noteAt - base;
+        leW32(img, nb, 7);
+        leW32(img, nb + 4, len(ledger));
+        leW32(img, nb + 8, 1);
+        let nm = "Salivo";
+        for (let mut i = 0; i < 6; i = i + 1) { nsWrite8(img, nb + 12 + i, rtcharat(nm, i)); }
+        for (let mut i = 0; i < len(ledger); i = i + 1) { nsWrite8(img, nb + 20 + i, rtcharat(ledger, i)); }
+    }
+    // after the image: debug sections, .symtab, .strtab (SALIVO_STRIP=1 leaves these out),
+    // .shstrtab and the section headers; META[10..12]: their table's offset in the tail, count, names
+    let tail = leTail(L, fileSize, base, tlsStart, hdrAddr, hdrSize);
+    // headers
+    let h = rvNew();
+    lePut(h, 1179403647, 4);            // \x7fELF
+    rvPush(h, 2);
+    rvPush(h, 1);
+    rvPush(h, 1);
+    lePut(h, 0, 9);
+    lePut(h, 2, 2);                     // ET_EXEC
+    if (x64) { lePut(h, 62, 2); } else { lePut(h, 183, 2); }
+    lePut(h, 1, 4);
+    lePut(h, leSymAddr(L, leStartOs(L, start)), 8);
+    lePut(h, 64, 8);                    // phoff
+    lePut(h, fileSize + elg(L, LE_META, 10), 8);
+    lePut(h, 0, 4);
+    lePut(h, 64, 2);
+    lePut(h, 56, 2);
+    lePut(h, nph, 2);
+    lePut(h, 64, 2);
+    lePut(h, elg(L, LE_META, 11), 2);
+    lePut(h, elg(L, LE_META, 12), 2);
+    lePhdr(h, 6, 4, 64, base + 64, 56 * nph, 56 * nph, 8);
+    lePhdr(h, 1, 4, 0, base, rEnd - base, rEnd - base, page);
+    lePhdr(h, 1, 5, xStart - base, xStart, xEnd - xStart, xEnd - xStart, page);
+    lePhdr(h, 1, 6, wStart - base, wStart, wFileEnd - wStart, wEnd - wStart, page);
+    lePhdr(h, 7, 4, tlsStart - base, tlsStart, tdataEnd - tlsStart, tlsEnd - tlsStart, tlsAlign);
+    lePhdr(h, 1685382481, 6, 0, 0, 0, 0, 16);
+    if (ledger != "") { lePhdr(h, 4, 4, noteAt - base, noteAt, noteSize, noteSize, 4); }
+    if (eln(L, LE_EHREC) > 0) { lePhdr(h, 1685382480, 4, hdrAddr - base, hdrAddr, hdrSize, hdrSize, 4); }    // PT_GNU_EH_FRAME
+    for (let mut i = 0; i < rvLen(h); i = i + 1) { nsWrite8(img, i, rvGet(h, i)); }
+    rvFree(h);
+    let f = nsFileOpen(outPath, "wb");
+    if (!nsFileOk(f)) { return "cannot write " + outPath; }
+    nsFileWrite(f, img, fileSize);
+    let tn = rvLen(tail);
+    let tb = nsAllocZero(tn + 16, 16);
+    for (let mut i = 0; i < tn; i = i + 1) { nsWrite8(tb, i, rvGet(tail, i)); }
+    nsFileWrite(f, tb, tn);
+    nsFileClose(f);
+    nsDealloc(tb, tn + 16, 16);
+    rvFree(tail);
+    nsDealloc(img, fileSize + 16, 16);
+    return "";
+}
+
+/// The bytes after the loaded image: debug sections, .symtab and .strtab (unless SALIVO_STRIP=1),
+/// .shstrtab, then the section headers. Sets META[10] (header table offset in the tail), [11]
+/// (count), [12] (.shstrtab index).
+func leTail(L: int, fileSize: int, base: int, tlsStart: int, hdrAddr: int, hdrSize: int) -> int {
+    let strip = env("SALIVO_STRIP", "") == "1";
+    let tail = rvNew();
+    let shstr = rvNew();
+    rvPush(shstr, 0);
+    let hdrs = rvNew();
+    leShdr(hdrs, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+    let mut nsec = 1;
+    let secIndex = rvFilled(LE_NOUT, 0);
+    let order = rvNew();
+    rvPush(order, LE_RODATA);
+    rvPush(order, LE_EHFRAME);
+    rvPush(order, -1);                  // .eh_frame_hdr
+    for (let mut k = LE_INIT; k <= LE_BSS; k = k + 1) { rvPush(order, k); }
+    for (let mut q = 0; q < rvLen(order); q = q + 1) {
+        let k = rvGet(order, q);
+        if (k < 0) {
+            if (hdrSize > 0) {
+                leShdr(hdrs, leStrAdd(shstr, ".eh_frame_hdr"), 1, 2, hdrAddr, hdrAddr - base, hdrSize, 0, 0, 4, 0);
+                nsec = nsec + 1;
+            }
+        } else if (elg(L, LE_OSIZE, k) > 0) {
+            let addr = elg(L, LE_OADDR, k);
+            let mut off = addr - base;
+            if (off > fileSize) { off = fileSize; }
+            leShdr(hdrs, leStrAdd(shstr, leSecName(k)), leSecType(k), leSecFlags(k), addr, off, elg(L, LE_OSIZE, k), 0, 0, elg(L, LE_OALIGN, k), 0);
+            rvSet(secIndex, k, nsec);
+            nsec = nsec + 1;
+        }
+    }
+    if (!strip) {
+        for (let mut k = LE_DABBREV; k < LE_NOUT; k = k + 1) {
+            let size = elg(L, LE_OSIZE, k);
+            if (size > 0) {
+                let b = leDebugBytes(L, k);
+                let off = fileSize + rvLen(tail);
+                for (let mut i = 0; i < size; i = i + 1) { rvPush(tail, nsRead8(b, i)); }
+                nsDealloc(b, size + 16, 16);
+                leShdr(hdrs, leStrAdd(shstr, leSecName(k)), 1, 0, 0, off, size, 0, 0, 1, 0);
+                nsec = nsec + 1;
+            }
+        }
+        // symbols: locals, then the chosen definition of every global
+        let sym = rvNew();
+        lePut(sym, 0, 24);
+        let str = rvNew();
+        rvPush(str, 0);
+        let mut nsym = 1;
+        let mut firstGlobal = 1;
+        for (let mut pass = 0; pass < 2; pass = pass + 1) {
+            for (let mut q = 0; q < eln(L, LE_FSEC); q = q + 1) {
+                let is = elg(L, LE_FSEC, q);
+                let out = elg(L, LE_SOUT, is);
+                let info = elg(L, LE_FINFO, q);
+                let local = info / 16 == 0;
+                let mut keep = out >= 0 && out < LE_EHFRAME && local == (pass == 0);
+                if (keep && !local) {
+                    let id = elg(L, LE_FNAME, q);
+                    keep = elg(L, LE_GKIND, id) == LE_DEF && elg(L, LE_GSEC, id) == is && elg(L, LE_GVAL, id) == elg(L, LE_FVAL, q);
+                }
+                if (keep) {
+                    let addr = elg(L, LE_OADDR, out) + elg(L, LE_SOFF, is) + elg(L, LE_FVAL, q);
+                    let mut value = addr;
+                    if (info % 16 == 6) { value = addr - tlsStart; }
+                    lePut(sym, leStrAdd(str, leText(L, elg(L, LE_FNAME, q))), 4);
+                    rvPush(sym, info);
+                    rvPush(sym, 0);
+                    lePut(sym, rvGet(secIndex, out), 2);
+                    lePut(sym, value, 8);
+                    lePut(sym, elg(L, LE_FSIZE, q), 8);
+                    nsym = nsym + 1;
+                    if (pass == 0) { firstGlobal = nsym; }
+                }
+            }
+        }
+        while (rvLen(tail) % 8 != 0) { rvPush(tail, 0); }
+        let symOff = fileSize + rvLen(tail);
+        for (let mut i = 0; i < rvLen(sym); i = i + 1) { rvPush(tail, rvGet(sym, i)); }
+        let strOff = fileSize + rvLen(tail);
+        for (let mut i = 0; i < rvLen(str); i = i + 1) { rvPush(tail, rvGet(str, i)); }
+        leShdr(hdrs, leStrAdd(shstr, ".symtab"), 2, 0, 0, symOff, rvLen(sym), nsec + 1, firstGlobal, 8, 24);
+        leShdr(hdrs, leStrAdd(shstr, ".strtab"), 3, 0, 0, strOff, rvLen(str), 0, 0, 1, 0);
+        nsec = nsec + 2;
+        rvFree(sym);
+        rvFree(str);
+    }
+    let shName = leStrAdd(shstr, ".shstrtab");
+    let shOff = fileSize + rvLen(tail);
+    for (let mut i = 0; i < rvLen(shstr); i = i + 1) { rvPush(tail, rvGet(shstr, i)); }
+    leShdr(hdrs, shName, 3, 0, 0, shOff, rvLen(shstr), 0, 0, 1, 0);
+    while (rvLen(tail) % 8 != 0) { rvPush(tail, 0); }
+    while (eln(L, LE_META) < 13) { elp(L, LE_META, 0); }
+    els(L, LE_META, 10, rvLen(tail));
+    els(L, LE_META, 11, nsec + 1);
+    els(L, LE_META, 12, nsec);
+    for (let mut i = 0; i < rvLen(hdrs); i = i + 1) { rvPush(tail, rvGet(hdrs, i)); }
+    rvFree(hdrs);
+    rvFree(shstr);
+    rvFree(secIndex);
+    rvFree(order);
+    return tail;
+}
+
+/// An object symbol naming _start (for its address through leSymAddr).
+func leStartOs(L: int, start: int) -> int {
+    let os = eln(L, LE_OKIND);
+    elp(L, LE_OKIND, LE_OGLOBAL);
+    elp(L, LE_OA, start);
+    elp(L, LE_OB, 0);
+    return os;
+}

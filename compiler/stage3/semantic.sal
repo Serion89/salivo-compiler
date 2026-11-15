@@ -1,0 +1,2866 @@
+module compiler.stage3.semantic;
+// SPDX-License-Identifier: FSL-1.1-Apache-2.0
+
+><salivo.std.core::{outln};
+><salivo.std.io::{readStr};
+><salivo.std.fs::{pathJoin};
+><salivo.std.mem::{scratchCacheGet, scratchCachePut};
+><salivo.std.collections::{Vec, vecNew, push, get, set, veclen, HashMap, mapNew, put, lookup, lookupOr, has};
+><compiler.stage3.ast::{AstNode, AstNodeKind, createAstNodeFull};
+><compiler.stage3.diagnostics::{Diagnostic, DiagnosticSeverity, createDiagnostic};
+><compiler.stage3.tokens::{intToStr};
+
+/// Representation of physical memory layout for structs & aggregates
+pub struct StructLayout {
+    int size_bytes;
+    int align_bytes;
+}
+
+/// Representation of a struct field definition
+pub struct FieldDef {
+    string name;
+    string type_name;
+    int offset_bytes;
+    int size_bytes;
+    int align_bytes;
+}
+
+/// Representation of a resolved struct definition
+pub struct StructDef {
+    string name;
+    Vec<string> field_names;
+    Vec<string> field_types;
+    Vec<FieldDef> fields;
+    int total_size;
+    int total_align;
+    bool has_drop;
+}
+
+/// Representation of a resolved function / method signature
+pub struct FunctionDef {
+    string name;
+    Vec<string> param_names;
+    Vec<string> param_types;
+    string return_type;
+    bool is_method;
+    string receiver_type;
+}
+
+/// Representation of a trait definition
+pub struct TraitDef {
+    string name;
+    Vec<string> method_names;
+}
+
+/// Representation of a trait implementation block
+pub struct ImplDef {
+    string trait_name;
+    string for_type;
+    Vec<string> method_names;
+}
+
+/// Production-Grade Semantic Model produced by Stage 3 Semantic Analyzer
+pub struct SemanticModel {
+    HashMap<string, int> symbols;
+    HashMap<string, int> types;
+    int total_declarations;
+    int total_statements;
+    int total_expressions;
+    int drop_impl_count;
+    int error_count;
+    bool is_valid;
+    HashMap<string, int> drop_types;
+    HashMap<string, string> symbol_types;
+    HashMap<string, string> func_ret_types;
+    HashMap<string, int> func_param_counts;
+    HashMap<string, int> struct_sizes;
+    HashMap<string, int> struct_aligns;
+    Vec<StructDef> struct_defs;
+}
+
+/// Creates a new SemanticModel instance
+pub func createSemanticModel(
+    syms: HashMap<string, int>,
+    tys: HashMap<string, int>,
+    decls: int,
+    stmts: int,
+    exprs: int,
+    drops: int,
+    errs: int,
+    drop_tys: HashMap<string, int>,
+    sym_tys: HashMap<string, string>,
+    fn_rets: HashMap<string, string>,
+    fn_params: HashMap<string, int>,
+    str_sizes: HashMap<string, int>,
+    str_aligns: HashMap<string, int>,
+    s_defs: Vec<StructDef>
+) -> SemanticModel {
+    let valid = (errs == 0);
+    return SemanticModel {
+        symbols: syms,
+        types: tys,
+        total_declarations: decls,
+        total_statements: stmts,
+        total_expressions: exprs,
+        drop_impl_count: drops,
+        error_count: errs,
+        is_valid: valid,
+        drop_types: drop_tys,
+        symbol_types: sym_tys,
+        func_ret_types: fn_rets,
+        func_param_counts: fn_params,
+        struct_sizes: str_sizes,
+        struct_aligns: str_aligns,
+        struct_defs: s_defs,
+    };
+}
+
+/// Returns the primitive / standard size in bytes for a given type name
+pub func getPrimitiveTypeSize(ty: string) -> int {
+    if (ty == "int" || ty == "i64" || ty == "float" || ty == "double" || ty == "f64" || ty == "Any") { return 8; }
+    if (ty == "i32" || ty == "u32" || ty == "f32") { return 4; }
+    if (ty == "i8" || ty == "u8" || ty == "char" || ty == "byte" || ty == "bool" || ty == "i1") { return 1; }
+    if (ty == "String" || ty == "string") { return 24; }
+    if (ty == "StrSlice") { return 16; }
+    if (ty == "Vec") { return 24; }
+    if (ty == "HashMap" || ty == "HashSet") { return 24; }
+    if (ty == "Deque") { return 40; }
+    if (ty == "Option" || ty == "Result") { return 24; }
+    if (ty == "Span") { return 16; }
+    if (ty == "Token") { return 48; }
+    if (ty == "Diagnostic") { return 48; }
+    if (ty == "AstNode") { return 128; }
+    if (ty == "Parser") { return 80; }
+    if (ty == "HirItem") { return 128; }
+    if (ty == "MirInstruction") { return 72; }
+    if (ty == "MirBlock") { return 56; }
+    if (ty == "MirFunction") { return 88; }
+    if (ty == "SsaInstruction") { return 96; }
+    if (ty == "SsaFunction") { return 80; }
+    if (ty == "SourceModule") { return 120; }
+    if (ty == "ModuleGraph") { return 48; }
+    if (ty == "CompilationArtifact") { return 128; }
+    if (ty == "BackendArtifact") { return 48; }
+    return 0; // Return 0 for unknown/user structs so caller can calculate from field count
+}
+
+/// Returns the primitive / standard alignment in bytes for a given type name
+pub func getPrimitiveTypeAlign(ty: string) -> int {
+    if (ty == "i8" || ty == "u8" || ty == "char" || ty == "byte" || ty == "bool" || ty == "i1") { return 1; }
+    if (ty == "i32" || ty == "u32" || ty == "f32") { return 4; }
+    return 8; // Standard 64-bit alignment
+}
+
+/// Finds a StructDef by name in a vector of StructDefs, or returns -1.
+/// Generic instantiations (e.g. "Option<int>") resolve to their base layout ("Option").
+pub func findStructDef(struct_defs: Vec<StructDef>, name: string) -> int {
+    let base_name = extractBaseType(name);
+    // A declaration in the program overrides a builtin layout of the same name: the last match wins
+    let mut i = veclen<StructDef>(struct_defs) - 1;
+    while (i >= 0) {
+        let sd = get<StructDef>(struct_defs, i);
+        if (sd.name == name || sd.name == base_name) {
+            return i;
+        }
+        i = i - 1;
+    }
+    return 0 - 1;
+}
+
+/// Builds a builtin struct layout with explicit field offsets
+func makeBuiltinStructDef(name: string, field_names: Vec<string>, field_types: Vec<string>, offsets: Vec<int>, sizes: Vec<int>, total_size: int) -> StructDef {
+    let mut fields = vecNew<FieldDef>();
+    let n = veclen<string>(field_names);
+    let mut i = 0;
+    while (i < n) {
+        let fdef = FieldDef {
+            name: get<string>(field_names, i),
+            type_name: get<string>(field_types, i),
+            offset_bytes: get<int>(offsets, i),
+            size_bytes: get<int>(sizes, i),
+            align_bytes: 8,
+        };
+        fields = push<FieldDef>(fields, fdef);
+        i = i + 1;
+    }
+    return StructDef {
+        name: name,
+        field_names: field_names,
+        field_types: field_types,
+        fields: fields,
+        total_size: total_size,
+        total_align: 8,
+        has_drop: false,
+    };
+}
+
+/// Runtime layouts of the builtin Option<T> { T value; bool is_some; } and
+/// Result<T, E> { T value; E error; bool is_ok; } objects (every field occupies an 8-byte slot)
+pub func builtinStructDefs() -> Vec<StructDef> {
+    let mut defs = vecNew<StructDef>();
+    let mut opt_names = vecNew<string>();
+    opt_names = push<string>(opt_names, "value");
+    opt_names = push<string>(opt_names, "is_some");
+    let mut opt_types = vecNew<string>();
+    opt_types = push<string>(opt_types, "T");
+    opt_types = push<string>(opt_types, "bool");
+    let mut opt_offsets = vecNew<int>();
+    opt_offsets = push<int>(opt_offsets, 0);
+    opt_offsets = push<int>(opt_offsets, 8);
+    let mut opt_sizes = vecNew<int>();
+    opt_sizes = push<int>(opt_sizes, 8);
+    opt_sizes = push<int>(opt_sizes, 8);
+    let option_def = makeBuiltinStructDef("Option", opt_names, opt_types, opt_offsets, opt_sizes, 24);
+    defs = push<StructDef>(defs, option_def);
+
+    let mut res_names = vecNew<string>();
+    res_names = push<string>(res_names, "value");
+    res_names = push<string>(res_names, "error");
+    res_names = push<string>(res_names, "is_ok");
+    let mut res_types = vecNew<string>();
+    res_types = push<string>(res_types, "T");
+    res_types = push<string>(res_types, "E");
+    res_types = push<string>(res_types, "bool");
+    let mut res_offsets = vecNew<int>();
+    res_offsets = push<int>(res_offsets, 0);
+    res_offsets = push<int>(res_offsets, 8);
+    res_offsets = push<int>(res_offsets, 16);
+    let mut res_sizes = vecNew<int>();
+    res_sizes = push<int>(res_sizes, 8);
+    res_sizes = push<int>(res_sizes, 8);
+    res_sizes = push<int>(res_sizes, 8);
+    let result_def = makeBuiltinStructDef("Result", res_names, res_types, res_offsets, res_sizes, 24);
+    defs = push<StructDef>(defs, result_def);
+
+    // meta() returns a 16-byte FileMetadata whose runtime populates only `size`
+    let mut meta_names = vecNew<string>();
+    meta_names = push<string>(meta_names, "size");
+    let mut meta_types = vecNew<string>();
+    meta_types = push<string>(meta_types, "int");
+    let mut meta_offsets = vecNew<int>();
+    meta_offsets = push<int>(meta_offsets, 0);
+    let mut meta_sizes = vecNew<int>();
+    meta_sizes = push<int>(meta_sizes, 8);
+    let meta_def = makeBuiltinStructDef("FileMetadata", meta_names, meta_types, meta_offsets, meta_sizes, 16);
+    defs = push<StructDef>(defs, meta_def);
+    return defs;
+}
+
+/// Substitutes a builtin generic parameter (T = first argument, E = second) using a concrete type
+pub func substituteGenericParam(field_ty: string, owner_ty: string) -> string {
+    if (field_ty != "T" && field_ty != "E") {
+        return field_ty;
+    }
+    let args = splitGenericArgs(owner_ty);
+    let a_len = veclen<string>(args);
+    if (field_ty == "T" && a_len >= 1) {
+        return get<string>(args, 0);
+    }
+    if (field_ty == "E" && a_len >= 2) {
+        return get<string>(args, 1);
+    }
+    return "var";
+}
+
+/// Finds a field index by name in a StructDef, or returns -1
+pub func findFieldDefIndex(sd: StructDef, field_name: string) -> int {
+    let n = veclen<string>(sd.field_names);
+    let mut i = 0;
+    while (i < n) {
+        if (get<string>(sd.field_names, i) == field_name) {
+            return i;
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+/// Computes the authentic physical layout and FieldDefs for struct fields
+pub func computeStructFieldDefs(
+    field_names: Vec<string>,
+    field_types: Vec<string>,
+    struct_sizes: HashMap<string, int>,
+    struct_aligns: HashMap<string, int>
+) -> Vec<FieldDef> {
+    let mut fields = vecNew<FieldDef>();
+    let f_len = veclen<string>(field_types);
+    let mut current_offset = 0;
+    let mut i = 0;
+
+    while (i < f_len) {
+        let fname = get<string>(field_names, i);
+        let fty = get<string>(field_types, i);
+        let base_ty = extractBaseType(fty);
+        let mut f_sz = 0;
+        let mut f_al = 8;
+        if (has<string, int>(struct_sizes, base_ty)) {
+            f_sz = lookupOr<string, int>(struct_sizes, base_ty, 0);
+            if (has<string, int>(struct_aligns, base_ty)) {
+                f_al = lookupOr<string, int>(struct_aligns, base_ty, 0);
+            }
+        } else {
+            f_sz = getPrimitiveTypeSize(base_ty);
+            f_al = getPrimitiveTypeAlign(base_ty);
+        }
+
+        // Align current_offset to f_al
+        let remainder = current_offset % f_al;
+        if (remainder != 0) {
+            current_offset = current_offset + (f_al - remainder);
+        }
+
+        let fdef = FieldDef {
+            name: fname,
+            type_name: fty,
+            offset_bytes: current_offset,
+            size_bytes: f_sz,
+            align_bytes: f_al,
+        };
+        fields = push<FieldDef>(fields, fdef);
+
+        current_offset = current_offset + f_sz;
+        i = i + 1;
+    }
+
+    return fields;
+}
+
+/// Computes the authentic physical layout for an aggregate struct with registered struct sizes
+pub func computeStructLayoutResolved(
+    field_types: Vec<string>,
+    struct_sizes: HashMap<string, int>,
+    struct_aligns: HashMap<string, int>
+) -> StructLayout {
+    let f_len = veclen<string>(field_types);
+    if (f_len == 0) {
+        return StructLayout { size_bytes: 8, align_bytes: 8 };
+    }
+    let mut current_offset = 0;
+    let mut max_align = 8;
+    let mut i = 0;
+
+    while (i < f_len) {
+        let fty = get<string>(field_types, i);
+        let base_ty = extractBaseType(fty);
+        let mut f_sz = 0;
+        let mut f_al = 8;
+        if (has<string, int>(struct_sizes, base_ty)) {
+            f_sz = lookupOr<string, int>(struct_sizes, base_ty, 0);
+            if (has<string, int>(struct_aligns, base_ty)) {
+                f_al = lookupOr<string, int>(struct_aligns, base_ty, 0);
+            }
+        } else {
+            f_sz = getPrimitiveTypeSize(base_ty);
+            f_al = getPrimitiveTypeAlign(base_ty);
+        }
+
+        if (f_al > max_align) {
+            max_align = f_al;
+        }
+
+        // Align current_offset to f_al
+        let remainder = current_offset % f_al;
+        if (remainder != 0) {
+            current_offset = current_offset + (f_al - remainder);
+        }
+
+        current_offset = current_offset + f_sz;
+        i = i + 1;
+    }
+
+    // Pad total size to multiple of max_align
+    let total_remainder = current_offset % max_align;
+    let mut total_size = current_offset;
+    if (total_remainder != 0) {
+        total_size = total_size + (max_align - total_remainder);
+    }
+    if (total_size == 0) {
+        total_size = 8;
+    }
+
+    return StructLayout { size_bytes: total_size, align_bytes: max_align };
+}
+
+/// Computes the authentic physical layout (size & alignment) for an aggregate struct
+pub func computeStructLayout(field_types: Vec<string>) -> StructLayout {
+    let empty_sizes = mapNew<string, int>();
+    let empty_aligns = mapNew<string, int>();
+    return computeStructLayoutResolved(field_types, empty_sizes, empty_aligns);
+}
+
+/// Substitutes generic parameter in a type template (e.g. "Vec<T>" -> "Vec<string>")
+pub func substituteGenerics(template_name: string, type_arg: string) -> string {
+    if (template_name == "Vec" || template_name == "Vec<T>") {
+        return "Vec<" + type_arg + ">";
+    }
+    if (template_name == "HashMap" || template_name == "HashMap<K,V>") {
+        return "HashMap<" + type_arg + ">";
+    }
+    if (template_name == "Option" || template_name == "Option<T>") {
+        return "Option<" + type_arg + ">";
+    }
+    if (template_name == "Result" || template_name == "Result<T,E>") {
+        return "Result<" + type_arg + ">";
+    }
+    return template_name;
+}
+
+/// Extracts the base identifier from a potentially generic type (e.g. "Vec<int>" -> "Vec")
+pub func extractBaseType(ty: string) -> string {
+    let l = len(ty);
+    let mut i = 0;
+    while (i < l) {
+        if (rtcharat(ty, i) == 60) {
+            return slice(ty, 0, i);
+        }
+        i = i + 1;
+    }
+    return ty;
+}
+
+/// Checks if a type name corresponds to a registered or standard type
+/// Native call a field of a builtin value lowers to: `.len`/`.cap`/`.capacity`/`.ptr` on strings,
+/// `.ptr`/`.len`/`.cap` on String, `.ptr`/`.len` on StrSlice, `.len`/`.cap`/`.capacity` on Vec,
+/// `.len` on HashMap; "" when the field is not a builtin one
+pub func builtinFieldCallee(base_ty: string, field: string) -> string {
+    let b = extractBaseType(base_ty);
+    if (b == "string") {
+        if (field == "len" || field == "cap" || field == "capacity" || field == "length" || field == "length_bytes") { return "len"; }
+        if (field == "ptr" || field == "bytes" || field == "buffer_address") { return "rtstrtoptr"; }
+        // `.data` is the string itself: the member node is dropped rather than called
+        if (field == "data") { return "="; }
+    }
+    // std's `String { ptr, len, cap }` / `StrSlice { ptr, len }` are runtime headers with those words in
+    // that order (struct literals build them through salivo_string_make / salivo_strslice_make)
+    if (b == "String") {
+        if (field == "ptr") { return "salivo_string_ptr"; }
+        if (field == "len") { return "salivo_string_len"; }
+        if (field == "cap") { return "salivo_string_cap"; }
+    }
+    if (b == "StrSlice") {
+        if (field == "ptr") { return "salivo_string_ptr"; }
+        if (field == "len") { return "salivo_strslice_len"; }
+    }
+    if (b == "Vec") {
+        if (field == "len") { return "veclen"; }
+        if (field == "cap" || field == "capacity") { return "salivo_vec_cap"; }
+    }
+    if (b == "HashMap" && field == "len") { return "maplen"; }
+    return "";
+}
+
+/// std.strings functions whose names Stage 3 also implements natively for C strings (or as collection
+/// builtins). An explicit import (`><salivo.std.strings::{trim};`) binds the std String version,
+/// compiled as `strings__<name>`; without one the native C-string version keeps the name.
+pub func isStringsShadowedName(name: string) -> bool {
+    return name == "charat" || name == "contains" || name == "debug" || name == "endsWith" || name == "endswith" ||
+        name == "find" || name == "lower" || name == "padend" || name == "padstart" || name == "repeat" ||
+        name == "replace" || name == "slice" || name == "startsWith" || name == "startswith" || name == "trim" ||
+        name == "upper";
+}
+
+/// Native String mutator a call at idx lowers to (the String is updated in place and returned):
+/// push/pushCodepoint(String, codepoint), clear(String), reserve(String, mincap); "" otherwise
+pub func stringMutatorCallee(nodes: Vec<AstNode>, idx: int, symbols: HashMap<string, string>, func_rets: HashMap<string, string>) -> string {
+    let nd = get<AstNode>(nodes, idx);
+    if (nd.kind != AstNodeKind::CallExpr || idx < 1) { return ""; }
+    let mut callee = "";
+    if ((nd.name == "push" || nd.name == "pushCodepoint") && nd.child_count == 2) { callee = "salivo_string_push_cp"; }
+    if (nd.name == "clear" && nd.child_count == 1) { callee = "salivo_string_clear"; }
+    if (nd.name == "reserve" && nd.child_count == 2) { callee = "salivo_string_reserve"; }
+    if (callee == "") { return ""; }
+    let mut root = idx - 1;
+    let mut back = nd.child_count - 1;
+    while (back > 0 && root >= 0) {
+        root = findSubtreeStartIndex(nodes, root) - 1;
+        back = back - 1;
+    }
+    if (root < 0 || extractBaseType(resolveNodeExprType(nodes, root, symbols, func_rets)) != "String") { return ""; }
+    return callee;
+}
+
+/// Type of the value a member access at idx reads from
+pub func memberBaseType(nodes: Vec<AstNode>, idx: int, symbols: HashMap<string, string>, func_rets: HashMap<string, string>, struct_defs: Vec<StructDef>) -> string {
+    if (idx < 1) { return ""; }
+    if (get<AstNode>(nodes, idx - 1).kind == AstNodeKind::MemberAccessExpr) {
+        return resolveMemberAccessType(nodes, idx - 1, symbols, func_rets, struct_defs);
+    }
+    return resolveNodeExprType(nodes, idx - 1, symbols, func_rets);
+}
+
+/// `Type.m` for a method call node `.m` at idx (receiver = first argument), or "" when the receiver's
+/// type has no such method
+pub func methodCallee(nodes: Vec<AstNode>, idx: int, symbols: HashMap<string, string>, func_rets: HashMap<string, string>) -> string {
+    let nd = get<AstNode>(nodes, idx);
+    let mut root = idx - 1;
+    let mut back = nd.child_count - 1;
+    while (back > 0 && root >= 0) {
+        root = findSubtreeStartIndex(nodes, root) - 1;
+        back = back - 1;
+    }
+    if (root < 0) { return ""; }
+    let recv_ty = extractBaseType(resolveNodeExprType(nodes, root, symbols, func_rets));
+    let callee = recv_ty + nd.name;
+    if (recv_ty != "" && has<string, string>(func_rets, callee)) {
+        return callee;
+    }
+    return "";
+}
+
+/// Rewrites builtin-field member accesses (see builtinFieldCallee) into one-argument calls
+pub func lowerBuiltinFields(nodes: Vec<AstNode>, model: SemanticModel) -> Vec<AstNode> {
+    let mut out = nodes;
+    let mut i = 0;
+    while (i < veclen<AstNode>(out)) {
+        let nd = get<AstNode>(out, i);
+        if (nd.kind == AstNodeKind::CallExpr && len(nd.name) > 1 && slice(nd.name, 0, 1) == ".") {
+            let mc = methodCallee(out, i, model.symbol_types, model.func_ret_types);
+            if (mc != "") {
+                let ret = lookupOr<string, string>(model.func_ret_types, mc, "");
+                set<AstNode>(out, i, createAstNodeFull(nd.id, AstNodeKind::CallExpr, mc, nd.line, nd.column, nd.child_count, ret, "", nd.parent_id, "call", nd.child_count, mc));
+            }
+        }
+        // push(String, codepoint) appends UTF-8 (the builtin push is Vec's); clear/reserve on a String
+        let sm = stringMutatorCallee(out, i, model.symbol_types, model.func_ret_types);
+        if (sm != "") {
+            set<AstNode>(out, i, createAstNodeFull(nd.id, AstNodeKind::CallExpr, sm, nd.line, nd.column, nd.child_count, "String", "", nd.parent_id, "call", nd.child_count, sm));
+        }
+        if (nd.kind == AstNodeKind::CallExpr && nd.name == "len" && nd.child_count == 1 && i > 0) {
+            // len() of a String/StrSlice header reads its length word, not the header bytes
+            let arg_ty = extractBaseType(resolveNodeExprType(out, i - 1, model.symbol_types, model.func_ret_types));
+            if (arg_ty == "String" || arg_ty == "StrSlice") {
+                let mut lc = "salivo_strslice_len";
+                if (arg_ty == "String") { lc = "salivo_string_len"; }
+                set<AstNode>(out, i, createAstNodeFull(nd.id, AstNodeKind::CallExpr, lc, nd.line, nd.column, 1, "int", "", nd.parent_id, "call", 1, lc));
+            }
+        }
+        if (nd.kind == AstNodeKind::MemberAccessExpr) {
+            let callee = builtinFieldCallee(memberBaseType(out, i, model.symbol_types, model.func_ret_types, model.struct_defs), nd.name);
+            if (callee != "" && callee != "=") {
+                set<AstNode>(out, i, createAstNodeFull(nd.id, AstNodeKind::CallExpr, callee, nd.line, nd.column, 1, "int", "", nd.parent_id, "call", 1, callee));
+            }
+            if (callee == "=") {
+                let mut kept = vecNew<AstNode>();
+                let mut k = 0;
+                while (k < veclen<AstNode>(out)) {
+                    if (k != i) { kept = push<AstNode>(kept, get<AstNode>(out, k)); }
+                    k = k + 1;
+                }
+                out = kept;
+                i = i - 1;
+            }
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+/// ` in function 'f'` for the function declaration node with the given id, or ""
+pub func enclosingFunctionSuffix(nodes: Vec<AstNode>, fn_id: int) -> string {
+    let mut i = 0;
+    while (i < veclen<AstNode>(nodes)) {
+        let nd = get<AstNode>(nodes, i);
+        if (nd.id == fn_id && nd.kind == AstNodeKind::FunctionDecl) {
+            return " in function '" + nd.name + "'";
+        }
+        i = i + 1;
+    }
+    return "";
+}
+
+pub func isValidType(ty: string, types: HashMap<string, int>) -> bool {
+    if (ty == "" || ty == "var") { return false; }
+    if (ty == "enum_variant" || ty == "FileMetadata" || ty == "MirTerminator" || ty == "Any") { return true; }
+    if (has<string, int>(types, ty)) { return true; }
+    let base_ty = extractBaseType(ty);
+    if (!has<string, int>(types, base_ty)) {
+        return false;
+    }
+    // Validate generic type parameters if present
+    let l = len(ty);
+    let mut start_idx = 0 - 1;
+    let mut end_idx = 0 - 1;
+    let mut i = 0;
+    while (i < l) {
+        let c = slice(ty, i, i + 1);
+        if (c == "<" && start_idx < 0) {
+            start_idx = i;
+        }
+        if (c == ">") {
+            end_idx = i;
+        }
+        i = i + 1;
+    }
+    if (start_idx >= 0 && end_idx > start_idx + 1) {
+        let inner = slice(ty, start_idx + 1, end_idx);
+        let inner_len = len(inner);
+        let mut cur_arg = "";
+        let mut j = 0;
+        while (j < inner_len) {
+            let ch = slice(inner, j, j + 1);
+            if (ch == ",") {
+                if (cur_arg != "" && cur_arg != "T" && cur_arg != "K" && cur_arg != "V" && cur_arg != "E" && cur_arg != "Any") {
+                    if (!has<string, int>(types, cur_arg) && !has<string, int>(types, extractBaseType(cur_arg))) {
+                        return false;
+                    }
+                }
+                cur_arg = "";
+            } else if (ch != " ") {
+                cur_arg = cur_arg + ch;
+            }
+            j = j + 1;
+        }
+        if (cur_arg != "" && cur_arg != "T" && cur_arg != "K" && cur_arg != "V" && cur_arg != "E" && cur_arg != "Any") {
+            if (!has<string, int>(types, cur_arg) && !has<string, int>(types, extractBaseType(cur_arg))) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+/// Last generic argument of a call's type-argument text ("string, int" -> "int"), or ""
+pub func lastGenericArg(type_args: string) -> string {
+    if (type_args == "") { return ""; }
+    let args = splitGenericArgs("Args<" + type_args + ">");
+    let n = veclen<string>(args);
+    if (n == 0) { return ""; }
+    return get<string>(args, n - 1);
+}
+
+/// First generic argument of a call's type-argument text ("string, int" -> "string"), or ""
+pub func firstGenericArg(type_args: string) -> string {
+    if (type_args == "") { return ""; }
+    let args = splitGenericArgs("Args<" + type_args + ">");
+    let n = veclen<string>(args);
+    if (n == 0) { return ""; }
+    return get<string>(args, 0);
+}
+
+/// Comparison kind of a collection key/element type: "str" (C string), "String" (owned string object), or "int" (by value)
+pub func comparisonKind(elem_type: string) -> string {
+    if (elem_type == "string" || elem_type == "StrSlice") { return "str"; }
+    if (elem_type == "String") { return "String"; }
+    return "int";
+}
+
+/// A user struct without owning fields or Drop (StrSlice is a view header, not one). Stage 3 keeps it as
+/// a handle; a container element, Option/Result payload or struct field of this type is owned by value.
+/// Map keys and set elements of this type are compared by handle and stay unowned.
+pub func isPlainElementType(ty: string, struct_defs: Vec<StructDef>, drop_types: HashMap<string, int>) -> bool {
+    if (ty == "" || ty == "StrSlice" || isDropType(ty, drop_types)) {
+        return false;
+    }
+    let idx = findStructDef(struct_defs, ty);
+    return idx >= 0 && !get<StructDef>(struct_defs, idx).has_drop;
+}
+
+/// An element type whose value is exactly its 8-byte container slot and whose stride is 8, so the slot's
+/// address can be read as that type (`getRef`, `toslice`). Anything else is rejected rather than read
+/// wrongly: structs and text have another stride, smaller scalars another width, and `Any` could be either.
+pub func isWordSlotElement(ty: string) -> bool {
+    return ty == "int" || ty == "i64" || ty == "float" || ty == "double" || ty == "f64";
+}
+
+/// A C string type: a container, Option/Result or struct field holding one owns a private copy
+pub func isOwnedTextType(ty: string) -> bool {
+    return ty == "string" || ty == "str";
+}
+
+/// Suffix marking a collections call that discards owned keys/values ("__dropK", "__dropV", "__dropKV"), or ""
+pub func collectionDropSuffix(name: string, type_args: string, drop_types: HashMap<string, int>, struct_defs: Vec<StructDef>) -> string {
+    if (type_args == "") { return ""; }
+    let first = firstGenericArg(type_args);
+    let last = lastGenericArg(type_args);
+    if (name == "remove" || name == "swapRemove" || name == "truncate" || name == "clear" || name == "set") {
+        if (isDropType(last, drop_types) || isPlainElementType(last, struct_defs, drop_types) || isOwnedTextType(last)) { return "__dropV"; }
+        return "";
+    }
+    if (name == "dequeClear") {
+        if (isDropType(last, drop_types) || isPlainElementType(last, struct_defs, drop_types) || isOwnedTextType(last)) { return "__dropV"; }
+        return "";
+    }
+    // set elements are owned only as the set's private string copies (resolveDropPlan rejects owning elements)
+    if (name == "discard" || name == "setRemove" || name == "setClear") {
+        if (isOwnedTextType(first)) { return "__dropK"; }
+        return "";
+    }
+    let mut key_drop = isDropType(first, drop_types);
+    if (name == "mapTake" || name == "delete" || name == "mapClear") {
+        // a string key is the map's own copy (salivo_map_put_str copies it in), freed when its entry goes;
+        // put never takes the caller's string key, so it has nothing to discard
+        key_drop = key_drop || isOwnedTextType(first);
+    }
+    if (name == "mapTake") {
+        if (key_drop) { return "__dropK"; }
+        return "";
+    }
+    if (name == "delete" || name == "put" || name == "mapClear") {
+        let val_drop = isDropType(last, drop_types) || isPlainElementType(last, struct_defs, drop_types) || isOwnedTextType(last);
+        if (key_drop && val_drop) { return "__dropKV"; }
+        if (key_drop) { return "__dropK"; }
+        if (val_drop) { return "__dropV"; }
+    }
+    return "";
+}
+
+/// Picks the string-comparing runtime variant when the compared element type is `string` or `String`
+pub func elementVariantCallee(base_symbol: string, elem_type: string) -> string {
+    if (elem_type == "string" || elem_type == "StrSlice") {
+        return base_symbol + "_str";
+    }
+    if (elem_type == "String") {
+        return base_symbol + "_String";
+    }
+    return base_symbol;
+}
+
+/// Stage 3 runtime symbol implementing a collections builtin, or "" when `name` is not one.
+/// Public names stay clean in user code; the runtime uses internal symbols so user functions
+/// named e.g. `add` or `insert` never collide with it.
+pub func resolveCollectionCallee(name: string, type_args: string) -> string {
+    let first = firstGenericArg(type_args);
+    let last = lastGenericArg(type_args);
+    if (name == "pop") { return "salivo_vec_pop"; }
+    if (name == "remove") { return "salivo_vec_remove"; }
+    if (name == "swapRemove") { return "salivo_vec_swap_remove"; }
+    if (name == "insert") { return "salivo_vec_insert"; }
+    if (name == "truncate") { return "salivo_vec_truncate"; }
+    if (name == "resize") { return "salivo_vec_resize"; }
+    if (name == "clear") { return "salivo_vec_clear"; }
+    if (name == "reserve") { return "salivo_vec_reserve"; }
+    if (name == "reserveExact") { return "salivo_vec_reserve_exact"; }
+    if (name == "getRef") { return "salivo_vec_get_ref"; }
+    if (name == "take") { return "salivo_vec_take"; }
+    if (name == "vecIter") { return "salivo_vec_iter"; }
+    if (name == "vecNext") { return "salivo_vec_next"; }
+    if (name == "vecEq") { return elementVariantCallee("salivo_vec_eq", last); }
+    if (name == "dequeNew" || name == "deqNew" || name == "deqnew") { return "salivo_deque_new"; }
+    if (name == "dequeWithCapacity") { return "salivo_deque_with_capacity"; }
+    if (name == "deqGetRef") { return "salivo_deque_get_ref"; }
+    if (name == "dequeClear") { return "salivo_deque_clear"; }
+    if (name == "deqlen") { return "salivo_deque_len"; }
+    if (name == "pushBack" || name == "pushback") { return "salivo_deque_push_back"; }
+    if (name == "pushFront") { return "salivo_deque_push_front"; }
+    if (name == "deqget") { return "salivo_deque_get"; }
+    if (name == "popFront" || name == "popfront") { return "salivo_deque_pop_front"; }
+    if (name == "popBack") { return "salivo_deque_pop_back"; }
+    if (name == "deqIter") { return "salivo_deque_iter"; }
+    if (name == "deqNext") { return "salivo_deque_next"; }
+    if (name == "maplen") { return "salivo_map_len"; }
+    if (name == "mapIsEmpty") { return "salivo_map_is_empty"; }
+    if (name == "mapWithCapacity") { return "salivo_map_with_capacity"; }
+    if (name == "mapClear") { return "salivo_map_clear"; }
+    if (name == "lookupRef") { return elementVariantCallee("salivo_map_lookup_ref", first); }
+    if (name == "mapTake") { return elementVariantCallee("salivo_map_take", first); }
+    if (name == "delete") { return elementVariantCallee("salivo_map_delete", first); }
+    if (name == "put") { return elementVariantCallee("salivo_map_put", first); }
+    if (name == "has") { return elementVariantCallee("salivo_map_has", first); }
+    if (name == "lookup") { return elementVariantCallee("salivo_map_lookup", first); }
+    if (name == "lookupOr") { return elementVariantCallee("salivo_map_lookup_or", first); }
+    if (name == "mapEq") { return "salivo_map_eq_k" + comparisonKind(first) + "_v" + comparisonKind(last); }
+    if (name == "mapIter") { return "salivo_map_iter"; }
+    if (name == "mapNext") { return "salivo_map_next"; }
+    if (name == "setNew") { return "salivo_set_new"; }
+    if (name == "setWithCapacity") { return "salivo_set_with_capacity"; }
+    if (name == "discard" || name == "setRemove") { return elementVariantCallee("salivo_set_remove", last); }
+    if (name == "setClear") { return "salivo_set_clear"; }
+    if (name == "setlen") { return "salivo_set_len"; }
+    if (name == "add") { return elementVariantCallee("salivo_set_add", last); }
+    if (name == "member") { return elementVariantCallee("salivo_set_member", last); }
+    if (name == "setUnion") { return elementVariantCallee("salivo_set_union", last); }
+    if (name == "setIntersection") { return elementVariantCallee("salivo_set_intersection", last); }
+    if (name == "setDifference") { return elementVariantCallee("salivo_set_difference", last); }
+    if (name == "setIter") { return "salivo_set_iter"; }
+    if (name == "setNext") { return "salivo_set_next"; }
+    return "";
+}
+
+/// A collections builtin call is recognised only with explicit type arguments, so an undefined
+/// non-generic `add(a, b)` is still reported as an unknown function
+pub func isCollectionBuiltinCall(name: string, type_args: string) -> bool {
+    if (type_args == "" || type_args == name) { return false; }
+    return resolveCollectionCallee(name, type_args) != "";
+}
+
+/// Result type of a generic collections builtin call, or "" when `name` is not one
+pub func inferCollectionCallType(name: string, type_args: string) -> string {
+    if (name == "maplen" || name == "deqlen" || name == "setlen") { return "int"; }
+    if (name == "isEmpty") { return "bool"; }
+    if (!isCollectionBuiltinCall(name, type_args)) { return ""; }
+    if (name == "member" || name == "vecEq" || name == "mapEq" || name == "mapIsEmpty" || name == "has") { return "bool"; }
+    if (name == "getRef" || name == "deqGetRef" || name == "lookupRef") { return "int"; }
+    if (name == "pop" || name == "take" || name == "popFront" || name == "popfront" || name == "popBack") { return "Option<" + type_args + ">"; }
+    if (name == "vecNext" || name == "deqNext" || name == "setNext") { return "Option<" + type_args + ">"; }
+    if (name == "mapTake") { return "Option<" + lastGenericArg(type_args) + ">"; }
+    if (name == "mapNext") { return "Option<" + firstGenericArg(type_args) + ">"; }
+    if (name == "lookup") { return "Option<" + lastGenericArg(type_args) + ">"; }
+    if (name == "lookupOr") { return lastGenericArg(type_args); }
+    if (name == "vecIter") { return "VecIterator<" + type_args + ">"; }
+    if (name == "deqIter") { return "DequeIterator<" + type_args + ">"; }
+    if (name == "mapIter") { return "MapIterator<" + type_args + ">"; }
+    if (name == "setIter") { return "SetIterator<" + type_args + ">"; }
+    if (name == "deqget") { return type_args; }
+    if (name == "delete" || name == "put" || name == "mapWithCapacity" || name == "mapClear") { return "HashMap<" + type_args + ">"; }
+    if (name == "dequeNew" || name == "deqNew" || name == "deqnew" || name == "pushBack" || name == "pushback" || name == "pushFront" ||
+        name == "dequeWithCapacity" || name == "dequeClear") {
+        return "Deque<" + type_args + ">";
+    }
+    if (name == "setNew" || name == "add" || name == "setUnion" || name == "setIntersection" || name == "setDifference" ||
+        name == "setWithCapacity" || name == "discard" || name == "setRemove" || name == "setClear") {
+        return "HashSet<" + type_args + ">";
+    }
+    return "Vec<" + type_args + ">";
+}
+
+/// Checks if an identifier is a standard library built-in function or keyword
+pub func isKnownBuiltin(name: string) -> bool {
+    if (len(name) > 7 && slice(name, 0, 7) == "fnaddr_") { return true; }
+    if (name == "some" || name == "none" || name == "ok" || name == "err") { return true; }
+    if (runtimeIntrinsic(name) != "") { return true; }
+    if (name == "out" || name == "outln" || name == "assert" || name == "assertEq" || name == "asserteq") { return true; }
+    if (name == "assertStrEq" || name == "assertstreq" || name == "assertNe" || name == "assertne" || name == "assertStrNe" || name == "assertstrne") { return true; }
+    if (name == "len" || name == "slice" || name == "panic" || name == "some" || name == "none" || name == "ok" || name == "err") { return true; }
+    if (name == "vecNew" || name == "vecnew" || name == "vecCap" || name == "veccap" || name == "push" || name == "get" || name == "set") { return true; }
+    if (name == "veclen" || name == "mapNew" || name == "mapnew" || name == "put" || name == "lookup" || name == "has" || name == "maplen" || name == "isEmpty") { return true; }
+    if (name == "readStr" || name == "readstr" || name == "writeStr" || name == "writestr" || name == "appendStr" || name == "appendstr") { return true; }
+    if (name == "open" || name == "close" || name == "flush" || name == "meta" || name == "read" || name == "write") { return true; }
+    if (name == "dirExists" || name == "direxists" || name == "dirList" || name == "dirlist" || name == "isOpen" || name == "isopen") { return true; }
+    if (name == "salivo_string_make" || name == "salivo_strslice_make" || name == "startsWith" || name == "endsWith") { return true; }
+    if (name == "stringwithcap" || name == "stringlen" || name == "pushByte" || name == "pushbyte" || name == "vecWithCapacity") { return true; }
+    if (name == "stringNew" || name == "stringnew" || name == "stringWithCap" || name == "pushStr" || name == "pushstr" || name == "asStr" || name == "asstr") { return true; }
+    if (name == "pathJoin" || name == "pathjoin" || name == "pathExists" || name == "pathexists") { return true; }
+    if (name == "sha256Hex" || name == "sha256hex" || name == "secSeed" || name == "secseed" || name == "randBytes" || name == "randbytes") { return true; }
+    if (name == "system" || name == "env" || name == "readByte" || name == "readbyte" || name == "writeByte" || name == "writebyte") { return true; }
+    if (name == "arenaMark" || name == "arenaReset" || name == "splitIrModule" || name == "runParallel" || name == "scratchCacheClear" || name == "scratchCacheGet" || name == "scratchCachePut") { return true; }
+    if (name == "activeAllocations" || name == "activeallocations" || name == "size_of" || name == "align_of" || name == "stride_of" || name == "field_offset") { return true; }
+    if (name == "call" || name == "try" || name == "binop" || name == "unary") { return true; }
+    if (name == "ident" || name == "int" || name == "string" || name == "bool") { return true; }
+    if (name == "float" || name == "void" || name == "drop" || name == "move" || name == "self") { return true; }
+    if (name == "intstr" || name == "fmtDebugArg") { return true; }
+    if (name == "intToStr" || name == "strConcat" || name == "escapeLlvmString" || name == "removeFile") { return true; }
+    return false;
+}
+
+/// Determines whether a type requires RAII Drop execution.
+/// Generic instantiations (e.g. "Vec<String>") own resources when their base container does.
+pub func isDropType(ty: string, drop_types: HashMap<string, int>) -> bool {
+    if (ty == "") { return false; }
+    if (has<string, int>(drop_types, ty)) { return true; }
+    let base_ty = extractBaseType(ty);
+    if (base_ty != ty && has<string, int>(drop_types, base_ty)) { return true; }
+    return false;
+}
+
+/// Destructor for a struct whose listed fields (",a,b,") were already destroyed by explicit drops.
+/// Field names are escaped like type names, so the symbol is unique per (type, excluded fields).
+pub func getPartialDropFunctionName(type_name: string, dropped_fields: string) -> string {
+    let mut name = getDropFunctionName(type_name) + "__except";
+    let n = len(dropped_fields);
+    let mut cur = "";
+    let mut i = 0;
+    while (i < n) {
+        let c = slice(dropped_fields, i, i + 1);
+        if (c == ",") {
+            if (cur != "") {
+                name = name + "__" + mangleTypeForSymbol(cur);
+            }
+            cur = "";
+        } else {
+            cur = cur + c;
+        }
+        i = i + 1;
+    }
+    return name;
+}
+
+/// Destructor classification for a concrete owning type
+pub enum DropKind {
+    Trivial,
+    OwnedString,
+    OwnedVec,
+    OwnedMap,
+    OwnedStruct,
+    OwnedDeque,
+    OwnedSet,
+    OwnedOption,
+    OwnedIterator,
+    OwnedResult,
+    OwnedText,
+}
+
+/// Deterministic, compile-time destructor plan for a concrete type
+pub struct DropPlan {
+    string type_name;
+    string destructor_name;
+    bool needs_drop;
+    DropKind kind;
+    Vec<string> child_types;
+    string user_drop_fn;
+    string excluded_fields;
+    string error;
+}
+
+/// Ownership flag stored in drop_types for types that own resources through their layout
+pub func dropFlagOwnsFields() -> int {
+    return 1;
+}
+
+/// Ownership flag stored in drop_types for types with a user `impl Drop`
+pub func dropFlagUserImpl() -> int {
+    return 2;
+}
+
+/// Removes whitespace so equivalent spellings ("HashMap<string, int>") share one canonical name
+pub func canonicalTypeName(ty: string) -> string {
+    let l = len(ty);
+    let mut res = "";
+    let mut i = 0;
+    while (i < l) {
+        let c = slice(ty, i, i + 1);
+        if (c != " " && c != "\t" && c != "\n" && c != "\r") {
+            res = res + c;
+        }
+        i = i + 1;
+    }
+    return res;
+}
+
+/// Splits the top-level generic arguments of a type ("HashMap<K,Vec<V>>" -> ["K", "Vec<V>"])
+pub func splitGenericArgs(ty: string) -> Vec<string> {
+    let mut args = vecNew<string>();
+    let canon = canonicalTypeName(ty);
+    let l = len(canon);
+    let mut open_idx = 0 - 1;
+    let mut i = 0;
+    while (i < l && open_idx < 0) {
+        if (rtcharat(canon, i) == 60) {
+            open_idx = i;
+        }
+        i = i + 1;
+    }
+    if (open_idx < 0 || slice(canon, l - 1, l) != ">") {
+        return args;
+    }
+    let mut depth = 0;
+    let mut cur = "";
+    let mut j = open_idx + 1;
+    while (j < l - 1) {
+        let c = slice(canon, j, j + 1);
+        if (c == "<") {
+            depth = depth + 1;
+            cur = cur + c;
+        } else if (c == ">") {
+            depth = depth - 1;
+            cur = cur + c;
+        } else if (c == "," && depth == 0) {
+            args = push<string>(args, cur);
+            cur = "";
+        } else {
+            cur = cur + c;
+        }
+        j = j + 1;
+    }
+    args = push<string>(args, cur);
+    return args;
+}
+
+/// Encodes a type as a symbol fragment. Literal underscores are escaped ("_5F") and generic
+/// arguments are appended in order, so every well-formed type has exactly one encoding.
+pub func mangleTypeForSymbol(ty: string) -> string {
+    let canon = canonicalTypeName(ty);
+    let base_ty = extractBaseType(canon);
+    let mut res = "";
+    let bl = len(base_ty);
+    let mut i = 0;
+    while (i < bl) {
+        let c = slice(base_ty, i, i + 1);
+        if (c == "_") {
+            res = res + "_5F";
+        } else {
+            res = res + c;
+        }
+        i = i + 1;
+    }
+    if (base_ty != canon) {
+        let args = splitGenericArgs(canon);
+        let a_len = veclen<string>(args);
+        let mut ai = 0;
+        while (ai < a_len) {
+            res = res + "_" + mangleTypeForSymbol(get<string>(args, ai));
+            ai = ai + 1;
+        }
+    }
+    return res;
+}
+
+/// Canonical destructor symbol for a concrete owning type (e.g. "Vec<String>" -> "__salivo_drop_Vec_String")
+pub func getDropFunctionName(type_name: string) -> string {
+    return "__salivo_drop_" + mangleTypeForSymbol(type_name);
+}
+
+/// Builds a DropPlan result
+func makeDropPlan(ty: string, needs: bool, kind: DropKind, children: Vec<string>, error: string) -> DropPlan {
+    let mut dtor = "";
+    if (needs && error == "") {
+        dtor = getDropFunctionName(ty);
+    }
+    return DropPlan {
+        type_name: ty,
+        destructor_name: dtor,
+        needs_drop: needs,
+        kind: kind,
+        child_types: children,
+        user_drop_fn: "",
+        excluded_fields: "",
+        error: error,
+    };
+}
+
+/// Resolves the destructor plan for a concrete type from semantic ownership metadata.
+/// A type that owns resources but cannot be destroyed deterministically yields a plan with `error` set.
+pub func resolveDropPlan(type_name: string, drop_types: HashMap<string, int>, struct_defs: Vec<StructDef>) -> DropPlan {
+    let ty = canonicalTypeName(type_name);
+    if (ty == "") {
+        return makeDropPlan(ty, true, DropKind::Trivial, vecNew<string>(), "missing concrete type for owning value");
+    }
+    if (ty == "string" || ty == "str") {
+        // A C string held by a container, an Option/Result or a struct field is owned there (a private
+        // copy, see markNestedFieldOps in the backend): its destructor frees it
+        return makeDropPlan(ty, true, DropKind::OwnedText, vecNew<string>(), "");
+    }
+    if (!isDropType(ty, drop_types)) {
+        if (isPlainElementType(ty, struct_defs, drop_types)) {
+            // A plain struct held by a container, an Option/Result or another struct is owned there by
+            // value: its destructor frees the nested plain structs it holds, then the object
+            let ps = get<StructDef>(struct_defs, findStructDef(struct_defs, ty));
+            let mut ptypes = vecNew<string>();
+            let mut pi = 0;
+            while (pi < veclen<FieldDef>(ps.fields)) {
+                ptypes = push<string>(ptypes, get<FieldDef>(ps.fields, pi).type_name);
+                pi = pi + 1;
+            }
+            return makeDropPlan(ty, true, DropKind::OwnedStruct, ptypes, "");
+        }
+        return makeDropPlan(ty, false, DropKind::Trivial, vecNew<string>(), "");
+    }
+    let base_ty = extractBaseType(ty);
+    let args = splitGenericArgs(ty);
+    let arg_count = veclen<string>(args);
+    if (base_ty == "String") {
+        if (base_ty != ty) {
+            return makeDropPlan(ty, true, DropKind::Trivial, vecNew<string>(), "String does not take generic arguments");
+        }
+        return makeDropPlan(ty, true, DropKind::OwnedString, vecNew<string>(), "");
+    }
+    if (base_ty == "Vec") {
+        if (arg_count != 1 || get<string>(args, 0) == "") {
+            return makeDropPlan(ty, true, DropKind::Trivial, vecNew<string>(), "Vec element type is unknown; annotate the binding as Vec<T> or construct it with vecNew<T>()");
+        }
+        return makeDropPlan(ty, true, DropKind::OwnedVec, args, "");
+    }
+    if (base_ty == "HashMap") {
+        if (arg_count != 2 || get<string>(args, 0) == "" || get<string>(args, 1) == "") {
+            return makeDropPlan(ty, true, DropKind::Trivial, vecNew<string>(), "HashMap key/value types are unknown; annotate the binding as HashMap<K, V> or construct it with mapNew<K, V>()");
+        }
+        return makeDropPlan(ty, true, DropKind::OwnedMap, args, "");
+    }
+    if (base_ty == "Deque") {
+        if (arg_count != 1 || get<string>(args, 0) == "") {
+            return makeDropPlan(ty, true, DropKind::Trivial, vecNew<string>(), "Deque element type is unknown; annotate the binding as Deque<T> or construct it with dequeNew<T>()");
+        }
+        return makeDropPlan(ty, true, DropKind::OwnedDeque, args, "");
+    }
+    if (base_ty == "HashSet") {
+        if (arg_count != 1 || get<string>(args, 0) == "") {
+            return makeDropPlan(ty, true, DropKind::Trivial, vecNew<string>(), "HashSet element type is unknown; annotate the binding as HashSet<T> or construct it with setNew<T>()");
+        }
+        if (isDropType(get<string>(args, 0), drop_types)) {
+            // Set algebra copies element handles into the result set, so owned elements would be destroyed twice
+            return makeDropPlan(ty, true, DropKind::Trivial, vecNew<string>(), "HashSet elements must not own resources (set algebra shares element handles between sets)");
+        }
+        return makeDropPlan(ty, true, DropKind::OwnedSet, args, "");
+    }
+    if (base_ty == "Option") {
+        if (arg_count != 1 || get<string>(args, 0) == "") {
+            return makeDropPlan(ty, true, DropKind::Trivial, vecNew<string>(), "Option element type is unknown");
+        }
+        return makeDropPlan(ty, true, DropKind::OwnedOption, args, "");
+    }
+    if (base_ty == "Result") {
+        if (arg_count != 2 || get<string>(args, 0) == "" || get<string>(args, 1) == "") {
+            return makeDropPlan(ty, true, DropKind::Trivial, vecNew<string>(), "Result value/error types are unknown");
+        }
+        return makeDropPlan(ty, true, DropKind::OwnedResult, args, "");
+    }
+    if (base_ty == "VecIterator" || base_ty == "MapIterator" || base_ty == "SetIterator" || base_ty == "DequeIterator") {
+        return makeDropPlan(ty, true, DropKind::OwnedIterator, vecNew<string>(), "");
+    }
+    let flags_opt = lookup<string, int>(drop_types, ty);
+    let flags = flags_opt.value;
+    let has_user_drop = (flags == dropFlagUserImpl() || flags == dropFlagUserImpl() + dropFlagOwnsFields());
+    let s_idx = findStructDef(struct_defs, ty);
+    if (s_idx < 0) {
+        return makeDropPlan(ty, true, DropKind::Trivial, vecNew<string>(), "no semantic layout is registered for owning type '" + ty + "'");
+    }
+    let sd = get<StructDef>(struct_defs, s_idx);
+    let mut field_types = vecNew<string>();
+    let f_len = veclen<FieldDef>(sd.fields);
+    let mut fi = 0;
+    while (fi < f_len) {
+        let fdef = get<FieldDef>(sd.fields, fi);
+        field_types = push<string>(field_types, fdef.type_name);
+        fi = fi + 1;
+    }
+    let plan = makeDropPlan(ty, true, DropKind::OwnedStruct, field_types, "");
+    if (!has_user_drop) {
+        return plan;
+    }
+    // `impl Drop for T` runs `T.drop(self)` before the owning fields are destroyed
+    return DropPlan {
+        type_name: plan.type_name,
+        destructor_name: plan.destructor_name,
+        needs_drop: true,
+        kind: DropKind::OwnedStruct,
+        child_types: plan.child_types,
+        user_drop_fn: ty + ".drop",
+        excluded_fields: "",
+        error: "",
+    };
+}
+
+/// Checks if a type is a supported numeric primitive
+pub func isNumericType(ty: string) -> bool {
+    if (ty == "int" || ty == "float" || ty == "i64" || ty == "i32" || ty == "u8" || ty == "char" || ty == "byte" || ty == "var") {
+        return true;
+    }
+    return false;
+}
+
+/// Checks if an AST node kind represents an expression
+pub func isExpressionNodeKind(k: AstNodeKind) -> bool {
+    if (k == AstNodeKind::LiteralExpr) { return true; }
+    if (k == AstNodeKind::IdentifierExpr) { return true; }
+    if (k == AstNodeKind::CallExpr) { return true; }
+    if (k == AstNodeKind::MemberAccessExpr) { return true; }
+    if (k == AstNodeKind::BinaryExpr) { return true; }
+    if (k == AstNodeKind::UnaryExpr) { return true; }
+    if (k == AstNodeKind::TryExpr) { return true; }
+    return false;
+}
+
+/// Returns the number of sub-expression children for an AST expression node in post-order stream
+pub func getExprChildCount(k: AstNodeKind, child_count: int) -> int {
+    if (k == AstNodeKind::LiteralExpr) { return 0; }
+    if (k == AstNodeKind::IdentifierExpr) { return 0; }
+    if (k == AstNodeKind::UnaryExpr) { return 1; }
+    if (k == AstNodeKind::TryExpr) { return 1; }
+    if (k == AstNodeKind::MemberAccessExpr) { return 1; }
+    if (k == AstNodeKind::BinaryExpr) { return 2; }
+    if (k == AstNodeKind::CallExpr) { return child_count; }
+    return 0;
+}
+
+/// Generates an internal function-scoped symbol key
+pub func makeFunctionSymbolKey(fn_id: int, name: string) -> string {
+    return intToStr(fn_id) + ":" + name;
+}
+
+/// Checks if a type name is a reserved built-in primitive type
+pub func isPrimitiveTypeName(name: string) -> bool {
+    if (name == "int" || name == "string" || name == "bool" || name == "void" ||
+        name == "float" || name == "byte" || name == "char" ||
+        name == "i64" || name == "i32" || name == "u8") {
+        return true;
+    }
+    return false;
+}
+
+/// Finds the starting index of an expression subtree ending at root_idx in post-order stream
+pub func findSubtreeStartIndex(nodes: Vec<AstNode>, root_idx: int) -> int {
+    if (root_idx < 0) { return 0; }
+    let mut needed = 1;
+    let mut j = root_idx;
+    while (j >= 0 && needed > 0) {
+        let n = get<AstNode>(nodes, j);
+        if (!isExpressionNodeKind(n.kind)) {
+            return j + 1;
+        }
+        let child_cnt: int = getExprChildCount(n.kind, n.child_count);
+        needed = needed - 1;
+        if (child_cnt > 0) {
+            needed = needed + child_cnt;
+        }
+        if (needed == 0) {
+            return j;
+        }
+        j = j - 1;
+    }
+    if (j < 0) { return 0; }
+    return j;
+}
+
+/// Resolves the concrete type of an expression node at a specific index in the flattened AST
+pub func resolveNodeExprType(
+    nodes: Vec<AstNode>,
+    idx: int,
+    symbols: HashMap<string, string>,
+    func_rets: HashMap<string, string>
+) -> string {
+    if (idx < 0 || idx >= veclen<AstNode>(nodes)) { return ""; }
+    let node = get<AstNode>(nodes, idx);
+    let k = node.kind;
+    if (k == AstNodeKind::MemberAccessExpr && idx > 0) {
+        let base_ty = extractBaseType(resolveNodeExprType(nodes, idx - 1, symbols, func_rets));
+        let field_key = "field:" + base_ty + "." + node.name;
+        if (base_ty != "") {
+            let fty = lookupOr<string, string>(symbols, field_key, "");
+            if (fty != "") {
+                return fty;
+            }
+        }
+    }
+    if (k == AstNodeKind::CallExpr && node.name == "some" && idx > 0) {
+        let elem_ty = resolveNodeExprType(nodes, idx - 1, symbols, func_rets);
+        if (elem_ty != "") {
+            return "Option<" + elem_ty + ">";
+        }
+    }
+    if (k == AstNodeKind::CallExpr && stringMutatorCallee(nodes, idx, symbols, func_rets) != "") {
+        return "String";
+    }
+    if (k == AstNodeKind::CallExpr && node.name == "none") {
+        // no payload to destroy, so any element type describes it
+        return "Option<int>";
+    }
+    if (k == AstNodeKind::BinaryExpr) {
+        let op = node.op;
+        if (op == "==" || op == "!=" || op == "<" || op == "<=" || op == ">" || op == ">=" || op == "&&" || op == "||") {
+            return "bool";
+        }
+        if (op == "+" || op == "-" || op == "*" || op == "/") {
+            let right_start = findSubtreeStartIndex(nodes, idx - 1);
+            let left_root = right_start - 1;
+            let mut left_ty = "";
+            let mut right_ty = "";
+            if (left_root >= 0) {
+                left_ty = resolveNodeExprType(nodes, left_root, symbols, func_rets);
+            }
+            if (idx > 0) {
+                right_ty = resolveNodeExprType(nodes, idx - 1, symbols, func_rets);
+            }
+            if (op == "+") {
+                if (left_ty == "string" || left_ty == "String" || left_ty == "StrSlice" ||
+                    right_ty == "string" || right_ty == "String" || right_ty == "StrSlice") {
+                    return "string";
+                }
+            }
+            if (left_ty == "float" || right_ty == "float" || left_ty == "double" || right_ty == "double") {
+                return "float";
+            }
+            return "int";
+        }
+        return "int";
+    }
+    if (k == AstNodeKind::CallExpr && node.name == "move" && idx > 0) {
+        return resolveNodeExprType(nodes, idx - 1, symbols, func_rets);
+    }
+    if (k == AstNodeKind::UnaryExpr) {
+        if (node.op == "!" || node.name == "!" || node.op == "not" || node.name == "not") { return "bool"; }
+        // `-x` and `~x` keep the operand's numeric type
+        if (idx > 0) {
+            let operand_ty = resolveNodeExprType(nodes, idx - 1, symbols, func_rets);
+            if (operand_ty == "float" || operand_ty == "double") {
+                return operand_ty;
+            }
+        }
+        return "int";
+    }
+    if (k == AstNodeKind::CallExpr && len(node.name) > 1 && slice(node.name, 0, 1) == ".") {
+        return lookupOr<string, string>(func_rets, methodCallee(nodes, idx, symbols, func_rets), "");
+    }
+    if (k == AstNodeKind::CallExpr && idx > 0 && has<string, string>(func_rets, node.name + "#anyparam")) {
+        // `func f<T>(T a) -> T` used without type arguments: the result has its argument's type
+        let want = strToIntSimple(lookupOr<string, string>(func_rets, node.name + "#anyparam", "0"));
+        let mut root = idx - 1;
+        let mut ai = node.child_count - 1;
+        while (ai >= 0 && root >= 0) {
+            if (ai == want) {
+                let aty = resolveNodeExprType(nodes, root, symbols, func_rets);
+                if (aty != "" && aty != "Any") { return aty; }
+            }
+            root = findSubtreeStartIndex(nodes, root) - 1;
+            ai = ai - 1;
+        }
+    }
+    return inferExprType(node, symbols, func_rets);
+}
+
+/// Decimal digits of a non-negative int
+pub func strToIntSimple(s: string) -> int {
+    let mut v = 0;
+    let mut i = 0;
+    while (i < len(s)) {
+        v = v * 10 + (rtcharat(s, i) - 48);
+        i = i + 1;
+    }
+    return v;
+}
+
+/// Checks if a type is an enum type lowered to an integer discriminant
+pub func isEnumType(ty: string) -> bool {
+    if (ty == "TokenKind" || ty == "AstNodeKind" || ty == "DiagnosticSeverity" ||
+        ty == "MirInstructionKind" || ty == "MirTerminatorKind" || ty == "HirItemKind" ||
+        ty == "enum_variant" || ty == "Diagnostic") {
+        return true;
+    }
+    return false;
+}
+
+/// Validates type compatibility and auto-coercion rules
+/// True when needle occurs in haystack
+pub func strContainsText(haystack: string, needle: string) -> bool {
+    let h = len(haystack);
+    let nlen = len(needle);
+    let mut i = 0;
+    while (i + nlen <= h) {
+        if (slice(haystack, i, i + nlen) == needle) { return true; }
+        i = i + 1;
+    }
+    return false;
+}
+
+pub func checkTypeCompatibility(expected: string, actual: string) -> bool {
+    if (expected == "" || actual == "") { return false; }
+    if (expected == actual) { return true; }
+    if (expected == "var" || actual == "var") { return true; }
+    if (expected == "Any" || actual == "Any") { return true; }
+    // Erased generics: `Option<Any>` matches any instantiation, and Stage 3 booleans are integers
+    if (strContainsText(expected, "Any") || strContainsText(actual, "Any")) {
+        if (extractBaseType(expected) == extractBaseType(actual)) { return true; }
+    }
+    if ((expected == "bool" && actual == "int") || (expected == "int" && actual == "bool")) { return true; }
+    if ((expected == "char" && actual == "int") || (expected == "int" && actual == "char")) { return true; }
+    if (expected == "StrSlice") {
+        if (actual == "string" || actual == "String") { return true; }
+    }
+    if (actual == "StrSlice") {
+        if (expected == "string" || expected == "String") { return true; }
+    }
+    if ((expected == "String" && actual == "string") || (expected == "string" && actual == "String")) {
+        return true;
+    }
+    if ((expected == "int" && actual == "i64") || (expected == "i64" && actual == "int")) {
+        return true;
+    }
+    if (isEnumType(expected)) {
+        if (actual == "int" || actual == "i64") { return true; }
+    }
+    if (isEnumType(actual)) {
+        if (expected == "int" || expected == "i64") { return true; }
+    }
+    let exp_base = extractBaseType(expected);
+    let act_base = extractBaseType(actual);
+    if (exp_base == act_base) {
+        if (expected == exp_base || actual == act_base) {
+            return true;
+        }
+        return (expected == actual);
+    }
+    return false;
+}
+
+/// Infers the resulting SemanticType for an AST expression node
+pub func inferExprType(node: AstNode, symbols: HashMap<string, string>, func_rets: HashMap<string, string>) -> string {
+    if (node.kind == AstNodeKind::LiteralExpr) {
+        // size_of<T>() / align_of<T>() fold to an int literal whose name is T
+        if (node.op == "size_of" || node.op == "align_of") { return "int"; }
+        if (node.type_name == "char") { return "char"; }
+        if (node.name == "string" || node.type_name == "string") { return "string"; }
+        if (node.name == "bool" || node.type_name == "bool" || node.value_text == "true" || node.value_text == "false") { return "bool"; }
+        if (node.name == "float" || node.type_name == "float") { return "float"; }
+        if (node.name == "int" || node.type_name == "int") { return "int"; }
+        return "int";
+    }
+    if (node.kind == AstNodeKind::IdentifierExpr || node.kind == AstNodeKind::LetStmt || node.kind == AstNodeKind::MutStmt || node.kind == AstNodeKind::AssignStmt) {
+        let key = makeFunctionSymbolKey(node.parent_id, node.name);
+        let res = lookupOr<string, string>(symbols, key, "");
+        if (res != "") {
+            return res;
+        }
+        if (node.parent_id != 0) {
+            let global_key = makeFunctionSymbolKey(0, node.name);
+            let gres = lookupOr<string, string>(symbols, global_key, "");
+            if (gres != "") {
+                return gres;
+            }
+        }
+        return "";
+    }
+    if (node.kind == AstNodeKind::CallExpr) {
+        if (node.op == "struct") {
+            if (node.name != "" && node.name != "<") {
+                return node.name;
+            }
+            return "";
+        }
+        // `err<int, string>(..)` names its full type, so an unannotated binding still gets a destructor
+        let explicit_args = (node.type_name != "" && node.type_name != "call" && node.value_text != "" && node.value_text != node.name);
+        if (node.name == "some" || node.name == "none") {
+            if (explicit_args) { return "Option<" + node.value_text + ">"; }
+            return "Option";
+        }
+        if (node.name == "ok" || node.name == "err") {
+            if (explicit_args) { return "Result<" + node.value_text + ">"; }
+            return "Result";
+        }
+        if (len(node.name) > 7 && slice(node.name, 0, 7) == "fnaddr_") { return "int"; }
+        let rt_ret = runtimeIntrinsicPart(node.name, 1);
+        if (rt_ret != "") {
+            return rt_ret;
+        }
+        let fres = lookupOr<string, string>(func_rets, node.name, "");
+        if (fres != "") {
+            return fres;
+        }
+        let collection_ty = inferCollectionCallType(node.name, node.value_text);
+        if (collection_ty != "") {
+            return collection_ty;
+        }
+        if (node.type_name != "" && node.type_name != "call" && node.type_name != "expr" && node.type_name != "<") {
+            if (node.name == "lookup" && node.value_text != "" && node.value_text != node.name) {
+                // lookup<K, V> returns the runtime Option<V> object
+                let lookup_args = splitGenericArgs("Map<" + node.value_text + ">");
+                let la_len = veclen<string>(lookup_args);
+                if (la_len > 0) {
+                    return "Option<" + get<string>(lookup_args, la_len - 1) + ">";
+                }
+            }
+            if (node.name == "get" || node.name == "getRef" || node.name == "peek" ||
+                node.name == "some" || node.name == "ok") {
+                return node.type_name;
+            }
+        }
+        if (node.name == "len" || node.name == "veclen" || node.name == "salivo_vec_cap" || node.name == "salivo_string_len" || node.name == "salivo_strslice_len" || node.name == "salivo_string_ptr" || node.name == "salivo_string_cap" || node.name == "rtstrtoptr" || node.name == "maplen" || node.name == "size_of" || node.name == "align_of" ||
+            node.name == "open" || node.name == "close" || node.name == "flush" || node.name == "system" ||
+            node.name == "read" || node.name == "write" || node.name == "readByte" || node.name == "readbyte" ||
+            node.name == "writeByte" || node.name == "writebyte" || node.name == "stride_of" || node.name == "field_offset" ||
+            node.name == "activeAllocations" || node.name == "activeallocations" || node.name == "arenaMark" || node.name == "arenaReset" || node.name == "splitIrModule" || node.name == "runParallel" || node.name == "scratchCacheClear" || node.name == "scratchCachePut" || node.name == "abs" || node.name == "min" ||
+            node.name == "max" || node.name == "clamp" || node.name == "pow" || node.name == "sqrt" || node.name == "epoch" ||
+            node.name == "alloc" || node.name == "dealloc") { return "int"; }
+        if (node.name == "pathExists" || node.name == "pathexists" || node.name == "dirExists" || node.name == "direxists" ||
+            node.name == "isOpen" || node.name == "isopen" || node.name == "has" || node.name == "isallocated" ||
+            node.name == "startsWith" || node.name == "endsWith") { return "bool"; }
+        if (node.name == "stringNew" || node.name == "stringnew" || node.name == "stringWithCap" || node.name == "stringwithcap" || node.name == "salivo_string_make" ||
+            node.name == "pushStr" || node.name == "pushstr" || node.name == "pushByte" || node.name == "pushbyte" || node.name == "concat" ||
+            node.name == "fromStr" || node.name == "fromstr" || node.name == "fromCString" || node.name == "fromcstring") { return "String"; }
+        if (node.name == "salivo_strslice_make") { return "StrSlice"; }
+        if (node.name == "salivo_string_push_cp" || node.name == "salivo_string_clear" || node.name == "salivo_string_reserve") { return "String"; }
+        // Generic constructors carry their full type-argument list in value_text (e.g. "string,int")
+        let has_type_args = (node.type_name != "" && node.type_name != "call" && node.value_text != "" && node.value_text != node.name);
+        if (node.name == "vecNew" || node.name == "vecnew" || node.name == "vecCap" || node.name == "veccap" || node.name == "vecWithCapacity") {
+            if (has_type_args) { return "Vec<" + node.value_text + ">"; }
+            return "Vec";
+        }
+        if (node.name == "dirList" || node.name == "dirlist") { return "Vec"; }
+        if ((node.name == "push" || node.name == "insert" || node.name == "remove" || node.name == "swapRemove" || node.name == "truncate" ||
+             node.name == "clear" || node.name == "resize") && has_type_args) {
+            // Vec builtins that hand the vector back
+            return "Vec<" + node.value_text + ">";
+        }
+        if (node.name == "mapNew" || node.name == "mapnew") {
+            if (has_type_args) { return "HashMap<" + node.value_text + ">"; }
+            return "HashMap";
+        }
+        if (node.name == "asStr" || node.name == "asstr") { return "StrSlice"; }
+        if (node.name == "readStr" || node.name == "readstr") { return "Result<string,string>"; }
+        if (node.name == "writeStr" || node.name == "writestr" || node.name == "appendStr" || node.name == "appendstr") { return "Result<int,string>"; }
+        if (node.name == "sha256Hex" || node.name == "sha256hex" ||
+            node.name == "env" || node.name == "scratchCacheGet" || node.name == "slice" || node.name == "intToStr" || node.name == "intstr" || node.name == "fmtDebugArg" || node.name == "strConcat" ||
+            node.name == "pathJoin" || node.name == "pathjoin" || node.name == "escapeLlvmString") { return "string"; }
+        if (node.name == "meta") { return "FileMetadata"; }
+        if (node.name == "move") { return "var"; }
+        if (node.name == "drop") { return "void"; }
+        return "";
+    }
+    if (node.kind == AstNodeKind::BinaryExpr) {
+        let op = node.op;
+        if (op == "==" || op == "!=" || op == "<" || op == "<=" || op == ">" || op == ">=" || op == "&&" || op == "||") {
+            return "bool";
+        }
+        if (op == "+" || op == "-" || op == "*" || op == "/" || op == "%" ||
+            op == "&" || op == "|" || op == "^" || op == "<<" || op == ">>") {
+            return "int";
+        }
+        return "";
+    }
+    if (node.kind == AstNodeKind::UnaryExpr) {
+        if (node.op == "!" || node.name == "!" || node.op == "not" || node.name == "not") { return "bool"; }
+        if (node.op == "-" || node.name == "-" || node.op == "~" || node.name == "~") { return "int"; }
+        return "";
+    }
+    if (node.kind == AstNodeKind::MemberAccessExpr) {
+        if (node.name == "len" || node.name == "cap" || node.name == "ptr" || node.name == "id" || node.name == "count" || node.name == "size_bytes" ||
+            node.name == "cursor" || node.name == "next_node_id" || node.name == "line" || node.name == "column" ||
+            node.name == "child_count" || node.name == "parent_id" || node.name == "int_val" || node.name == "current_fn_id" ||
+            node.name == "token_count" || node.name == "ast_count" || node.name == "module_count" || node.name == "resolved_import_count" ||
+            node.name == "instructions_emitted" || node.name == "tokens_count" || node.name == "ast_nodes_count" ||
+            node.name == "declarations_count" || node.name == "hir_items_count" || node.name == "mir_blocks_count" ||
+            node.name == "ssa_instructions_count" || node.name == "functions_count" || node.name == "native_size_bytes" ||
+            node.name == "basic_block_count" || node.name == "instruction_count" || node.name == "total_declarations" ||
+            node.name == "total_statements" || node.name == "total_expressions" ||
+            node.name == "total_items" || node.name == "total_files" || node.name == "dest_var" || node.name == "op1" ||
+            node.name == "op2" || node.name == "op3" || node.name == "param_count" || node.name == "drop_glue_count" ||
+            node.name == "drop_impl_count" || node.name == "local_vars" || node.name == "successor_count" || node.name == "align_bytes" ||
+            node.name == "target_block_1" || node.name == "target_block_2" || node.name == "cond_var" || node.name == "return_val" ||
+            node.name == "item_count" || node.name == "function_count" || node.name == "phi_node_count" || node.name == "optimized_dce_count" ||
+            node.name == "error_count" || node.name == "size" || node.name == "start" || node.name == "end" ||
+            node.name == "kind" || node.name == "severity" || node.name == "parent_fn_id" || node.name == "left_id" ||
+            node.name == "right_id" || node.name == "dest_local" || node.name == "statement_count" || node.name == "desugared_patterns" ||
+            node.name == "var_id" || node.name == "block_id" || node.name == "value_id" || node.name == "incoming_blocks" ||
+            node.name == "x" || node.name == "y") { return "int"; }
+        if (node.name == "is_valid" || node.name == "is_success" || node.name == "is_desugared" || node.name == "is_ok" ||
+            node.name == "is_some" || node.name == "is_lvalue" || node.name == "is_move" || node.name == "is_borrow" ||
+            node.name == "requires_drop" || node.name == "has_cycles" || node.name == "is_resolved" || node.name == "native_emitted" ||
+            node.name == "is_dir" || node.name == "readonly") { return "bool"; }
+        if (node.name == "value") { return "var"; }
+        if (node.name == "name" || node.name == "type_name" || node.name == "text" ||
+            node.name == "value_text" || node.name == "str_val" || node.name == "op" || node.name == "message" ||
+            node.name == "file_path" || node.name == "target_name" || node.name == "callee" || node.name == "opcode" ||
+            node.name == "label" || node.name == "target_path" || node.name == "canonical_digest" || node.name == "llvm_ir" ||
+            node.name == "source_name" || node.name == "return_type" || node.name == "target_type" || node.name == "item_type" ||
+            node.name == "code" || node.name == "suggestion" || node.name == "target_triple" || node.name == "target_os" ||
+            node.name == "target_arch" || node.name == "fn_name" || node.name == "var_name") { return "string"; }
+        if (node.name == "span") { return "Span"; }
+        if (node.name == "terminator") { return "MirTerminator"; }
+        if (node.name == "instructions" || node.name == "blocks" || node.name == "functions" || node.name == "tokens" ||
+            node.name == "nodes" || node.name == "ast_nodes" || node.name == "diagnostics" || node.name == "child_ids" ||
+            node.name == "items" || node.name == "predecessors" || node.name == "successors" || node.name == "param_names" ||
+            node.name == "param_types" || node.name == "incoming_vars" || node.name == "phi_nodes" || node.name == "incoming" ||
+            node.name == "modules" || node.name == "dependencies" || node.name == "exported_symbols") { return "Vec"; }
+        if (node.name == "symbols" || node.name == "types" || node.name == "drop_types" || node.name == "symbol_types" ||
+            node.name == "func_ret_types" || node.name == "func_param_counts" || node.name == "struct_sizes" || node.name == "struct_aligns") { return "HashMap"; }
+        return "";
+    }
+    return "";
+}
+
+/// Resolves a member access expression's type from the struct layout of its base expression, or ""
+pub func resolveMemberAccessType(
+    nodes: Vec<AstNode>,
+    member_idx: int,
+    symbols: HashMap<string, string>,
+    func_rets: HashMap<string, string>,
+    struct_defs: Vec<StructDef>
+) -> string {
+    if (member_idx < 1) { return ""; }
+    let member = get<AstNode>(nodes, member_idx);
+    if (member.kind != AstNodeKind::MemberAccessExpr) { return ""; }
+    let mut base_ty = "";
+    let base_node = get<AstNode>(nodes, member_idx - 1);
+    if (base_node.kind == AstNodeKind::MemberAccessExpr) {
+        base_ty = resolveMemberAccessType(nodes, member_idx - 1, symbols, func_rets, struct_defs);
+    } else {
+        base_ty = resolveNodeExprType(nodes, member_idx - 1, symbols, func_rets);
+    }
+    if (base_ty == "") { return ""; }
+    let sd_idx = findStructDef(struct_defs, base_ty);
+    if (sd_idx < 0) {
+        let bf = builtinFieldCallee(base_ty, member.name);
+        if (bf == "=") { return "string"; }
+        if (bf != "") { return "int"; }
+        return "";
+    }
+    let sd = get<StructDef>(struct_defs, sd_idx);
+    let f_idx = findFieldDefIndex(sd, member.name);
+    if (f_idx < 0) { return ""; }
+    let fdef = get<FieldDef>(sd.fields, f_idx);
+    // Copy the type text so it does not reference storage owned by the struct definition copy
+    let field_ty = slice(fdef.type_name, 0, len(fdef.type_name));
+    return substituteGenericParam(field_ty, base_ty);
+}
+
+/// Reports a formatted semantic error to standard output
+pub func reportSemanticError(code: string, message: string) {
+    outln("[Stage 3 Semantic Error] " + code + ": " + message);
+}
+
+/// Analyzes AST nodes, populates symbol and type tables, computes struct layouts, and validates AST
+pub func analyzeSemantics(nodes: Vec<AstNode>) -> SemanticModel {
+    let mut symbols = mapNew<string, int>();
+    let mut types = mapNew<string, int>();
+    let mut drop_types = mapNew<string, int>();
+    let mut symbol_types = mapNew<string, string>();
+    let mut func_ret_types = mapNew<string, string>();
+    let mut func_param_counts = mapNew<string, int>();
+    // "<function>#<index>" -> declared parameter type
+    let mut func_param_types = mapNew<string, string>();
+    // names declared by `struct` (enums share struct_sizes but lower to plain ints)
+    let mut struct_type_names = mapNew<string, int>();
+    let mut struct_sizes = mapNew<string, int>();
+    let mut struct_aligns = mapNew<string, int>();
+
+    // Seed primitive & standard library types
+    types = put<string, int>(types, "int", 1);
+    types = put<string, int>(types, "string", 2);
+    types = put<string, int>(types, "bool", 3);
+    types = put<string, int>(types, "void", 4);
+    types = put<string, int>(types, "float", 5);
+    types = put<string, int>(types, "Vec", 6);
+    types = put<string, int>(types, "HashMap", 7);
+    types = put<string, int>(types, "HashSet", 8);
+    types = put<string, int>(types, "Deque", 9);
+    types = put<string, int>(types, "Option", 10);
+    types = put<string, int>(types, "Result", 11);
+    types = put<string, int>(types, "String", 12);
+    types = put<string, int>(types, "StrSlice", 13);
+    types = put<string, int>(types, "Span", 14);
+    types = put<string, int>(types, "Token", 15);
+    types = put<string, int>(types, "TokenKind", 16);
+    types = put<string, int>(types, "AstNode", 17);
+    types = put<string, int>(types, "AstNodeKind", 18);
+    types = put<string, int>(types, "Parser", 19);
+    types = put<string, int>(types, "Diagnostic", 20);
+    types = put<string, int>(types, "DiagnosticSeverity", 21);
+    types = put<string, int>(types, "i64", 22);
+    types = put<string, int>(types, "i32", 23);
+    types = put<string, int>(types, "u8", 24);
+    types = put<string, int>(types, "char", 25);
+    types = put<string, int>(types, "byte", 26);
+    types = put<string, int>(types, "enum_variant", 27);
+    types = put<string, int>(types, "FileMetadata", 28);
+    types = put<string, int>(types, "MirTerminator", 29);
+    types = put<string, int>(types, "MirInstruction", 30);
+    types = put<string, int>(types, "MirBlock", 31);
+    types = put<string, int>(types, "MirFunction", 32);
+    types = put<string, int>(types, "MirProgram", 33);
+    types = put<string, int>(types, "HirItem", 34);
+    types = put<string, int>(types, "HirProgram", 35);
+    types = put<string, int>(types, "SsaInstruction", 36);
+    types = put<string, int>(types, "SsaPhi", 37);
+    types = put<string, int>(types, "SsaPhiIncoming", 45);
+    types = put<string, int>(types, "SsaFunction", 38);
+    types = put<string, int>(types, "SsaProgram", 39);
+    types = put<string, int>(types, "SourceModule", 40);
+    types = put<string, int>(types, "ModuleGraph", 41);
+    types = put<string, int>(types, "CompilationArtifact", 42);
+    types = put<string, int>(types, "BackendArtifact", 43);
+    types = put<string, int>(types, "StructLayout", 44);
+
+    // Seed standard library heap-allocated types with RAII Drop
+    drop_types = put<string, int>(drop_types, "String", 1);
+    drop_types = put<string, int>(drop_types, "Vec", 1);
+    drop_types = put<string, int>(drop_types, "HashMap", 1);
+    drop_types = put<string, int>(drop_types, "HashSet", 1);
+    drop_types = put<string, int>(drop_types, "Deque", 1);
+    drop_types = put<string, int>(drop_types, "Option", 1);
+    drop_types = put<string, int>(drop_types, "Result", 1);
+    drop_types = put<string, int>(drop_types, "VecIterator", 1);
+    drop_types = put<string, int>(drop_types, "MapIterator", 1);
+    drop_types = put<string, int>(drop_types, "SetIterator", 1);
+    drop_types = put<string, int>(drop_types, "DequeIterator", 1);
+
+    // Seed standard library layouts
+    struct_sizes = put<string, int>(struct_sizes, "String", 24);
+    struct_aligns = put<string, int>(struct_aligns, "String", 8);
+    struct_sizes = put<string, int>(struct_sizes, "StrSlice", 16);
+    struct_aligns = put<string, int>(struct_aligns, "StrSlice", 8);
+    struct_sizes = put<string, int>(struct_sizes, "Vec", 24);
+    struct_aligns = put<string, int>(struct_aligns, "Vec", 8);
+    struct_sizes = put<string, int>(struct_sizes, "HashMap", 24);
+    struct_aligns = put<string, int>(struct_aligns, "HashMap", 8);
+    struct_sizes = put<string, int>(struct_sizes, "HashSet", 24);
+    struct_aligns = put<string, int>(struct_aligns, "HashSet", 8);
+    struct_sizes = put<string, int>(struct_sizes, "Deque", 40);
+    struct_aligns = put<string, int>(struct_aligns, "Deque", 8);
+    struct_sizes = put<string, int>(struct_sizes, "Span", 16);
+    struct_aligns = put<string, int>(struct_aligns, "Span", 8);
+    struct_sizes = put<string, int>(struct_sizes, "Token", 48);
+    struct_aligns = put<string, int>(struct_aligns, "Token", 8);
+    struct_sizes = put<string, int>(struct_sizes, "Option", 24);
+    struct_aligns = put<string, int>(struct_aligns, "Option", 8);
+    struct_sizes = put<string, int>(struct_sizes, "Result", 24);
+    struct_aligns = put<string, int>(struct_aligns, "Result", 8);
+    struct_sizes = put<string, int>(struct_sizes, "SsaPhiIncoming", 16);
+    struct_aligns = put<string, int>(struct_aligns, "SsaPhiIncoming", 8);
+    struct_sizes = put<string, int>(struct_sizes, "SsaPhi", 72);
+    struct_aligns = put<string, int>(struct_aligns, "SsaPhi", 8);
+
+    let mut total_declarations = 0;
+    let mut total_statements = 0;
+    let mut total_expressions = 0;
+    let mut drop_impl_count = 0;
+    let mut error_count = 0;
+
+    let n_len = veclen<AstNode>(nodes);
+    let mut i = 0;
+    let mut declared_types = mapNew<string, int>();
+    let mut enum_names = mapNew<string, int>();
+    let mut struct_defs = builtinStructDefs();
+
+    // Type names are known before any field is checked, so a struct may use a type declared later
+    let mut pre = 0;
+    while (pre < n_len) {
+        let pk = get<AstNode>(nodes, pre).kind;
+        if (pk == AstNodeKind::StructDecl || pk == AstNodeKind::EnumDecl) {
+            let pname = get<AstNode>(nodes, pre).name;
+            if (!isPrimitiveTypeName(pname) && !has<string, int>(types, pname)) {
+                types = put<string, int>(types, pname, get<AstNode>(nodes, pre).id);
+            }
+        }
+        pre = pre + 1;
+    }
+
+    // Pass 1: Register all types, structs, enums, traits, functions, and imports
+    while (i < n_len) {
+        let node = get<AstNode>(nodes, i);
+        let k = node.kind;
+
+        if (k == AstNodeKind::StructDecl) {
+            if (isPrimitiveTypeName(node.name)) {
+                error_count = error_count + 1;
+                reportSemanticError("SEM015", "cannot declare type with primitive name '" + node.name + "'");
+            } else if (has<string, int>(declared_types, node.name)) {
+                error_count = error_count + 1;
+                reportSemanticError("SEM015", "duplicate struct '" + node.name + "'");
+            } else {
+                declared_types = put<string, int>(declared_types, node.name, node.id);
+                types = put<string, int>(types, node.name, node.id);
+                struct_type_names = put<string, int>(struct_type_names, node.name, 1);
+                total_declarations = total_declarations + 1;
+
+                // Ownership-aware struct field collection & validation
+                let mut field_names = vecNew<string>();
+                let mut field_types = vecNew<string>();
+                let mut struct_has_drop = false;
+                let mut struct_fields_valid = true;
+
+                // Fields normally sit just before the struct node; rescan from 0 only if the window misses some
+                let mut f_cur = i - node.child_count;
+                if (f_cur < 0) { f_cur = 0; }
+                let mut found = 0;
+                let mut w = f_cur;
+                while (w < i) {
+                    let fnode = get<AstNode>(nodes, w);
+                    if (fnode.kind == AstNodeKind::VarDecl && (fnode.parent_id == node.id || (fnode.parent_id == 0 && fnode.value_text == node.name))) { found = found + 1; }
+                    w = w + 1;
+                }
+                if (found < node.child_count) { f_cur = 0; }
+                while (f_cur < i) {
+                    let fnode = get<AstNode>(nodes, f_cur);
+                    if (fnode.kind == AstNodeKind::VarDecl && (fnode.parent_id == node.id || (fnode.parent_id == 0 && fnode.value_text == node.name))) {
+                        let base_ty = extractBaseType(fnode.type_name);
+                        // 1. Validate field type
+                        if (!isValidType(fnode.type_name, types)) {
+                            struct_fields_valid = false;
+                            error_count = error_count + 1;
+                            reportSemanticError("SEM004", "unknown type '" + fnode.type_name + "' for field '" + fnode.name + "' in struct '" + node.name + "'");
+                        } else {
+                            symbol_types = put<string, string>(symbol_types, "field:" + node.name + "." + fnode.name, fnode.type_name);
+                            let mut fsz = getPrimitiveTypeSize(base_ty);
+                            if (fsz == 0 && has<string, int>(struct_sizes, base_ty)) {
+                                fsz = lookupOr<string, int>(struct_sizes, base_ty, 0);
+                            }
+                            if (fsz == 0 && base_ty != "void" && base_ty != "enum_variant") {
+                                struct_fields_valid = false;
+                                error_count = error_count + 1;
+                                reportSemanticError("SEM004", "field type '" + fnode.type_name + "' has unresolved layout in struct '" + node.name + "'");
+                            }
+                        }
+
+                        field_names = push<string>(field_names, fnode.name);
+                        field_types = push<string>(field_types, fnode.type_name);
+                        if (isDropType(fnode.type_name, drop_types)) {
+                            struct_has_drop = true;
+                        }
+                    }
+                    f_cur = f_cur + 1;
+                }
+
+
+                if (struct_fields_valid) {
+                    let layout = computeStructLayoutResolved(field_types, struct_sizes, struct_aligns);
+                    struct_sizes = put<string, int>(struct_sizes, node.name, layout.size_bytes);
+                    struct_aligns = put<string, int>(struct_aligns, node.name, layout.align_bytes);
+
+                    let fdefs = computeStructFieldDefs(field_names, field_types, struct_sizes, struct_aligns);
+                    let sdef = StructDef {
+                        name: node.name,
+                        field_names: field_names,
+                        field_types: field_types,
+                        fields: fdefs,
+                        total_size: layout.size_bytes,
+                        total_align: layout.align_bytes,
+                        has_drop: struct_has_drop,
+                    };
+                    struct_defs = push<StructDef>(struct_defs, sdef);
+
+                    if (struct_has_drop) {
+                        let mut struct_flags = dropFlagOwnsFields();
+                        if (has<string, int>(drop_types, node.name)) {
+                            let prev_flags = lookupOr<string, int>(drop_types, node.name, 0);
+                            if (prev_flags == dropFlagUserImpl()) {
+                                struct_flags = dropFlagUserImpl() + dropFlagOwnsFields();
+                            }
+                        }
+                        drop_types = put<string, int>(drop_types, node.name, struct_flags);
+                        drop_impl_count = drop_impl_count + 1;
+                    }
+                }
+            }
+        } else if (k == AstNodeKind::EnumDecl || k == AstNodeKind::TraitDecl) {
+            if (isPrimitiveTypeName(node.name)) {
+                error_count = error_count + 1;
+                reportSemanticError("SEM015", "cannot declare type with primitive name '" + node.name + "'");
+            } else if (has<string, int>(declared_types, node.name)) {
+                error_count = error_count + 1;
+                if (k == AstNodeKind::EnumDecl) {
+                    reportSemanticError("SEM015", "duplicate enum '" + node.name + "'");
+                } else {
+                    reportSemanticError("SEM015", "duplicate trait '" + node.name + "'");
+                }
+            } else {
+                if (k == AstNodeKind::EnumDecl) {
+                    enum_names = put<string, int>(enum_names, node.name, 1);
+                }
+                declared_types = put<string, int>(declared_types, node.name, node.id);
+                types = put<string, int>(types, node.name, node.id);
+                total_declarations = total_declarations + 1;
+                struct_sizes = put<string, int>(struct_sizes, node.name, 16);
+                struct_aligns = put<string, int>(struct_aligns, node.name, 8);
+            }
+        } else if (k == AstNodeKind::HeaderImport || k == AstNodeKind::ModuleDecl) {
+            total_declarations = total_declarations + 1;
+        } else if (k == AstNodeKind::FunctionDecl) {
+            if (len(node.name) >= 9 && slice(node.name, 0, 9) == "__salivo_") {
+                error_count = error_count + 1;
+                reportSemanticError("SEM019", "function '" + node.name + "' uses the reserved compiler symbol prefix '__salivo_'");
+            } else if (has<string, int>(symbols, node.name)) {
+                error_count = error_count + 1;
+                reportSemanticError("SEM014", "duplicate function '" + node.name + "'");
+            } else {
+                symbols = put<string, int>(symbols, node.name, node.id);
+                let mut ret_ty = node.type_name;
+                if (ret_ty == "") { ret_ty = "void"; }
+                func_ret_types = put<string, string>(func_ret_types, node.name, ret_ty);
+                func_param_counts = put<string, int>(func_param_counts, node.name, node.child_count);
+                // Parameter nodes directly follow their FunctionDecl
+                let mut pj = i + 1;
+                while (pj < n_len && get<AstNode>(nodes, pj).kind == AstNodeKind::Parameter) {
+                    let pnode = get<AstNode>(nodes, pj);
+                    func_param_types = put<string, string>(func_param_types, node.name + "#" + intToStr(pnode.int_val), pnode.type_name);
+                    // An erased generic returning its type parameter: remember the first parameter of that type
+                    if (ret_ty == "Any" && pnode.type_name == "Any" && !has<string, string>(func_ret_types, node.name + "#anyparam")) {
+                        func_ret_types = put<string, string>(func_ret_types, node.name + "#anyparam", intToStr(pnode.int_val));
+                    }
+                    pj = pj + 1;
+                }
+                total_declarations = total_declarations + 1;
+            }
+        } else if (k == AstNodeKind::ImplBlock) {
+            total_declarations = total_declarations + 1;
+            // `impl Drop for T` is emitted with name = T and type_name/value_text = trait name
+            if ((node.type_name == "Drop" || node.value_text == "Drop") && node.name != "" && node.name != "Drop") {
+                drop_impl_count = drop_impl_count + 1;
+                let mut impl_flags = dropFlagUserImpl();
+                if (has<string, int>(drop_types, node.name)) {
+                    let prev_flags = lookupOr<string, int>(drop_types, node.name, 0);
+                    if (prev_flags == dropFlagOwnsFields() || prev_flags == dropFlagUserImpl() + dropFlagOwnsFields()) {
+                        impl_flags = dropFlagUserImpl() + dropFlagOwnsFields();
+                    }
+                }
+                drop_types = put<string, int>(drop_types, node.name, impl_flags);
+                // Method declarations precede their impl node, so the hook is already registered here
+                let hook_name = node.name + ".drop";
+                let mut hook_ok = false;
+                if (has<string, int>(func_param_counts, hook_name) && has<string, string>(func_ret_types, hook_name)) {
+                    let hook_params = lookupOr<string, int>(func_param_counts, hook_name, 0);
+                    let hook_ret = lookupOr<string, string>(func_ret_types, hook_name, "");
+                    if (hook_params == 1 && hook_ret == "void") {
+                        hook_ok = true;
+                    }
+                }
+                if (!hook_ok) {
+                    error_count = error_count + 1;
+                    reportSemanticError("SEM020", "`impl Drop for " + node.name + "` must define `func drop(self)` with no return value");
+                }
+            }
+        }
+        i = i + 1;
+    }
+
+    // Pass 2: Analyze variables, statements, expressions, and type constraints
+    i = 0;
+    let mut current_fn = "";
+    let mut block_depth = 0;
+    let mut loop_depth = 0;
+    let mut root_symbols = mapNew<string, int>();
+    let mut untyped_lets = mapNew<string, int>();
+    while (i < n_len) {
+        let node = get<AstNode>(nodes, i);
+        let k = node.kind;
+
+        if (k == AstNodeKind::FunctionDecl) {
+            current_fn = node.name;
+            block_depth = 0;
+            loop_depth = 0;
+            if (node.type_name != "" && node.type_name != "void" && !isValidType(node.type_name, types)) {
+                error_count = error_count + 1;
+                reportSemanticError("SEM004", "unknown return type '" + node.type_name + "'");
+            }
+        } else if (k == AstNodeKind::VarDecl || k == AstNodeKind::Parameter) {
+            let is_struct_or_enum_field = (k == AstNodeKind::VarDecl && node.value_text != "");
+            if (!is_struct_or_enum_field) {
+                if (node.type_name != "" && node.type_name != "var" && !isValidType(node.type_name, types)) {
+                    error_count = error_count + 1;
+                    reportSemanticError("SEM004", "unknown type '" + node.type_name + "'");
+                }
+                if (node.parent_id != 0) {
+                    let sym_key = makeFunctionSymbolKey(node.parent_id, node.name);
+                    if (has<string, int>(root_symbols, sym_key)) {
+                        error_count = error_count + 1;
+                        reportSemanticError("SEM013", "duplicate declaration '" + node.name + "' in the same function scope");
+                    } else {
+                        root_symbols = put<string, int>(root_symbols, sym_key, node.id);
+                        symbols = put<string, int>(symbols, sym_key, node.id);
+                        symbol_types = put<string, string>(symbol_types, sym_key, node.type_name);
+                    }
+                } else {
+                    symbols = put<string, int>(symbols, node.name, node.id);
+                    symbol_types = put<string, string>(symbol_types, node.name, node.type_name);
+                }
+            }
+            total_declarations = total_declarations + 1;
+            if (isDropType(node.type_name, drop_types)) {
+                drop_impl_count = drop_impl_count + 1;
+            }
+        } else if (k == AstNodeKind::LetStmt || k == AstNodeKind::MutStmt) {
+            let sym_key = makeFunctionSymbolKey(node.parent_id, node.name);
+            let mut is_dup = false;
+            if (node.parent_id != 0 && block_depth == 0) {
+                if (has<string, int>(root_symbols, sym_key)) {
+                    is_dup = true;
+                    error_count = error_count + 1;
+                    reportSemanticError("SEM013", "duplicate declaration '" + node.name + "' in the same function scope");
+                } else {
+                    root_symbols = put<string, int>(root_symbols, sym_key, node.id);
+                    symbols = put<string, int>(symbols, sym_key, node.id);
+                }
+            } else {
+                symbols = put<string, int>(symbols, sym_key, node.id);
+            }
+            let mut inferred = node.type_name;
+            let mut type_unknown = false;
+            if (node.type_name != "" && node.type_name != "var") {
+                if (!isValidType(node.type_name, types)) {
+                    type_unknown = true;
+                    error_count = error_count + 1;
+                    reportSemanticError("SEM004", "unknown type '" + node.type_name + "'");
+                }
+            }
+            let mut init_ty = "";
+            // op "" is `let x;` (a desugared `let x = match`): the node before it belongs to an earlier statement
+            if (i > 0 && node.op == "=") {
+                let prev_node = get<AstNode>(nodes, i - 1);
+                if (isExpressionNodeKind(prev_node.kind)) {
+                    if (prev_node.kind == AstNodeKind::MemberAccessExpr) {
+                        // Field access takes the field's declared type from the struct layout
+                        init_ty = resolveMemberAccessType(nodes, i - 1, symbol_types, func_ret_types, struct_defs);
+                    }
+                    if (init_ty == "") {
+                        init_ty = resolveNodeExprType(nodes, i - 1, symbol_types, func_ret_types);
+                    }
+                }
+            }
+            if (inferred == "" || inferred == "var") {
+                if (init_ty != "") {
+                    inferred = init_ty;
+                }
+            }
+            if (inferred == "" || (inferred == "var" && node.op == "")) {
+                if (node.op == "") {
+                    // `let x;` takes its type from the first assignment (AssignStmt below)
+                    untyped_lets = put<string, int>(untyped_lets, sym_key, node.id);
+                } else if (!type_unknown) {
+                    error_count = error_count + 1;
+                    reportSemanticError("SEM005", "cannot infer type for declaration '" + node.name + "'");
+                }
+            } else {
+                if (!type_unknown) {
+                    if (node.type_name != "" && node.type_name != "var" && init_ty != "" && init_ty != "var") {
+                        if (!checkTypeCompatibility(node.type_name, init_ty)) {
+                            error_count = error_count + 1;
+                            reportSemanticError("SEM007", "type mismatch in declaration of '" + node.name + "': expected '" + node.type_name + "', found '" + init_ty + "'");
+                        }
+                    }
+                    if (!is_dup) {
+                        symbol_types = put<string, string>(symbol_types, sym_key, inferred);
+                    }
+                    if (isDropType(inferred, drop_types)) {
+                        drop_impl_count = drop_impl_count + 1;
+                    }
+                }
+            }
+            total_statements = total_statements + 1;
+        } else if (k == AstNodeKind::AssignStmt) {
+            total_statements = total_statements + 1;
+            let mut target_key = makeFunctionSymbolKey(node.parent_id, node.name);
+            let mut target_found = has<string, int>(symbols, target_key);
+            if (!target_found && node.parent_id != 0) {
+                let global_key = makeFunctionSymbolKey(0, node.name);
+                if (has<string, int>(symbols, global_key)) {
+                    target_key = global_key;
+                    target_found = true;
+                }
+            }
+            if (!target_found && !isKnownBuiltin(node.name)) {
+                error_count = error_count + 1;
+                reportSemanticError("SEM002", "unknown assignment target '" + node.name + "'");
+            } else {
+                let prior_ty = lookupOr<string, string>(symbol_types, target_key, "");
+                if (has<string, int>(untyped_lets, target_key) && (prior_ty == "" || prior_ty == "var") &&
+                    i > 0 && isExpressionNodeKind(get<AstNode>(nodes, i - 1).kind)) {
+                    let first_ty = resolveNodeExprType(nodes, i - 1, symbol_types, func_ret_types);
+                    if (first_ty != "") {
+                        symbol_types = put<string, string>(symbol_types, target_key, first_ty);
+                    }
+                }
+                if (has<string, string>(symbol_types, target_key) && i > 0) {
+                    let target_ty = lookupOr<string, string>(symbol_types, target_key, "");
+                    let prev_node = get<AstNode>(nodes, i - 1);
+                    if (isExpressionNodeKind(prev_node.kind)) {
+                        let rhs_ty = resolveNodeExprType(nodes, i - 1, symbol_types, func_ret_types);
+                        if (target_ty != "" && rhs_ty != "") {
+                            if (!checkTypeCompatibility(target_ty, rhs_ty)) {
+                                error_count = error_count + 1;
+                                reportSemanticError("SEM008", "assignment type mismatch: expected '" + target_ty + "', found '" + rhs_ty + "'");
+                            }
+                        }
+                    }
+                }
+            }
+        } else if (k == AstNodeKind::IfStmt) {
+            total_statements = total_statements + 1;
+            if (node.name == "if") {
+                block_depth = block_depth + 1;
+            } else if (node.name == "if_end") {
+                block_depth = block_depth - 1;
+                if (block_depth < 0) { block_depth = 0; }
+            }
+        } else if (k == AstNodeKind::WhileStmt) {
+            total_statements = total_statements + 1;
+            if (node.name == "while_start") {
+                block_depth = block_depth + 1;
+                loop_depth = loop_depth + 1;
+            } else if (node.name == "while_end") {
+                block_depth = block_depth - 1;
+                if (block_depth < 0) { block_depth = 0; }
+                loop_depth = loop_depth - 1;
+                if (loop_depth < 0) { loop_depth = 0; }
+            }
+        } else if (k == AstNodeKind::ForStmt) {
+            total_statements = total_statements + 1;
+            if (node.name == "for" || node.name == "for_start") {
+                block_depth = block_depth + 1;
+                loop_depth = loop_depth + 1;
+            } else if (node.name == "for_end") {
+                block_depth = block_depth - 1;
+                if (block_depth < 0) { block_depth = 0; }
+                loop_depth = loop_depth - 1;
+                if (loop_depth < 0) { loop_depth = 0; }
+            }
+        } else if (k == AstNodeKind::MatchStmt ||
+                   k == AstNodeKind::BlockStmt) {
+            total_statements = total_statements + 1;
+            if (node.name == "block_start") {
+                block_depth = block_depth + 1;
+            } else if (node.name == "block_end") {
+                block_depth = block_depth - 1;
+                if (block_depth < 0) { block_depth = 0; }
+            }
+        } else if (k == AstNodeKind::BreakStmt) {
+            total_statements = total_statements + 1;
+            if (loop_depth <= 0) {
+                error_count = error_count + 1;
+                let _diag = createDiagnostic(DiagnosticSeverity::Error, "SEM016", "'break' used outside of a loop", node.line, node.column, "move 'break' inside a while or for loop");
+                reportSemanticError("SEM016", "'break' used outside of a loop");
+            }
+        } else if (k == AstNodeKind::ContinueStmt) {
+            total_statements = total_statements + 1;
+            if (loop_depth <= 0) {
+                error_count = error_count + 1;
+                let _diag = createDiagnostic(DiagnosticSeverity::Error, "SEM017", "'continue' used outside of a loop", node.line, node.column, "move 'continue' inside a while or for loop");
+                reportSemanticError("SEM017", "'continue' used outside of a loop");
+            }
+        } else if (k == AstNodeKind::ReturnStmt) {
+            total_statements = total_statements + 1;
+            let mut expected_ret = "void";
+            if (current_fn != "" && has<string, string>(func_ret_types, current_fn)) {
+                expected_ret = lookupOr<string, string>(func_ret_types, current_fn, "");
+                if (expected_ret == "") { expected_ret = "void"; }
+            }
+            if (node.child_count == 0) {
+                if (expected_ret != "void") {
+                    error_count = error_count + 1;
+                    reportSemanticError("SEM009", "return type mismatch: expected '" + expected_ret + "', found 'void'");
+                }
+            } else if (node.child_count == 1 && i > 0) {
+                let prev_node = get<AstNode>(nodes, i - 1);
+                if (isExpressionNodeKind(prev_node.kind)) {
+                    let actual_ret = resolveNodeExprType(nodes, i - 1, symbol_types, func_ret_types);
+                    if (actual_ret != "" && expected_ret != "") {
+                        let enum_ret = has<string, int>(enum_names, expected_ret) && actual_ret == "int";
+                        // `none<T>()` has no payload: it is an empty value of every Option type
+                        let none_ret = prev_node.kind == AstNodeKind::CallExpr && prev_node.name == "none" && extractBaseType(expected_ret) == "Option";
+                        if (!enum_ret && !none_ret && !checkTypeCompatibility(expected_ret, actual_ret)) {
+                            error_count = error_count + 1;
+                            reportSemanticError("SEM009", "return type mismatch: expected '" + expected_ret + "', found '" + actual_ret + "'");
+                        }
+                    }
+                }
+            }
+        } else if (k == AstNodeKind::DropStmt) {
+            total_statements = total_statements + 1;
+            drop_impl_count = drop_impl_count + 1;
+            // The drop target must be a named local binding; ownership is resolved from its type
+            // A value with nothing to free (`drop<int>(42)`) is a no-op, as in the Rust pipeline
+            let mut scalar_target = false;
+            if (node.name == "" && i > 0) {
+                let target_ty = resolveNodeExprType(nodes, i - 1, symbol_types, func_ret_types);
+                scalar_target = target_ty == "int" || target_ty == "bool" || target_ty == "float" || target_ty == "double" || target_ty == "char" ||
+                    target_ty == "i64" || target_ty == "i32" || target_ty == "u8" || target_ty == "byte";
+            }
+            if (node.name == "" && !scalar_target) {
+                error_count = error_count + 1;
+                reportSemanticError("SEM018", "drop target must be a local variable (partial moves out of fields are not supported)");
+            } else if (node.name == "") {
+                // nothing to do
+            } else {
+                let drop_key = makeFunctionSymbolKey(node.parent_id, node.name);
+                if (!has<string, string>(symbol_types, drop_key)) {
+                    error_count = error_count + 1;
+                    reportSemanticError("SEM018", "drop target '" + node.name + "' is not a local variable in this function");
+                } else if (node.value_text != "") {
+                    let binding_ty = lookupOr<string, string>(symbol_types, drop_key, "");
+                    let owner_idx = findStructDef(struct_defs, binding_ty);
+                    let mut field_ok = false;
+                    if (owner_idx >= 0) {
+                        field_ok = findFieldDefIndex(get<StructDef>(struct_defs, owner_idx), node.value_text) >= 0;
+                    }
+                    if (!field_ok) {
+                        error_count = error_count + 1;
+                        reportSemanticError("SEM018", "drop target '" + node.name + "." + node.value_text + "' is not a field of a local struct");
+                    }
+                }
+            }
+        } else if (k == AstNodeKind::CallExpr) {
+            total_expressions = total_expressions + 1;
+            let mut is_known = false;
+            if (node.op == "struct") {
+                if (has<string, int>(types, node.name)) {
+                    is_known = true;
+                }
+            } else if (len(node.name) > 1 && slice(node.name, 0, 1) == ".") {
+                let mc = methodCallee(nodes, i, symbol_types, func_ret_types);
+                if (mc != "") {
+                    is_known = true;
+                    let want = lookupOr<string, int>(func_param_counts, mc, node.child_count);
+                    if (want != node.child_count) {
+                        error_count = error_count + 1;
+                        reportSemanticError("SEM010", "argument count mismatch for method '" + mc + "': expected " + intToStr(want - 1) + ", found " + intToStr(node.child_count - 1));
+                    }
+                }
+            } else if (has<string, string>(func_ret_types, node.name) ||
+                       has<string, int>(symbols, node.name) ||
+                       has<string, int>(symbols, makeFunctionSymbolKey(node.parent_id, node.name)) ||
+                       isKnownBuiltin(node.name)) {
+                is_known = true;
+            } else if (isCollectionBuiltinCall(node.name, node.value_text)) {
+                is_known = true;
+                if ((node.name == "getRef" || node.name == "deqGetRef" || node.name == "lookupRef") && !isWordSlotElement(lastGenericArg(node.value_text))) {
+                    error_count = error_count + 1;
+                    reportSemanticError("SEM022", node.name + " cannot address a " + lastGenericArg(node.value_text) + " element: Stage 3 containers hold every element in an 8-byte slot, not inline");
+                }
+                if (node.name == "resize" && isDropType(lastGenericArg(node.value_text), drop_types)) {
+                    error_count = error_count + 1;
+                    reportSemanticError("SEM021", "resize cannot fill a Vec<" + lastGenericArg(node.value_text) + ">: the fill value would be shared by every new slot; push separately owned values instead");
+                }
+            } else if (node.name == "get" || node.name == "getRef" ||
+                       node.name == "lookup" || node.name == "peek" || node.name == "slice" ||
+                       node.name == "maplen" || node.name == "readByte" || node.name == "writeByte" ||
+                       node.name == "intToStr" || node.name == "intstr" || node.name == "fmtDebugArg" || node.name == "strConcat" || node.name == "escapeLlvmString") {
+                is_known = true;
+            } else if (stringMutatorCallee(nodes, i, symbol_types, func_ret_types) != "") {
+                is_known = true;
+            }
+            if (!is_known) {
+                error_count = error_count + 1;
+                reportSemanticError("SEM003", "unknown function '" + node.name + "'");
+            } else if (node.op != "struct") {
+                if (isStringsShadowedName(node.name) && !has<string, string>(func_ret_types, node.name)) {
+                    // The native C-string version of a std.strings name cannot read String/StrSlice headers
+                    let mut ra = i - 1;
+                    let mut left = node.child_count;
+                    let mut header_arg = false;
+                    while (left > 0 && ra >= 0) {
+                        let ta = extractBaseType(resolveNodeExprType(nodes, ra, symbol_types, func_ret_types));
+                        if (ta == "String" || ta == "StrSlice") { header_arg = true; }
+                        ra = findSubtreeStartIndex(nodes, ra) - 1;
+                        left = left - 1;
+                    }
+                    if (header_arg) {
+                        error_count = error_count + 1;
+                        reportSemanticError("SEM023", "'" + node.name + "' on String/StrSlice values needs its std.strings import (`><salivo.std.strings::{" + node.name + "};`) with the Stage 3 compiler");
+                    }
+                }
+                // Native String builtins read their first argument as a String header: a C string there
+                // needs a conversion Stage 3 does not emit yet
+                if ((node.name == "pushStr" || node.name == "pushstr" ||
+                     node.name == "pushByte" || node.name == "pushbyte" || node.name == "reserve") && node.child_count >= 1) {
+                    let mut root0 = i - 1;
+                    let mut back = node.child_count - 1;
+                    while (back > 0 && root0 >= 0) {
+                        root0 = findSubtreeStartIndex(nodes, root0) - 1;
+                        back = back - 1;
+                    }
+                    if (root0 >= 0) {
+                        let a0 = resolveNodeExprType(nodes, root0, symbol_types, func_ret_types);
+                        if (a0 == "string" || a0 == "str") {
+                            error_count = error_count + 1;
+                            reportSemanticError("SEM023", "string passed where '" + node.name + "' expects a String; Stage 3 does not emit that conversion yet");
+                        }
+                    }
+                }
+                if (has<string, int>(func_param_counts, node.name)) {
+                    let expected_args = lookupOr<string, int>(func_param_counts, node.name, 0);
+                    let actual_args = node.child_count;
+                    if (expected_args != actual_args) {
+                        error_count = error_count + 1;
+                        reportSemanticError("SEM010", "argument count mismatch for function '" + node.name + "': expected " + intToStr(expected_args) + ", found " + intToStr(actual_args));
+                    } else {
+                        // A primitive value passed where a struct is declared (e.g. awaiting an int
+                        // instead of a Task) is a type error. Arguments precede the call node (postfix).
+                        let mut root = i - 1;
+                        let mut ai = actual_args - 1;
+                        while (ai >= 0 && root >= 0) {
+                            let pkey = node.name + "#" + intToStr(ai);
+                            if (has<string, string>(func_param_types, pkey)) {
+                                let pty = lookupOr<string, string>(func_param_types, pkey, "");
+                                if (has<string, int>(struct_type_names, pty)) {
+                                    let aty = resolveNodeExprType(nodes, root, symbol_types, func_ret_types);
+                                    if (aty == "int" || aty == "string" || aty == "bool" || aty == "float") {
+                                        error_count = error_count + 1;
+                                        reportSemanticError("SEM022", "argument type mismatch for function '" + node.name + "': parameter " + intToStr(ai + 1) + " expects '" + pty + "', found '" + aty + "'");
+                                    }
+                                }
+                            }
+                            root = findSubtreeStartIndex(nodes, root) - 1;
+                            ai = ai - 1;
+                        }
+                    }
+                }
+            }
+        } else if (k == AstNodeKind::MemberAccessExpr) {
+            total_expressions = total_expressions + 1;
+            let mut m_ty = resolveMemberAccessType(nodes, i, symbol_types, func_ret_types, struct_defs);
+            if (m_ty == "") {
+                m_ty = inferExprType(node, symbol_types, func_ret_types);
+            }
+            if (m_ty == "") {
+                error_count = error_count + 1;
+                reportSemanticError("SEM006", "unknown member access '" + node.name + "'" + enclosingFunctionSuffix(nodes, node.parent_id));
+            }
+        } else if (k == AstNodeKind::BinaryExpr) {
+            total_expressions = total_expressions + 1;
+            let op = node.op;
+            let right_start = findSubtreeStartIndex(nodes, i - 1);
+            let left_root = right_start - 1;
+            if (left_root >= 0 && i > 0) {
+                let left_ty = resolveNodeExprType(nodes, left_root, symbol_types, func_ret_types);
+                let right_ty = resolveNodeExprType(nodes, i - 1, symbol_types, func_ret_types);
+
+                if (op == "&&" || op == "||") {
+                    if ((left_ty != "" && left_ty != "bool" && left_ty != "var") || (right_ty != "" && right_ty != "bool" && right_ty != "var")) {
+                        error_count = error_count + 1;
+                        reportSemanticError("SEM011", "logical operator '" + op + "' at line " + intToStr(node.line) + " requires boolean operands, found '" + left_ty + "' and '" + right_ty + "'");
+                    }
+                } else if (op == "==" || op == "!=") {
+                    if (left_ty != "" && right_ty != "") {
+                        // Enum variants are integer discriminants
+                        let enum_vs_int = (has<string, int>(enum_names, left_ty) && right_ty == "int") || (has<string, int>(enum_names, right_ty) && left_ty == "int");
+                        if (!enum_vs_int && !checkTypeCompatibility(left_ty, right_ty) && !checkTypeCompatibility(right_ty, left_ty)) {
+                            error_count = error_count + 1;
+                            reportSemanticError("SEM011", "type mismatch in equality operator '" + op + "' at line " + intToStr(node.line) + ": cannot compare '" + left_ty + "' with '" + right_ty + "'");
+                        }
+                    }
+                } else if (op == "<" || op == "<=" || op == ">" || op == ">=") {
+                    if (left_ty != "" && right_ty != "") {
+                        let left_num = isNumericType(left_ty);
+                        let right_num = isNumericType(right_ty);
+                        if (!left_num || !right_num) {
+                            if (!checkTypeCompatibility(left_ty, right_ty)) {
+                                error_count = error_count + 1;
+                                reportSemanticError("SEM011", "relational operator '" + op + "' at line " + intToStr(node.line) + " requires comparable operands, found '" + left_ty + "' and '" + right_ty + "'");
+                            }
+                        }
+                    }
+                } else if (op == "+" || op == "-" || op == "*" || op == "/" || op == "%" ||
+                           op == "&" || op == "|" || op == "^" || op == "<<" || op == ">>") {
+                    if (left_ty != "" && right_ty != "" && left_ty != "var" && right_ty != "var") {
+                        if (op == "+") {
+                            let is_str_left = (left_ty == "string" || left_ty == "String" || left_ty == "StrSlice");
+                            let is_str_right = (right_ty == "string" || right_ty == "String" || right_ty == "StrSlice");
+                            if (is_str_left || is_str_right) {
+                                if (!is_str_left || !is_str_right) {
+                                    let mut other_ty = "";
+                                    if (!is_str_left) {
+                                        other_ty = left_ty;
+                                    } else {
+                                        other_ty = right_ty;
+                                    }
+                                    if (!has<string, string>(func_ret_types, other_ty + ".display") && other_ty != "int" && other_ty != "char" && other_ty != "float" && other_ty != "double" && other_ty != "bool" && other_ty != "var" && other_ty != "") {
+                                        error_count = error_count + 1;
+                                        reportSemanticError("SEM011", "type mismatch in addition operator '+': cannot add '" + left_ty + "' to '" + right_ty + "'");
+                                    }
+                                }
+                            } else {
+                                if (!isNumericType(left_ty) || !isNumericType(right_ty)) {
+                                    error_count = error_count + 1;
+                                    reportSemanticError("SEM011", "arithmetic operator '+' at line " + intToStr(node.line) + " requires numeric operands, found '" + left_ty + "' and '" + right_ty + "'");
+                                }
+                            }
+                        } else {
+                            if (!isNumericType(left_ty) || !isNumericType(right_ty)) {
+                                error_count = error_count + 1;
+                                reportSemanticError("SEM011", "arithmetic operator '" + op + "' at line " + intToStr(node.line) + " requires numeric operands, found '" + left_ty + "' and '" + right_ty + "'");
+                            }
+                        }
+                    }
+                }
+            }
+        } else if (k == AstNodeKind::UnaryExpr) {
+            total_expressions = total_expressions + 1;
+            if (i > 0) {
+                let operand_ty = resolveNodeExprType(nodes, i - 1, symbol_types, func_ret_types);
+                if (operand_ty != "") {
+                    let op = node.op;
+                    let nm = node.name;
+                    if (op == "!" || op == "not" || nm == "!" || nm == "not") {
+                        if (operand_ty != "bool" && operand_ty != "var") {
+                            error_count = error_count + 1;
+                            reportSemanticError("SEM012", "logical negation operator requires boolean operand, found '" + operand_ty + "'");
+                        }
+                    } else if (op == "-" || op == "~" || nm == "-" || nm == "~") {
+                        if (!isNumericType(operand_ty)) {
+                            error_count = error_count + 1;
+                            reportSemanticError("SEM012", "unary operator '" + nm + "' requires numeric operand, found '" + operand_ty + "'");
+                        }
+                    }
+                }
+            }
+        } else if (k == AstNodeKind::LiteralExpr ||
+                   k == AstNodeKind::TryExpr) {
+            total_expressions = total_expressions + 1;
+            if (node.op == "enum_unresolved") {
+                error_count = error_count + 1;
+                reportSemanticError("SEM022", "unknown enum variant '" + node.name + "'");
+            }
+        } else if (k == AstNodeKind::IdentifierExpr) {
+            total_expressions = total_expressions + 1;
+            let local_key = makeFunctionSymbolKey(node.parent_id, node.name);
+            let mut id_found = has<string, int>(symbols, local_key);
+            if (!id_found && node.parent_id != 0) {
+                let global_key = makeFunctionSymbolKey(0, node.name);
+                if (has<string, int>(symbols, global_key)) {
+                    id_found = true;
+                }
+            }
+            if (!id_found &&
+                !has<string, int>(symbols, node.name) &&
+                !has<string, int>(types, node.name) &&
+                !isKnownBuiltin(node.name)) {
+                error_count = error_count + 1;
+                reportSemanticError("SEM001", "unknown identifier '" + node.name + "'");
+            }
+        }
+
+        i = i + 1;
+    }
+
+    let res_model = createSemanticModel(
+        symbols,
+        types,
+        total_declarations,
+        total_statements,
+        total_expressions,
+        drop_impl_count,
+        error_count,
+        drop_types,
+        symbol_types,
+        func_ret_types,
+        func_param_counts,
+        struct_sizes,
+        struct_aligns,
+        struct_defs
+    );
+    return res_model;
+}
+
+/// C runtime entry point behind a std `rt*` intrinsic: "<C symbol>|<return type>|<param types>", or ""
+/// Generated from the host runtime name map and crates/salivo_backend/src/salivo_task_runtime.c
+pub func runtimeIntrinsic(name: string) -> string {
+    if (len(name) > 5 && slice(name, 0, 5) == "rtaio") { return aioIntrinsic(name); }
+    if (len(name) > 4 && slice(name, 0, 4) == "rtdb") { return abiDefIntrinsic(name, "salivo_db_abi.def", "stage36.db.def"); }
+    if (len(name) > 4 && slice(name, 0, 4) == "rtbr") { return abiDefIntrinsic(name, "salivo_browser_abi.def", "stage37.br.def"); }
+    if (len(name) > 5 && slice(name, 0, 5) == "rtsys") { return abiDefIntrinsic(name, "salivo_sys_abi.def", "stage38.sys.def"); }
+    if (name == "rtactiveallocations") { return "salivo_crt_salivo_get_active_allocations|int|"; }
+    if (name == "rtalloc") { return "salivo_crt_salivo_alloc|int|int,int"; }
+    if (name == "rtalloczeroed") { return "salivo_crt_salivo_alloc_zeroed|int|int,int"; }
+    if (name == "rtatomicboolcreate") { return "salivo_atomic_bool_create|int|int"; }
+    if (name == "rtatomicboolload") { return "salivo_atomic_bool_load|int|int"; }
+    if (name == "rtatomicboolstore") { return "salivo_atomic_bool_store|void|int,int"; }
+    if (name == "rtatomicboolswap") { return "salivo_atomic_bool_swap|int|int,int"; }
+    if (name == "rtatomicintcompareexchange") { return "salivo_atomic_int_compare_exchange|int|int,int,int"; }
+    if (name == "rtatomicintcreate") { return "salivo_atomic_int_create|int|int"; }
+    if (name == "rtatomicintfetchadd") { return "salivo_atomic_int_fetch_add|int|int,int"; }
+    if (name == "rtatomicintfetchsub") { return "salivo_atomic_int_fetch_sub|int|int,int"; }
+    if (name == "rtatomicintload") { return "salivo_atomic_int_load|int|int"; }
+    if (name == "rtatomicintstore") { return "salivo_atomic_int_store|void|int,int"; }
+    if (name == "rtatomicintswap") { return "salivo_atomic_int_swap|int|int,int"; }
+    if (name == "rtcdirchangedirectory") { return "salivo_c_dir_change_directory|int|string"; }
+    if (name == "rtcdircreate") { return "salivo_c_dir_create|int|string"; }
+    if (name == "rtcdirexists") { return "salivo_c_dir_exists|int|string"; }
+    if (name == "rtcdirlist") { return "salivo_c_dir_list|int|string"; }
+    if (name == "rtcdirliststring") { return "salivo_c_dir_list_string|string|string"; }
+    if (name == "rtcdirremove") { return "salivo_c_dir_remove|int|string"; }
+    if (name == "rtcfileclose") { return "salivo_c_file_close|int|int"; }
+    if (name == "rtcfilecopy") { return "salivo_c_file_copy|int|string,string"; }
+    if (name == "rtcfileeof") { return "salivo_c_file_eof|int|int"; }
+    if (name == "rtcfileexists") { return "salivo_c_file_exists|int|string"; }
+    if (name == "rtcfileflush") { return "salivo_c_file_flush|int|int"; }
+    if (name == "rtcfileisopen") { return "salivo_c_file_is_open|int|int"; }
+    if (name == "rtcfilemetadatactime") { return "salivo_c_file_metadata_ctime|int|int"; }
+    if (name == "rtcfilemetadataisdir") { return "salivo_c_file_metadata_is_dir|int|int"; }
+    if (name == "rtcfilemetadatamtime") { return "salivo_c_file_metadata_mtime|int|int"; }
+    if (name == "rtcfilemetadatapermissions") { return "salivo_c_file_metadata_permissions|int|int"; }
+    if (name == "rtcfilemetadatasize") { return "salivo_c_file_metadata_size|int|int"; }
+    if (name == "rtcfilemetadatatype") { return "salivo_c_file_metadata_type|int|int"; }
+    if (name == "rtcfileopen") { return "salivo_c_file_open|int|string,string"; }
+    if (name == "rtcfileread") { return "salivo_c_file_read|int|int,string,int"; }
+    if (name == "rtcfilereadbyte") { return "salivo_c_file_read_byte|int|int"; }
+    if (name == "rtcfilereadstring") { return "salivo_c_file_read_string|string|int"; }
+    if (name == "rtcfileremove") { return "salivo_c_file_remove|int|string"; }
+    if (name == "rtcfileseek") { return "salivo_c_file_seek|int|int,int,int"; }
+    if (name == "rtcfilesync") { return "salivo_c_file_sync|int|int"; }
+    if (name == "rtcfiletell") { return "salivo_c_file_tell|int|int"; }
+    if (name == "rtcfilewrite") { return "salivo_c_file_write|int|int,string,int"; }
+    if (name == "rtcfilewritebuf") { return "salivo_c_file_write_buf|int|int,string,int"; }
+    if (name == "rtcfilewritebyte") { return "salivo_c_file_write_byte|int|int,int"; }
+    if (name == "rtchannelclose") { return "salivo_channel_close|int|int"; }
+    if (name == "rtchannelcreate") { return "salivo_channel_create|int|"; }
+    if (name == "rtchannelisclosed") { return "salivo_channel_is_closed|int|int"; }
+    if (name == "rtchannelrecv") { return "salivo_channel_recv|string|int"; }
+    if (name == "rtchannelrecvi64") { return "salivo_channel_recv_i64|int|int"; }
+    if (name == "rtchannelsend") { return "salivo_channel_send|int|int,string"; }
+    if (name == "rtchannelsendi64") { return "salivo_channel_send_i64|int|int,int"; }
+    if (name == "rtchannelsize") { return "salivo_channel_size|int|int"; }
+    if (name == "rtcharat") { return "rtcharat|int|string,int"; }
+    if (name == "rtclocknanos") { return "salivo_clock_nanos|int|"; }
+    if (name == "rtcondvarcreate") { return "salivo_condvar_create|int|"; }
+    if (name == "rtcondvarnotifyall") { return "salivo_condvar_notify_all|int|int"; }
+    if (name == "rtcondvarnotifyone") { return "salivo_condvar_notify_one|int|int"; }
+    if (name == "rtcondvarwait") { return "salivo_condvar_wait|int|int,int"; }
+    if (name == "rtcondvarwaitercount") { return "salivo_condvar_waiter_count|int|int"; }
+    if (name == "rtcryptoaes256decrypt") { return "salivo_crypto_aes256_decrypt|int|int,int,int,int"; }
+    if (name == "rtcryptoaes256encrypt") { return "salivo_crypto_aes256_encrypt|int|int,int,int,int"; }
+    if (name == "rtcryptorandombytes") { return "salivo_crypto_random_bytes|int|int,int"; }
+    if (name == "rtmutexdestroy") { return "salivo_mutex_destroy|int|int"; }
+    if (name == "rtatomicdestroy") { return "salivo_atomic_destroy|int|int"; }
+    if (name == "rtcondvardestroy") { return "salivo_condvar_destroy|int|int"; }
+    if (name == "rtrwlockdestroy") { return "salivo_rwlock_destroy|int|int"; }
+    if (name == "rtarcdowngrade") { return "salivo_arc_downgrade_i|int|int"; }
+    if (name == "rtarcupgrade") { return "salivo_arc_upgrade_i|int|int"; }
+    if (name == "rtarcweakrelease") { return "salivo_arc_weak_release_i|int|int"; }
+    if (name == "rtarcweakcount") { return "salivo_arc_weak_count_i|int|int"; }
+    if (name == "rtcpstr") { return "salivo_codepoint_str|string|int"; }
+    if (name == "rtcryptohmacsha256str") { return "salivo_crypto_hmac_sha256_str|string|string,string"; }
+    if (name == "rtcryptoctequal") { return "salivo_crypto_ct_equal|int|string,string"; }
+    if (name == "rtcryptosha256str") { return "salivo_crypto_sha256_str|string|string"; }
+    if (name == "rtdeallocate") { return "salivo_crt_salivo_deallocate|void|int,int,int"; }
+    if (name == "rtdebugchar") { return "rtdebugchar|string|int"; }
+    if (name == "rtdebugstr") { return "rtdebugstr|string|string"; }
+    if (name == "rtexit") { return "rtexit|void|int"; }
+    if (name == "rtfloatstr") { return "rtfloatstr|string|float"; }
+    if (name == "rtinttofloat") { return "rtinttofloat|float|int|ir"; }
+    if (name == "rtfloattoint") { return "rtfloattoint|int|float"; }
+    if (name == "rtgetenv") { return "rtgetenv|string|string"; }
+    if (name == "rtglobalget") { return "rtglobalget|int|int|ir"; }
+    if (name == "rtglobalgetfloat") { return "rtglobalgetfloat|float|int|ir"; }
+    if (name == "rtglobalgetstr") { return "rtglobalgetstr|string|int|ir"; }
+    if (name == "rtglobalset") { return "rtglobalset|void|int,int|ir"; }
+    if (name == "rtglobalsetfloat") { return "rtglobalsetfloat|void|int,float|ir"; }
+    if (name == "rtglobalsetstr") { return "rtglobalsetstr|void|int,string|ir"; }
+    if (name == "rtguiclosewindow") { return "salivo_gui_close_window|int|int"; }
+    if (name == "rtguicreatewindow") { return "salivo_gui_create_window|int|string,int,int"; }
+    if (name == "rtguigetclipboard") { return "salivo_gui_get_clipboard|string|"; }
+    if (name == "rtguiiswindowopen") { return "salivo_gui_is_window_open|int|int"; }
+    if (name == "rtguimessagebox") { return "salivo_gui_message_box|int|string,string"; }
+    if (name == "rtguipollevents") { return "salivo_gui_poll_events|int|int"; }
+    if (name == "rtguipollinput") { return "salivo_gui_poll_input|int|int"; }
+    if (name == "rtguisetclipboard") { return "salivo_gui_set_clipboard|int|string"; }
+    if (name == "rtguisetwindowtitle") { return "salivo_gui_set_window_title|int|int,string"; }
+    if (name == "rtguishowwindow") { return "salivo_gui_show_window|int|int"; }
+    if (name == "rthashbytes") { return "salivo_hash_bytes|int|int,int"; }
+    if (name == "rtcallfn1") { return "rtcallptr1|int|int,int|ir"; }
+    if (name == "rtdeflate") { return "salivo_deflate|int|int,int,int,int,int,int"; }
+    if (name == "rtdeflatebound") { return "salivo_deflate_bound|int|int"; }
+    if (name == "rtinflate") { return "salivo_inflate|int|int,int,int,int,int"; }
+    if (name == "rtcrc32") { return "salivo_crc32|int|int,int"; }
+    if (name == "rtadler32") { return "salivo_adler32|int|int,int"; }
+    if (name == "rtbufstr") { return "salivo_buf_str|string|int,int"; }
+    if (name == "rtenvlist") { return "salivo_env_list_str|string|"; }
+    if (name == "rtenvset") { return "salivo_env_set|int|string,string"; }
+    if (name == "rtenvunset") { return "salivo_env_unset|int|string"; }
+    if (name == "rttempdir") { return "salivo_temp_dir_str|string|"; }
+    if (name == "rttempfile") { return "salivo_temp_file_str|string|string"; }
+    if (name == "rtfsrename") { return "salivo_fs_rename|int|string,string"; }
+    if (name == "rtfschmod") { return "salivo_fs_chmod|int|string,int"; }
+    if (name == "rtfssymlink") { return "salivo_fs_symlink|int|string,string"; }
+    if (name == "rtfsreadlink") { return "salivo_fs_readlink_str|string|string"; }
+    if (name == "rtfsissymlink") { return "salivo_fs_is_symlink|int|string"; }
+    if (name == "rtwatchopen") { return "salivo_watch_open|int|string"; }
+    if (name == "rtwatchnext") { return "salivo_watch_next_str|string|int,int"; }
+    if (name == "rtwatchclose") { return "salivo_watch_close|int|int"; }
+    if (name == "rtmmapopen") { return "salivo_mmap_open|int|string,int"; }
+    if (name == "rtmmapaddr") { return "salivo_mmap_addr|int|int"; }
+    if (name == "rtmmaplen") { return "salivo_mmap_len|int|int"; }
+    if (name == "rtmmapclose") { return "salivo_mmap_close|int|int"; }
+    if (name == "rtnetlastrecv") { return "salivo_net_last_recv|int|"; }
+    if (name == "rttempmkdir") { return "salivo_temp_mkdir_str|string|string"; }
+    if (name == "rtchildopen") { return "salivo_child_open|int|string"; }
+    if (name == "rtchildwrite") { return "salivo_child_write|int|int,string"; }
+    if (name == "rtchildcloseinput") { return "salivo_child_close_input|int|int"; }
+    if (name == "rtchildread") { return "salivo_child_read_str|string|int,int,int"; }
+    if (name == "rtchildeof") { return "salivo_child_eof|int|int,int"; }
+    if (name == "rtchildwait") { return "salivo_child_wait|int|int,int"; }
+    if (name == "rtchildkill") { return "salivo_child_kill|int|int"; }
+    if (name == "rtchildfree") { return "salivo_child_free|int|int"; }
+    if (name == "rtrsakeypem") { return "salivo_rsa_key_pem_str|string|string"; }
+    if (name == "rtrsakeyjwk") { return "salivo_rsa_key_jwk_str|string|string,string"; }
+    if (name == "rtrs256verify") { return "salivo_rs256_verify|int|string,string,string"; }
+    if (name == "rtrs256sign") { return "salivo_rs256_sign_str|string|string,string"; }
+    if (name == "rtcallfn2") { return "rtcallptr2|int|int,int,int|ir"; }
+    if (name == "rtintstr") { return "rtintstr|string|int"; }
+    if (name == "rtisallocated") { return "salivo_crt_salivo_is_allocated|int|int"; }
+    if (name == "rtlower") { return "rtlower|string|string"; }
+    if (name == "rtmemcloneval") { return "rtmemcloneval|int|int,int|ir"; }
+    if (name == "rtmemclonevalfloat") { return "rtmemclonevalfloat|float|int,int|ir"; }
+    if (name == "rtmemcopy") { return "rtmemcopy|void|int,int,int"; }
+    if (name == "rtarcinit") { return "salivo_arc_init_i|int|int"; }
+    if (name == "rtarcretain") { return "salivo_arc_retain_i|int|int"; }
+    if (name == "rtarcrelease") { return "salivo_arc_release_i|int|int"; }
+    if (name == "rtarccount") { return "salivo_arc_count_i|int|int"; }
+    if (name == "rtmemfill") { return "rtmemfill|void|int,int,int"; }
+    if (name == "rtmemmove") { return "rtmemmove|void|int,int,int"; }
+    if (name == "rtmemmoveval") { return "rtmemmoveval|int|int,int|ir"; }
+    if (name == "rtmemmovevalfloat") { return "rtmemmovevalfloat|float|int,int|ir"; }
+    if (name == "rtmemmovevalbyte") { return "rtmemmovevalbyte|int|int,int|ir"; }
+    if (name == "rtmemreadval8") { return "rtmemreadval8|byte|int,int|ir"; }
+    if (name == "rtvecclone") { return "rtvecclone|int|int|ir"; }
+    if (name == "rtstringclone") { return "rtstringclone|int|int|ir"; }
+    if (name == "rtmemreadvalstr") { return "rtmemreadvalstr|string|int,int|ir"; }
+    if (name == "rtmemwritevalstr") { return "rtmemwritevalstr|void|int,int,string|ir"; }
+    if (name == "rtmemmovevalstr") { return "rtmemmovevalstr|string|int,int|ir"; }
+    if (name == "rtmemreadvalvec") { return "rtmemreadvalvec|Any|int,int|ir"; }
+    if (name == "rtmemclonevalvec") { return "rtmemclonevalvec|Any|int,int|ir"; }
+    if (name == "rtmemwritevalvec") { return "rtmemwritevalvec|void|int,int,Any|ir"; }
+    if (name == "rtmemmovevalvec") { return "rtmemmovevalvec|Any|int,int|ir"; }
+    if (name == "rtmemwriteval8") { return "rtmemwriteval8|void|int,int,byte|ir"; }
+    if (name == "rtmemmoveval8") { return "rtmemmoveval8|byte|int,int|ir"; }
+    if (name == "rtmemreadbyte") { return "rtmemreadbyte|int|int,int|ir"; }
+    if (name == "rtmemreadi64") { return "rtmemreadi64|int|int,int|ir"; }
+    if (name == "rtmemreadu32" || name == "rtmemreadi32" || name == "rtmemreadu16" || name == "rtmemreadi16") { return name + "|int|int,int|ir"; }
+    if (name == "rtmemreadf32") { return "rtmemreadf32|float|int,int|ir"; }
+    if (name == "rtmemwritei32" || name == "rtmemwritei16") { return name + "|void|int,int,int|ir"; }
+    if (name == "rtmemwritef32") { return "rtmemwritef32|void|int,int,float|ir"; }
+    if (len(name) == 10 && slice(name, 0, 9) == "rtcallptr") {
+        let ar = rtcharat(name, 9) - 48;
+        if (ar >= 0 && ar <= 6) {
+            let mut ps = "int";
+            let mut ai = 0;
+            while (ai < ar) { ps = ps + ",int"; ai = ai + 1; }
+            return name + "|int|" + ps + "|ir";
+        }
+    }
+    if (name == "rtmemreadval") { return "rtmemreadval|int|int,int|ir"; }
+    if (name == "rtmemreadvalfloat") { return "rtmemreadvalfloat|float|int,int|ir"; }
+    if (name == "rtmemwritebyte") { return "rtmemwritebyte|void|int,int,int|ir"; }
+    if (name == "rtmemwritei64") { return "rtmemwritei64|void|int,int,int|ir"; }
+    if (name == "rtmemwriteval") { return "rtmemwriteval|void|int,int,int|ir"; }
+    if (name == "rtmemwritevalfloat") { return "rtmemwritevalfloat|void|int,int,float|ir"; }
+    if (name == "rtsqrt") { return "rtsqrt|float|float|ir"; }
+    if (name == "rtmutexcreate") { return "salivo_mutex_create|int|"; }
+    if (name == "rtmutexislocked") { return "salivo_mutex_is_locked|int|int"; }
+    if (name == "rtmutexlock") { return "salivo_mutex_lock|int|int"; }
+    if (name == "rtmutexowner") { return "salivo_mutex_owner|int|int"; }
+    if (name == "rtmutextrylock") { return "salivo_mutex_try_lock|int|int"; }
+    if (name == "rtmutexunlock") { return "salivo_mutex_unlock|int|int"; }
+    if (name == "rtnetaccept") { return "salivo_net_accept|int|int"; }
+    if (name == "rtnetclose") { return "salivo_net_close|int|int"; }
+    if (name == "rtnetconnect") { return "salivo_net_connect|int|int"; }
+    if (name == "rtnetconnectaddr") { return "salivo_net_connect_addr|int|string,int"; }
+    if (name == "rtnetgetpeeripv4") { return "salivo_net_get_peer_ipv4|int|int"; }
+    if (name == "rtnetgetpeerip") { return "salivo_net_get_peer_ip|string|int"; }
+    if (name == "rtnetgetpeerport") { return "salivo_net_get_peer_port|int|int"; }
+    if (name == "rtnetlisten") { return "salivo_net_listen|int|int"; }
+    if (name == "rtnetlistenaddr") { return "salivo_net_listen_addr|int|string,int"; }
+    if (name == "rtnetrecv") { return "salivo_net_recv|string|int,int"; }
+    if (name == "rtnetresolve") { return "salivo_net_resolve|string|string"; }
+    if (name == "rtnetreverselookup") { return "salivo_net_reverse_lookup|string|string"; }
+    if (name == "rtnetsend") { return "salivo_net_send|int|int,string"; }
+    if (name == "rtnetsendbuf") { return "salivo_net_send_buf|int|int,string,int"; }
+    if (name == "rtpanic") { return "salivo_crt_rtpanic|void|string"; }
+    if (name == "rtprocesscwd") { return "salivo_process_cwd|string|"; }
+    if (name == "rtptrtostr") { return "salivo_ptr_to_str|string|int"; }
+    if (name == "rtrandomint") { return "salivo_random_int|int|"; }
+    if (name == "rtreadfloat") { return "rtreadfloat|float|"; }
+    if (name == "rtreadint") { return "rtreadint|int|"; }
+    if (name == "rtreadline") { return "rtreadline|string|"; }
+    if (name == "rtreallocate") { return "salivo_crt_salivo_reallocate|int|int,int,int,int"; }
+    if (name == "rtruntimeprocesstimers") { return "salivo_runtime_process_timers|int|"; }
+    if (name == "rtrwlockcreate") { return "salivo_rwlock_create|int|"; }
+    if (name == "rtrwlockiswritelocked") { return "salivo_rwlock_is_write_locked|int|int"; }
+    if (name == "rtrwlockread") { return "salivo_rwlock_read|int|int"; }
+    if (name == "rtrwlockreadercount") { return "salivo_rwlock_reader_count|int|int"; }
+    if (name == "rtrwlocktryread") { return "salivo_rwlock_try_read|int|int"; }
+    if (name == "rtrwlocktrywrite") { return "salivo_rwlock_try_write|int|int"; }
+    if (name == "rtrwlockunlockread") { return "salivo_rwlock_unlock_read|int|int"; }
+    if (name == "rtrwlockunlockwrite") { return "salivo_rwlock_unlock_write|int|int"; }
+    if (name == "rtrwlockwrite") { return "salivo_rwlock_write|int|int"; }
+    if (name == "rtscopecancel") { return "salivo_scope_cancel|int|int"; }
+    if (name == "rtscopecreate") { return "salivo_scope_create|int|"; }
+    if (name == "rtscopejoin") { return "salivo_scope_join|int|int,int"; }
+    if (name == "rtscopejoinall") { return "salivo_scope_join_all|int|int"; }
+    if (name == "rtscopespawn") { return "salivo_scope_spawn|int|int,int"; }
+    if (name == "rtscopewait") { return "salivo_scope_wait|int|int"; }
+    if (name == "rtscopewaitall") { return "salivo_scope_wait_all|int|int"; }
+    if (name == "rtscopewaitany") { return "salivo_scope_wait_any|int|int"; }
+    if (name == "rtsleepms") { return "salivo_sleep_ms|void|int"; }
+    if (name == "rtsleepnanos") { return "salivo_sleep_nanos|void|int"; }
+    if (name == "rtsqlitebegin") { return "salivo_sqlite_begin|int|int"; }
+    if (name == "rtsqliteclose") { return "salivo_sqlite_close|int|int"; }
+    if (name == "rtsqlitecolumncount") { return "salivo_sqlite_column_count|int|int"; }
+    if (name == "rtsqlitecolumnint") { return "salivo_sqlite_column_int|int|int,int"; }
+    if (name == "rtsqlitecolumnname") { return "salivo_sqlite_column_name|string|int,int"; }
+    if (name == "rtsqlitecolumntext") { return "salivo_sqlite_column_text|string|int,int"; }
+    if (name == "rtsqlitecommit") { return "salivo_sqlite_commit|int|int"; }
+    if (name == "rtsqliteexecute") { return "salivo_sqlite_execute|int|int,string"; }
+    if (name == "rtsqlitefinalize") { return "salivo_sqlite_finalize|int|int"; }
+    if (name == "rtsqlitelastinsertid") { return "salivo_sqlite_last_insert_id|int|int"; }
+    if (name == "rtsqliteopen") { return "salivo_sqlite_open|int|string"; }
+    if (name == "rtsqliteprepare") { return "salivo_sqlite_prepare|int|int,string"; }
+    if (name == "rtsqlitequeryjson") { return "salivo_sqlite_query_json|string|int,string"; }
+    if (name == "rtsqliterollback") { return "salivo_sqlite_rollback|int|int"; }
+    if (name == "rtsqliterowsaffected") { return "salivo_sqlite_rows_affected|int|int"; }
+    if (name == "rtsqlitestep") { return "salivo_sqlite_step|int|int"; }
+    if (name == "rtstrfloat") { return "rtstrfloat|float|string"; }
+    if (name == "rtstrint") { return "rtstrint|int|string"; }
+    if (name == "rtstrlen") { return "rtstrlen|int|string"; }
+    if (name == "rtstrtoptr") { return "rtstrtoptr|int|string"; }
+    if (name == "rtsubstr") { return "rtsubstr|string|string,int,int"; }
+    if (name == "rtsystem") { return "salivo_crt_salivo_system|int|string"; }
+    if (name == "rttaskcancel") { return "salivo_task_cancel|int|int"; }
+    if (name == "rttaskdequeueready") { return "salivo_task_dequeue_ready|int|"; }
+    if (name == "rttaskdestroy") { return "salivo_task_destroy|int|int"; }
+    if (name == "rttaskenqueueready") { return "salivo_task_enqueue_ready|int|int"; }
+    if (name == "rttaskexecute") { return "salivo_task_execute|int|int"; }
+    if (name == "rttaskfail") { return "salivo_task_fail|int|int,string"; }
+    if (name == "rttaskgetresult") { return "salivo_task_get_result|int|int"; }
+    if (name == "rttaskgetstate") { return "salivo_task_get_state|int|int"; }
+    if (name == "rttaskiscancelled") { return "salivo_task_is_cancelled|int|int"; }
+    if (name == "rttaskisfailed") { return "salivo_task_is_failed|int|int"; }
+    if (name == "rttaskreadyqueueempty") { return "salivo_task_ready_queue_empty|int|"; }
+    if (name == "rttaskreadyqueuesize") { return "salivo_task_ready_queue_size|int|"; }
+    if (name == "rttasksetstate") { return "salivo_task_set_state|int|int,int"; }
+    if (name == "rttaskspawn") { return "salivo_task_spawn|int|int"; }
+    if (name == "rttaskspawnfn") { return "salivo_task_spawn_fn|int|int,int"; }
+    if (name == "rttaskspawnval") { return "salivo_task_spawn_val|int|int"; }
+    if (name == "rtthreadcurrentid") { return "salivo_thread_current_id|int|"; }
+    if (name == "rtthreadjoin") { return "salivo_thread_join|int|int"; }
+    if (name == "rtthreadsleep") { return "salivo_thread_sleep_ms|void|int"; }
+    if (name == "rtthreadspawn") { return "salivo_thread_spawn|int|int,int"; }
+    if (name == "rtthreadyield") { return "salivo_thread_yield|void|"; }
+    if (name == "rttimenowms") { return "salivo_time_now_ms|int|"; }
+    if (name == "rttimercancel") { return "salivo_timer_cancel|int|int"; }
+    if (name == "rttimercreate") { return "salivo_timer_create|int|int"; }
+    if (name == "rttimerisactive") { return "salivo_timer_is_active|int|int"; }
+    if (name == "rttokencancel") { return "salivo_token_cancel|int|int"; }
+    if (name == "rttokencreate") { return "salivo_token_create|int|"; }
+    if (name == "rttokeniscancelled") { return "salivo_token_is_cancelled|int|int"; }
+    if (name == "rttrim") { return "rttrim|string|string"; }
+    if (name == "rtupper") { return "rtupper|string|string"; }
+    return runtimeModuleIntrinsic(name);
+}
+
+/// Entry `name` of a runtime-module registry (";name|field|field;..." in an environment variable
+/// that lowerRuntimeSyntax fills), without the name and its bar; "" when absent
+pub func rtmRegistryEntry(key: string, name: string) -> string {
+    // Indexed once into the scratch cache ("rtm|<key>|<name>" -> "=<fields>"): the linear scan of the
+    // registry per lookup was 70% of a hello-world compile. rtmRegister (main.sal) and scratchCacheClear
+    // drop the marker "rtm#<key>", so the next lookup indexes again.
+    let mark = "rtm#" + key;
+    if (scratchCacheGet(mark) == "") {
+        let reg = env(key, "");
+        let n = len(reg);
+        let mut i = 0;
+        while (i < n) {
+            if (rtcharat(reg, i) == 59) {
+                let mut j = i + 1;
+                let mut bar = 0 - 1;
+                while (j < n && rtcharat(reg, j) != 59) {
+                    if (bar < 0 && rtcharat(reg, j) == 124) { bar = j; }
+                    j = j + 1;
+                }
+                if (bar > i + 1) {
+                    scratchCachePut("rtm|" + key + "|" + slice(reg, i + 1, bar), "=" + slice(reg, bar + 1, j));
+                }
+                i = j;
+            } else {
+                i = i + 1;
+            }
+        }
+        scratchCachePut(mark, "1");
+    }
+    let v = scratchCacheGet("rtm|" + key + "|" + name);
+    if (v == "") { return ""; }
+    return slice(v, 1, len(v));
+}
+
+/// Field idx of a "|"-separated registry entry
+pub func rtmField(entry: string, idx: int) -> string {
+    let n = len(entry);
+    let mut field = 0;
+    let mut start = 0;
+    let mut i = 0;
+    while (i <= n) {
+        if (i == n || rtcharat(entry, i) == 124) {
+            if (field == idx) { return slice(entry, start, i); }
+            field = field + 1;
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    return "";
+}
+
+/// Type the semantic analyzer sees for an ABI type of a runtime-module declaration: every integer is `int`
+pub func rtmSemType(abi: string) -> string {
+    if (abi == "i32" || abi == "u8" || abi == "u32" || abi == "i16" || abi == "u16") { return "int"; }
+    if (abi == "f32") { return "float"; }
+    return abi;
+}
+
+/// Builtins of runtime and std modules (D8.14), each an intrinsic lowered inline by the backend ("ir" marker):
+/// the atomics (`atomicAdd(addr, v)` ...), thread-local access (`rttlsget_<name>()`, `rttlsset_<name>(v)`,
+/// `rttlsaddr_<name>()`, written by lowerRuntimeSyntax for `threadlocal` declarations) and OS imports
+/// (`extern "lib" func ...;`, ABI types in the "x:" marker: "x:<return>:<params>").
+pub func runtimeModuleIntrinsic(name: string) -> string {
+    if (name == "atomicLoad" || name == "atomicLoadRelaxed") { return name + "|int|int|ir"; }
+    if (name == "atomicStore" || name == "atomicStoreRelaxed") { return name + "|void|int,int|ir"; }
+    if (name == "atomicAdd" || name == "atomicXchg" || name == "atomicAnd" || name == "atomicOr") { return name + "|int|int,int|ir"; }
+    if (name == "atomicCas") { return "atomicCas|int|int,int,int|ir"; }
+    if (name == "fence") { return "fence|void||ir"; }
+    let k = len(name);
+    if (k > 9 && slice(name, 0, 5) == "rttls") {
+        let kind = slice(name, 5, 9);
+        let tv = slice(name, 9, k);
+        let sem = rtmSemType(rtmField(rtmRegistryEntry("SALIVO_RT_TLS", tv), 0));
+        if (sem == "") { return ""; }
+        if (kind == "get_") { return name + "|" + sem + "||ir"; }
+        if (kind == "set_") { return name + "|void|" + sem + "|ir"; }
+        if (kind == "adr_") { return name + "|int||ir"; }
+        return "";
+    }
+    let entry = rtmRegistryEntry("SALIVO_RT_EXT", name);
+    if (entry != "") {
+        let abi_ret = rtmField(entry, 1);
+        let abi_params = rtmField(entry, 2);
+        let mut sem_params = "";
+        let np = len(abi_params);
+        let mut start = 0;
+        let mut i = 0;
+        while (i <= np && np > 0) {
+            if (i == np || rtcharat(abi_params, i) == 44) {
+                if (start > 0) { sem_params = sem_params + ","; }
+                sem_params = sem_params + rtmSemType(slice(abi_params, start, i));
+                start = i + 1;
+            }
+            i = i + 1;
+        }
+        let mut link = rtmField(entry, 3);
+        if (link == "") { link = name; }
+        return link + "|" + rtmSemType(abi_ret) + "|" + sem_params + "|x:" + abi_ret + ":" + abi_params;
+    }
+    return "";
+}
+
+/// Stage 36.1 async runtime intrinsic, read from the canonical ABI definition shared with the host
+/// compiler (crates/salivo_backend/src/salivo_aio_abi.def): "<C symbol>|<return type>|<param types>", or ""
+pub func aioIntrinsic(name: string) -> string {
+    return abiDefIntrinsic(name, "salivo_aio_abi.def", "stage36.aio.def");
+}
+
+/// Signature of `name` from a runtime ABI definition file in crates/salivo_backend/src
+pub func abiDefIntrinsic(name: string, file: string, cache_key: string) -> string {
+    let mut def = scratchCacheGet(cache_key);
+    if (def == "") {
+        let mut dir = env("SALIVO_STAGE3_DIR", "compiler/stage3");
+        if (len(dir) > 4 && (slice(dir, 0, 4) == "\\\\?\\" || slice(dir, 0, 4) == "//?/")) {
+            dir = slice(dir, 4, len(dir));
+        }
+        let res = readStr(pathJoin(dir, "../../crates/salivo_backend/src/" + file));
+        if (!res.is_ok) { return ""; }
+        def = res.value;
+        scratchCachePut(cache_key, def);
+    }
+    let n = len(def);
+    let nl = len(name);
+    let mut i = 0;
+    while (i < n) {
+        let mut j = i;
+        while (j < n && rtcharat(def, j) != 10) { j = j + 1; }
+        if (j - i > nl && rtcharat(def, i + nl) == 124 && slice(def, i, i + nl) == name) {
+            // Columns 1..3 (symbol, return, params) end at the third '|' after the name
+            let start = i + nl + 1;
+            let mut k = start;
+            let mut bars = 0;
+            while (k < j && bars < 3) {
+                if (rtcharat(def, k) == 124) { bars = bars + 1; }
+                k = k + 1;
+            }
+            return slice(def, start, k - 1);
+        }
+        i = j + 1;
+    }
+    return "";
+}
+
+/// Field idx (0 symbol, 1 return type, 2 parameter types) of a runtime intrinsic signature, or ""
+pub func runtimeIntrinsicPart(name: string, idx: int) -> string {
+    let sig = runtimeIntrinsic(name);
+    let n = len(sig);
+    let mut field = 0;
+    let mut start = 0;
+    let mut i = 0;
+    while (i <= n) {
+        if (i == n || rtcharat(sig, i) == 124) {
+            if (field == idx) {
+                return slice(sig, start, i);
+            }
+            field = field + 1;
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    return "";
+}

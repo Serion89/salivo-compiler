@@ -1,0 +1,161 @@
+module compiler.stage3.optimizer.sccp;
+// SPDX-License-Identifier: FSL-1.1-Apache-2.0
+
+><salivo.std.collections::{Vec, vecNew, veccap, push, get, veclen, HashMap, mapNew, put, has, lookupOr};
+><compiler.stage3.ssa::{SsaInstruction};
+><compiler.stage3.optimizer.optimizer_verifier::{optCopyText, optIsValueRef, computeDominators, domDominates};
+
+/// Number of `store` instructions per binding name (a parameter with none is never reassigned)
+pub func storeCounts(insts: Vec<SsaInstruction>) -> HashMap<string, int> {
+    let mut counts = mapNew<string, int>();
+    let mut k = 0;
+    while (k < veclen<SsaInstruction>(insts)) {
+        let inst = get<SsaInstruction>(insts, k);
+        if (inst.opcode == "store" && inst.str_val != "") {
+            counts = put<string, int>(counts, inst.str_val, lookupOr<string, int>(counts, inst.str_val, 0) + 1);
+        }
+        k = k + 1;
+    }
+    return counts;
+}
+
+/// Store-to-load forwarding for single-assignment bindings: a named read (`var x`, a slot load) of a
+/// binding stored exactly once becomes a pure copy of the stored value when that store dominates the
+/// read. Copy propagation then lets later passes see through the binding.
+pub func forwardSingleStores(insts: Vec<SsaInstruction>) -> Vec<SsaInstruction> {
+    let n = veclen<SsaInstruction>(insts);
+    if (n == 0) {
+        return insts;
+    }
+    let base = get<SsaInstruction>(insts, 0).id;
+    let counts = storeCounts(insts);
+    // binding -> index of its only store
+    let mut store_at = mapNew<string, int>();
+    let mut k = 0;
+    while (k < n) {
+        let inst = get<SsaInstruction>(insts, k);
+        if (inst.opcode == "store" && inst.str_val != "" && lookupOr<string, int>(counts, inst.str_val, 0) == 1) {
+            store_at = put<string, int>(store_at, inst.str_val, k);
+        }
+        k = k + 1;
+    }
+    let dom = computeDominators(insts);
+    if (!dom.ok) {
+        return insts;
+    }
+    let mut res = veccap<SsaInstruction>(n);
+    let mut changed = false;
+    k = 0;
+    while (k < n) {
+        let inst = get<SsaInstruction>(insts, k);
+        let mut out = inst;
+        if (inst.opcode == "var" && inst.callee != "" && has<string, int>(store_at, inst.callee)) {
+            let si = lookupOr<string, int>(store_at, inst.callee, 0);
+            let st = get<SsaInstruction>(insts, si);
+            let sb = get<int>(dom.block_of, si);
+            let rb = get<int>(dom.block_of, k);
+            let dominated = (sb == rb && si < k) || (sb != rb && get<int>(dom.rpo_num, rb) >= 0 && domDominates(dom, sb, rb));
+            if (dominated && optIsValueRef(st.op1, base, st.id) && st.op1 < inst.id) {
+                out = SsaInstruction {
+                    id: inst.id,
+                    opcode: "var",
+                    dest_var: inst.dest_var,
+                    op1: st.op1,
+                    op2: 0,
+                    op3: 0,
+                    fn_name: optCopyText(inst.fn_name),
+                    callee: "",
+                    str_val: "",
+                    label: optCopyText(inst.label),
+                    type_name: optCopyText(inst.type_name),
+                    nest: inst.nest,
+                    nest_ty: inst.nest_ty,
+                    line: inst.line,
+                };
+                changed = true;
+            }
+        }
+        res = push<SsaInstruction>(res, out);
+        k = k + 1;
+    }
+    if (!changed) {
+        return insts;
+    }
+    return res;
+}
+
+/// Conditional constant propagation over control flow: after constant folding, a `cond_br` whose
+/// condition is a known constant becomes an unconditional jump, and blocks no longer reachable from
+/// the entry are removed. Functions with phi nodes keep their blocks (an incoming edge would dangle).
+pub func propagateConditionalConstants(insts: Vec<SsaInstruction>) -> Vec<SsaInstruction> {
+    let n = veclen<SsaInstruction>(insts);
+    if (n == 0) {
+        return insts;
+    }
+    let base = get<SsaInstruction>(insts, 0).id;
+    let mut consts = mapNew<int, int>();
+    let mut has_phi = false;
+    let mut k = 0;
+    while (k < n) {
+        let inst = get<SsaInstruction>(insts, k);
+        let int_like = inst.type_name == "int" || inst.type_name == "bool" || inst.type_name == "i64" || inst.type_name == "i1" || inst.type_name == "";
+        if (inst.opcode == "const" && int_like) {
+            consts = put<int, int>(consts, inst.id, inst.op1);
+        } else if (inst.opcode == "var" && inst.callee == "" && optIsValueRef(inst.op1, base, inst.id) && has<int, int>(consts, inst.op1)) {
+            // a pure copy of a constant is that constant
+            consts = put<int, int>(consts, inst.id, lookupOr<int, int>(consts, inst.op1, 0));
+        }
+        if (inst.opcode == "phi") { has_phi = true; }
+        k = k + 1;
+    }
+    let mut folded = veccap<SsaInstruction>(n);
+    let mut any = false;
+    k = 0;
+    while (k < n) {
+        let inst = get<SsaInstruction>(insts, k);
+        if (inst.opcode == "cond_br" && optIsValueRef(inst.op1, base, inst.id) && has<int, int>(consts, inst.op1)) {
+            // branches resolve by label name; a numeric label id in op2 could read as a value reference
+            let mut target = inst.label;
+            if (lookupOr<int, int>(consts, inst.op1, 0) != 0) { target = inst.callee; }
+            folded = push<SsaInstruction>(folded, SsaInstruction {
+                id: inst.id,
+                opcode: "br",
+                dest_var: 0,
+                op1: 0,
+                op2: 0,
+                op3: 0,
+                fn_name: optCopyText(inst.fn_name),
+                callee: "",
+                str_val: "",
+                label: optCopyText(target),
+                type_name: "void",
+                nest: inst.nest,
+                nest_ty: inst.nest_ty,
+                line: inst.line,
+            });
+            any = true;
+        } else {
+            folded = push<SsaInstruction>(folded, inst);
+        }
+        k = k + 1;
+    }
+    if (!any) {
+        return insts;
+    }
+    if (has_phi) {
+        return folded;
+    }
+    let dom = computeDominators(folded);
+    if (!dom.ok) {
+        return insts;
+    }
+    let mut res = veccap<SsaInstruction>(n);
+    k = 0;
+    while (k < n) {
+        if (get<int>(dom.rpo_num, get<int>(dom.block_of, k)) >= 0) {
+            res = push<SsaInstruction>(res, get<SsaInstruction>(folded, k));
+        }
+        k = k + 1;
+    }
+    return res;
+}

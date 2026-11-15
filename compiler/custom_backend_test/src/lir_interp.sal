@@ -1,0 +1,787 @@
+module compiler.custom_backend_test.lir_interp;
+// SPDX-License-Identifier: FSL-1.1-Apache-2.0
+
+// LIR interpreter (dev and test only): the reference semantics for optimizer and codegen tests.
+// Memory ipSetS one zeroed native buffer addressed from 0; addresses below 4096 trap (null page).
+//   [4096, 2 MiB)   globals (laid out in order, aligned)
+//   [2 MiB, 4 MiB)  stack: one bump region, frames pop on return
+//   [4 MiB, 16 MiB) heap: bump allocator for malloc (free ipSetS a no-op)
+// Integer values are kept in canonical form: sign-extended to 64 bits (i1 ipSetS 0 or 1).
+// Float values are IEEE bit patterns (f32 in the low 32 bits). Function addresses are
+// IP_FN_BASE + 16 * index (externs: IP_EX_BASE + 16 * index).
+// Host externs: print_i64, print_char, print_str, print_f64, malloc, free, exit, abort.
+
+><salivo.std.collections::{Vec, vecNew, push, get, veclen};
+><salivo.std.mem::{alloczero, dealloc, readi64, writei64, readbyte, writebyte, readval, writeval};
+><compiler.stage3.native.rawvec::{rvNew, rvLen, rvGet, rvSet, rvPush, rvFree, rvFilled};
+><compiler.stage3.native.lir::{LirModule, LirFunc, lirSymName, lirFindSym, lirNumFuncs, lirFunc, lirFindFuncSym, lirFindGlobal, lirFindExtern, lirNumVregs, lirNumSlots, lirEntry, lirFirst, lirNext, lirOp, lirTy, lirDst, lirNArgs, lirImm, lirImm2, lirSymOf, lirArg, lirVregType, lirBlockParam, lirBlockParamCount, lirBits, lirBytes, lirIsFloat, fget, mget, mlen, F_SSIZE, F_SALIGN, M_GSYM, M_GALIGN, M_GOFF, M_GLEN, M_GDATA, M_RGLOB, M_ROFF, M_RSYM, M_RADD, M_ESYM, T_I1, T_I8, T_I16, T_I32, T_I64, T_F32, T_F64, T_PTR, OP_ICONST, OP_FCONST, OP_ADD, OP_SUB, OP_MUL, OP_SDIV, OP_UDIV, OP_SREM, OP_UREM, OP_AND, OP_OR, OP_XOR, OP_SHL, OP_LSHR, OP_ASHR, OP_NEG, OP_NOT, OP_CLZ, OP_BSWAP, OP_FADD, OP_FSUB, OP_FMUL, OP_FDIV, OP_FNEG, OP_FSQRT, OP_ICMP, OP_FCMP, OP_SELECT, OP_CHK, OP_SEXT, OP_ZEXT, OP_TRUNC, OP_SITOFP, OP_UITOFP, OP_FPTOSI, OP_FPTOUI, OP_FPEXT, OP_FPTRUNC, OP_BITCAST, OP_LOAD, OP_STORE, OP_ADDRSLOT, OP_ADDRSYM, OP_GEP, OP_MEMCPY, OP_MEMSET, OP_MEMMOVE, OP_ATOMIC, OP_FENCE, OP_TLSADDR, OP_CALL, OP_CALLIND, OP_BR, OP_CBR, OP_SWITCH, OP_RET, OP_UNREACHABLE, OP_TRAP, P_EQ, P_NE, P_SLT, P_SLE, P_SGT, P_SGE, P_ULT, P_ULE, P_UGT, P_UGE, F_OEQ, F_ONE, F_OLT, F_OLE, F_OGT, F_OGE, F_UNO, F_UNE, A_LOAD, A_STORE, A_ADD, A_XCHG, A_AND, A_OR, A_CAS, OP_VSPLAT, OP_VOP, OP_VCVT, OP_VLOAD, OP_VSTORE, OP_VZU};
+
+const IP_MEM_SIZE: int = 16777216;
+const IP_GLOBAL_BASE: int = 4096;
+const IP_STACK_BASE: int = 2097152;
+const IP_STACK_END: int = 4194304;
+const IP_HEAP_BASE: int = 4194304;
+const IP_FN_BASE: int = 68719476736;      // 0x1000000000
+const IP_EX_BASE: int = 137438953472;     // 0x2000000000
+const IP_MAX_STEPS: int = 50000000;
+const IP_MAX_DEPTH: int = 2000;
+
+// interpreter state slots (rawvec)
+const IP_S_MEM: int = 0;       // native base address of the memory buffer
+const IP_S_SP: int = 1;
+const IP_S_HP: int = 2;
+const IP_S_STEPS: int = 3;
+const IP_S_STATUS: int = 4;    // 0 running, 1 trapped, 2 exited
+const IP_S_EXIT: int = 5;
+const IP_S_SCRATCH: int = 6;   // 8 native bytes for float bit conversions
+const IP_S_GADDR: int = 7;     // rawvec: address of each global
+const IP_S_DEPTH: int = 8;
+const IP_S_TRAPMSG: int = 9;   // index into the trap message table
+const IP_S_N: int = 10;
+
+struct Interp { m: LirModule, s: int }
+
+func ipGet(it: Interp, k: int) -> int { return rvGet(it.s, k); }
+func ipSetS(it: Interp, k: int, v: int) { rvSet(it.s, k, v); }
+
+func ipTrapName(k: int) -> string {
+    if (k == 1) { return "trap instruction"; }
+    if (k == 2) { return "unreachable executed"; }
+    if (k == 3) { return "integer division by zero"; }
+    if (k == 4) { return "integer division overflow"; }
+    if (k == 5) { return "memory access out of bounds"; }
+    if (k == 6) { return "out of memory"; }
+    if (k == 7) { return "stack overflow"; }
+    if (k == 8) { return "step limit exceeded"; }
+    if (k == 9) { return "call to an unknown function"; }
+    if (k == 10) { return "float to integer conversion out of range"; }
+    if (k == 11) { return "abort called"; }
+    if (k == 12) { return "bad function pointer"; }
+    if (k == 13) { return "vector instruction (128-bit values are not interpretable)"; }
+    return "trap";
+}
+
+func ipTrap(it: Interp, k: int) {
+    if (ipGet(it, IP_S_STATUS) == 0) {
+        ipSetS(it, IP_S_STATUS, 1);
+        ipSetS(it, IP_S_TRAPMSG, k);
+    }
+}
+
+func ipRunning(it: Interp) -> bool { return ipGet(it, IP_S_STATUS) == 0; }
+
+// ---------------------------------------------------------------- integer helpers
+
+const IP_M32: int = 4294967295;
+
+func ipMask(bits: int) -> int {
+    if (bits >= 64) { return -1; }
+    return (1 << bits) - 1;
+}
+
+/// Canonical value of v at type ty: sign-extended (i1: 0/1).
+pub func ipNorm(v: int, ty: int) -> int {
+    let bits = lirBits(ty);
+    if (bits >= 64) { return v; }
+    if (bits == 1) { return v & 1; }
+    let x = v & ipMask(bits);
+    if (x >= (1 << (bits - 1))) { return x - (1 << bits); }
+    return x;
+}
+
+/// Zero-extended view of v at type ty (64-bit types return v unchanged).
+func ipZx(v: int, ty: int) -> int {
+    let bits = lirBits(ty);
+    if (bits >= 64) { return v; }
+    return v & ipMask(bits);
+}
+
+/// Wrapping 64-bit add (Salivo + traps on overflow).
+pub func ipWadd(a: int, b: int) -> int {
+    let lo = (a & IP_M32) + (b & IP_M32);
+    let hi = (a >> 32) + (b >> 32) + (lo >> 32);
+    return (hi << 32) | (lo & IP_M32);
+}
+
+func ipWneg(a: int) -> int { return ipWadd(~a, 1); }
+
+func ipWsub(a: int, b: int) -> int { return ipWadd(a, ipWneg(b)); }
+
+/// Wrapping 64-bit multiply via 16-bit limbs.
+pub func ipWmul(a: int, b: int) -> int {
+    let mut res = 0;
+    let mut carry = 0;
+    for (let mut k = 0; k < 4; k = k + 1) {
+        let mut t = carry;
+        for (let mut i = 0; i <= k; i = i + 1) {
+            let ai = (a >> (16 * i)) & 65535;
+            let bj = (b >> (16 * (k - i))) & 65535;
+            t = t + ai * bj;
+        }
+        res = res | ((t & 65535) << (16 * k));
+        carry = t >> 16;
+    }
+    return res;
+}
+
+/// Unsigned 64-bit a < b.
+func ipUlt(a: int, b: int) -> bool { return (a ^ (1 << 63)) < (b ^ (1 << 63)); }
+
+/// Logical right shift of a 64-bit pattern.
+func ipLshr64(a: int, s: int) -> int {
+    if (s == 0) { return a; }
+    return (a >> s) & ipMask(64 - s);
+}
+
+/// Unsigned 64-bit division (rem false) or remainder (rem true); b != 0.
+func ipUdivrem(a: int, b: int, rem: bool) -> int {
+    if (a >= 0 && b > 0) {
+        if (rem) { return a % b; }
+        return a / b;
+    }
+    let mut q = 0;
+    let mut r = 0;
+    for (let mut i = 63; i >= 0; i = i - 1) {
+        let carry = r < 0;
+        r = (r << 1) | ((a >> i) & 1);
+        if (carry || !ipUlt(r, b)) {
+            r = ipWsub(r, b);
+            q = q | (1 << i);
+        }
+    }
+    if (rem) { return r; }
+    return q;
+}
+
+func ipMinOf(ty: int) -> int {
+    let bits = lirBits(ty);
+    if (bits >= 64) { return 1 << 63; }
+    return 0 - (1 << (bits - 1));
+}
+
+func ipMaxOf(ty: int) -> int {
+    let bits = lirBits(ty);
+    if (bits >= 64) { return ~(1 << 63); }
+    return (1 << (bits - 1)) - 1;
+}
+
+/// Signed overflow flag of a op b (op 0 add, 1 sub, 2 mul) at type ty (values canonical).
+func ipChk(kind: int, a: int, b: int, ty: int) -> int {
+    let bits = lirBits(ty);
+    let lo = ipMinOf(ty);
+    let hi = ipMaxOf(ty);
+    if (bits < 64) {
+        // exact in 64 bits: |a|,|b| < 2^31, so even the product fits
+        let mut r = a + b;
+        if (kind == 1) { r = a - b; }
+        if (kind == 2) { r = a * b; }
+        if (r < lo || r > hi) { return 1; }
+        return 0;
+    }
+    if (kind == 0) {
+        if ((b > 0 && a > hi - b) || (b < 0 && a < lo - b)) { return 1; }
+        return 0;
+    }
+    if (kind == 1) {
+        if ((b < 0 && a > hi + b) || (b > 0 && a < lo + b)) { return 1; }
+        return 0;
+    }
+    if (a == 0 || b == 0) { return 0; }
+    if (a == -1) { if (b == lo) { return 1; } return 0; }
+    if (b == -1) { if (a == lo) { return 1; } return 0; }
+    let p = ipWmul(a, b);
+    if (p / a != b || p / b != a) { return 1; }
+    return 0;
+}
+
+// ---------------------------------------------------------------- float helpers
+
+func ipBitsToF(it: Interp, bits: int) -> float {
+    let p = ipGet(it, IP_S_SCRATCH);
+    writei64(p, 0, bits);
+    return readval<float>(p, 0);
+}
+
+func ipFToBits(it: Interp, x: float) -> int {
+    let p = ipGet(it, IP_S_SCRATCH);
+    writeval<float>(p, 0, x);
+    return readi64(p, 0);
+}
+
+/// f32 bit pattern to the exactly equal f64 bit pattern.
+pub func ipF32ToF64Bits(b32: int) -> int {
+    let sign = ((b32 >> 31) & 1) << 63;
+    let e = (b32 >> 23) & 255;
+    let mut m = b32 & 8388607;
+    if (e == 255) { return sign | (2047 << 52) | (m << 29); }
+    if (e == 0) {
+        if (m == 0) { return sign; }
+        let mut ex = -126;
+        while ((m & 8388608) == 0) {
+            m = m << 1;
+            ex = ex - 1;
+        }
+        m = m & 8388607;
+        return sign | ((ex + 1023) << 52) | (m << 29);
+    }
+    return sign | ((e - 127 + 1023) << 52) | (m << 29);
+}
+
+/// f64 bit pattern to f32 bit pattern, rounding to nearest even.
+pub func ipF64ToF32Bits(b64: int) -> int {
+    let sign = ((b64 >> 63) & 1) << 31;
+    let e64 = (b64 >> 52) & 2047;
+    let m64 = b64 & 4503599627370495;
+    if (e64 == 2047) {
+        if (m64 != 0) { return sign | 2143289344; }
+        return sign | 2139095040;
+    }
+    if (e64 == 0) { return sign; }
+    let mut ex = e64 - 1023;
+    let m = m64 | (1 << 52);
+    if (ex > 127) { return sign | 2139095040; }
+    let mut shift = 29;
+    if (ex < -126) { shift = 29 + (-126 - ex); }
+    if (shift > 54) { return sign; }
+    let mut q = m >> shift;
+    let rem = m & ((1 << shift) - 1);
+    let half = 1 << (shift - 1);
+    if (rem > half || (rem == half && (q & 1) == 1)) { q = q + 1; }
+    if (ex < -126) { return sign | q; }
+    if (q == 16777216) {
+        q = q >> 1;
+        ex = ex + 1;
+        if (ex > 127) { return sign | 2139095040; }
+    }
+    return sign | ((ex + 127) << 23) | (q & 8388607);
+}
+
+/// Float value of a canonical float operand of type ty.
+func ipF(it: Interp, v: int, ty: int) -> float {
+    if (ty == T_F32) { return ipBitsToF(it, ipF32ToF64Bits(v & IP_M32)); }
+    return ipBitsToF(it, v);
+}
+
+/// Canonical bits of float x at type ty.
+func ipFb(it: Interp, x: float, ty: int) -> int {
+    let b = ipFToBits(it, x);
+    if (ty == T_F32) { return ipF64ToF32Bits(b); }
+    return b;
+}
+
+// ---------------------------------------------------------------- memory
+
+func ipCheck(it: Interp, addr: int, n: int) -> bool {
+    if (addr < IP_GLOBAL_BASE || addr + n > IP_MEM_SIZE || n < 0) {
+        ipTrap(it, 5);
+        return false;
+    }
+    return true;
+}
+
+func ipLoad(it: Interp, addr: int, ty: int) -> int {
+    let n = lirBytes(ty);
+    if (!ipCheck(it, addr, n)) { return 0; }
+    let base = ipGet(it, IP_S_MEM);
+    if (n == 8) { return readi64(base, addr); }
+    let mut v = 0;
+    for (let mut k = n - 1; k >= 0; k = k - 1) { v = (v << 8) | readbyte(base, addr + k); }
+    if (lirIsFloat(ty)) { return v; }
+    return ipNorm(v, ty);
+}
+
+func ipStore(it: Interp, addr: int, ty: int, v: int) {
+    let n = lirBytes(ty);
+    if (!ipCheck(it, addr, n)) { return; }
+    let base = ipGet(it, IP_S_MEM);
+    if (n == 8) {
+        writei64(base, addr, v);
+        return;
+    }
+    for (let mut k = 0; k < n; k = k + 1) { writebyte(base, addr + k, (v >> (8 * k)) & 255); }
+}
+
+func ipMemByte(it: Interp, addr: int) -> int { return readbyte(ipGet(it, IP_S_MEM), addr); }
+
+func ipAlloc(it: Interp, size: int) -> int {
+    let p = (ipGet(it, IP_S_HP) + 15) & ~15;
+    if (p + size > IP_MEM_SIZE || size < 0) {
+        ipTrap(it, 6);
+        return 0;
+    }
+    ipSetS(it, IP_S_HP, p + size);
+    return p;
+}
+
+// ---------------------------------------------------------------- setup
+
+func ipLayoutGlobals(it: Interp) {
+    let m = it.m;
+    let gaddr = ipGet(it, IP_S_GADDR);
+    let mut p = IP_GLOBAL_BASE;
+    for (let mut g = 0; g < mlen(m, M_GSYM); g = g + 1) {
+        let al = mget(m, M_GALIGN, g);
+        if (al > 1) { p = ((p + al - 1) / al) * al; }
+        rvPush(gaddr, p);
+        let off = mget(m, M_GOFF, g);
+        for (let mut k = 0; k < mget(m, M_GLEN, g); k = k + 1) { writebyte(ipGet(it, IP_S_MEM), p + k, mget(m, M_GDATA, off + k)); }
+        p = p + mget(m, M_GLEN, g);
+    }
+    for (let mut r = 0; r < mlen(m, M_RGLOB); r = r + 1) {
+        let at = rvGet(gaddr, mget(m, M_RGLOB, r)) + mget(m, M_ROFF, r);
+        writei64(ipGet(it, IP_S_MEM), at, ipWadd(ipSymAddr(it, mget(m, M_RSYM, r)), mget(m, M_RADD, r)));
+    }
+}
+
+/// Address of a global, function or extern symbol (0 if unknown).
+func ipSymAddr(it: Interp, sym: int) -> int {
+    let g = lirFindGlobal(it.m, sym);
+    if (g >= 0) { return rvGet(ipGet(it, IP_S_GADDR), g); }
+    let f = lirFindFuncSym(it.m, sym);
+    if (f >= 0) { return IP_FN_BASE + 16 * f; }
+    let e = lirFindExtern(it.m, sym);
+    if (e >= 0) { return IP_EX_BASE + 16 * e; }
+    return 0;
+}
+
+// ---------------------------------------------------------------- host functions
+
+func ipCString(it: Interp, p: int) -> string {
+    let mut s = "";
+    let mut a = p;
+    while (ipCheck(it, a, 1) && ipMemByte(it, a) != 0) {
+        s = s + ipChr(ipMemByte(it, a));
+        a = a + 1;
+    }
+    return s;
+}
+
+func ipChr(c: int) -> string {
+    if (c == 10) { return "\n"; }
+    if (c == 9) { return "\t"; }
+    if (c >= 32 && c <= 126) {
+        let table = " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~";
+        return table:slice(c - 32, c - 31);
+    }
+    return "?";
+}
+
+/// Calls host extern `name`; returns the result (unused for void).
+func ipHost(it: Interp, name: string, args: Vec<int>) -> int {
+    if (name == "print_i64") {
+        out(intstr(get<int>(args, 0)));
+        return 0;
+    }
+    if (name == "print_char") {
+        out(ipChr(get<int>(args, 0) & 255));
+        return 0;
+    }
+    if (name == "print_str") {
+        out(ipCString(it, get<int>(args, 0)));
+        return 0;
+    }
+    if (name == "print_f64") {
+        out(ipFloatStr(ipBitsToF(it, get<int>(args, 0))));
+        return 0;
+    }
+    if (name == "malloc") { return ipAlloc(it, get<int>(args, 0)); }
+    if (name == "free") { return 0; }
+    if (name == "exit") {
+        if (ipGet(it, IP_S_STATUS) == 0) {
+            ipSetS(it, IP_S_STATUS, 2);
+            ipSetS(it, IP_S_EXIT, get<int>(args, 0));
+        }
+        return 0;
+    }
+    if (name == "abort") {
+        ipTrap(it, 11);
+        return 0;
+    }
+    ipTrap(it, 9);
+    return 0;
+}
+
+func ipFloatStr(x: float) -> string { return rtfloatstr(x); }
+
+// ---------------------------------------------------------------- execution
+
+/// Calls function index fi with argument values; returns its result (0 for void or on trap).
+func ipCall(it: Interp, fi: int, args: Vec<int>) -> int {
+    let f = lirFunc(it.m, fi);
+    if (ipGet(it, IP_S_DEPTH) >= IP_MAX_DEPTH) {
+        ipTrap(it, 7);
+        return 0;
+    }
+    ipSetS(it, IP_S_DEPTH, ipGet(it, IP_S_DEPTH) + 1);
+    let regs = rvFilled(lirNumVregs(f), 0);
+    // frame: slots on the bump stack
+    let spSaved = ipGet(it, IP_S_SP);
+    let slotAddr = rvNew();
+    let mut sp = spSaved;
+    for (let mut s = 0; s < lirNumSlots(f); s = s + 1) {
+        let al = fget(f, F_SALIGN, s);
+        if (al > 1) { sp = ((sp + al - 1) / al) * al; }
+        rvPush(slotAddr, sp);
+        let size = fget(f, F_SSIZE, s);
+        for (let mut k = 0; k < size; k = k + 1) { writebyte(ipGet(it, IP_S_MEM), sp + k, 0); }
+        sp = sp + size;
+    }
+    if (sp > IP_STACK_END) {
+        ipTrap(it, 7);
+        sp = spSaved;
+    }
+    ipSetS(it, IP_S_SP, sp);
+    let entry = lirEntry(f);
+    for (let mut k = 0; k < lirBlockParamCount(f, entry); k = k + 1) { rvSet(regs, lirBlockParam(f, entry, k), get<int>(args, k)); }
+    let result = ipRun(it, f, regs, slotAddr, entry);
+    rvFree(regs);
+    rvFree(slotAddr);
+    ipSetS(it, IP_S_SP, spSaved);
+    ipSetS(it, IP_S_DEPTH, ipGet(it, IP_S_DEPTH) - 1);
+    return result;
+}
+
+func ipV(regs: int, v: int) -> int { return rvGet(regs, v); }
+
+/// Moves branch arguments (pool offset off: target, nargs, args...) into the target's params;
+/// returns the target block.
+func ipJump(f: LirFunc, regs: int, i: int, off: int) -> int {
+    let t = lirArg(f, i, off);
+    let n = lirArg(f, i, off + 1);
+    let mut vals = vecNew<int>();
+    for (let mut k = 0; k < n; k = k + 1) { vals = push<int>(vals, rvGet(regs, lirArg(f, i, off + 2 + k))); }
+    for (let mut k = 0; k < n; k = k + 1) { rvSet(regs, lirBlockParam(f, t, k), get<int>(vals, k)); }
+    return t;
+}
+
+func ipRun(it: Interp, f: LirFunc, regs: int, slotAddr: int, entry: int) -> int {
+    let mut b = entry;
+    let mut i = lirFirst(f, b);
+    while (ipRunning(it)) {
+        ipSetS(it, IP_S_STEPS, ipGet(it, IP_S_STEPS) + 1);
+        if (ipGet(it, IP_S_STEPS) > IP_MAX_STEPS) {
+            ipTrap(it, 8);
+            return 0;
+        }
+        let op = lirOp(f, i);
+        let ty = lirTy(f, i);
+        let dst = lirDst(f, i);
+        if (op == OP_BR) {
+            b = ipJump(f, regs, i, 0);
+            i = lirFirst(f, b);
+        } else if (op == OP_CBR) {
+            if (rvGet(regs, lirArg(f, i, 0)) != 0) {
+                b = ipJump(f, regs, i, 1);
+            } else {
+                b = ipJump(f, regs, i, 3 + lirArg(f, i, 2));
+            }
+            i = lirFirst(f, b);
+        } else if (op == OP_SWITCH) {
+            let v = rvGet(regs, lirArg(f, i, 0));
+            let mut t = lirArg(f, i, 1);
+            for (let mut k = 0; k < lirArg(f, i, 2); k = k + 1) {
+                if (lirArg(f, i, 3 + k * 2) == v) { t = lirArg(f, i, 4 + k * 2); }
+            }
+            b = t;
+            i = lirFirst(f, b);
+        } else if (op == OP_RET) {
+            if (lirNArgs(f, i) == 0) { return 0; }
+            return rvGet(regs, lirArg(f, i, 0));
+        } else if (op == OP_TRAP) {
+            ipTrap(it, 1);
+            return 0;
+        } else if (op == OP_UNREACHABLE) {
+            ipTrap(it, 2);
+            return 0;
+        } else {
+            let v = ipExec(it, f, regs, slotAddr, i, op, ty);
+            if (dst >= 0) { rvSet(regs, dst, v); }
+            i = lirNext(f, i);
+        }
+    }
+    return 0;
+}
+
+func ipA(f: LirFunc, regs: int, i: int, k: int) -> int { return rvGet(regs, lirArg(f, i, k)); }
+
+func ipExec(it: Interp, f: LirFunc, regs: int, slotAddr: int, i: int, op: int, ty: int) -> int {
+    if (op == OP_ICONST) { return ipNorm(lirImm(f, i), ty); }
+    if (op == OP_FCONST) { return lirImm(f, i); }
+    if (op >= OP_ADD && op <= OP_ASHR) { return ipBinary(it, op, ty, ipA(f, regs, i, 0), ipA(f, regs, i, 1)); }
+    if (op == OP_NEG) { return ipNorm(ipWneg(ipA(f, regs, i, 0)), ty); }
+    if (op == OP_NOT) { return ipNorm(~ipA(f, regs, i, 0), ty); }
+    if (op == OP_CLZ) {
+        let bits = lirBits(ty);
+        let x = ipZx(ipA(f, regs, i, 0), ty);
+        let mut n = 0;
+        let mut k = bits - 1;
+        while (k >= 0 && ((x >> k) & 1) == 0) {
+            n = n + 1;
+            k = k - 1;
+        }
+        return n;
+    }
+    if (op == OP_BSWAP) {
+        let x = ipA(f, regs, i, 0);
+        let mut r = 0;
+        for (let mut k = 0; k < lirBytes(ty); k = k + 1) { r = (r << 8) | ((x >> (8 * k)) & 255); }
+        return ipNorm(r, ty);
+    }
+    if (op >= OP_FADD && op <= OP_FSQRT) { return ipFloatOp(it, op, ty, f, regs, i); }
+    if (op == OP_ICMP) { return ipIcmp(lirImm(f, i), ty, ipA(f, regs, i, 0), ipA(f, regs, i, 1)); }
+    if (op == OP_FCMP) { return ipFcmp(it, lirImm(f, i), ty, ipA(f, regs, i, 0), ipA(f, regs, i, 1)); }
+    if (op == OP_SELECT) {
+        if (ipA(f, regs, i, 0) != 0) { return ipA(f, regs, i, 1); }
+        return ipA(f, regs, i, 2);
+    }
+    if (op == OP_CHK) { return ipChk(lirImm(f, i), ipA(f, regs, i, 0), ipA(f, regs, i, 1), ty); }
+    if (op >= OP_SEXT && op <= OP_BITCAST) { return ipConvert(it, op, lirVregType(f, lirArg(f, i, 0)), ty, ipA(f, regs, i, 0)); }
+    if (op == OP_LOAD) { return ipLoad(it, ipWadd(ipA(f, regs, i, 0), lirImm(f, i)), ty); }
+    if (op == OP_STORE) {
+        ipStore(it, ipWadd(ipA(f, regs, i, 1), lirImm(f, i)), ty, ipA(f, regs, i, 0));
+        return 0;
+    }
+    if (op == OP_ADDRSLOT) { return rvGet(slotAddr, lirImm(f, i)); }
+    if (op == OP_ADDRSYM || op == OP_TLSADDR) { return ipSymAddr(it, lirSymOf(f, i)); }
+    if (op == OP_GEP) { return ipWadd(ipWadd(ipA(f, regs, i, 0), ipWmul(ipA(f, regs, i, 1), lirImm2(f, i))), lirImm(f, i)); }
+    if (op == OP_MEMCPY || op == OP_MEMMOVE) {
+        ipMove(it, ipA(f, regs, i, 0), ipA(f, regs, i, 1), ipA(f, regs, i, 2));
+        return 0;
+    }
+    if (op == OP_MEMSET) {
+        let d = ipA(f, regs, i, 0);
+        let n = ipA(f, regs, i, 2);
+        if (ipCheck(it, d, n)) {
+            for (let mut k = 0; k < n; k = k + 1) { writebyte(ipGet(it, IP_S_MEM), d + k, ipA(f, regs, i, 1) & 255); }
+        }
+        return 0;
+    }
+    if (op == OP_ATOMIC) { return ipAtomic(it, lirImm(f, i), ty, f, regs, i); }
+    if (op == OP_FENCE || op == OP_VZU) { return 0; }
+    // v128 values do not fit a register slot; only the optimizer produces these, so run the unoptimized form
+    if (op == OP_VSPLAT || op == OP_VOP || op == OP_VCVT || op == OP_VLOAD || op == OP_VSTORE) {
+        ipTrap(it, 13);
+        return 0;
+    }
+    if (op == OP_CALL || op == OP_CALLIND) { return ipDoCall(it, f, regs, i, op); }
+    ipTrap(it, 9);
+    return 0;
+}
+
+func ipMove(it: Interp, d: int, s: int, n: int) {
+    if (!ipCheck(it, d, n) || !ipCheck(it, s, n)) { return; }
+    let base = ipGet(it, IP_S_MEM);
+    if (d < s) {
+        for (let mut k = 0; k < n; k = k + 1) { writebyte(base, d + k, readbyte(base, s + k)); }
+    } else {
+        for (let mut k = n - 1; k >= 0; k = k - 1) { writebyte(base, d + k, readbyte(base, s + k)); }
+    }
+}
+
+func ipBinary(it: Interp, op: int, ty: int, a: int, b: int) -> int {
+    let bits = lirBits(ty);
+    if (op == OP_ADD) { return ipNorm(ipWadd(a, b), ty); }
+    if (op == OP_SUB) { return ipNorm(ipWsub(a, b), ty); }
+    if (op == OP_MUL) { return ipNorm(ipWmul(a, b), ty); }
+    if (op == OP_AND) { return a & b; }
+    if (op == OP_OR) { return a | b; }
+    if (op == OP_XOR) { return a ^ b; }
+    if (op == OP_SDIV || op == OP_SREM) {
+        if (b == 0) {
+            ipTrap(it, 3);
+            return 0;
+        }
+        if (b == -1 && a == ipMinOf(ty)) {
+            ipTrap(it, 4);
+            return 0;
+        }
+        if (op == OP_SDIV) { return a / b; }
+        return a % b;
+    }
+    if (op == OP_UDIV || op == OP_UREM) {
+        let ua = ipZx(a, ty);
+        let ub = ipZx(b, ty);
+        if (ub == 0) {
+            ipTrap(it, 3);
+            return 0;
+        }
+        return ipNorm(ipUdivrem(ua, ub, op == OP_UREM), ty);
+    }
+    let s = b & (bits - 1);
+    if (op == OP_SHL) { return ipNorm(a << s, ty); }
+    if (op == OP_LSHR) { return ipNorm(ipLshr64(ipZx(a, ty), s), ty); }
+    return ipNorm(a >> s, ty);
+}
+
+func ipIcmp(p: int, ty: int, a: int, b: int) -> int {
+    let mut r = false;
+    if (p == P_EQ) { r = a == b; }
+    if (p == P_NE) { r = a != b; }
+    if (p == P_SLT) { r = a < b; }
+    if (p == P_SLE) { r = a <= b; }
+    if (p == P_SGT) { r = a > b; }
+    if (p == P_SGE) { r = a >= b; }
+    let ua = ipZx(a, ty);
+    let ub = ipZx(b, ty);
+    if (p == P_ULT) { r = ipUlt(ua, ub); }
+    if (p == P_ULE) { r = !ipUlt(ub, ua); }
+    if (p == P_UGT) { r = ipUlt(ub, ua); }
+    if (p == P_UGE) { r = !ipUlt(ua, ub); }
+    if (r) { return 1; }
+    return 0;
+}
+
+/// NaN test on the bit pattern (Salivo float != ipSetS an ordered compare, so x != x ipSetS false for NaN).
+func ipIsNan(v: int, ty: int) -> bool {
+    if (ty == T_F32) { return (v & 2139095040) == 2139095040 && (v & 8388607) != 0; }
+    return ((v >> 52) & 2047) == 2047 && (v & 4503599627370495) != 0;
+}
+
+func ipFcmp(it: Interp, p: int, ty: int, av: int, bv: int) -> int {
+    let a = ipF(it, av, ty);
+    let b = ipF(it, bv, ty);
+    let uno = ipIsNan(av, ty) || ipIsNan(bv, ty);
+    let mut r = false;
+    if (p == F_UNO) { r = uno; }
+    if (p == F_UNE) { r = uno || !(a == b); }
+    if (!uno) {
+        if (p == F_OEQ) { r = a == b; }
+        if (p == F_ONE) { r = !(a == b); }
+        if (p == F_OLT) { r = a < b; }
+        if (p == F_OLE) { r = a <= b; }
+        if (p == F_OGT) { r = a > b; }
+        if (p == F_OGE) { r = a >= b; }
+    }
+    if (r) { return 1; }
+    return 0;
+}
+
+func ipFloatOp(it: Interp, op: int, ty: int, f: LirFunc, regs: int, i: int) -> int {
+    let a = ipF(it, ipA(f, regs, i, 0), ty);
+    if (op == OP_FNEG) {
+        // flip the sign bit directly so -0.0 and NaN payloads stay exact
+        if (ty == T_F32) { return ipA(f, regs, i, 0) ^ 2147483648; }
+        return ipA(f, regs, i, 0) ^ (1 << 63);
+    }
+    if (op == OP_FSQRT) { return ipFb(it, rtsqrt(a), ty); }
+    let b = ipF(it, ipA(f, regs, i, 1), ty);
+    if (op == OP_FADD) { return ipFb(it, a + b, ty); }
+    if (op == OP_FSUB) { return ipFb(it, a - b, ty); }
+    if (op == OP_FMUL) { return ipFb(it, a * b, ty); }
+    return ipFb(it, a / b, ty);
+}
+
+func ipConvert(it: Interp, op: int, src: int, dst: int, v: int) -> int {
+    if (op == OP_SEXT) {
+        // i1 ipSetS stored as 0/1; its sign extension of 1 ipSetS -1
+        if (src == T_I1 && v != 0) { return ipNorm(-1, dst); }
+        return ipNorm(v, dst);
+    }
+    if (op == OP_ZEXT) { return ipNorm(ipZx(v, src), dst); }
+    if (op == OP_TRUNC) { return ipNorm(v, dst); }
+    if (op == OP_SITOFP) { return ipFb(it, rtinttofloat(v), dst); }
+    if (op == OP_UITOFP) {
+        let u = ipZx(v, src);
+        if (u >= 0) { return ipFb(it, rtinttofloat(u), dst); }
+        let half = ipLshr64(u, 1) | (u & 1);
+        return ipFb(it, rtinttofloat(half) * 2.0, dst);
+    }
+    if (op == OP_FPTOSI || op == OP_FPTOUI) {
+        let x = ipF(it, v, src);
+        let bits = lirBits(dst);
+        let mut lo = 0.0 - rtinttofloat(1 << (bits - 1));
+        let mut hi = rtinttofloat(1 << (bits - 1));
+        if (bits >= 64) {
+            lo = -9223372036854775808.0;
+            hi = 9223372036854775808.0;
+        }
+        if (op == OP_FPTOUI) {
+            lo = 0.0;
+            hi = hi * 2.0;
+        }
+        if (!(x > lo - 1.0 && x < hi)) {
+            ipTrap(it, 10);
+            return 0;
+        }
+        if (op == OP_FPTOUI && bits >= 64 && x >= 9223372036854775808.0) {
+            return ipNorm(ipWadd(rtfloattoint(x - 9223372036854775808.0), 1 << 63), dst);
+        }
+        return ipNorm(rtfloattoint(x), dst);
+    }
+    if (op == OP_FPEXT) { return ipF32ToF64Bits(v & IP_M32); }
+    if (op == OP_FPTRUNC) { return ipF64ToF32Bits(v); }
+    // bitcast: floats are bit patterns already; ints are canonical
+    if (src == T_F32) { return ipNorm(v, dst); }
+    if (dst == T_F32) { return v & IP_M32; }
+    return v;
+}
+
+func ipAtomic(it: Interp, kind: int, ty: int, f: LirFunc, regs: int, i: int) -> int {
+    if (kind == A_STORE) {
+        ipStore(it, ipA(f, regs, i, 1), ty, ipA(f, regs, i, 0));
+        return 0;
+    }
+    let p = ipA(f, regs, i, 0);
+    let old = ipLoad(it, p, ty);
+    if (kind == A_LOAD) { return old; }
+    let v = ipA(f, regs, i, 1);
+    if (kind == A_ADD) { ipStore(it, p, ty, ipNorm(ipWadd(old, v), ty)); }
+    if (kind == A_XCHG) { ipStore(it, p, ty, v); }
+    if (kind == A_AND) { ipStore(it, p, ty, old & v); }
+    if (kind == A_OR) { ipStore(it, p, ty, old | v); }
+    if (kind == A_CAS && old == v) { ipStore(it, p, ty, ipA(f, regs, i, 2)); }
+    return old;
+}
+
+func ipDoCall(it: Interp, f: LirFunc, regs: int, i: int, op: int) -> int {
+    let mut first = 0;
+    let mut target = 0;
+    if (op == OP_CALLIND) {
+        first = 1;
+        target = ipA(f, regs, i, 0);
+    } else {
+        target = ipSymAddr(it, lirSymOf(f, i));
+    }
+    let mut args = vecNew<int>();
+    for (let mut k = first; k < lirNArgs(f, i); k = k + 1) { args = push<int>(args, ipA(f, regs, i, k)); }
+    if (target >= IP_FN_BASE && target < IP_FN_BASE + 16 * lirNumFuncs(it.m) && (target - IP_FN_BASE) % 16 == 0) {
+        return ipCall(it, (target - IP_FN_BASE) / 16, args);
+    }
+    if (target >= IP_EX_BASE && target < IP_EX_BASE + 16 * mlen(it.m, M_ESYM) && (target - IP_EX_BASE) % 16 == 0) {
+        return ipHost(it, lirSymName(it.m, mget(it.m, M_ESYM, (target - IP_EX_BASE) / 16)), args);
+    }
+    ipTrap(it, 12);
+    return 0;
+}
+
+/// Runs @main (no params). Returns "EXIT <code>" or "TRAP <reason>".
+pub func lirInterpret(m: LirModule) -> string {
+    let s = rvFilled(IP_S_N, 0);
+    let it = Interp { m: m, s: s };
+    ipSetS(it, IP_S_MEM, alloczero(IP_MEM_SIZE, 16));
+    ipSetS(it, IP_S_SP, IP_STACK_BASE);
+    ipSetS(it, IP_S_HP, IP_HEAP_BASE);
+    ipSetS(it, IP_S_SCRATCH, alloczero(16, 16));
+    ipSetS(it, IP_S_GADDR, rvNew());
+    ipLayoutGlobals(it);
+    let mainSym = lirFindSym(m, "main");
+    let fi = lirFindFuncSym(m, mainSym);
+    let mut result = "";
+    if (mainSym < 0 || fi < 0) {
+        result = "TRAP no @main";
+    } else {
+        let r = ipCall(it, fi, vecNew<int>());
+        if (ipGet(it, IP_S_STATUS) == 1) {
+            result = "TRAP " + ipTrapName(ipGet(it, IP_S_TRAPMSG));
+        } else if (ipGet(it, IP_S_STATUS) == 2) {
+            result = "EXIT " + intstr(ipGet(it, IP_S_EXIT));
+        } else {
+            result = "EXIT " + intstr(r);
+        }
+    }
+    dealloc(ipGet(it, IP_S_MEM), IP_MEM_SIZE, 16);
+    dealloc(ipGet(it, IP_S_SCRATCH), 16, 16);
+    rvFree(ipGet(it, IP_S_GADDR));
+    rvFree(s);
+    return result;
+}

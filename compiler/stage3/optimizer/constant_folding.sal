@@ -1,0 +1,739 @@
+module compiler.stage3.optimizer.constant_folding;
+// SPDX-License-Identifier: FSL-1.1-Apache-2.0
+
+><salivo.std.collections::{Vec, vecNew, veccap, push, get, set, veclen};
+><compiler.stage3.ssa::{SsaInstruction, isWrappingFunction};
+><salivo.std.collections::{HashMap, mapNew, put, has, lookupOr};
+><compiler.stage3.optimizer.optimizer_verifier::{optIsValueRef, optMinId, optMaxId, optIdTable, optValueOperands, optCopyText, DomInfo, computeDominators};
+
+/// Result types the backend computes with plain i64 arithmetic (float, string and handle values are never folded)
+pub func isFoldableIntType(ty: string) -> bool {
+    return ty == "int" || ty == "i64" || ty == "bool" || ty == "";
+}
+
+/// Integer opcodes evaluated at compile time when both operands are known
+pub func isFoldableOpcode(op: string) -> bool {
+    return op == "add" || op == "sub" || op == "mul" || op == "sdiv" || op == "div" || op == "srem" ||
+        op == "and" || op == "&&" || op == "or" || op == "||" ||
+        op == "icmp_eq" || op == "icmp_ne" || op == "icmp_slt" || op == "icmp_sgt" || op == "icmp_sle" || op == "icmp_sge";
+}
+
+/// `op` applied to a and b with the backend's semantics (i64 wraparound, truncating division, logical and/or)
+pub func foldBinaryInt(op: string, a: int, b: int) -> int {
+    if (op == "add") { return a + b; }
+    if (op == "sub") { return a - b; }
+    if (op == "mul") { return a * b; }
+    if (op == "sdiv" || op == "div") { return a / b; }
+    if (op == "srem") { return a % b; }
+    if (op == "and" || op == "&&") {
+        if (a != 0 && b != 0) { return 1; }
+        return 0;
+    }
+    if (op == "or" || op == "||") {
+        if (a != 0 || b != 0) { return 1; }
+        return 0;
+    }
+    if (op == "icmp_eq") { if (a == b) { return 1; } return 0; }
+    if (op == "icmp_ne") { if (a != b) { return 1; } return 0; }
+    if (op == "icmp_slt") { if (a < b) { return 1; } return 0; }
+    if (op == "icmp_sgt") { if (a > b) { return 1; } return 0; }
+    if (op == "icmp_sle") { if (a <= b) { return 1; } return 0; }
+    if (a >= b) { return 1; }
+    return 0;
+}
+
+/// Replaces integer operations on literals and earlier integer constants with a constant
+pub func foldConstants(insts: Vec<SsaInstruction>) -> Vec<SsaInstruction> {
+    let n = veclen<SsaInstruction>(insts);
+    if (n == 0) {
+        return insts;
+    }
+    let mut res = vecNew<SsaInstruction>();
+    let first = get<SsaInstruction>(insts, 0);
+    let base = first.id;
+    let lo = optMinId(insts);
+    let hi = optMaxId(insts);
+    let mut known = optIdTable(lo, hi);
+    let mut values = optIdTable(lo, hi);
+    let mut any_folded = false;
+    let mut i = 0;
+    while (i < n) {
+        let inst = get<SsaInstruction>(insts, i);
+        let mut out = inst;
+        let op = inst.opcode;
+        let int_result = isFoldableIntType(inst.type_name);
+        if (int_result && (isFoldableOpcode(op) || op == "not" || op == "!")) {
+            let mut a_known = true;
+            let mut a = inst.op1;
+            if (optIsValueRef(inst.op1, base, inst.id)) {
+                a_known = get<int>(known, inst.op1 - lo) == 1;
+                a = get<int>(values, inst.op1 - lo);
+            }
+            let mut b_known = true;
+            let mut b = inst.op2;
+            if (optIsValueRef(inst.op2, base, inst.id)) {
+                b_known = get<int>(known, inst.op2 - lo) == 1;
+                b = get<int>(values, inst.op2 - lo);
+            }
+            let mut folded = false;
+            let mut result = 0;
+            if (op == "not" || op == "!") {
+                if (a_known) {
+                    folded = true;
+                    if (a == 0) { result = 1; }
+                }
+            } else if (a_known && b_known) {
+                // Division by zero traps and INT_MIN / -1 overflows: both stay runtime operations
+                let is_division = op == "sdiv" || op == "div" || op == "srem";
+                // With SALIVO_OVERFLOW_CHECKS=1 an overflowing add/sub/mul stays a runtime operation, so it panics; in a runtime
+                // module function (D8.14) it stays too, as a plain wrapping instruction (this compiler cannot wrap)
+                let wraps = (op == "add" && addOver(a, b)) || (op == "sub" && subOver(a, b)) || (op == "mul" && mulOver(a, b));
+                let keep = wraps && (env("SALIVO_OVERFLOW_CHECKS", "") == "1" || isWrappingFunction(inst.fn_name));
+                if (!keep && (!is_division || (b != 0 && b != 0 - 1))) {
+                    folded = true;
+                    result = foldBinaryInt(op, a, b);
+                }
+            }
+            if (folded) {
+                if (!any_folded) {
+                    any_folded = true;
+                    res = veccap<SsaInstruction>(n);
+                    let mut cp = 0;
+                    while (cp < i) {
+                        res = push<SsaInstruction>(res, get<SsaInstruction>(insts, cp));
+                        cp = cp + 1;
+                    }
+                }
+                out = SsaInstruction {
+                    id: inst.id,
+                    opcode: "const",
+                    dest_var: inst.dest_var,
+                    op1: result,
+                    op2: 0,
+                    op3: 0,
+                    fn_name: inst.fn_name,
+                    callee: "",
+                    str_val: "",
+                    label: inst.label,
+                    type_name: inst.type_name,
+                    nest: inst.nest,
+                    nest_ty: inst.nest_ty,
+                    line: inst.line,
+                };
+            }
+        }
+        if (out.opcode == "const" && out.str_val == "" && int_result) {
+            set<int>(known, out.id - lo, 1);
+            set<int>(values, out.id - lo, out.op1);
+        }
+        if (any_folded) {
+            res = push<SsaInstruction>(res, out);
+        }
+        i = i + 1;
+    }
+    if (!any_folded) {
+        return insts;
+    }
+    return res;
+}
+
+// ---- Range-proven strength reduction -----------------------------------------------------------
+// `x % 2^k` and `x / 2^k` become `x & (2^k - 1)` and `x >> k` when x is proven non-negative; for a
+// negative x they differ (-5 % 8 is -5, -5 & 7 is 3), so the proof is required. The proof is an
+// interval analysis over the function's local slots (store/var) and values: constants are exact,
+// + and - are tracked with overflow checks, `a % c` and `a / c` by a positive constant are bounded,
+// anything else (parameters, calls, loads of unknown values) is the full i64 range. Loops reach a
+// fixpoint by widening a growing bound to the next constant-derived threshold (c - 1, c, 0) before
+// giving up to the full range, so a ring-buffer index `idx = (idx + 7) % 1024` is proven to stay in
+// [0, 1023]. Rewriting needs the divisor's const instruction to have no other use (it becomes the
+// mask or shift count in place).
+
+func rngMin() -> int { return 0 - 9223372036854775807 - 1; }
+func rngMax() -> int { return 9223372036854775807; }
+
+/// k when c == 2^k (k >= 1), else -1
+pub func powerOfTwoShift(c: int) -> int {
+    if (c < 2) { return 0 - 1; }
+    let mut k = 0;
+    let mut v = c;
+    while (v > 1) {
+        if (v % 2 != 0) { return 0 - 1; }
+        v = v / 2;
+        k = k + 1;
+    }
+    return k;
+}
+
+/// Smallest threshold >= x (rngMax when none)
+func widenUp(x: int, th: Vec<int>) -> int {
+    let mut best = rngMax();
+    let mut i = 0;
+    while (i < veclen<int>(th)) {
+        let t = get<int>(th, i);
+        if (t >= x && t < best) { best = t; }
+        i = i + 1;
+    }
+    return best;
+}
+
+/// Largest threshold <= x (rngMin when none)
+func widenDown(x: int, th: Vec<int>) -> int {
+    let mut best = rngMin();
+    let mut i = 0;
+    while (i < veclen<int>(th)) {
+        let t = get<int>(th, i);
+        if (t <= x && t > best) { best = t; }
+        i = i + 1;
+    }
+    return best;
+}
+
+/// a + b, or rngMin/rngMax as "overflowed" (the caller widens to the full range)
+func addOver(a: int, b: int) -> bool {
+    return (b > 0 && a > rngMax() - b) || (b < 0 && a < rngMin() - b);
+}
+
+func subOver(a: int, b: int) -> bool {
+    return (b < 0 && a > rngMax() + b) || (b > 0 && a < rngMin() + b);
+}
+
+func mulOver(a: int, b: int) -> bool {
+    if (a == 0 || b == 0) { return false; }
+    if ((a == 0 - 1 && b == rngMin()) || (b == 0 - 1 && a == rngMin())) { return true; }
+    let r = a * b;
+    return r / b != a;
+}
+
+/// Interval of value ref `v` (full range for a literal operand or an unknown value)
+func rangeLo(v: int, base: int, at: int, known: Vec<int>, vlo: Vec<int>, lo_id: int) -> int {
+    if (!optIsValueRef(v, base, at) || get<int>(known, v - lo_id) == 0) { return rngMin(); }
+    return get<int>(vlo, v - lo_id);
+}
+
+func rangeHi(v: int, base: int, at: int, known: Vec<int>, vhi: Vec<int>, lo_id: int) -> int {
+    if (!optIsValueRef(v, base, at) || get<int>(known, v - lo_id) == 0) { return rngMax(); }
+    return get<int>(vhi, v - lo_id);
+}
+
+/// The constant a value ref holds, if it is a `const` instruction: [found, value]
+func constOf(v: int, base: int, at: int, insts: Vec<SsaInstruction>, lo_id: int, index: Vec<int>) -> int {
+    if (!optIsValueRef(v, base, at)) { return 0 - 1; }
+    let k = get<int>(index, v - lo_id) - 1;
+    if (k < 0) { return 0 - 1; }
+    let ci = get<SsaInstruction>(insts, k);
+    if (ci.opcode != "const" || ci.str_val != "" || !isFoldableIntType(ci.type_name)) { return 0 - 1; }
+    return k;
+}
+
+/// Rewrites provably non-negative `x % 2^k` / `x / 2^k` into `x & (2^k - 1)` / `x >> k`
+pub func reduceStrength(insts: Vec<SsaInstruction>) -> Vec<SsaInstruction> {
+    let n = veclen<SsaInstruction>(insts);
+    if (n == 0) { return insts; }
+    let base = get<SsaInstruction>(insts, 0).id;
+    let lo_id = optMinId(insts);
+    let hi_id = optMaxId(insts);
+    let mut index = optIdTable(lo_id, hi_id);
+    let mut uses = optIdTable(lo_id, hi_id);
+    let mut th = vecNew<int>();
+    th = push<int>(th, 0);
+    let mut any_div = false;
+    let mut i = 0;
+    while (i < n) {
+        let inst = get<SsaInstruction>(insts, i);
+        set<int>(index, inst.id - lo_id, i + 1);
+        let ops = optValueOperands(inst, base);
+        let mut o = 0;
+        while (o < veclen<int>(ops)) {
+            let v = get<int>(ops, o);
+            set<int>(uses, v - lo_id, get<int>(uses, v - lo_id) + 1);
+            o = o + 1;
+        }
+        if (inst.opcode == "const" && inst.str_val == "") {
+            th = push<int>(th, inst.op1);
+            if (inst.op1 > rngMin()) { th = push<int>(th, inst.op1 - 1); }
+            if (inst.op1 > rngMin()) { th = push<int>(th, 0 - inst.op1); }
+        }
+        if ((inst.opcode == "srem" || inst.opcode == "sdiv") && isFoldableIntType(inst.type_name)) { any_div = true; }
+        i = i + 1;
+    }
+    if (!any_div) { return insts; }
+
+    // Slot ranges: a slot is analysable only when every write is a named store; parameters start full
+    let mut slot_lo = mapNew<string, int>();
+    let mut slot_hi = mapNew<string, int>();
+    let mut iter = 0;
+    let mut changed = true;
+    let mut known = optIdTable(lo_id, hi_id);
+    let mut vlo = optIdTable(lo_id, hi_id);
+    let mut vhi = optIdTable(lo_id, hi_id);
+    while (changed && iter < 40) {
+        changed = false;
+        iter = iter + 1;
+        i = 0;
+        while (i < n) {
+            let inst = get<SsaInstruction>(insts, i);
+            let op = inst.opcode;
+            let id = inst.id;
+            let mut has_range = false;
+            let mut l = rngMin();
+            let mut h = rngMax();
+            if (op == "const" && inst.str_val == "" && isFoldableIntType(inst.type_name)) {
+                has_range = true;
+                l = inst.op1;
+                h = inst.op1;
+            } else if (op == "var" && inst.callee != "" && has<string, int>(slot_lo, inst.callee)) {
+                has_range = true;
+                l = lookupOr<string, int>(slot_lo, inst.callee, rngMin());
+                h = lookupOr<string, int>(slot_hi, inst.callee, rngMax());
+            } else if (op == "param" && inst.callee != "") {
+                // the slot holds an unknown argument
+                if (lookupOr<string, int>(slot_lo, inst.callee, 1) != rngMin() || lookupOr<string, int>(slot_hi, inst.callee, 0) != rngMax()) {
+                    slot_lo = put<string, int>(slot_lo, inst.callee, rngMin());
+                    slot_hi = put<string, int>(slot_hi, inst.callee, rngMax());
+                    changed = true;
+                }
+            } else if ((op == "add" || op == "sub") && isFoldableIntType(inst.type_name)) {
+                let al = rangeLo(inst.op1, base, id, known, vlo, lo_id);
+                let ah = rangeHi(inst.op1, base, id, known, vhi, lo_id);
+                let bl = rangeLo(inst.op2, base, id, known, vlo, lo_id);
+                let bh = rangeHi(inst.op2, base, id, known, vhi, lo_id);
+                has_range = true;
+                if (op == "add") {
+                    if (!addOver(al, bl) && !addOver(ah, bh)) { l = al + bl; h = ah + bh; }
+                } else {
+                    if (!subOver(al, bh) && !subOver(ah, bl)) { l = al - bh; h = ah - bl; }
+                }
+            } else if ((op == "srem" || op == "sdiv") && isFoldableIntType(inst.type_name)) {
+                let ck = constOf(inst.op2, base, id, insts, lo_id, index);
+                let al = rangeLo(inst.op1, base, id, known, vlo, lo_id);
+                let ah = rangeHi(inst.op1, base, id, known, vhi, lo_id);
+                if (ck >= 0 && get<SsaInstruction>(insts, ck).op1 > 0) {
+                    let c = get<SsaInstruction>(insts, ck).op1;
+                    has_range = true;
+                    if (op == "srem") {
+                        // the remainder has the dividend's sign and magnitude below c
+                        if (al >= 0) { l = 0; h = c - 1; if (ah < h) { h = ah; } }
+                        else if (ah <= 0) { h = 0; l = 0 - (c - 1); if (al > l) { l = al; } }
+                        else { l = 0 - (c - 1); h = c - 1; }
+                    } else {
+                        l = al / c;
+                        h = ah / c;
+                    }
+                }
+            } else if (op == "band" && isFoldableIntType(inst.type_name)) {
+                let ck = constOf(inst.op2, base, id, insts, lo_id, index);
+                if (ck >= 0 && get<SsaInstruction>(insts, ck).op1 >= 0) {
+                    has_range = true;
+                    l = 0;
+                    h = get<SsaInstruction>(insts, ck).op1;
+                }
+            } else if (op == "store" && inst.str_val != "") {
+                let name = inst.str_val;
+                let nl = rangeLo(inst.op1, base, id, known, vlo, lo_id);
+                let nh = rangeHi(inst.op1, base, id, known, vhi, lo_id);
+                if (!has<string, int>(slot_lo, name)) {
+                    slot_lo = put<string, int>(slot_lo, name, nl);
+                    slot_hi = put<string, int>(slot_hi, name, nh);
+                    changed = true;
+                } else {
+                    let ol = lookupOr<string, int>(slot_lo, name, rngMin());
+                    let oh = lookupOr<string, int>(slot_hi, name, rngMax());
+                    // a bound that keeps growing jumps to the next constant-derived threshold
+                    if (nl < ol) {
+                        let mut wl = nl;
+                        if (iter > 2) { wl = widenDown(nl, th); }
+                        slot_lo = put<string, int>(slot_lo, name, wl);
+                        changed = true;
+                    }
+                    if (nh > oh) {
+                        let mut wh = nh;
+                        if (iter > 2) { wh = widenUp(nh, th); }
+                        slot_hi = put<string, int>(slot_hi, name, wh);
+                        changed = true;
+                    }
+                }
+            }
+            if (inst.dest_var == id || op == "const" || op == "var") {
+                let was = get<int>(known, id - lo_id);
+                if (has_range) {
+                    if (was == 0 || get<int>(vlo, id - lo_id) != l || get<int>(vhi, id - lo_id) != h) {
+                        set<int>(known, id - lo_id, 1);
+                        set<int>(vlo, id - lo_id, l);
+                        set<int>(vhi, id - lo_id, h);
+                    }
+                }
+            }
+            i = i + 1;
+        }
+    }
+    if (changed) { return insts; }
+
+   
+    let mut kind = noWrapFill(n, 0);
+    let mut val = noWrapFill(n, 0);
+    let mut rewritten = false;
+    i = 0;
+    while (i < n) {
+        let inst = get<SsaInstruction>(insts, i);
+        let op = inst.opcode;
+        if ((op == "srem" || op == "sdiv") && isFoldableIntType(inst.type_name)) {
+            let ck = constOf(inst.op2, base, inst.id, insts, lo_id, index);
+            if (ck >= 0 && get<int>(uses, inst.op2 - lo_id) == 1 && rangeLo(inst.op1, base, inst.id, known, vlo, lo_id) >= 0) {
+                let c = get<SsaInstruction>(insts, ck).op1;
+                let k = powerOfTwoShift(c);
+                if (k > 0) {
+                    rewritten = true;
+                    // the divisor constant becomes the mask (2^k - 1) or the shift amount k
+                    set<int>(kind, ck, 1);
+                    if (op == "sdiv") {
+                        set<int>(val, ck, k);
+                        set<int>(kind, i, 3);
+                    } else {
+                        set<int>(val, ck, c - 1);
+                        set<int>(kind, i, 2);
+                    }
+                }
+            }
+        }
+        i = i + 1;
+    }
+    if (!rewritten) { return insts; }
+    let mut res = veccap<SsaInstruction>(n);
+    i = 0;
+    while (i < n) {
+        let inst = get<SsaInstruction>(insts, i);
+        let kd = get<int>(kind, i);
+        if (kd == 1) {
+            res = push<SsaInstruction>(res, SsaInstruction {
+                id: inst.id, opcode: "const", dest_var: inst.dest_var, op1: get<int>(val, i), op2: 0, op3: 0,
+                fn_name: optCopyText(inst.fn_name), callee: "", str_val: "",
+                label: optCopyText(inst.label), type_name: optCopyText(inst.type_name), nest: inst.nest, nest_ty: inst.nest_ty,
+                line: inst.line,
+            });
+        } else if (kd >= 2) {
+            let mut new_op = "band";
+            if (kd == 3) { new_op = "ashr"; }
+            res = push<SsaInstruction>(res, SsaInstruction {
+                id: inst.id, opcode: new_op, dest_var: inst.dest_var, op1: inst.op1, op2: inst.op2, op3: 0,
+                fn_name: optCopyText(inst.fn_name), callee: "", str_val: "",
+                label: optCopyText(inst.label), type_name: optCopyText(inst.type_name), nest: inst.nest, nest_ty: inst.nest_ty,
+                line: inst.line,
+            });
+        } else {
+            res = push<SsaInstruction>(res, inst);
+        }
+        i = i + 1;
+    }
+    return res;
+}
+
+// -----------------------------------------------------------------------------
+// No-wrap flags: `i + 1` under `i < n` cannot overflow
+// -----------------------------------------------------------------------------
+
+func noWrapIntType(ty: string) -> bool {
+    return ty == "int" || ty == "i64";
+}
+
+func noWrapFill(n: int, v: int) -> Vec<int> {
+    let mut res = veccap<int>(n + 1);
+    let mut i = 0;
+    while (i < n) {
+        res = push<int>(res, v);
+        i = i + 1;
+    }
+    return res;
+}
+
+/// Slot index of value ref `v` when it is an integer slot load in block `b` (before index `li`) whose
+/// slot is not stored again before `li`, else -1
+func noWrapSlotLoad(insts: Vec<SsaInstruction>, block_of: Vec<int>, b: int, li: int, v: int, base: int, at: int, lo_id: int, index: Vec<int>, slots: HashMap<string, int>) -> int {
+    if (!optIsValueRef(v, base, at)) { return 0 - 1; }
+    let k = get<int>(index, v - lo_id) - 1;
+    if (k < 0 || k > li || get<int>(block_of, k) != b) { return 0 - 1; }
+    let ld = get<SsaInstruction>(insts, k);
+    if (ld.opcode != "var" || ld.callee == "" || !noWrapIntType(ld.type_name) || !has<string, int>(slots, ld.callee)) { return 0 - 1; }
+    let mut j = k + 1;
+    while (j < li) {
+        let s = get<SsaInstruction>(insts, j);
+        if (s.opcode == "store" && s.str_val == ld.callee) { return 0 - 1; }
+        j = j + 1;
+    }
+    return lookupOr<string, int>(slots, ld.callee, 0 - 1);
+}
+
+/// Bounds that a block ending in `cond_br` on `slot <cmp> y` gives its edges:
+/// [slot, true_ub, true_lb, false_ub, false_lb], or empty when the branch is not such a comparison
+func noWrapEdgeFacts(insts: Vec<SsaInstruction>, block_of: Vec<int>, b: int, li: int, base: int, lo_id: int, index: Vec<int>, slots: HashMap<string, int>) -> Vec<int> {
+    let mut res = vecNew<int>();
+    let br = get<SsaInstruction>(insts, li);
+    if (br.opcode != "cond_br" || br.callee == br.label || !optIsValueRef(br.op1, base, br.id)) { return res; }
+    let ci = get<int>(index, br.op1 - lo_id) - 1;
+    if (ci < 0) { return res; }
+    let cmp = get<SsaInstruction>(insts, ci);
+    let mut pred = cmp.opcode;
+    if (pred != "icmp_slt" && pred != "icmp_sle" && pred != "icmp_sgt" && pred != "icmp_sge") { return res; }
+    let mut other = cmp.op2;
+    let mut s = noWrapSlotLoad(insts, block_of, b, li, cmp.op1, base, cmp.id, lo_id, index, slots);
+    if (s < 0) {
+        other = cmp.op1;
+        s = noWrapSlotLoad(insts, block_of, b, li, cmp.op2, base, cmp.id, lo_id, index, slots);
+        if (s < 0) { return res; }
+        // y < slot is slot > y
+        if (pred == "icmp_slt") { pred = "icmp_sgt"; }
+        else if (pred == "icmp_sle") { pred = "icmp_sge"; }
+        else if (pred == "icmp_sgt") { pred = "icmp_slt"; }
+        else { pred = "icmp_sle"; }
+    }
+    let ck = constOf(other, base, cmp.id, insts, lo_id, index);
+    let has_k = ck >= 0;
+    let mut k = 0;
+    if (has_k) { k = get<SsaInstruction>(insts, ck).op1; }
+    let mut tu = rngMax();
+    let mut tl = rngMin();
+    let mut fu = rngMax();
+    let mut fl = rngMin();
+    if (pred == "icmp_slt") {
+        // slot < y holds only when slot <= MAX - 1, whatever y is
+        tu = rngMax() - 1;
+        if (has_k && k > rngMin()) { tu = k - 1; }
+        if (has_k) { fl = k; }
+    } else if (pred == "icmp_sle") {
+        if (has_k) {
+            tu = k;
+            if (k < rngMax()) { fl = k + 1; }
+        }
+    } else if (pred == "icmp_sgt") {
+        tl = rngMin() + 1;
+        if (has_k && k < rngMax()) { tl = k + 1; }
+        if (has_k) { fu = k; }
+    } else {
+        if (has_k) {
+            tl = k;
+            if (k > rngMin()) { fu = k - 1; }
+        }
+    }
+    res = push<int>(res, s);
+    res = push<int>(res, tu);
+    res = push<int>(res, tl);
+    res = push<int>(res, fu);
+    res = push<int>(res, fl);
+    return res;
+}
+
+/// Entry bounds of block `b` into cur_ub/cur_lb: the weakest bound over its analysed predecessor edges
+func noWrapBlockIn(dom: DomInfo, b: int, ns: int, done: Vec<int>, out_ub: Vec<int>, out_lb: Vec<int>, ef: Vec<int>, cur_ub: Vec<int>, cur_lb: Vec<int>) {
+    let mut first = true;
+    let mut s = 0;
+    if (b != 0) {
+        let mut j = get<int>(dom.pred_start, b);
+        while (j < get<int>(dom.pred_start, b + 1)) {
+            let p = get<int>(dom.preds, j);
+            if (get<int>(done, p) == 1) {
+                // the branch refinement of this edge; a cond_br lists its true successor first
+                let es = get<int>(ef, p * 5);
+                let st = get<int>(dom.succ_start, p);
+                let mut ru = rngMax();
+                let mut rl = rngMin();
+                if (es >= 0 && get<int>(dom.succ_start, p + 1) - st == 2) {
+                    if (get<int>(dom.succ, st) == b) {
+                        ru = get<int>(ef, p * 5 + 1);
+                        rl = get<int>(ef, p * 5 + 2);
+                    } else {
+                        ru = get<int>(ef, p * 5 + 3);
+                        rl = get<int>(ef, p * 5 + 4);
+                    }
+                }
+                s = 0;
+                while (s < ns) {
+                    let mut u = get<int>(out_ub, p * ns + s);
+                    let mut l = get<int>(out_lb, p * ns + s);
+                    if (s == es) {
+                        if (ru < u) { u = ru; }
+                        if (rl > l) { l = rl; }
+                    }
+                    if (first || u > get<int>(cur_ub, s)) { set<int>(cur_ub, s, u); }
+                    if (first || l < get<int>(cur_lb, s)) { set<int>(cur_lb, s, l); }
+                    s = s + 1;
+                }
+                first = false;
+            }
+            j = j + 1;
+        }
+    }
+    if (first) {
+        // the entry block knows nothing
+        s = 0;
+        while (s < ns) {
+            set<int>(cur_ub, s, rngMax());
+            set<int>(cur_lb, s, rngMin());
+            s = s + 1;
+        }
+    }
+}
+
+/// Forgets the bounds of the slot a store writes
+func noWrapStore(inst: SsaInstruction, slots: HashMap<string, int>, cur_ub: Vec<int>, cur_lb: Vec<int>) {
+    if (inst.opcode == "store" && inst.str_val != "" && has<string, int>(slots, inst.str_val)) {
+        let s = lookupOr<string, int>(slots, inst.str_val, 0);
+        set<int>(cur_ub, s, rngMax());
+        set<int>(cur_lb, s, rngMin());
+    }
+}
+
+/// Flags integer `add`/`sub` of a slot load and a constant that provably cannot overflow (callee "+nsw",
+/// emitted as `nsw`). The bounds come from the branches guarding the load: on the true edge of `i < n`,
+/// i <= MAX - 1, so `i + 1` cannot wrap. LLVM needs the flag to count a loop's iterations and vectorize
+/// it, since a wrapping induction variable could otherwise make the loop infinite.
+pub func markNoWrap(insts: Vec<SsaInstruction>) -> Vec<SsaInstruction> {
+    let n = veclen<SsaInstruction>(insts);
+    if (n == 0) { return insts; }
+    let base = get<SsaInstruction>(insts, 0).id;
+    let lo_id = optMinId(insts);
+    let hi_id = optMaxId(insts);
+    let mut index = optIdTable(lo_id, hi_id);
+    let mut slots = mapNew<string, int>();
+    let mut ns = 0;
+    let mut any_arith = false;
+    let mut i = 0;
+    while (i < n) {
+        let inst = get<SsaInstruction>(insts, i);
+        set<int>(index, inst.id - lo_id, i + 1);
+        if (inst.opcode == "var" && inst.callee != "" && noWrapIntType(inst.type_name) && !has<string, int>(slots, inst.callee)) {
+            slots = put<string, int>(slots, inst.callee, ns);
+            ns = ns + 1;
+        }
+        if ((inst.opcode == "add" || inst.opcode == "sub") && noWrapIntType(inst.type_name)) { any_arith = true; }
+        i = i + 1;
+    }
+    if (ns == 0 || !any_arith) { return insts; }
+    let dom = computeDominators(insts);
+    if (!dom.ok || dom.nblocks == 0) { return insts; }
+    let nb = dom.nblocks;
+
+    // Branch refinements per block (independent of the incoming bounds)
+    let mut ef = noWrapFill(nb * 5, 0 - 1);
+    let mut b = 0;
+    while (b < nb) {
+        let facts = noWrapEdgeFacts(insts, dom.block_of, b, get<int>(dom.last, b), base, lo_id, index, slots);
+        if (veclen<int>(facts) == 5) {
+            let mut f = 0;
+            while (f < 5) {
+                set<int>(ef, b * 5 + f, get<int>(facts, f));
+                f = f + 1;
+            }
+        }
+        b = b + 1;
+    }
+
+    // Forward must-analysis in reverse postorder, starting optimistic; a store forgets its slot's bounds
+    let mut out_ub = noWrapFill(nb * ns, rngMax());
+    let mut out_lb = noWrapFill(nb * ns, rngMin());
+    let mut done = noWrapFill(nb, 0);
+    let mut cur_ub = noWrapFill(ns, rngMax());
+    let mut cur_lb = noWrapFill(ns, rngMin());
+    let mut changed = true;
+    let mut rounds = 0;
+    while (changed && rounds < 50) {
+        changed = false;
+        rounds = rounds + 1;
+        let mut r = 0;
+        while (r < dom.reach) {
+            b = get<int>(dom.postorder, dom.reach - 1 - r);
+            noWrapBlockIn(dom, b, ns, done, out_ub, out_lb, ef, cur_ub, cur_lb);
+            let mut k = 0;
+            if (b > 0) { k = get<int>(dom.last, b - 1) + 1; }
+            while (k <= get<int>(dom.last, b)) {
+                noWrapStore(get<SsaInstruction>(insts, k), slots, cur_ub, cur_lb);
+                k = k + 1;
+            }
+            let mut s = 0;
+            while (s < ns) {
+                if (get<int>(done, b) == 0 || get<int>(out_ub, b * ns + s) != get<int>(cur_ub, s) || get<int>(out_lb, b * ns + s) != get<int>(cur_lb, s)) {
+                    set<int>(out_ub, b * ns + s, get<int>(cur_ub, s));
+                    set<int>(out_lb, b * ns + s, get<int>(cur_lb, s));
+                    changed = true;
+                }
+                s = s + 1;
+            }
+            set<int>(done, b, 1);
+            r = r + 1;
+        }
+    }
+    if (changed) { return insts; }
+
+    // Bounds of every slot load at its position
+    let mut vknown = optIdTable(lo_id, hi_id);
+    let mut vub = optIdTable(lo_id, hi_id);
+    let mut vlb = optIdTable(lo_id, hi_id);
+    let mut r2 = 0;
+    while (r2 < dom.reach) {
+        b = get<int>(dom.postorder, dom.reach - 1 - r2);
+        noWrapBlockIn(dom, b, ns, done, out_ub, out_lb, ef, cur_ub, cur_lb);
+        let mut k = 0;
+        if (b > 0) { k = get<int>(dom.last, b - 1) + 1; }
+        while (k <= get<int>(dom.last, b)) {
+            let inst = get<SsaInstruction>(insts, k);
+            noWrapStore(inst, slots, cur_ub, cur_lb);
+            if (inst.opcode == "var" && inst.callee != "" && noWrapIntType(inst.type_name) && has<string, int>(slots, inst.callee)) {
+                let s = lookupOr<string, int>(slots, inst.callee, 0);
+                set<int>(vknown, inst.id - lo_id, 1);
+                set<int>(vub, inst.id - lo_id, get<int>(cur_ub, s));
+                set<int>(vlb, inst.id - lo_id, get<int>(cur_lb, s));
+            }
+            k = k + 1;
+        }
+        r2 = r2 + 1;
+    }
+
+    let mut flag = noWrapFill(n, 0);
+    let mut marked = false;
+    i = 0;
+    while (i < n) {
+        let inst = get<SsaInstruction>(insts, i);
+        let op = inst.opcode;
+        if ((op == "add" || op == "sub") && noWrapIntType(inst.type_name) && inst.callee == "" && inst.str_val == "") {
+            let mut v = inst.op1;
+            let mut ck = constOf(inst.op2, base, inst.id, insts, lo_id, index);
+            if (ck < 0 && op == "add") {
+                v = inst.op2;
+                ck = constOf(inst.op1, base, inst.id, insts, lo_id, index);
+            }
+            if (ck >= 0 && optIsValueRef(v, base, inst.id) && get<int>(vknown, v - lo_id) == 1) {
+                let c = get<SsaInstruction>(insts, ck).op1;
+                let u = get<int>(vub, v - lo_id);
+                let l = get<int>(vlb, v - lo_id);
+                let mut safe = false;
+                if (op == "add") {
+                    safe = (c >= 0 && u <= rngMax() - c) || (c < 0 && l >= rngMin() - c);
+                } else {
+                    safe = (c >= 0 && l >= rngMin() + c) || (c < 0 && c > rngMin() && u <= rngMax() + c);
+                }
+                if (safe) {
+                    set<int>(flag, i, 1);
+                    marked = true;
+                }
+            }
+        }
+        i = i + 1;
+    }
+    if (!marked) { return insts; }
+    // built with push, not `set`: replacing an element drops strings its neighbours share
+    let mut res = veccap<SsaInstruction>(n);
+    i = 0;
+    while (i < n) {
+        let inst = get<SsaInstruction>(insts, i);
+        if (get<int>(flag, i) == 1) {
+            res = push<SsaInstruction>(res, SsaInstruction {
+                id: inst.id, opcode: optCopyText(inst.opcode), dest_var: inst.dest_var, op1: inst.op1, op2: inst.op2, op3: inst.op3,
+                fn_name: optCopyText(inst.fn_name), callee: "+nsw", str_val: "",
+                label: optCopyText(inst.label), type_name: optCopyText(inst.type_name), nest: inst.nest, nest_ty: inst.nest_ty,
+                line: inst.line,
+            });
+        } else {
+            res = push<SsaInstruction>(res, inst);
+        }
+        i = i + 1;
+    }
+    return res;
+}

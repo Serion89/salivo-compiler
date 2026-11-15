@@ -1,0 +1,559 @@
+module compiler_stage1_optimizer_sccp;
+// SPDX-License-Identifier: FSL-1.1-Apache-2.0
+><compiler_stage1_mir::{MirInstructionKind, MirTerminatorKind};
+><compiler_stage1_semantic::{TypeKind};
+><compiler_stage1_ssa::{SSAProgram, SSAFunction, SSABasicBlock, SSAInstruction, SSAOperand, SSAOperandKind, SSAPhi, SSAInstructionBuffer, SSABlockBuffer, SSAFunctionBuffer, ssainstructionbufferget, ssainstructionbufferpush, emptyssainstructionbuffer, ssablockbufferget, ssablockbufferpush, ssablockbufferset, emptyssablockbuffer, ssafunctionbufferget, ssafunctionbufferpush, emptyssafunctionbuffer, verifyssaprogram, emptyssaoperand, emptyssaphi, IntBuffer, emptyintbuffer, intbufferpush, intbufferget, intbuffercontains};
+
+/// Standard three-state SCCP lattice classification
+pub enum LatticeKind {
+    Undefined,
+    Constant,
+    Overdefined,
+}
+
+/// Represents LatticeValue for SSA values during SCCP analysis
+pub struct LatticeValue {
+    LatticeKind kind;
+    int val;
+}
+
+/// Helper creating Undefined LatticeValue
+pub func emptylattice() -> LatticeValue {
+    return LatticeValue {
+        kind: LatticeKind::Undefined,
+        val: 0,
+    };
+}
+
+/// Helper creating Constant LatticeValue
+pub func constantlattice(int val) -> LatticeValue {
+    return LatticeValue {
+        kind: LatticeKind::Constant,
+        val: val,
+    };
+}
+
+/// Helper creating Overdefined LatticeValue
+pub func overdefinedlattice() -> LatticeValue {
+    return LatticeValue {
+        kind: LatticeKind::Overdefined,
+        val: 0,
+    };
+}
+
+/// Standard SCCP lattice meet operator
+pub func latticemeet(LatticeValue l0, LatticeValue l1) -> LatticeValue {
+    if (l0.kind == LatticeKind::Undefined) {
+        return l1;
+    }
+    if (l1.kind == LatticeKind::Undefined) {
+        return l0;
+    }
+    if (l0.kind == LatticeKind::Overdefined || l1.kind == LatticeKind::Overdefined) {
+        return overdefinedlattice();
+    }
+    if (l0.kind == LatticeKind::Constant && l1.kind == LatticeKind::Constant) {
+        if (l0.val == l1.val) {
+            return l0;
+        } else {
+            return overdefinedlattice();
+        }
+    }
+    return overdefinedlattice();
+}
+
+/// Executable CFG edge pair (src_bb, dest_bb)
+pub struct CFGEdge {
+    int src_bb;
+    int dest_bb;
+}
+
+/// Set of executable CFG edges during SCCP propagation
+pub struct ExecutableEdgeSet {
+    IntBuffer src_buf;
+    IntBuffer dest_buf;
+    int count;
+}
+
+/// Helper creating empty ExecutableEdgeSet
+pub func edgeexecutable() -> ExecutableEdgeSet {
+    let empty_b = emptyintbuffer();
+    return ExecutableEdgeSet {
+        src_buf: empty_b,
+        dest_buf: empty_b,
+        count: 0,
+    };
+}
+
+/// Checks if CFG edge (src_bb, dest_bb) is marked executable
+pub func isedgeexecutable(ExecutableEdgeSet set_val, int src_bb, int dest_bb) -> bool {
+    let i = 0;
+    while (i < set_val.count) {
+        let s = intbufferget(set_val.src_buf, i);
+        let d = intbufferget(set_val.dest_buf, i);
+        if (s == src_bb && d == dest_bb) {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+/// Marks CFG edge (src_bb, dest_bb) executable
+pub func addexecutableedge(ExecutableEdgeSet set_val, int src_bb, int dest_bb) -> ExecutableEdgeSet {
+    if (isedgeexecutable(set_val, src_bb, dest_bb)) {
+        return set_val;
+    }
+    let updated_src = intbufferpush(set_val.src_buf, src_bb);
+    let updated_dest = intbufferpush(set_val.dest_buf, dest_bb);
+    return ExecutableEdgeSet {
+        src_buf: updated_src,
+        dest_buf: updated_dest,
+        count: set_val.count + 1,
+    };
+}
+
+/// Dynamic WorkList for basic blocks and instructions during propagation
+pub struct WorkList {
+    IntBuffer block_ids;
+    IntBuffer inst_ids;
+}
+
+/// Helper creating empty WorkList
+pub func worklist() -> WorkList {
+    let empty_b = emptyintbuffer();
+    return WorkList {
+        block_ids: empty_b,
+        inst_ids: empty_b,
+    };
+}
+
+/// Pushes block ID into WorkList
+pub func pushworklistblock(WorkList wl, int block_id) -> WorkList {
+    let updated_blocks = intbufferpush(wl.block_ids, block_id);
+    return WorkList {
+        block_ids: updated_blocks,
+        inst_ids: wl.inst_ids,
+    };
+}
+
+/// Paged SSAValueState Page holding 16 LatticeValues
+pub struct SSAValueStatePage {
+    LatticeValue slot_0;  LatticeValue slot_1;  LatticeValue slot_2;  LatticeValue slot_3;
+    LatticeValue slot_4;  LatticeValue slot_5;  LatticeValue slot_6;  LatticeValue slot_7;
+    LatticeValue slot_8;  LatticeValue slot_9;  LatticeValue slot_10; LatticeValue slot_11;
+    LatticeValue slot_12; LatticeValue slot_13; LatticeValue slot_14; LatticeValue slot_15;
+}
+
+/// Creates empty SSAValueStatePage
+pub func ssavaluestatepage() -> SSAValueStatePage {
+    let empty_l = emptylattice();
+    return SSAValueStatePage {
+        slot_0: empty_l,  slot_1: empty_l,  slot_2: empty_l,  slot_3: empty_l,
+        slot_4: empty_l,  slot_5: empty_l,  slot_6: empty_l,  slot_7: empty_l,
+        slot_8: empty_l,  slot_9: empty_l,  slot_10: empty_l, slot_11: empty_l,
+        slot_12: empty_l, slot_13: empty_l, slot_14: empty_l, slot_15: empty_l,
+    };
+}
+
+/// Dynamic SSAValueState Buffer holding LatticeValues for 0..N SSA value IDs
+pub struct SSAValueState {
+    SSAValueStatePage page_0;
+    SSAValueStatePage page_1;
+    SSAValueStatePage page_2;
+    SSAValueStatePage page_3;
+    int length;
+}
+
+/// Creates empty SSAValueState
+pub func ssavaluestate() -> SSAValueState {
+    let p = ssavaluestatepage();
+    return SSAValueState {
+        page_0: p,
+        page_1: p,
+        page_2: p,
+        page_3: p,
+        length: 0,
+    };
+}
+
+/// Sets LatticeValue in SSAValueStatePage at offset 0..15
+pub func pagesetlattice(SSAValueStatePage page, int offset, LatticeValue lat) -> SSAValueStatePage {
+    let s0 = page.slot_0;   let s1 = page.slot_1;   let s2 = page.slot_2;   let s3 = page.slot_3;
+    let s4 = page.slot_4;   let s5 = page.slot_5;   let s6 = page.slot_6;   let s7 = page.slot_7;
+    let s8 = page.slot_8;   let s9 = page.slot_9;   let s10 = page.slot_10; let s11 = page.slot_11;
+    let s12 = page.slot_12; let s13 = page.slot_13; let s14 = page.slot_14; let s15 = page.slot_15;
+
+    if (offset == 0) { s0 = lat; }
+    else if (offset == 1) { s1 = lat; }
+    else if (offset == 2) { s2 = lat; }
+    else if (offset == 3) { s3 = lat; }
+    else if (offset == 4) { s4 = lat; }
+    else if (offset == 5) { s5 = lat; }
+    else if (offset == 6) { s6 = lat; }
+    else if (offset == 7) { s7 = lat; }
+    else if (offset == 8) { s8 = lat; }
+    else if (offset == 9) { s9 = lat; }
+    else if (offset == 10) { s10 = lat; }
+    else if (offset == 11) { s11 = lat; }
+    else if (offset == 12) { s12 = lat; }
+    else if (offset == 13) { s13 = lat; }
+    else if (offset == 14) { s14 = lat; }
+    else if (offset == 15) { s15 = lat; }
+
+    return SSAValueStatePage {
+        slot_0: s0,   slot_1: s1,   slot_2: s2,   slot_3: s3,
+        slot_4: s4,   slot_5: s5,   slot_6: s6,   slot_7: s7,
+        slot_8: s8,   slot_9: s9,   slot_10: s10, slot_11: s11,
+        slot_12: s12, slot_13: s13, slot_14: s14, slot_15: s15,
+    };
+}
+
+/// Gets LatticeValue from SSAValueStatePage at offset 0..15
+pub func pagegetlattice(SSAValueStatePage page, int offset) -> LatticeValue {
+    if (offset == 0) { return page.slot_0; }
+    if (offset == 1) { return page.slot_1; }
+    if (offset == 2) { return page.slot_2; }
+    if (offset == 3) { return page.slot_3; }
+    if (offset == 4) { return page.slot_4; }
+    if (offset == 5) { return page.slot_5; }
+    if (offset == 6) { return page.slot_6; }
+    if (offset == 7) { return page.slot_7; }
+    if (offset == 8) { return page.slot_8; }
+    if (offset == 9) { return page.slot_9; }
+    if (offset == 10) { return page.slot_10; }
+    if (offset == 11) { return page.slot_11; }
+    if (offset == 12) { return page.slot_12; }
+    if (offset == 13) { return page.slot_13; }
+    if (offset == 14) { return page.slot_14; }
+    return page.slot_15;
+}
+
+/// Gets LatticeValue for SSA value ID from SSAValueState
+pub func getlattice(SSAValueState state_val, int val_id) -> LatticeValue {
+    if (val_id < 0 || val_id >= state_val.length) {
+        return emptylattice();
+    }
+    let page_idx = val_id / 16;
+    let offset = val_id % 16;
+
+    if (page_idx == 0) { return pagegetlattice(state_val.page_0, offset); }
+    if (page_idx == 1) { return pagegetlattice(state_val.page_1, offset); }
+    if (page_idx == 2) { return pagegetlattice(state_val.page_2, offset); }
+    return pagegetlattice(state_val.page_3, offset);
+}
+
+/// Sets LatticeValue for SSA value ID in SSAValueState
+pub func setlattice(SSAValueState state_val, int val_id, LatticeValue lat) -> SSAValueState {
+    let index = val_id;
+    let page_idx = index / 16;
+    let offset = index % 16;
+
+    let p0 = state_val.page_0;
+    let p1 = state_val.page_1;
+    let p2 = state_val.page_2;
+    let p3 = state_val.page_3;
+
+    if (page_idx == 0) { p0 = pagesetlattice(p0, offset, lat); }
+    else if (page_idx == 1) { p1 = pagesetlattice(p1, offset, lat); }
+    else if (page_idx == 2) { p2 = pagesetlattice(p2, offset, lat); }
+    else if (page_idx == 3) { p3 = pagesetlattice(p3, offset, lat); }
+
+    let new_len = state_val.length;
+    if (val_id >= new_len) {
+        new_len = val_id + 1;
+    }
+
+    return SSAValueState {
+        page_0: p0,
+        page_1: p1,
+        page_2: p2,
+        page_3: p3,
+        length: new_len,
+    };
+}
+
+/// Complete SCCP Analysis Context
+pub struct SCCPContext {
+    SSAValueState value_state;
+    ExecutableEdgeSet executable_edges;
+    WorkList worklist;
+    int constants_propagated;
+    int branches_simplified;
+}
+
+/// Creates initialized SCCPContext
+pub func sccpcontext() -> SCCPContext {
+    return SCCPContext {
+        value_state: ssavaluestate(),
+        executable_edges: edgeexecutable(),
+        worklist: worklist(),
+        constants_propagated: 0,
+        branches_simplified: 0,
+    };
+}
+
+/// Evaluates LatticeValue for SSAOperand querying active lattice state or literal constant
+pub func evaloperand(SCCPContext ctx, SSAOperand op) -> LatticeValue {
+    if (op.kind == SSAOperandKind::Constant) {
+        return constantlattice(op.val);
+    }
+    return getlattice(ctx.value_state, op.val);
+}
+
+/// Evaluates LatticeValue for SSAInstruction looking up actual SSA value lattice states across executable incoming Phi edges
+pub func evalinstruction(SCCPContext ctx, SSAInstruction inst, SSABasicBlock blk) -> LatticeValue {
+    if (inst.is_phi) {
+        let res_lat = emptylattice();
+
+        if (isedgeexecutable(ctx.executable_edges, inst.phi.src_bb0, blk.block_id)) {
+            let lat0 = getlattice(ctx.value_state, inst.phi.src_version0);
+            res_lat = latticemeet(res_lat, lat0);
+        }
+
+        if (isedgeexecutable(ctx.executable_edges, inst.phi.src_bb1, blk.block_id)) {
+            let lat1 = getlattice(ctx.value_state, inst.phi.src_version1);
+            res_lat = latticemeet(res_lat, lat1);
+        }
+
+        return res_lat;
+    }
+
+    let lat0 = evaloperand(ctx, inst.op0);
+    let lat1 = evaloperand(ctx, inst.op1);
+
+    if (lat0.kind == LatticeKind::Constant && lat1.kind == LatticeKind::Constant) {
+        let v0 = lat0.val;
+        let v1 = lat1.val;
+        if (inst.kind == MirInstructionKind::Add) { return constantlattice(v0 + v1); }
+        if (inst.kind == MirInstructionKind::Sub) { return constantlattice(v0 - v1); }
+        if (inst.kind == MirInstructionKind::Mul) { return constantlattice(v0 * v1); }
+        if (inst.kind == MirInstructionKind::GreaterThan) {
+            if (v0 > v1) { return constantlattice(1); }
+            return constantlattice(0);
+        }
+    }
+
+    if (lat0.kind == LatticeKind::Overdefined || lat1.kind == LatticeKind::Overdefined) {
+        return overdefinedlattice();
+    }
+
+    return overdefinedlattice();
+}
+
+/// Marks CFG edge (src_bb, dest_bb) executable in SCCPContext
+pub func markexecutable(SCCPContext ctx, int src_bb, int dest_bb) -> SCCPContext {
+    let updated_edges = addexecutableedge(ctx.executable_edges, src_bb, dest_bb);
+    let updated_wl = pushworklistblock(ctx.worklist, dest_bb);
+    return SCCPContext {
+        value_state: ctx.value_state,
+        executable_edges: updated_edges,
+        worklist: updated_wl,
+        constants_propagated: ctx.constants_propagated,
+        branches_simplified: ctx.branches_simplified,
+    };
+}
+
+/// Visits single SSAInstruction during SCCP propagation
+pub func visitinstruction(SCCPContext ctx, SSAInstruction inst, SSABasicBlock blk) -> SCCPContext {
+    let new_lat = evalinstruction(ctx, inst, blk);
+    let old_lat = getlattice(ctx.value_state, inst.id);
+    let merged_lat = latticemeet(old_lat, new_lat);
+    let updated_state = setlattice(ctx.value_state, inst.id, merged_lat);
+
+    let prop_inc = 0;
+    if (merged_lat.kind == LatticeKind::Constant) {
+        prop_inc = 1;
+    }
+
+    return SCCPContext {
+        value_state: updated_state,
+        executable_edges: ctx.executable_edges,
+        worklist: ctx.worklist,
+        constants_propagated: ctx.constants_propagated + prop_inc,
+        branches_simplified: ctx.branches_simplified,
+    };
+}
+
+/// Visits basic block during SCCP propagation, evaluating instructions and branch conditions dynamically
+pub func visitblock(SCCPContext ctx, SSABasicBlock blk, SSAFunction func) -> SCCPContext {
+    let cur_ctx = ctx;
+    let i = 0;
+    while (i < blk.instructions.length) {
+        let inst = ssainstructionbufferget(blk.instructions, i);
+        cur_ctx = visitinstruction(cur_ctx, inst, blk);
+        i = i + 1;
+    }
+
+    // Evaluate branch condition lattice value dynamically
+    if (blk.terminator.kind == MirTerminatorKind::BranchIf) {
+        let cond_lat = getlattice(cur_ctx.value_state, blk.terminator.target_bb0);
+        if (cond_lat.kind == LatticeKind::Constant) {
+            if (cond_lat.val != 0) {
+                cur_ctx = markexecutable(cur_ctx, blk.block_id, blk.terminator.target_bb0);
+            } else {
+                cur_ctx = markexecutable(cur_ctx, blk.block_id, blk.terminator.target_bb1);
+            }
+            cur_ctx.branches_simplified = cur_ctx.branches_simplified + 1;
+        } else {
+            cur_ctx = markexecutable(cur_ctx, blk.block_id, blk.terminator.target_bb0);
+            cur_ctx = markexecutable(cur_ctx, blk.block_id, blk.terminator.target_bb1);
+        }
+    } else if (blk.terminator.kind == MirTerminatorKind::Goto) {
+        cur_ctx = markexecutable(cur_ctx, blk.block_id, blk.terminator.target_bb0);
+    }
+
+    return cur_ctx;
+}
+
+/// Runs SCCP fixed-point worklist solver algorithm until ExecutableEdgeChanged == false AND LatticeChanged == false
+pub func propagateconstants(SCCPContext ctx, SSAFunction func) -> SCCPContext {
+    let cur_ctx = markexecutable(ctx, -1, func.entry_block_id);
+    let executable_edge_changed = true;
+    let lattice_changed = true;
+    let iterations = 0;
+
+    while ((executable_edge_changed || lattice_changed) && iterations < 100) {
+        let prev_edge_count = cur_ctx.executable_edges.count;
+        let prev_state_count = cur_ctx.value_state.length;
+
+        let b_idx = 0;
+        while (b_idx < func.blocks.length) {
+            let blk = ssablockbufferget(func.blocks, b_idx);
+            cur_ctx = visitblock(cur_ctx, blk, func);
+            b_idx = b_idx + 1;
+        }
+
+        if (cur_ctx.executable_edges.count > prev_edge_count) {
+            executable_edge_changed = true;
+        } else {
+            executable_edge_changed = false;
+        }
+
+        if (cur_ctx.value_state.length != prev_state_count) {
+            lattice_changed = true;
+        } else {
+            lattice_changed = false;
+        }
+
+        iterations = iterations + 1;
+    }
+
+    return cur_ctx;
+}
+
+/// Rewrites SSAFunction replacing constant SSA values and simplifying branch terminators after SCCP convergence
+pub func rewriteconstants(SSAFunction func, SCCPContext ctx) -> SSAFunction {
+    let updated_blocks = emptyssablockbuffer();
+    let i = 0;
+    while (i < func.blocks.length) {
+        let blk = ssablockbufferget(func.blocks, i);
+        let updated_insts = emptyssainstructionbuffer();
+
+        let inst_idx = 0;
+        while (inst_idx < blk.instructions.length) {
+            let inst = ssainstructionbufferget(blk.instructions, inst_idx);
+            let lat = getlattice(ctx.value_state, inst.id);
+
+            if (lat.kind == LatticeKind::Constant) {
+                let const_op = SSAOperand {
+                    kind: SSAOperandKind::Constant,
+                    name: "sccp_const",
+                    val: lat.val,
+                    version: 0,
+                };
+                let rewritten_inst = SSAInstruction {
+                    id: inst.id,
+                    kind: MirInstructionKind::Assign,
+                    dest_name: inst.dest_name,
+                    dest_version: inst.dest_version,
+                    symbol_id: inst.symbol_id,
+                    type_kind: inst.type_kind,
+                    op0: const_op,
+                    op1: emptyssaoperand(),
+                    is_phi: false,
+                    phi: emptyssaphi(),
+                };
+                updated_insts = ssainstructionbufferpush(updated_insts, rewritten_inst);
+            } else {
+                updated_insts = ssainstructionbufferpush(updated_insts, inst);
+            }
+            inst_idx = inst_idx + 1;
+        }
+
+        let updated_blk = SSABasicBlock {
+            block_id: blk.block_id,
+            label: blk.label,
+            instructions: updated_insts,
+            terminator: blk.terminator,
+            predecessors: blk.predecessors,
+            successors: blk.successors,
+            dominators: blk.dominators,
+            idom: blk.idom,
+            dominance_frontier: blk.dominance_frontier,
+        };
+        updated_blocks = ssablockbufferpush(updated_blocks, updated_blk);
+        i = i + 1;
+    }
+
+    return SSAFunction {
+        func_id: func.func_id,
+        name: func.name,
+        symbol_id: func.symbol_id,
+        blocks: updated_blocks,
+        entry_block_id: func.entry_block_id,
+        exit_block_id: func.exit_block_id,
+        block_count: func.block_count,
+    };
+}
+
+/// Runs Sparse Conditional Constant Propagation (SCCP) optimization pass on SSAProgram
+pub func runsccp(SSAProgram ssa) -> SSAProgram {
+    let ctx = sccpcontext();
+    let updated_funcs = emptyssafunctionbuffer();
+
+    let i = 0;
+    while (i < ssa.functions.length) {
+        let fn_val = ssafunctionbufferget(ssa.functions, i);
+        let prop_ctx = propagateconstants(ctx, fn_val);
+        let rewritten_fn = rewriteconstants(fn_val, prop_ctx);
+        updated_funcs = ssafunctionbufferpush(updated_funcs, rewritten_fn);
+        i = i + 1;
+    }
+
+    return SSAProgram {
+        functions: updated_funcs,
+        function_count: ssa.function_count,
+        instruction_count: ssa.instruction_count,
+        phi_node_count: ssa.phi_node_count,
+        dominator_tree_depth: ssa.dominator_tree_depth,
+        is_valid: ssa.is_valid,
+    };
+}
+
+/// Pretty prints LatticeValue
+pub func printlattice(LatticeValue lat) -> string {
+    if (lat.kind == LatticeKind::Undefined) { return "TOP(Undefined)"; }
+    if (lat.kind == LatticeKind::Constant) { return "Constant"; }
+    return "BOT(Overdefined)";
+}
+
+/// Pretty prints ExecutableEdgeSet count
+pub func printedges(ExecutableEdgeSet edges) -> int {
+    return edges.count;
+}
+
+/// Pretty prints WorkList status
+pub func printworklist(WorkList wl) -> int {
+    return wl.block_ids.length;
+}
+
+/// Pretty prints propagation trace
+pub func printtrace(SSAFunction func) -> string {
+    return func.name;
+}
+
+/// Pretty prints rewrite report
+pub func printreport(SSAFunction func) -> int {
+    return func.block_count;
+}

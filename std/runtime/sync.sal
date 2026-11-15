@@ -1,0 +1,539 @@
+module runtime.sync;
+// SPDX-License-Identifier: Apache-2.0
+
+// Runtime module (Phase 8, Module 4b): Synchronization runtime in Salivo.
+// Ports salivo_mutex_*, salivo_atomic_*, salivo_condvar_*, and salivo_rwlock_*.
+
+extern "c" func salivo_sync_x_rt_blocking(what: int) = "salivo_rt_blocking";
+
+// Chunked Table Specifications:
+// 1024 chunks of 1024 cells each, capacity 1048575 cells.
+// Handle: (gen << 20) | idx.
+// Cell size: 128 bytes (64-byte OS lock area, gen +64, is_active +72, state1 +80, state2 +88).
+
+shared let mut salivo_sync_master_cell: [int; 1];
+// The inactive slot every invalid handle gets, one for all four tables (a cell is 128 bytes). Every
+// operation reads is_active (+72) first and stops, so nothing ever writes it. Static, so it also
+// exists when the master block could not be allocated.
+shared let mut salivo_sync_empty: [int; 16];
+
+func salivo_sync_master_free(m: int) {
+    for (let mut t = 0; t < 4; t = t + 1) {
+        salivo_sync_os_free(rtmemreadi64(m, t * 64 + 0));
+    }
+    salivo_sync_os_free(m);
+}
+
+func salivo_sync_master() -> int {
+    let cell = salivo_sync_master_cell;
+    let cur = atomicLoad(cell);
+    if (cur != 0) { return cur; }
+    let fresh = salivo_sync_os_calloc(1, 256);
+    if (fresh == 0) { return 0; }
+    for (let mut t = 0; t < 4; t = t + 1) {
+        let dir = salivo_sync_os_calloc(1024, 8);
+        if (dir == 0) {
+            salivo_sync_master_free(fresh);
+            return 0;
+        }
+        rtmemwritei64(fresh, t * 64 + 0, dir);
+        rtmemwritei64(fresh, t * 64 + 16, 1);
+    }
+    let prev = atomicCas(cell, 0, fresh);
+    if (prev != 0) {
+        salivo_sync_master_free(fresh);
+        return prev;
+    }
+    return fresh;
+}
+
+func salivo_sync_spin_lock(lock_addr: int) {
+    while (atomicXchg(lock_addr, 1) != 0) {
+        salivo_sync_os_yield();
+    }
+}
+
+func salivo_sync_spin_unlock(lock_addr: int) {
+    atomicStore(lock_addr, 0);
+}
+
+func salivo_sync_cell(t: int, idx: int) -> int {
+    if (idx < 1 || idx > 1048575) { return 0; }
+    let m = salivo_sync_master();
+    if (m == 0) { return 0; }
+    let dir = rtmemreadi64(m, t * 64 + 0);
+    let ci = idx >> 10;
+    // Published by atomicStore in salivo_sync_claim, read without the table lock.
+    let chunk = atomicLoad(dir + ci * 8);
+    if (chunk == 0) { return 0; }
+    return chunk + ((idx & 1023) << 7);
+}
+
+func salivo_sync_slot(t: int, h: int) -> int {
+    // Hot path, on every lock and atomic call. Reads the cell directly: no master block means no
+    // handle was ever created.
+    let m = atomicLoad(salivo_sync_master_cell);
+    let idx = h & 1048575;
+    if (h < 1 || m == 0 || idx == 0) { return salivo_sync_empty; }
+    let chunk = atomicLoad(rtmemreadi64(m, t * 64) + (idx >> 10) * 8);
+    if (chunk == 0) { return salivo_sync_empty; }
+    let c = chunk + ((idx & 1023) << 7);
+    if (rtmemreadi64(c, 64) == h >> 20) { return c; }
+    return salivo_sync_empty;
+}
+
+func salivo_sync_claim(t: int) -> int {
+    let m = salivo_sync_master();
+    if (m == 0) { return 0 - 1; }
+    let lock_addr = m + t * 64 + 48;
+    salivo_sync_spin_lock(lock_addr);
+    let mut idx = 0 - 1;
+    let nfree = rtmemreadi64(m, t * 64 + 32);
+    if (nfree > 0) {
+        let free_ptr = rtmemreadi64(m, t * 64 + 24);
+        let new_nfree = nfree - 1;
+        rtmemwritei64(m, t * 64 + 32, new_nfree);
+        idx = rtmemreadi64(free_ptr, new_nfree * 8);
+    } else {
+        let next_idx = rtmemreadi64(m, t * 64 + 16);
+        if (next_idx <= 1048575) {
+            let ci = next_idx >> 10;
+            let dir = rtmemreadi64(m, t * 64 + 0);
+            let mut chunk = rtmemreadi64(dir, ci * 8);
+            if (chunk == 0) {
+                chunk = salivo_sync_os_calloc(1024, 128);
+                if (chunk != 0) {
+                    atomicStore(dir + ci * 8, chunk);
+                }
+            }
+            if (chunk != 0) {
+                idx = next_idx;
+                rtmemwritei64(m, t * 64 + 16, next_idx + 1);
+            }
+        }
+    }
+    let mut h = 0 - 1;
+    if (idx > 0) {
+        let c = salivo_sync_cell(t, idx);
+        if (c != 0) {
+            let gen = rtmemreadi64(c, 64);
+            h = (gen << 20) | idx;
+        }
+    }
+    salivo_sync_spin_unlock(lock_addr);
+    return h;
+}
+
+func salivo_sync_retire(t: int, h: int) -> int {
+    if (h <= 0) { return 0; }
+    let m = salivo_sync_master();
+    if (m == 0) { return 0; }
+    let lock_addr = m + t * 64 + 48;
+    salivo_sync_spin_lock(lock_addr);
+    let idx = h & 1048575;
+    let gen = h >> 20;
+    let c = salivo_sync_cell(t, idx);
+    let mut ok = 0;
+    if (c != 0) {
+        if (rtmemreadi64(c, 64) == gen && rtmemreadi64(c, 72) != 0) {
+            let mut busy = 0;
+            if (t == 0) {
+                // mutex: busy if is_locked
+                if (rtmemreadi64(c, 80) != 0) { busy = 1; }
+            }
+            if (t == 2) {
+                // condvar: busy if waiter_count > 0
+                if (rtmemreadi64(c, 80) > 0) { busy = 1; }
+            }
+            if (t == 3) {
+                // rwlock: busy if reader_count > 0 || is_write_locked
+                if (rtmemreadi64(c, 80) > 0 || rtmemreadi64(c, 88) != 0) { busy = 1; }
+            }
+            if (busy == 0) {
+                rtmemwritei64(c, 72, 0); // is_active = 0
+                ok = 1;
+            }
+        }
+    }
+    salivo_sync_spin_unlock(lock_addr);
+    return ok;
+}
+
+func salivo_sync_recycle(t: int, h: int) {
+    let m = salivo_sync_master();
+    if (m == 0) { return; }
+    let lock_addr = m + t * 64 + 48;
+    salivo_sync_spin_lock(lock_addr);
+    let idx = h & 1048575;
+    let c = salivo_sync_cell(t, idx);
+    if (c != 0) {
+        rtmemfill(c, 0, 64);
+        rtmemfill(c + 72, 0, 56);
+        let gen = rtmemreadi64(c, 64);
+        rtmemwritei64(c, 64, gen + 1);
+        let nfree = rtmemreadi64(m, t * 64 + 32);
+        let free_cap = rtmemreadi64(m, t * 64 + 40);
+        let mut free_ptr = rtmemreadi64(m, t * 64 + 24);
+        if (nfree == free_cap) {
+            let mut cap = 64;
+            if (free_cap != 0) {
+                cap = free_cap * 2;
+            }
+            let f = salivo_sync_os_realloc(free_ptr, cap * 8);
+            if (f != 0) {
+                free_ptr = f;
+                rtmemwritei64(m, t * 64 + 24, f);
+                rtmemwritei64(m, t * 64 + 40, cap);
+            }
+        }
+        let cur_cap = rtmemreadi64(m, t * 64 + 40);
+        if (nfree < cur_cap) {
+            rtmemwritei64(free_ptr, nfree * 8, idx);
+            rtmemwritei64(m, t * 64 + 32, nfree + 1);
+        }
+    }
+    salivo_sync_spin_unlock(lock_addr);
+}
+
+// =============================================================================
+// Mutex Primitives (salivo_mutex_*)
+// =============================================================================
+
+pub func salivo_mutex_create() -> int {
+    let h = salivo_sync_claim(0);
+    if (h < 0) { return 0 - 1; }
+    let idx = h & 1048575;
+    let c = salivo_sync_cell(0, idx);
+    salivo_sync_os_mutex_init(c);
+    rtmemwritei64(c, 72, 1); // is_active = 1
+    rtmemwritei64(c, 80, 0); // is_locked = 0
+    rtmemwritei64(c, 88, 0); // owner_thread_id = 0
+    return h;
+}
+
+pub func salivo_mutex_lock(handle: int) -> int {
+    salivo_sync_x_rt_blocking(rtstrtoptr("mutex_lock"));
+    let slot = salivo_sync_slot(0, handle);
+    if (rtmemreadi64(slot, 72) == 0) { return 0 - 1; }
+    salivo_sync_os_mutex_lock(slot);
+    rtmemwritei64(slot, 80, 1);
+    rtmemwritei64(slot, 88, salivo_sync_os_current_thread_id());
+    return 0;
+}
+
+pub func salivo_mutex_try_lock(handle: int) -> int {
+    let slot = salivo_sync_slot(0, handle);
+    if (rtmemreadi64(slot, 72) == 0) { return 0; }
+    if (rtmemreadi64(slot, 80) != 0) { return 0; }
+    if (salivo_sync_os_mutex_try_lock(slot) != 0) {
+        rtmemwritei64(slot, 80, 1);
+        rtmemwritei64(slot, 88, salivo_sync_os_current_thread_id());
+        return 1;
+    }
+    return 0;
+}
+
+pub func salivo_mutex_unlock(handle: int) -> int {
+    let slot = salivo_sync_slot(0, handle);
+    if (rtmemreadi64(slot, 72) == 0) { return 0 - 1; }
+    rtmemwritei64(slot, 80, 0);
+    rtmemwritei64(slot, 88, 0);
+    salivo_sync_os_mutex_unlock(slot);
+    return 0;
+}
+
+pub func salivo_mutex_is_locked(handle: int) -> int {
+    let slot = salivo_sync_slot(0, handle);
+    if (rtmemreadi64(slot, 72) == 0) { return 0; }
+    return rtmemreadi64(slot, 80);
+}
+
+pub func salivo_mutex_owner(handle: int) -> int {
+    let slot = salivo_sync_slot(0, handle);
+    if (rtmemreadi64(slot, 72) == 0) { return 0; }
+    return rtmemreadi64(slot, 88);
+}
+
+pub func salivo_mutex_destroy(handle: int) -> int {
+    if (salivo_sync_retire(0, handle) == 0) {
+        return 0 - 1;
+    }
+    let idx = handle & 1048575;
+    let c = salivo_sync_cell(0, idx);
+    salivo_sync_os_mutex_destroy(c);
+    salivo_sync_recycle(0, handle);
+    return 0;
+}
+
+// =============================================================================
+// Atomic Primitives (salivo_atomic_*)
+// =============================================================================
+
+pub func salivo_atomic_int_create(initial: int) -> int {
+    let h = salivo_sync_claim(1);
+    if (h < 0) { return 0 - 1; }
+    let idx = h & 1048575;
+    let c = salivo_sync_cell(1, idx);
+    rtmemwritei64(c, 0, initial);
+    rtmemwritei64(c, 72, 1); // is_active = 1
+    return h;
+}
+
+// Limit: the atomic operations below repeat salivo_sync_slot(1, handle) by hand. Kiln's inliner runs before
+// mem2reg, when the slot lookup is over its size limit, and the call cost 1.33x on Linux. Remove once callees are
+// sized after mem2reg.
+pub func salivo_atomic_int_load(handle: int) -> int {
+    let m = atomicLoad(salivo_sync_master_cell);
+    let idx = handle & 1048575;
+    if (handle < 1 || m == 0 || idx == 0) { return 0; }
+    let chunk = atomicLoad(rtmemreadi64(m, 64) + (idx >> 10) * 8);
+    if (chunk == 0) { return 0; }
+    let slot = chunk + ((idx & 1023) << 7);
+    if (rtmemreadi64(slot, 64) != handle >> 20 || rtmemreadi64(slot, 72) == 0) { return 0; }
+    return atomicLoad(slot);
+}
+
+pub func salivo_atomic_int_store(handle: int, val: int) {
+    let m = atomicLoad(salivo_sync_master_cell);
+    let idx = handle & 1048575;
+    if (handle < 1 || m == 0 || idx == 0) { return; }
+    let chunk = atomicLoad(rtmemreadi64(m, 64) + (idx >> 10) * 8);
+    if (chunk == 0) { return; }
+    let slot = chunk + ((idx & 1023) << 7);
+    if (rtmemreadi64(slot, 64) != handle >> 20 || rtmemreadi64(slot, 72) == 0) { return; }
+    atomicStore(slot, val);
+}
+
+pub func salivo_atomic_int_fetch_add(handle: int, val: int) -> int {
+    let m = atomicLoad(salivo_sync_master_cell);
+    let idx = handle & 1048575;
+    if (handle < 1 || m == 0 || idx == 0) { return 0; }
+    let chunk = atomicLoad(rtmemreadi64(m, 64) + (idx >> 10) * 8);
+    if (chunk == 0) { return 0; }
+    let slot = chunk + ((idx & 1023) << 7);
+    if (rtmemreadi64(slot, 64) != handle >> 20 || rtmemreadi64(slot, 72) == 0) { return 0; }
+    return atomicAdd(slot, val);
+}
+
+pub func salivo_atomic_int_swap(handle: int, val: int) -> int {
+    let m = atomicLoad(salivo_sync_master_cell);
+    let idx = handle & 1048575;
+    if (handle < 1 || m == 0 || idx == 0) { return 0; }
+    let chunk = atomicLoad(rtmemreadi64(m, 64) + (idx >> 10) * 8);
+    if (chunk == 0) { return 0; }
+    let slot = chunk + ((idx & 1023) << 7);
+    if (rtmemreadi64(slot, 64) != handle >> 20 || rtmemreadi64(slot, 72) == 0) { return 0; }
+    return atomicXchg(slot, val);
+}
+
+pub func salivo_atomic_int_compare_exchange(handle: int, expected: int, desired: int) -> int {
+    let m = atomicLoad(salivo_sync_master_cell);
+    let idx = handle & 1048575;
+    if (handle < 1 || m == 0 || idx == 0) { return 0; }
+    let chunk = atomicLoad(rtmemreadi64(m, 64) + (idx >> 10) * 8);
+    if (chunk == 0) { return 0; }
+    let slot = chunk + ((idx & 1023) << 7);
+    if (rtmemreadi64(slot, 64) != handle >> 20 || rtmemreadi64(slot, 72) == 0) { return 0; }
+    let old = atomicCas(slot, expected, desired);
+    if (old == expected) { return 1; }
+    return 0;
+}
+
+pub func salivo_atomic_int_fetch_sub(handle: int, val: int) -> int {
+    let m = atomicLoad(salivo_sync_master_cell);
+    let idx = handle & 1048575;
+    if (handle < 1 || m == 0 || idx == 0) { return 0; }
+    let chunk = atomicLoad(rtmemreadi64(m, 64) + (idx >> 10) * 8);
+    if (chunk == 0) { return 0; }
+    let slot = chunk + ((idx & 1023) << 7);
+    if (rtmemreadi64(slot, 64) != handle >> 20 || rtmemreadi64(slot, 72) == 0) { return 0; }
+    return atomicAdd(slot, 0 - val);
+}
+
+pub func salivo_atomic_bool_create(initial: int) -> int {
+    let mut v = 0;
+    if (initial != 0) { v = 1; }
+    return salivo_atomic_int_create(v);
+}
+
+pub func salivo_atomic_bool_load(handle: int) -> int {
+    let v = salivo_atomic_int_load(handle);
+    if (v != 0) { return 1; }
+    return 0;
+}
+
+pub func salivo_atomic_bool_store(handle: int, val: int) {
+    let mut v = 0;
+    if (val != 0) { v = 1; }
+    salivo_atomic_int_store(handle, v);
+}
+
+pub func salivo_atomic_bool_swap(handle: int, val: int) -> int {
+    let mut v = 0;
+    if (val != 0) { v = 1; }
+    let old = salivo_atomic_int_swap(handle, v);
+    if (old != 0) { return 1; }
+    return 0;
+}
+
+pub func salivo_atomic_destroy(handle: int) -> int {
+    if (salivo_sync_retire(1, handle) == 0) {
+        return 0 - 1;
+    }
+    salivo_sync_recycle(1, handle);
+    return 0;
+}
+
+// =============================================================================
+// Condition Variable Primitives (salivo_condvar_*)
+// =============================================================================
+
+pub func salivo_condvar_create() -> int {
+    let h = salivo_sync_claim(2);
+    if (h < 0) { return 0 - 1; }
+    let idx = h & 1048575;
+    let c = salivo_sync_cell(2, idx);
+    salivo_sync_os_cv_init(c);
+    rtmemwritei64(c, 72, 1); // is_active = 1
+    rtmemwritei64(c, 80, 0); // waiter_count = 0
+    return h;
+}
+
+pub func salivo_condvar_wait(cv_handle: int, mutex_handle: int) -> int {
+    salivo_sync_x_rt_blocking(rtstrtoptr("condvar_wait"));
+    let cv_slot = salivo_sync_slot(2, cv_handle);
+    if (rtmemreadi64(cv_slot, 72) == 0) { return 0 - 1; }
+    let m_slot = salivo_sync_slot(0, mutex_handle);
+    if (rtmemreadi64(m_slot, 72) == 0) { return 0 - 1; }
+
+    atomicAdd(cv_slot + 80, 1);
+    salivo_sync_os_cv_wait(cv_slot, m_slot);
+    atomicAdd(cv_slot + 80, 0 - 1);
+    return 0;
+}
+
+pub func salivo_condvar_notify_one(cv_handle: int) -> int {
+    let cv_slot = salivo_sync_slot(2, cv_handle);
+    if (rtmemreadi64(cv_slot, 72) == 0) { return 0 - 1; }
+    salivo_sync_os_cv_notify_one(cv_slot);
+    return 0;
+}
+
+pub func salivo_condvar_notify_all(cv_handle: int) -> int {
+    let cv_slot = salivo_sync_slot(2, cv_handle);
+    if (rtmemreadi64(cv_slot, 72) == 0) { return 0 - 1; }
+    salivo_sync_os_cv_notify_all(cv_slot);
+    return 0;
+}
+
+pub func salivo_condvar_waiter_count(cv_handle: int) -> int {
+    let cv_slot = salivo_sync_slot(2, cv_handle);
+    if (rtmemreadi64(cv_slot, 72) == 0) { return 0; }
+    return atomicLoad(cv_slot + 80);
+}
+
+pub func salivo_condvar_destroy(handle: int) -> int {
+    if (salivo_sync_retire(2, handle) == 0) {
+        return 0 - 1;
+    }
+    let idx = handle & 1048575;
+    let c = salivo_sync_cell(2, idx);
+    salivo_sync_os_cv_destroy(c);
+    salivo_sync_recycle(2, handle);
+    return 0;
+}
+
+// =============================================================================
+// Slim Reader/Writer Lock Primitives (salivo_rwlock_*)
+// =============================================================================
+
+pub func salivo_rwlock_create() -> int {
+    let h = salivo_sync_claim(3);
+    if (h < 0) { return 0 - 1; }
+    let idx = h & 1048575;
+    let c = salivo_sync_cell(3, idx);
+    salivo_sync_os_rwlock_init(c);
+    rtmemwritei64(c, 72, 1); // is_active = 1
+    rtmemwritei64(c, 80, 0); // reader_count = 0
+    rtmemwritei64(c, 88, 0); // is_write_locked = 0
+    return h;
+}
+
+pub func salivo_rwlock_read(handle: int) -> int {
+    let slot = salivo_sync_slot(3, handle);
+    if (rtmemreadi64(slot, 72) == 0) { return 0 - 1; }
+    salivo_sync_os_rwlock_read(slot);
+    atomicAdd(slot + 80, 1);
+    return 0;
+}
+
+pub func salivo_rwlock_try_read(handle: int) -> int {
+    let slot = salivo_sync_slot(3, handle);
+    if (rtmemreadi64(slot, 72) == 0) { return 0; }
+    if (rtmemreadi64(slot, 88) != 0) { return 0; }
+    if (salivo_sync_os_rwlock_try_read(slot) != 0) {
+        atomicAdd(slot + 80, 1);
+        return 1;
+    }
+    return 0;
+}
+
+pub func salivo_rwlock_write(handle: int) -> int {
+    let slot = salivo_sync_slot(3, handle);
+    if (rtmemreadi64(slot, 72) == 0) { return 0 - 1; }
+    salivo_sync_os_rwlock_write(slot);
+    rtmemwritei64(slot, 88, 1);
+    return 0;
+}
+
+pub func salivo_rwlock_try_write(handle: int) -> int {
+    let slot = salivo_sync_slot(3, handle);
+    if (rtmemreadi64(slot, 72) == 0) { return 0; }
+    if (atomicLoad(slot + 80) > 0 || rtmemreadi64(slot, 88) != 0) { return 0; }
+    if (salivo_sync_os_rwlock_try_write(slot) != 0) {
+        rtmemwritei64(slot, 88, 1);
+        return 1;
+    }
+    return 0;
+}
+
+pub func salivo_rwlock_unlock_read(handle: int) -> int {
+    let slot = salivo_sync_slot(3, handle);
+    if (rtmemreadi64(slot, 72) == 0) { return 0 - 1; }
+    if (atomicLoad(slot + 80) > 0) {
+        atomicAdd(slot + 80, 0 - 1);
+    }
+    salivo_sync_os_rwlock_unlock_read(slot);
+    return 0;
+}
+
+pub func salivo_rwlock_unlock_write(handle: int) -> int {
+    let slot = salivo_sync_slot(3, handle);
+    if (rtmemreadi64(slot, 72) == 0) { return 0 - 1; }
+    rtmemwritei64(slot, 88, 0);
+    salivo_sync_os_rwlock_unlock_write(slot);
+    return 0;
+}
+
+pub func salivo_rwlock_reader_count(handle: int) -> int {
+    let slot = salivo_sync_slot(3, handle);
+    if (rtmemreadi64(slot, 72) == 0) { return 0; }
+    return atomicLoad(slot + 80);
+}
+
+pub func salivo_rwlock_is_write_locked(handle: int) -> int {
+    let slot = salivo_sync_slot(3, handle);
+    if (rtmemreadi64(slot, 72) == 0) { return 0; }
+    return rtmemreadi64(slot, 88);
+}
+
+pub func salivo_rwlock_destroy(handle: int) -> int {
+    if (salivo_sync_retire(3, handle) == 0) {
+        return 0 - 1;
+    }
+    let idx = handle & 1048575;
+    let c = salivo_sync_cell(3, idx);
+    salivo_sync_os_rwlock_destroy(c);
+    salivo_sync_recycle(3, handle);
+    return 0;
+}

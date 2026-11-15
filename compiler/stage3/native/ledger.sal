@@ -1,0 +1,554 @@
+module compiler.stage3.native.ledger;
+// SPDX-License-Identifier: FSL-1.1-Apache-2.0
+
+// Ledger (the user's idea 2): resource budgets Kiln proves for a program and embeds in the binary.
+// - Stack: the worst-case depth of Kiln frames from `main`, and from every function whose address
+//   is taken (task entries, callbacks): frame bytes (from isel) plus the deepest callee, over the
+//   LIR call graph. An indirect call may reach any address-taken function. A call into C (runtime or
+//   libc) is charged a stated allowance, because C frames are not Kiln's to measure. A cycle
+//   (recursion) makes the bound Unknown, with the functions named.
+// - Heap: an upper bound on the bytes `main` allocates in total (which bounds the peak): constant-size
+//   calls to the allocator primitives, summed over the call graph. It is Unknown, with the reason,
+//   when an allocation has a non-constant size, sits in a loop, is reached through recursion or an
+//   indirect call, or a C function without a cost model is called.
+// The certificate is JSON; kiln_check.sal re-derives the stack bound from the machine code.
+
+><salivo.std.collections::{Vec, vecNew, push, get, veclen};
+><compiler.stage3.native.sys::{nsChr};
+><compiler.stage3.native.rawvec::{rvNew, rvLen, rvGet, rvSet, rvPush, rvPop, rvFree, rvFilled, rvTruncate};
+><compiler.stage3.native.lir::{LirModule, LirFunc, lirRetTy, lirNumParams, lirParamTy, lirTy, lirVregType, lirNumFuncs, lirFunc, lirFuncName, lirFindFuncSym, lirFindSym, lirSymName, lirNumBlocks, lirNumLaid, lirLaid, lirFirst, lirLast, lirNext, lirOp, lirSymOf, lirArg, lirNArgs, lirImm, lirDst, mget, mlen, M_RSYM, OP_CALL, OP_CALLIND, OP_ADDRSYM, OP_MEMCPY, OP_MEMSET, OP_MEMMOVE, OP_ICONST, OP_BR, OP_CBR, OP_SWITCH};
+
+const LG_UNKNOWN: int = -1;
+
+/// The ledger: the certificate text, the stack bounds (-1 = Unknown) and the heap bound.
+pub struct LedgerOut { text: string, mainStack: int, taskStack: int, heap: int }
+
+/// Strongly connected components of a CSR graph (iterative Tarjan): comp[v] and whether each
+/// component is cyclic (more than one node, or a self-edge) in cyc[comp].
+struct LgScc { comp: int, cyc: int }
+
+func lgScc(n: int, off: int, list: int) -> LgScc {
+    let index = rvFilled(n, -1);
+    let low = rvFilled(n, 0);
+    let onStack = rvFilled(n, 0);
+    let comp = rvFilled(n, -1);
+    let cyc = rvNew();
+    let stack = rvNew();
+    let callV = rvNew();
+    let callE = rvNew();
+    let mut counter = 0;
+    for (let mut root = 0; root < n; root = root + 1) {
+        if (rvGet(index, root) < 0) {
+            rvPush(callV, root);
+            rvPush(callE, rvGet(off, root));
+            rvSet(index, root, counter);
+            rvSet(low, root, counter);
+            counter = counter + 1;
+            rvPush(stack, root);
+            rvSet(onStack, root, 1);
+            while (rvLen(callV) > 0) {
+                let top = rvLen(callV) - 1;
+                let v = rvGet(callV, top);
+                let e = rvGet(callE, top);
+                if (e < rvGet(off, v + 1)) {
+                    rvSet(callE, top, e + 1);
+                    let w = rvGet(list, e);
+                    if (rvGet(index, w) < 0) {
+                        rvSet(index, w, counter);
+                        rvSet(low, w, counter);
+                        counter = counter + 1;
+                        rvPush(stack, w);
+                        rvSet(onStack, w, 1);
+                        rvPush(callV, w);
+                        rvPush(callE, rvGet(off, w));
+                    } else if (rvGet(onStack, w) != 0 && rvGet(index, w) < rvGet(low, v)) {
+                        rvSet(low, v, rvGet(index, w));
+                    }
+                } else {
+                    rvPop(callV);
+                    rvPop(callE);
+                    if (rvLen(callV) > 0) {
+                        let p = rvGet(callV, rvLen(callV) - 1);
+                        if (rvGet(low, v) < rvGet(low, p)) { rvSet(low, p, rvGet(low, v)); }
+                    }
+                    if (rvGet(low, v) == rvGet(index, v)) {
+                        let c = rvLen(cyc);
+                        let mut size = 0;
+                        let mut w = -1;
+                        while (w != v) {
+                            w = rvPop(stack);
+                            rvSet(onStack, w, 0);
+                            rvSet(comp, w, c);
+                            size = size + 1;
+                        }
+                        let mut self = false;
+                        for (let mut q = rvGet(off, v); q < rvGet(off, v + 1); q = q + 1) {
+                            if (rvGet(list, q) == v) { self = true; }
+                        }
+                        if (size > 1 || self) { rvPush(cyc, 1); } else { rvPush(cyc, 0); }
+                    }
+                }
+            }
+        }
+    }
+    rvFree(index);
+    rvFree(low);
+    rvFree(onStack);
+    rvFree(stack);
+    rvFree(callV);
+    rvFree(callE);
+    return LgScc { comp: comp, cyc: cyc };
+}
+
+/// CSR from parallel edge lists (from, to) over n nodes.
+func lgCsr(n: int, from: int, to: int) -> int {
+    let off = rvFilled(n + 1, 0);
+    for (let mut e = 0; e < rvLen(from); e = e + 1) { rvSet(off, rvGet(from, e) + 1, rvGet(off, rvGet(from, e) + 1) + 1); }
+    for (let mut v = 0; v < n; v = v + 1) { rvSet(off, v + 1, rvGet(off, v + 1) + rvGet(off, v)); }
+    return off;
+}
+
+func lgList(n: int, off: int, from: int, to: int) -> int {
+    let fill = rvFilled(n, 0);
+    let list = rvFilled(rvLen(from), 0);
+    for (let mut e = 0; e < rvLen(from); e = e + 1) {
+        let v = rvGet(from, e);
+        rvSet(list, rvGet(off, v) + rvGet(fill, v), rvGet(to, e));
+        rvSet(fill, v, rvGet(fill, v) + 1);
+    }
+    rvFree(fill);
+    return list;
+}
+
+func lgWord(list: string, name: string) -> bool {
+    let needle = " " + name + " ";
+    let hn = len(list);
+    let nn = len(needle);
+    let mut i = 0;
+    while (i + nn <= hn) {
+        if (slice(list, i, i + nn) == needle) { return true; }
+        i = i + 1;
+    }
+    return false;
+}
+
+/// Allocator primitives: calls whose first argument is a byte count (calloc: count x size).
+func lgIsAlloc(name: string) -> bool { return lgWord(" malloc calloc salivo_alloc salivo_alloc_zeroed salivo_str_alloc salivo_crt_salivo_alloc salivo_crt_salivo_alloc_zeroed ", name); }
+
+/// C functions known to allocate nothing on the heap (the cost model's zero entries).
+func lgNoAlloc(name: string) -> bool {
+    return lgWord(" free VirtualFree munmap salivo_deallocate salivo_free_str memcpy memmove memset memcmp strlen strcmp strncmp strcpy strchr printf fprintf snprintf sprintf puts putchar fputs fflush fwrite write exit _Exit abort salivo_flush_stdout salivo_overflow_check salivo_vec_oob salivo_ac_register salivo_ac_unregister salivo_thread_hooks salivo_heap_hooks salivo_set_str_alloc salivo_get_active_allocations __acrt_iob_func __stdio_common_vfprintf _setjmp longjmp sqrt floor ceil pow fabs ", name);
+}
+
+func lgJsonStr(s: string) -> string {
+    let mut out = "\"";
+    for (let mut i = 0; i < len(s); i = i + 1) {
+        let ch = rtcharat(s, i);
+        if (ch == 34 || ch == 92) { out = out + "\\"; }
+        out = out + nsChr(ch);
+    }
+    return out + "\"";
+}
+
+func lgNum(v: int) -> string {
+    if (v < 0) { return "null"; }
+    return intstr(v);
+}
+
+/// Whether block b of f lies on a CFG cycle (its loop SCC), from a per-function SCC.
+func lgLoopBlocks(f: LirFunc) -> int {
+    let nb = lirNumBlocks(f);
+    let from = rvNew();
+    let to = rvNew();
+    for (let mut k = 0; k < lirNumLaid(f); k = k + 1) {
+        let b = lirLaid(f, k);
+        let t = lirLast(f, b);
+        if (t >= 0) {
+            let op = lirOp(f, t);
+            if (op == OP_BR) {
+                rvPush(from, b);
+                rvPush(to, lirArg(f, t, 0));
+            } else if (op == OP_CBR) {
+                rvPush(from, b);
+                rvPush(to, lirArg(f, t, 1));
+                rvPush(from, b);
+                rvPush(to, lirArg(f, t, 3 + lirArg(f, t, 2)));
+            } else if (op == OP_SWITCH) {
+                rvPush(from, b);
+                rvPush(to, lirArg(f, t, 1));
+                for (let mut q = 0; q < lirArg(f, t, 2); q = q + 1) {
+                    rvPush(from, b);
+                    rvPush(to, lirArg(f, t, 4 + 2 * q));
+                }
+            }
+        }
+    }
+    let off = lgCsr(nb, from, to);
+    let list = lgList(nb, off, from, to);
+    let scc = lgScc(nb, off, list);
+    let inLoop = rvFilled(nb, 0);
+    for (let mut b = 0; b < nb; b = b + 1) {
+        if (rvGet(scc.cyc, rvGet(scc.comp, b)) != 0) { rvSet(inLoop, b, 1); }
+    }
+    rvFree(from);
+    rvFree(to);
+    rvFree(off);
+    rvFree(list);
+    rvFree(scc.comp);
+    rvFree(scc.cyc);
+    return inLoop;
+}
+
+/// Signature id of function f: its return and parameter types (an indirect call reaches only
+/// address-taken functions with the call's signature).
+pub func ledgerFuncSig(f: LirFunc) -> int {
+    let mut v = lirRetTy(f) + 1;
+    for (let mut k = 0; k < lirNumParams(f); k = k + 1) { v = (v * 16 + lirParamTy(f, k) + 1) & 1099511627775; }
+    return v;
+}
+
+/// Signature id of indirect call i (its result type and argument types; argument 0 is the target).
+pub func ledgerCallSig(f: LirFunc, i: int) -> int {
+    let mut v = lirTy(f, i) + 1;
+    for (let mut k = 1; k < lirNArgs(f, i); k = k + 1) { v = (v * 16 + lirVregType(f, lirArg(f, i, k)) + 1) & 1099511627775; }
+    return v;
+}
+
+/// Builds the ledger. frames[f]: the bytes function f's frame takes on the stack, including the
+/// return address and saved frame pointer. allowance: bytes charged per call into C.
+pub func ledgerBuild(m: LirModule, frames: int, allowance: int, target: string) -> LedgerOut {
+    let nf = lirNumFuncs(m);
+    // call graph: direct edges, plus edges from indirect callers to every address-taken function
+    let taken = rvFilled(nf, 0);
+    let indFrom = rvNew();
+    let indSig = rvNew();
+    let callsC = rvFilled(nf, 0);
+    let from = rvNew();
+    let to = rvNew();
+    for (let mut fi = 0; fi < nf; fi = fi + 1) {
+        let f = lirFunc(m, fi);
+        for (let mut k = 0; k < lirNumLaid(f); k = k + 1) {
+            let mut i = lirFirst(f, lirLaid(f, k));
+            while (i >= 0) {
+                let op = lirOp(f, i);
+                if (op == OP_CALL) {
+                    let g = lirFindFuncSym(m, lirSymOf(f, i));
+                    if (g >= 0) {
+                        rvPush(from, fi);
+                        rvPush(to, g);
+                    } else {
+                        rvSet(callsC, fi, 1);
+                    }
+                }
+                if (op == OP_CALLIND) {
+                    rvPush(indFrom, fi);
+                    rvPush(indSig, ledgerCallSig(f, i));
+                }
+                if (op == OP_MEMCPY || op == OP_MEMSET || op == OP_MEMMOVE) { rvSet(callsC, fi, 1); }
+                if (op == OP_ADDRSYM) {
+                    let g = lirFindFuncSym(m, lirSymOf(f, i));
+                    if (g >= 0) { rvSet(taken, g, 1); }
+                }
+                i = lirNext(f, i);
+            }
+        }
+    }
+    for (let mut r = 0; r < mlen(m, M_RSYM); r = r + 1) {
+        let g = lirFindFuncSym(m, mget(m, M_RSYM, r));
+        if (g >= 0) { rvSet(taken, g, 1); }
+    }
+    for (let mut k = 0; k < rvLen(indFrom); k = k + 1) {
+        for (let mut g = 0; g < nf; g = g + 1) {
+            if (rvGet(taken, g) != 0 && ledgerFuncSig(lirFunc(m, g)) == rvGet(indSig, k)) {
+                rvPush(from, rvGet(indFrom, k));
+                rvPush(to, g);
+            }
+        }
+    }
+    let off = lgCsr(nf, from, to);
+    let list = lgList(nf, off, from, to);
+    let scc = lgScc(nf, off, list);
+    // stack and heap per function, callees first: Tarjan numbers components in reverse topological
+    // order, so a component's callees have smaller numbers
+    let nc = rvLen(scc.cyc);
+    let order = rvNew();
+    for (let mut c = 0; c < nc; c = c + 1) {
+        for (let mut v = 0; v < nf; v = v + 1) {
+            if (rvGet(scc.comp, v) == c) { rvPush(order, v); }
+        }
+    }
+    let stack = rvFilled(nf, 0);
+    let heap = rvFilled(nf, 0);
+    // why a bound is unknown, as integers (blame function, reason code, callee symbol): the reasons
+    // become text only at the end, so no string is copied between collections
+    let stBlame = rvFilled(nf, -1);
+    let hpFn = rvFilled(nf, -1);
+    let hpCode = rvFilled(nf, 0);
+    let hpSym = rvFilled(nf, -1);
+    for (let mut q = 0; q < rvLen(order); q = q + 1) {
+        let v = rvGet(order, q);
+        let f = lirFunc(m, v);
+        if (rvGet(scc.cyc, rvGet(scc.comp, v)) != 0) {
+            rvSet(stack, v, LG_UNKNOWN);
+            rvSet(heap, v, LG_UNKNOWN);
+            rvSet(stBlame, v, v);
+            rvSet(hpFn, v, v);
+            rvSet(hpCode, v, 1);
+        } else {
+            let mut deep = 0;
+            if (rvGet(callsC, v) != 0) { deep = allowance; }
+            for (let mut e = rvGet(off, v); e < rvGet(off, v + 1); e = e + 1) {
+                let g = rvGet(list, e);
+                if (rvGet(stack, g) < 0) {
+                    if (rvGet(stBlame, v) < 0) { rvSet(stBlame, v, rvGet(stBlame, g)); }
+                } else if (rvGet(stack, g) > deep) {
+                    deep = rvGet(stack, g);
+                }
+            }
+            if (rvGet(stBlame, v) >= 0) {
+                rvSet(stack, v, LG_UNKNOWN);
+            } else {
+                rvSet(stack, v, rvGet(frames, v) + deep);
+            }
+            let hb = lgHeap(m, f, heap);
+            if (hb < 0) {
+                rvSet(heap, v, LG_UNKNOWN);
+                lgHeapBlame(m, f, v, heap, hpFn, hpCode, hpSym);
+            } else {
+                rvSet(heap, v, hb);
+            }
+        }
+    }
+    // roots: main, and the address-taken functions (tasks, callbacks)
+    let mainF = lirFindFuncSym(m, lirFindSym(m, "main"));
+    let mut mainStack = LG_UNKNOWN;
+    let mut mainHeap = LG_UNKNOWN;
+    let mut unknownList = "";
+    let mut heapWhy = "";
+    if (mainF >= 0) {
+        mainStack = rvGet(stack, mainF);
+        mainHeap = rvGet(heap, mainF);
+        // each temporary string gets a local before it is passed on (see the text below)
+        if (mainStack < 0) {
+            let r1 = lgRecursion(m, rvGet(stBlame, mainF));
+            unknownList = lgJsonStr(r1);
+        }
+        if (mainHeap < 0) {
+            let r2 = lgReason(m, rvGet(hpFn, mainF), rvGet(hpCode, mainF), rvGet(hpSym, mainF));
+            heapWhy = lgJsonStr(r2);
+        }
+    }
+    let mut taskStack = 0;
+    let mut ntasks = 0;
+    for (let mut v = 0; v < nf; v = v + 1) {
+        if (rvGet(taken, v) != 0) {
+            ntasks = ntasks + 1;
+            if (rvGet(stack, v) < 0) {
+                if (taskStack >= 0 && unknownList == "") {
+                    let r3 = lgRecursion(m, rvGet(stBlame, v));
+                    unknownList = lgJsonStr(r3);
+                }
+                taskStack = LG_UNKNOWN;
+            } else if (taskStack >= 0 && rvGet(stack, v) > taskStack) {
+                taskStack = rvGet(stack, v);
+            }
+        }
+    }
+    // one concatenation per statement (long chains of call temporaries corrupt the heap when the
+    // Rust pipeline builds this code, as it does for gen1)
+    let tj = lgJsonStr(target);
+    let ms = lgNum(mainStack);
+    let ts = lgNum(taskStack);
+    let ns = intstr(ntasks);
+    let al = intstr(allowance);
+    let mh = lgNum(mainHeap);
+    let mut text = "{\"version\":1,\"target\":";
+    text = text + tj;
+    text = text + ",\"stack\":{\"main\":";
+    text = text + ms;
+    text = text + ",\"tasks\":";
+    text = text + ts;
+    text = text + ",\"taskEntries\":";
+    text = text + ns;
+    text = text + ",\"cAllowance\":";
+    text = text + al;
+    text = text + ",\"unknown\":[";
+    text = text + unknownList;
+    text = text + "]},\"heap\":{\"main\":";
+    text = text + mh;
+    text = text + ",\"unknown\":[";
+    text = text + heapWhy;
+    text = text + "]}";
+    rvFree(taken);
+    rvFree(indFrom);
+    rvFree(indSig);
+    rvFree(callsC);
+    rvFree(from);
+    rvFree(to);
+    rvFree(off);
+    rvFree(list);
+    rvFree(scc.comp);
+    rvFree(scc.cyc);
+    rvFree(order);
+    rvFree(stack);
+    rvFree(heap);
+    rvFree(stBlame);
+    rvFree(hpFn);
+    rvFree(hpCode);
+    rvFree(hpSym);
+    return LedgerOut { text: text, mainStack: mainStack, taskStack: taskStack, heap: mainHeap };
+}
+
+
+/// Heap bytes function f allocates in total (callees' totals already in heap[]), or -1 when unknown.
+func lgHeap(m: LirModule, f: LirFunc, heap: int) -> int {
+    let inLoop = lgLoopBlocks(f);
+    let defI = rvNew();
+    let mut total = 0;
+    let mut out = -2;
+    for (let mut k = 0; k < lirNumLaid(f); k = k + 1) {
+        let b = lirLaid(f, k);
+        let mut i = lirFirst(f, b);
+        while (i >= 0) {
+            if (lirDst(f, i) >= 0) {
+                while (rvLen(defI) <= lirDst(f, i)) { rvPush(defI, -1); }
+                rvSet(defI, lirDst(f, i), i);
+            }
+            let c = lgCost(m, f, i, defI, heap);
+            if (out == -2) {
+                if (c < 0 || (c > 0 && rvGet(inLoop, b) != 0) || total > 1099511627776 - c) {
+                    out = -1;
+                } else {
+                    total = total + c;
+                }
+            }
+            i = lirNext(f, i);
+        }
+    }
+    rvFree(inLoop);
+    rvFree(defI);
+    if (out == -1) { return -1; }
+    return total;
+}
+
+/// Records why lgHeap(f) (function v) is unknown: the first instruction that makes it so. Codes:
+/// 1 recursion, 2 indirect call, 3 allocation of non-constant size (sym: allocator), 4 a C function
+/// without a cost model (sym), 5 allocation inside a loop, 6 bound too large.
+func lgHeapBlame(m: LirModule, f: LirFunc, v: int, heap: int, hpFn: int, hpCode: int, hpSym: int) {
+    let inLoop = lgLoopBlocks(f);
+    let defI = rvNew();
+    let mut total = 0;
+    let mut done = false;
+    for (let mut k = 0; k < lirNumLaid(f); k = k + 1) {
+        let b = lirLaid(f, k);
+        let mut i = lirFirst(f, b);
+        while (i >= 0) {
+            if (lirDst(f, i) >= 0) {
+                while (rvLen(defI) <= lirDst(f, i)) { rvPush(defI, -1); }
+                rvSet(defI, lirDst(f, i), i);
+            }
+            if (!done) {
+                let c = lgCost(m, f, i, defI, heap);
+                if (c < 0) {
+                    done = true;
+                    lgBlameInst(m, f, i, v, hpFn, hpCode, hpSym);
+                } else if (c > 0 && rvGet(inLoop, b) != 0) {
+                    done = true;
+                    rvSet(hpFn, v, v);
+                    rvSet(hpCode, v, 5);
+                } else if (total > 1099511627776 - c) {
+                    done = true;
+                    rvSet(hpFn, v, v);
+                    rvSet(hpCode, v, 6);
+                } else {
+                    total = total + c;
+                }
+            }
+            i = lirNext(f, i);
+        }
+    }
+    rvFree(inLoop);
+    rvFree(defI);
+}
+
+/// Blame for instruction i of function v whose cost is unknown.
+func lgBlameInst(m: LirModule, f: LirFunc, i: int, v: int, hpFn: int, hpCode: int, hpSym: int) {
+    if (lirOp(f, i) == OP_CALLIND) {
+        rvSet(hpFn, v, v);
+        rvSet(hpCode, v, 2);
+        return;
+    }
+    let sym = lirSymOf(f, i);
+    let g = lirFindFuncSym(m, sym);
+    if (lgIsAlloc(lirSymName(m, sym))) {
+        rvSet(hpFn, v, v);
+        rvSet(hpCode, v, 3);
+        rvSet(hpSym, v, sym);
+        return;
+    }
+    if (g >= 0) {
+        rvSet(hpFn, v, rvGet(hpFn, g));
+        rvSet(hpCode, v, rvGet(hpCode, g));
+        rvSet(hpSym, v, rvGet(hpSym, g));
+        return;
+    }
+    rvSet(hpFn, v, v);
+    rvSet(hpCode, v, 4);
+    rvSet(hpSym, v, sym);
+}
+
+/// The text of a heap blame record.
+func lgReason(m: LirModule, fn: int, code: int, sym: int) -> string {
+    if (fn < 0) { return "unknown"; }
+    let name = lirFuncName(m, lirFunc(m, fn));
+    let mut out = name;
+    if (code == 1) { out = out + ": recursion"; }
+    if (code == 2) { out = out + ": indirect call"; }
+    if (code == 3 || code == 4) {
+        let callee = lirSymName(m, sym);
+        if (code == 3) { out = out + ": allocation of non-constant size ("; } else { out = out + ": calls "; }
+        out = out + callee;
+        if (code == 3) { out = out + ")"; } else { out = out + " (no cost model)"; }
+    }
+    if (code == 5) { out = out + ": allocation inside a loop"; }
+    if (code == 6) { out = out + ": bound too large"; }
+    return out;
+}
+
+/// "<name>: recursion" for function fn.
+func lgRecursion(m: LirModule, fn: int) -> string {
+    let name = lirFuncName(m, lirFunc(m, fn));
+    let out = name + ": recursion";
+    return out;
+}
+
+/// Heap bytes instruction i allocates, or -1 when unknown.
+func lgCost(m: LirModule, f: LirFunc, i: int, defI: int, heap: int) -> int {
+    let op = lirOp(f, i);
+    if (op == OP_CALLIND) { return -1; }
+    if (op != OP_CALL) { return 0; }
+    let callee = lirSymName(m, lirSymOf(f, i));
+    let g = lirFindFuncSym(m, lirSymOf(f, i));
+    if (lgIsAlloc(callee)) {
+        let c = lgConstArg(f, defI, i, 0);
+        if (callee == "calloc") {
+            let c2 = lgConstArg(f, defI, i, 1);
+            if (c >= 0 && c2 >= 0 && c < 1048576 && c2 < 1048576) { return c * c2; }
+            return -1;
+        }
+        return c;
+    }
+    if (g >= 0) { return rvGet(heap, g); }
+    if (lgNoAlloc(callee)) { return 0; }
+    return -1;
+}
+
+/// Constant value of call i's argument k (an iconst defined earlier in f), or -1.
+func lgConstArg(f: LirFunc, defI: int, i: int, k: int) -> int {
+    if (k >= lirNArgs(f, i)) { return -1; }
+    let v = lirArg(f, i, k);
+    if (v < 0 || v >= rvLen(defI)) { return -1; }
+    let d = rvGet(defI, v);
+    if (d < 0 || lirOp(f, d) != OP_ICONST || lirImm(f, d) < 0) { return -1; }
+    return lirImm(f, d);
+}

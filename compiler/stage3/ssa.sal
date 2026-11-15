@@ -1,0 +1,1743 @@
+module compiler.stage3.ssa;
+// SPDX-License-Identifier: FSL-1.1-Apache-2.0
+
+><salivo.std.core::{outln};
+><salivo.std.collections::{Vec, vecNew, veccap, push, get, set, veclen, HashMap, mapNew, put, has, lookup, lookupOr};
+><salivo.std.mem::{activeAllocations};
+><compiler.stage3.tokens::{intToStr};
+><compiler.stage3.mir::{MirProgram, MirFunction, MirBlock, MirInstruction, MirInstructionKind, MirTerminator, MirTerminatorKind};
+><compiler.stage3.semantic::{getPrimitiveTypeSize, getPrimitiveTypeAlign, strContainsText};
+
+/// True when `name` is a runtime-module function (D8.14, registered in SALIVO_RT_WRAP by lowerRuntimeSyntax):
+/// its integer + - * always wrap, whatever SALIVO_OVERFLOW_CHECKS says
+pub func isWrappingFunction(name: string) -> bool {
+    let reg = env("SALIVO_RT_WRAP", "");
+    if (reg == "") { return false; }
+    return strContainsText(reg, ";" + name + ";");
+}
+
+/// SSA Instruction representation
+pub struct SsaInstruction {
+    int id;
+    string opcode;
+    int dest_var;
+    int op1;
+    int op2;
+    int op3;
+    string fn_name;
+    string callee;
+    string str_val;
+    string label;
+    string type_name;
+    // Ownership tag of a container call on plain-struct elements (markNestedFieldOps), else 0
+    int nest;
+    // Plain-struct type a nest or op3 tag concerns (markNestedFieldOps), else ""
+    string nest_ty;
+    // source line (SALIVO_DEBUG=1): the backend attaches it as the instruction's !dbg location
+    int line;
+}
+
+/// Owned temporaries a call's arguments hand over (MIR marks the call op "tmp:k:Type;..."), or ""
+pub func callTempMarker(op: string) -> string {
+    if (len(op) > 4 && slice(op, 0, 4) == "tmp:") {
+        return op;
+    }
+    return "";
+}
+
+/// Builds a read of the binding named by a MIR instruction (resolved against the reaching definitions)
+pub func makeBindingRead(id: int, fn_name: string, label: string, minst: MirInstruction, var_names: Vec<string>, var_ids: Vec<int>) -> SsaInstruction {
+    if (minst.target_name == "") {
+        outln("[Stage 3 SSA Error] read without a named binding in block " + label + " of function " + fn_name);
+    }
+    let def_id = findLatestVarId(var_names, var_ids, minst.target_name);
+    return SsaInstruction {
+        id: id,
+        opcode: "var",
+        dest_var: id,
+        op1: def_id,
+        op2: 0,
+        op3: 0,
+        fn_name: fn_name,
+        callee: minst.target_name,
+        str_val: "",
+        label: label,
+        type_name: minst.type_name,
+        nest: 0,
+        nest_ty: "",
+        line: minst.line,
+    };
+}
+
+/// Encodes an evaluation stack as text ("12,15,")
+pub func encodeIntList(v: Vec<int>) -> string {
+    let mut res = "";
+    let n = veclen<int>(v);
+    let mut i = 0;
+    while (i < n) {
+        res = res + intToStr(get<int>(v, i)) + ",";
+        i = i + 1;
+    }
+    return res;
+}
+
+/// Decodes an evaluation stack encoded by encodeIntList
+pub func decodeIntList(s: string) -> Vec<int> {
+    let mut res = vecNew<int>();
+    let n = len(s);
+    let mut cur = 0;
+    let mut has_digits = false;
+    let mut i = 0;
+    while (i < n) {
+        let c = slice(s, i, i + 1);
+        if (c == ",") {
+            if (has_digits) {
+                res = push<int>(res, cur);
+            }
+            cur = 0;
+            has_digits = false;
+        } else {
+            cur = cur * 10 + digitValue(c);
+            has_digits = true;
+        }
+        i = i + 1;
+    }
+    return res;
+}
+
+/// Numeric value of a decimal digit character
+pub func digitValue(c: string) -> int {
+    if (c == "1") { return 1; }
+    if (c == "2") { return 2; }
+    if (c == "3") { return 3; }
+    if (c == "4") { return 4; }
+    if (c == "5") { return 5; }
+    if (c == "6") { return 6; }
+    if (c == "7") { return 7; }
+    if (c == "8") { return 8; }
+    if (c == "9") { return 9; }
+    return 0;
+}
+
+/// Helper to truncate a Vec<int> to target length
+/// Index of the last entry equal to name, or -1
+/// Membership set of the names in a list
+pub func nameSet(names: Vec<string>) -> HashMap<string, int> {
+    let mut set_map = mapNew<string, int>();
+    let mut i = 0;
+    while (i < veclen<string>(names)) {
+        set_map = put<string, int>(set_map, get<string>(names, i), 1);
+        i = i + 1;
+    }
+    return set_map;
+}
+
+pub func lastIndexOfName(names: Vec<string>, name: string) -> int {
+    let mut i = veclen<string>(names) - 1;
+    while (i >= 0) {
+        if (get<string>(names, i) == name) {
+            return i;
+        }
+        i = i - 1;
+    }
+    return 0 - 1;
+}
+
+pub func truncateIntVec(v: Vec<int>, target_len: int) -> Vec<int> {
+    let mut nv = vecNew<int>();
+    let mut i = 0;
+    while (i < target_len) {
+        nv = push<int>(nv, get<int>(v, i));
+        i = i + 1;
+    }
+    return nv;
+}
+
+/// Helper to clone a Vec<int>
+pub func cloneIntVec(v: Vec<int>) -> Vec<int> {
+    let mut nv = vecNew<int>();
+    let mut i = 0;
+    let n = veclen<int>(v);
+    while (i < n) {
+        nv = push<int>(nv, get<int>(v, i));
+        i = i + 1;
+    }
+    return nv;
+}
+
+/// Helper to clone a Vec<string>
+pub func cloneStringVec(v: Vec<string>) -> Vec<string> {
+    let mut nv = vecNew<string>();
+    let mut i = 0;
+    let n = veclen<string>(v);
+    while (i < n) {
+        nv = push<string>(nv, get<string>(v, i));
+        i = i + 1;
+    }
+    return nv;
+}
+
+/// Helper to check if a string is present in a Vec<string>
+pub func isNameInVec(v: Vec<string>, name: string) -> bool {
+    let mut i = 0;
+    let n = veclen<string>(v);
+    while (i < n) {
+        if (get<string>(v, i) == name) {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+/// Helper to find the latest definition ID for a variable name
+pub func findLatestVarId(names: Vec<string>, ids: Vec<int>, target: string) -> int {
+    let mut i = veclen<string>(names) - 1;
+    while (i >= 0) {
+        if (get<string>(names, i) == target) {
+            return get<int>(ids, i);
+        }
+        i = i - 1;
+    }
+    return 0 - 1000;
+}
+
+/// Helper to find the latest variable type for a variable name
+pub func findLatestVarType(names: Vec<string>, types: Vec<string>, target: string) -> string {
+    let mut i = veclen<string>(names) - 1;
+    while (i >= 0) {
+        if (get<string>(names, i) == target) {
+            return get<string>(types, i);
+        }
+        i = i - 1;
+    }
+    return "";
+}
+
+/// Helper to find a variable's latest definition in a predecessor block exit state or parameter list
+pub func findPredVarDef(
+    pred_id: int,
+    target: string,
+    exit_index: HashMap<int, int>,
+    name_ids: HashMap<string, int>,
+    exit_vids: Vec<int>,
+    param_names: Vec<string>,
+    param_ids: Vec<int>
+) -> int {
+    let slot = exitSlot(exit_index, name_ids, pred_id, target);
+    if (slot >= 0) {
+        return get<int>(exit_vids, slot);
+    }
+    let num_params = veclen<string>(param_names);
+    let mut pi = 0;
+    while (pi < num_params) {
+        if (get<string>(param_names, pi) == target) {
+            return get<int>(param_ids, pi);
+        }
+        pi = pi + 1;
+    }
+    return 0 - 1000;
+}
+
+/// Helper to find a variable's type in a predecessor block exit state or parameter list
+pub func findPredVarType(
+    pred_id: int,
+    target: string,
+    exit_index: HashMap<int, int>,
+    name_ids: HashMap<string, int>,
+    exit_vtypes: Vec<string>,
+    param_names: Vec<string>,
+    param_types: Vec<string>
+) -> string {
+    let slot = exitSlot(exit_index, name_ids, pred_id, target);
+    if (slot >= 0) {
+        return get<string>(exit_vtypes, slot);
+    }
+    let num_params = veclen<string>(param_names);
+    let mut pi = 0;
+    while (pi < num_params) {
+        if (get<string>(param_names, pi) == target) {
+            return get<string>(param_types, pi);
+        }
+        pi = pi + 1;
+    }
+    return "";
+}
+
+/// Exit map (variable name -> slot) most recently recorded for a block, or an empty map
+/// Key of one (block, variable) pair in the per-function exit indexes, or -1 for an unseen name
+pub func exitKey(name_ids: HashMap<string, int>, block_id: int, name: string) -> int {
+    let nid = lookupOr<string, int>(name_ids, name, 0 - 1);
+    if (nid < 0) {
+        return 0 - 1;
+    }
+    return block_id * 1048576 + nid;
+}
+
+/// Latest exit slot recorded for a variable at the end of a block, or -1
+pub func exitSlot(exit_index: HashMap<int, int>, name_ids: HashMap<string, int>, block_id: int, name: string) -> int {
+    let key = exitKey(name_ids, block_id, name);
+    if (key < 0) {
+        return 0 - 1;
+    }
+    return lookupOr<int, int>(exit_index, key, 0 - 1);
+}
+
+
+/// Helper to check if a block ID has already finished lowering and has an exit state
+pub func isBlockInExitBids(exit_bids: Vec<int>, target_bid: int) -> bool {
+    let n = veclen<int>(exit_bids);
+    let mut i = 0;
+    while (i < n) {
+        if (get<int>(exit_bids, i) == target_bid) {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+/// Helper to check whether a variable was assigned in a specific block
+/// Exit slots recorded for any of the given predecessor blocks, in recording order. Each block's exits are
+/// pushed contiguously, so a recording is a [start, end) slot range; rec_prev chains a block's recordings.
+pub func predExitSlots(rec_last: HashMap<int, int>, rec_prev: Vec<int>, rec_starts: Vec<int>, rec_ends: Vec<int>, preds: Vec<int>) -> Vec<int> {
+    let mut recs = vecNew<int>();
+    let np = veclen<int>(preds);
+    let mut pi = 0;
+    while (pi < np) {
+        let mut r = lookupOr<int, int>(rec_last, get<int>(preds, pi), 0 - 1);
+        while (r >= 0) {
+            recs = push<int>(recs, r);
+            r = get<int>(rec_prev, r);
+        }
+        pi = pi + 1;
+    }
+    // Recordings are numbered in slot order: emit their ranges by ascending recording index (deduplicated)
+    let nr = veclen<int>(recs);
+    let mut slots = vecNew<int>();
+    let mut last = 0 - 1;
+    let mut round = 0;
+    while (round < nr) {
+        let mut best = 0 - 1;
+        let mut ri = 0;
+        while (ri < nr) {
+            let cand = get<int>(recs, ri);
+            if (cand > last && (best < 0 || cand < best)) {
+                best = cand;
+            }
+            ri = ri + 1;
+        }
+        if (best < 0) {
+            round = nr;
+        } else {
+            let mut slot = get<int>(rec_starts, best);
+            let end = get<int>(rec_ends, best);
+            while (slot < end) {
+                slots = push<int>(slots, slot);
+                slot = slot + 1;
+            }
+            last = best;
+            round = round + 1;
+        }
+    }
+    return slots;
+}
+
+pub func wasVarAssignedInBlock(assigned_set: HashMap<int, int>, name_ids: HashMap<string, int>, target_bid: int, target_name: string) -> bool {
+    let key = exitKey(name_ids, target_bid, target_name);
+    return key >= 0 && has<int, int>(assigned_set, key);
+}
+
+/// Helper checking whether an SSA instruction ID is defined in a function
+pub func isInstructionIdDefined(instructions: Vec<SsaInstruction>, id: int) -> bool {
+    let n = veclen<SsaInstruction>(instructions);
+    if (n <= 0) {
+        return false;
+    }
+    let first = get<SsaInstruction>(instructions, 0);
+    let last = get<SsaInstruction>(instructions, n - 1);
+    if (id < first.id || id > last.id) {
+        return false;
+    }
+    let guess = id - first.id;
+    if (guess >= 0 && guess < n) {
+        let hit = get<SsaInstruction>(instructions, guess);
+        if (hit.id == id) {
+            return true;
+        }
+    }
+    if (first.id <= last.id) {
+        let mut lo = 0;
+        let mut hi = n - 1;
+        while (lo <= hi) {
+            let mid = (lo + hi) / 2;
+            let m = get<SsaInstruction>(instructions, mid);
+            if (m.id == id) {
+                return true;
+            }
+            if (m.id < id) {
+                lo = mid + 1;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        return false;
+    }
+    let mut i = 0;
+    while (i < n) {
+        let inst = get<SsaInstruction>(instructions, i);
+        if (inst.id == id) {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+/// Single incoming predecessor-value pair for an SSA Phi node
+pub struct SsaPhiIncoming {
+    int block_id;
+    int value_id;
+}
+
+/// SSA Phi node representation for merge points
+pub struct SsaPhi {
+    int var_id;
+    string var_name;
+    int block_id;
+    int incoming_blocks;
+    Vec<SsaPhiIncoming> incoming;
+}
+
+/// SSA Function representation
+pub struct SsaFunction {
+    int id;
+    string name;
+    string return_type;
+    int param_count;
+    Vec<string> param_names;
+    Vec<string> param_types;
+    Vec<SsaInstruction> instructions;
+}
+
+/// Complete Single Static Assignment IR Program
+/// Invariant: `functions[*].instructions` is the only instruction store. `instructions` is always
+/// empty (kept only for the struct layout) and `instruction_count` == sum of veclen(functions[*].instructions).
+pub struct SsaProgram {
+    Vec<SsaFunction> functions;
+    Vec<SsaInstruction> instructions;
+    Vec<SsaPhi> phi_nodes;
+    int instruction_count;
+    int phi_node_count;
+    int optimized_dce_count;
+}
+
+/// Finds the basic block label matching block_id in a function's blocks
+/// findBlockLabel through a block id -> first index map built once per function
+pub func indexedBlockLabel(blocks: Vec<MirBlock>, block_index: HashMap<int, int>, block_id: int) -> string {
+    let i = lookupOr<int, int>(block_index, block_id, 0 - 1);
+    if (i < 0) {
+        return "";
+    }
+    return get<MirBlock>(blocks, i).label;
+}
+
+pub func findBlockLabel(blocks: Vec<MirBlock>, block_id: int) -> string {
+    let mut i = 0;
+    let n = veclen<MirBlock>(blocks);
+    while (i < n) {
+        let block = get<MirBlock>(blocks, i);
+        if (block.id == block_id) {
+            return block.label;
+        }
+        i = i + 1;
+    }
+    return "";
+}
+
+/// Computes CFG predecessor basic block IDs for a given target block ID
+pub func getPredecessors(blocks: Vec<MirBlock>, target_id: int) -> Vec<int> {
+    let mut preds = vecNew<int>();
+    let n = veclen<MirBlock>(blocks);
+    let mut i = 0;
+    while (i < n) {
+        let b = get<MirBlock>(blocks, i);
+        let tkind = b.terminator.kind;
+        let mut is_pred = false;
+        if (tkind == MirTerminatorKind::Goto) {
+            if (b.terminator.target_block_1 == target_id) {
+                is_pred = true;
+            }
+        } else if (tkind == MirTerminatorKind::BranchCond) {
+            if (b.terminator.target_block_1 == target_id || b.terminator.target_block_2 == target_id) {
+                is_pred = true;
+            }
+        }
+        if (is_pred) {
+            preds = push<int>(preds, b.id);
+        }
+        i = i + 1;
+    }
+    return preds;
+}
+
+/// Counts CFG predecessors for a given target block ID
+pub func countPredecessors(blocks: Vec<MirBlock>, target_id: int) -> int {
+    let preds = getPredecessors(blocks, target_id);
+    return veclen<int>(preds);
+}
+
+/// Index of the first instruction with this SSA id, or -1. Ids are usually consecutive (direct slot) and
+/// ascending (binary search); otherwise falls back to a scan.
+pub func findInstructionIndexById(instructions: Vec<SsaInstruction>, target_id: int) -> int {
+    let n = veclen<SsaInstruction>(instructions);
+    if (n == 0) {
+        return 0 - 1;
+    }
+    // ids are read straight off get(): a `let` of the element would deep-copy it
+    let first_id = get<SsaInstruction>(instructions, 0).id;
+    let last_id = get<SsaInstruction>(instructions, n - 1).id;
+    if (target_id < first_id || target_id > last_id) {
+        return 0 - 1;
+    }
+    let guess = target_id - first_id;
+    if (guess >= 0 && guess < n) {
+        if (get<SsaInstruction>(instructions, guess).id == target_id) {
+            return guess;
+        }
+    }
+    if (first_id <= last_id) {
+        let mut lo = 0;
+        let mut hi = n - 1;
+        while (lo <= hi) {
+            let mid = (lo + hi) / 2;
+            let mid_id = get<SsaInstruction>(instructions, mid).id;
+            if (mid_id == target_id) {
+                return mid;
+            }
+            if (mid_id < target_id) {
+                lo = mid + 1;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        return 0 - 1;
+    }
+    let mut i = 0;
+    while (i < n) {
+        if (get<SsaInstruction>(instructions, i).id == target_id) {
+            return i;
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+/// Indexes (ascending, no repeats) of the instructions with id a or id b: the operands of a binary op.
+/// Replaces scans that cloned every instruction of the function per operation.
+func ssaOperandIndexes(insts: Vec<SsaInstruction>, a: int, b: int) -> Vec<int> {
+    let mut out = vecNew<int>();
+    let ia = findInstructionIndexById(insts, a);
+    let ib = findInstructionIndexById(insts, b);
+    if (ia >= 0 && ib >= 0 && ib < ia) {
+        out = push<int>(out, ib);
+        out = push<int>(out, ia);
+        return out;
+    }
+    if (ia >= 0) { out = push<int>(out, ia); }
+    if (ib >= 0 && ib != ia) { out = push<int>(out, ib); }
+    return out;
+}
+
+/// Transforms MIR control-flow graph to Single Static Assignment (SSA) with optimizations
+pub func transformToSsa(mir: MirProgram) -> SsaProgram {
+    let f_len = veclen<MirFunction>(mir.functions);
+    let mut all_instructions = vecNew<SsaInstruction>();
+    let mut tot_inst = 0;
+    let mut ssa_functions = veccap<SsaFunction>(f_len + 8);
+    let mut phi_nodes = vecNew<SsaPhi>();
+    let mut i = 0;
+    let mut inst_id = 1;
+    let mut dce_count = 0;
+    let trace = env("SALIVO_TRACE", "") != "";
+
+    while (i < f_len) {
+        let f = get<MirFunction>(mir.functions, i);
+        if (trace) { outln("SSAFN " + f.name + " live=" + intToStr(activeAllocations())); }
+        let b_len = veclen<MirBlock>(f.blocks);
+        let mut b = 0;
+        let mut fn_instructions = vecNew<SsaInstruction>();
+        if (b_len > 10) {
+            fn_instructions = veccap<SsaInstruction>(b_len * 10);
+        }
+
+        let mut init_param_names = vecNew<string>();
+        let mut init_param_ids = vecNew<int>();
+        let mut init_param_types = vecNew<string>();
+
+        let p_len = veclen<string>(f.param_names);
+        let mut pi = 0;
+        while (pi < p_len) {
+            let pname = get<string>(f.param_names, pi);
+            if (pname != "") {
+                init_param_names = push<string>(init_param_names, pname);
+                init_param_ids = push<int>(init_param_ids, 0 - 1);
+                init_param_types = push<string>(init_param_types, get<string>(f.param_types, pi));
+            }
+            pi = pi + 1;
+        }
+
+        let mut carry_labels = vecNew<string>();
+        let mut carry_stacks = vecNew<string>();
+        let mut exit_bids = vecNew<int>();
+        let mut exit_vnames = vecNew<string>();
+        let mut exit_vids = vecNew<int>();
+        let mut exit_vtypes = vecNew<string>();
+        let mut exit_assigned_bids = vecNew<int>();
+        let mut exit_assigned_names = vecNew<string>();
+        let mut exit_assigned_ids = vecNew<int>();
+        // (block, variable) -> latest exit slot and (block, variable) assignments, keyed by interned name id
+        let mut name_ids = mapNew<string, int>();
+        let mut next_name_id = 0;
+        let mut exit_index = mapNew<int, int>();
+        let mut assigned_set = mapNew<int, int>();
+        let mut rec_last = mapNew<int, int>();
+        let mut done_blocks = mapNew<int, int>();
+        let mut rec_prev = vecNew<int>();
+        let mut rec_starts = vecNew<int>();
+        let mut rec_ends = vecNew<int>();
+        // Predecessor edges of every block, recorded once in block-index order (what getPredecessors
+        // returns): pred_last maps a target block id to its newest edge, pred_prev links older edges
+        let mut pred_last = mapNew<int, int>();
+        let mut pred_src = vecNew<int>();
+        let mut pred_prev = vecNew<int>();
+        let mut block_index = mapNew<int, int>();
+        let mut pb = 0;
+        while (pb < b_len) {
+            let pblk = get<MirBlock>(f.blocks, pb);
+            if (!has<int, int>(block_index, pblk.id)) {
+                block_index = put<int, int>(block_index, pblk.id, pb);
+            }
+            let tk = pblk.terminator.kind;
+            let t1 = pblk.terminator.target_block_1;
+            let t2 = pblk.terminator.target_block_2;
+            if (tk == MirTerminatorKind::Goto || tk == MirTerminatorKind::BranchCond) {
+                pred_prev = push<int>(pred_prev, lookupOr<int, int>(pred_last, t1, 0 - 1));
+                pred_last = put<int, int>(pred_last, t1, veclen<int>(pred_src));
+                pred_src = push<int>(pred_src, pblk.id);
+            }
+            if (tk == MirTerminatorKind::BranchCond && t2 != t1) {
+                pred_prev = push<int>(pred_prev, lookupOr<int, int>(pred_last, t2, 0 - 1));
+                pred_last = put<int, int>(pred_last, t2, veclen<int>(pred_src));
+                pred_src = push<int>(pred_src, pblk.id);
+            }
+            pb = pb + 1;
+        }
+        // Per-block name sets without a map per block: a name is in the current block's set when its
+        // mark holds the block's stamp (cand_mark: stamp; pos_mark: stamp * 1048576 + position + 1)
+        let mut cand_mark = mapNew<string, int>();
+        let mut pos_mark = mapNew<string, int>();
+        let mut blk_stamp = 0;
+
+        while (b < b_len) {
+            let block = get<MirBlock>(f.blocks, b);
+            let is_dead_post_ret = (len(block.label) >= 8 && slice(block.label, 0, 8) == "post_ret");
+            blk_stamp = blk_stamp + 1;
+            if (!is_dead_post_ret) {
+                // Emit basic block label for non-entry blocks before any instructions (including phis)
+                if (block.label != "entry" && block.label != "module_init") {
+                    let inst_lbl = SsaInstruction {
+                        id: inst_id,
+                        opcode: "label",
+                        dest_var: 0,
+                        op1: block.id,
+                        op2: 0,
+                        op3: 0,
+                        fn_name: f.name,
+                        callee: "",
+                        str_val: "",
+                        label: block.label,
+                        type_name: "void",
+                        nest: 0,
+                        nest_ty: "",
+                        line: 0,
+                    };
+                    fn_instructions = push<SsaInstruction>(fn_instructions, inst_lbl);
+                    inst_id = inst_id + 1;
+                }
+
+                // Initialize block-local temporary expression evaluation stack; blocks inside a
+                // short-circuit expression inherit the operands still pending from the block that split
+                let mut block_stack = vecNew<int>();
+                let carry_len = veclen<string>(carry_labels);
+                let mut carry_i = 0;
+                while (carry_i < carry_len) {
+                    if (get<string>(carry_labels, carry_i) == block.label) {
+                        block_stack = decodeIntList(get<string>(carry_stacks, carry_i));
+                    }
+                    carry_i = carry_i + 1;
+                }
+
+                // Initialize tracking of variables assigned within this block
+                let mut block_assigned_names = vecNew<string>();
+                let mut block_assigned_ids = vecNew<int>();
+
+                // Initialize reaching variable definitions from CFG predecessors
+                let mut cur_var_names = vecNew<string>();
+                let mut cur_var_ids = vecNew<int>();
+                let mut cur_var_types = vecNew<string>();
+
+                if (block.label == "entry" || block.label == "module_init" || b == 0) {
+                    cur_var_names = cloneStringVec(init_param_names);
+                    cur_var_ids = cloneIntVec(init_param_ids);
+                    cur_var_types = cloneStringVec(init_param_types);
+                } else {
+                    // Edges come newest first: collect them, then keep block-index order
+                    let mut raw_preds = vecNew<int>();
+                    let mut pe = lookupOr<int, int>(pred_last, block.id, 0 - 1);
+                    while (pe >= 0) {
+                        raw_preds = push<int>(raw_preds, get<int>(pred_src, pe));
+                        pe = get<int>(pred_prev, pe);
+                    }
+                    let mut pred_ids = vecNew<int>();
+                    let mut rpi = veclen<int>(raw_preds) - 1;
+                    while (rpi >= 0) {
+                        let pid = get<int>(raw_preds, rpi);
+                        if (has<int, int>(done_blocks, pid)) {
+                            pred_ids = push<int>(pred_ids, pid);
+                        }
+                        rpi = rpi - 1;
+                    }
+
+                    let num_preds = veclen<int>(pred_ids);
+                    if (num_preds == 0) {
+                        cur_var_names = cloneStringVec(init_param_names);
+                        cur_var_ids = cloneIntVec(init_param_ids);
+                        cur_var_types = cloneStringVec(init_param_types);
+                    } else if (num_preds == 1) {
+                        let p0_id = get<int>(pred_ids, 0);
+                        let mut candidate_names = cloneStringVec(init_param_names);
+                        let mut cmi = 0;
+                        while (cmi < veclen<string>(candidate_names)) {
+                            cand_mark = put<string, int>(cand_mark, get<string>(candidate_names, cmi), blk_stamp);
+                            cmi = cmi + 1;
+                        }
+                        let p0_slots = predExitSlots(rec_last, rec_prev, rec_starts, rec_ends, pred_ids);
+                        let total_exits = veclen<int>(p0_slots);
+                        let mut ei = 0;
+                        while (ei < total_exits) {
+                            let vn = get<string>(exit_vnames, get<int>(p0_slots, ei));
+                            if (vn != "" && lookupOr<string, int>(cand_mark, vn, 0) != blk_stamp) {
+                                candidate_names = push<string>(candidate_names, vn);
+                                cand_mark = put<string, int>(cand_mark, vn, blk_stamp);
+                            }
+                            ei = ei + 1;
+                        }
+                        let num_candidates = veclen<string>(candidate_names);
+                        let mut ci = 0;
+                        while (ci < num_candidates) {
+                            let vn = get<string>(candidate_names, ci);
+                            let def0 = findPredVarDef(p0_id, vn, exit_index, name_ids, exit_vids, init_param_names, init_param_ids);
+                            let ty0 = findPredVarType(p0_id, vn, exit_index, name_ids, exit_vtypes, init_param_names, init_param_types);
+                            cur_var_names = push<string>(cur_var_names, vn);
+                            cur_var_ids = push<int>(cur_var_ids, def0);
+                            cur_var_types = push<string>(cur_var_types, ty0);
+                            ci = ci + 1;
+                        }
+                    } else {
+                        // Multiple predecessors: gather candidate variable names from params and all predecessors
+                        let mut candidate_names = cloneStringVec(init_param_names);
+                        let mut cmi = 0;
+                        while (cmi < veclen<string>(candidate_names)) {
+                            cand_mark = put<string, int>(cand_mark, get<string>(candidate_names, cmi), blk_stamp);
+                            cmi = cmi + 1;
+                        }
+                        let pred_slots = predExitSlots(rec_last, rec_prev, rec_starts, rec_ends, pred_ids);
+                        let total_exits = veclen<int>(pred_slots);
+                        let mut ei = 0;
+                        while (ei < total_exits) {
+                            let vn = get<string>(exit_vnames, get<int>(pred_slots, ei));
+                            if (vn != "" && lookupOr<string, int>(cand_mark, vn, 0) != blk_stamp) {
+                                candidate_names = push<string>(candidate_names, vn);
+                                cand_mark = put<string, int>(cand_mark, vn, blk_stamp);
+                            }
+                            ei = ei + 1;
+                        }
+
+                        let num_candidates = veclen<string>(candidate_names);
+                        let mut ci = 0;
+                        while (ci < num_candidates) {
+                            let vn = get<string>(candidate_names, ci);
+                            let mut pred_defs = vecNew<int>();
+                            let mut pred_tys = vecNew<string>();
+                            let mut all_defined = true;
+                            let mut any_assigned = false;
+
+                            let mut pri = 0;
+                            while (pri < num_preds) {
+                                let pid = get<int>(pred_ids, pri);
+                                let pdef = findPredVarDef(pid, vn, exit_index, name_ids, exit_vids, init_param_names, init_param_ids);
+                                let pty = findPredVarType(pid, vn, exit_index, name_ids, exit_vtypes, init_param_names, init_param_types);
+                                if (pdef <= 0) {
+                                    all_defined = false;
+                                }
+                                if (wasVarAssignedInBlock(assigned_set, name_ids, pid, vn)) {
+                                    any_assigned = true;
+                                }
+                                pred_defs = push<int>(pred_defs, pdef);
+                                pred_tys = push<string>(pred_tys, pty);
+                                pri = pri + 1;
+                            }
+
+                            let mut has_conflict = false;
+                            let first_def = get<int>(pred_defs, 0);
+                            let mut di = 1;
+                            while (di < num_preds) {
+                                let cur_d = get<int>(pred_defs, di);
+                                if (cur_d != first_def) {
+                                    has_conflict = true;
+                                }
+                                di = di + 1;
+                            }
+
+                            let mut final_def = 0;
+                            let mut final_ty = "";
+
+                            if (all_defined && has_conflict) {
+                                // Variable is defined on all incoming paths with differing definitions:
+                                // Produce a genuine phi node with exact incoming (block_id, value_id) pairs
+                                let phi_id = inst_id;
+                                inst_id = inst_id + 1;
+
+                                let mut inc_list = vecNew<SsaPhiIncoming>();
+                                let mut inc_i = 0;
+                                while (inc_i < num_preds) {
+                                    let inc_bid = get<int>(pred_ids, inc_i);
+                                    let inc_val = get<int>(pred_defs, inc_i);
+                                    let inc = SsaPhiIncoming {
+                                        block_id: inc_bid,
+                                        value_id: inc_val,
+                                    };
+                                    inc_list = push<SsaPhiIncoming>(inc_list, inc);
+                                    inc_i = inc_i + 1;
+                                }
+
+                                let phi = SsaPhi {
+                                    var_id: phi_id,
+                                    var_name: vn,
+                                    block_id: block.id,
+                                    incoming_blocks: num_preds,
+                                    incoming: inc_list,
+                                };
+                                phi_nodes = push<SsaPhi>(phi_nodes, phi);
+
+                                let op1_val = get<int>(pred_defs, 0);
+                                let mut op2_val = 0;
+                                if (num_preds > 1) {
+                                    op2_val = get<int>(pred_defs, 1);
+                                }
+                                let first_ty = get<string>(pred_tys, 0);
+
+                                let inst_phi = SsaInstruction {
+                                    id: phi_id,
+                                    opcode: "phi",
+                                    dest_var: phi_id,
+                                    op1: op1_val,
+                                    op2: op2_val,
+                                    op3: 0,
+                                    fn_name: f.name,
+                                    callee: vn,
+                                    str_val: "",
+                                    label: block.label,
+                                    type_name: first_ty,
+                                    nest: 0,
+                                    nest_ty: "",
+                                    line: 0,
+                                };
+                                fn_instructions = push<SsaInstruction>(fn_instructions, inst_phi);
+
+                                final_def = phi_id;
+                                final_ty = first_ty;
+                            } else if (all_defined) {
+                                // All predecessors supply the identical reaching definition: no phi required
+                                final_def = first_def;
+                                final_ty = get<string>(pred_tys, 0);
+                            } else if (any_assigned) {
+                                // A branch assigned this variable, but another branch has no definition:
+                                // Fail closed — unresolved incoming definition must not be in merge environment
+                                final_def = 0;
+                                final_ty = "";
+                            } else {
+                                // Variable is local to another block (e.g. let a = 1 in then only)
+                                // and not defined across all predecessors: skip adding to merge environment
+                                final_def = 0;
+                                final_ty = "";
+                            }
+
+                            if (final_def > 0) {
+                                cur_var_names = push<string>(cur_var_names, vn);
+                                cur_var_ids = push<int>(cur_var_ids, final_def);
+                                cur_var_types = push<string>(cur_var_types, final_ty);
+                            }
+
+                            ci = ci + 1;
+                        }
+                    }
+                }
+
+
+                // Local bindings live in typed %slot_<name> storage emitted by the backend;
+                // no anonymous scratch cells are allocated.
+
+                // Authentic lowering of executable MIR instructions
+                let num_insts = veclen<MirInstruction>(block.instructions);
+                let mut inst_i = 0;
+                while (inst_i < num_insts) {
+                    let minst = get<MirInstruction>(block.instructions, inst_i);
+                    let mkind = minst.kind;
+
+                    if (mkind == MirInstructionKind::Store && minst.op == "set_field") {
+                        let st_len = veclen<int>(block_stack);
+                        let mut obj_id = 0;
+                        let mut val_id = 0;
+                        if (st_len >= 2) {
+                            obj_id = get<int>(block_stack, st_len - 1);
+                            val_id = get<int>(block_stack, st_len - 2);
+                            block_stack = truncateIntVec(block_stack, st_len - 2);
+                        }
+                        let mut obj_type = "";
+                        let fi_len = veclen<SsaInstruction>(fn_instructions);
+                        let mut k = 0;
+                        while (k < fi_len) {
+                            let cand = get<SsaInstruction>(fn_instructions, k);
+                            if (cand.id == obj_id) {
+                                obj_type = cand.type_name;
+                                if (cand.opcode == "struct_alloc" && cand.callee != "") {
+                                    obj_type = cand.callee;
+                                }
+                            }
+                            k = k + 1;
+                        }
+                        let s_inst = SsaInstruction {
+                            id: inst_id,
+                            opcode: "set_field",
+                            dest_var: obj_id,
+                            op1: 0 - 1,
+                            op2: val_id,
+                            op3: 0,
+                            fn_name: f.name,
+                            callee: obj_type,
+                            str_val: minst.target_name,
+                            label: block.label,
+                            type_name: obj_type,
+                            nest: 0,
+                            nest_ty: "",
+                            line: minst.line,
+                        };
+                        fn_instructions = push<SsaInstruction>(fn_instructions, s_inst);
+                        inst_id = inst_id + 1;
+                    } else if (mkind == MirInstructionKind::Store || mkind == MirInstructionKind::Assign) {
+                        if (minst.op != "param") {
+                            let mut store_val = 0;
+                            let st_len = veclen<int>(block_stack);
+                            if (minst.op == "decl") {
+                                // A declaration without initializer starts at zero; the stack holds no value of its own
+                                let zero_inst = SsaInstruction {
+                                    id: inst_id,
+                                    opcode: "const",
+                                    dest_var: inst_id,
+                                    op1: 0,
+                                    op2: 0,
+                                    op3: 0,
+                                    fn_name: f.name,
+                                    callee: "",
+                                    str_val: "",
+                                    label: block.label,
+                                    type_name: "int",
+                                    nest: 0,
+                                    nest_ty: "",
+                                    line: minst.line,
+                                };
+                                fn_instructions = push<SsaInstruction>(fn_instructions, zero_inst);
+                                store_val = inst_id;
+                                inst_id = inst_id + 1;
+                            } else if (st_len > 0) {
+                                store_val = get<int>(block_stack, st_len - 1);
+                                block_stack = truncateIntVec(block_stack, st_len - 1);
+                            }
+                            if (minst.target_name != "") {
+                                cur_var_names = push<string>(cur_var_names, minst.target_name);
+                                cur_var_ids = push<int>(cur_var_ids, store_val);
+                                cur_var_types = push<string>(cur_var_types, minst.type_name);
+                                block_assigned_names = push<string>(block_assigned_names, minst.target_name);
+                                block_assigned_ids = push<int>(block_assigned_ids, store_val);
+                            }
+                            if (minst.target_name == "") {
+                                outln("[Stage 3 SSA Error] store without a target binding in block " + block.label + " of function " + f.name);
+                            }
+                            let s_inst = SsaInstruction {
+                                id: inst_id,
+                                opcode: "store",
+                                dest_var: 0,
+                                op1: store_val,
+                                op2: 0,
+                                op3: 0,
+                                fn_name: f.name,
+                                callee: "",
+                                str_val: minst.target_name,
+                                label: block.label,
+                                type_name: minst.type_name,
+                                nest: 0,
+                                nest_ty: "",
+                                line: minst.line,
+                            };
+                            fn_instructions = push<SsaInstruction>(fn_instructions, s_inst);
+                            inst_id = inst_id + 1;
+                        }
+                    } else if (mkind == MirInstructionKind::Load) {
+                        if (minst.op == "get_field") {
+                            let mut obj_id = 0;
+                            let st_len = veclen<int>(block_stack);
+                            if (st_len > 0) {
+                                obj_id = get<int>(block_stack, st_len - 1);
+                                block_stack = truncateIntVec(block_stack, st_len - 1);
+                            }
+                            let mut s_callee = "";
+                            let k = findInstructionIndexById(fn_instructions, obj_id);
+                            if (k >= 0) {
+                                let cand = get<SsaInstruction>(fn_instructions, k);
+                                if (cand.id == obj_id) {
+                                    if (cand.opcode == "struct_alloc" && cand.callee != "") {
+                                        s_callee = cand.callee;
+                                    } else if (cand.type_name != "" && cand.type_name != "expr" && cand.type_name != "stmt" && cand.type_name != "var" && cand.type_name != "int") {
+                                        s_callee = cand.type_name;
+                                    }
+                                }
+                            }
+                            let s_inst = SsaInstruction {
+                                id: inst_id,
+                                opcode: "get_field",
+                                dest_var: obj_id,
+                                op1: minst.op1,
+                                op2: 0,
+                                op3: 0,
+                                fn_name: f.name,
+                                callee: s_callee,
+                                str_val: minst.target_name,
+                                label: block.label,
+                                type_name: minst.type_name,
+                                nest: 0,
+                                nest_ty: "",
+                                line: minst.line,
+                            };
+                            fn_instructions = push<SsaInstruction>(fn_instructions, s_inst);
+                            block_stack = push<int>(block_stack, inst_id);
+                            inst_id = inst_id + 1;
+                        } else {
+                            let unnamed_load = makeBindingRead(inst_id, f.name, block.label, minst, cur_var_names, cur_var_ids);
+                            fn_instructions = push<SsaInstruction>(fn_instructions, unnamed_load);
+                            block_stack = push<int>(block_stack, inst_id);
+                            inst_id = inst_id + 1;
+                        }
+                    } else if (mkind == MirInstructionKind::Move || mkind == MirInstructionKind::Borrow) {
+                        // A move or borrow reads the named binding's current value
+                        let binding_read = makeBindingRead(inst_id, f.name, block.label, minst, cur_var_names, cur_var_ids);
+                        fn_instructions = push<SsaInstruction>(fn_instructions, binding_read);
+                        block_stack = push<int>(block_stack, inst_id);
+                        inst_id = inst_id + 1;
+                    } else if (mkind == MirInstructionKind::Call) {
+                        let num_args = minst.op1;
+                        let st_len = veclen<int>(block_stack);
+                        let mut call_args_str = "";
+                        let mut a1 = 0;
+                        let mut a2 = 0;
+                        let mut a3 = 0;
+                        if (num_args > 0 && st_len >= num_args) {
+                            let base_idx = st_len - num_args;
+                            let mut ai = 0;
+                            while (ai < num_args) {
+                                let arg_id = get<int>(block_stack, base_idx + ai);
+                                if (ai == 0) { a1 = arg_id; }
+                                else if (ai == 1) { a2 = arg_id; }
+                                else if (ai == 2) { a3 = arg_id; }
+                                if (ai > 0) {
+                                    call_args_str = call_args_str + ", ";
+                                }
+                                call_args_str = call_args_str + "%v_" + intToStr(arg_id);
+                                ai = ai + 1;
+                            }
+                            block_stack = truncateIntVec(block_stack, base_idx);
+                        }
+                        if (minst.callee == "move") {
+                            block_stack = push<int>(block_stack, a1);
+                        } else {
+                            let s_inst = SsaInstruction {
+                                id: inst_id,
+                                opcode: "call",
+                                dest_var: inst_id,
+                                op1: a1,
+                                op2: a2,
+                                op3: a3,
+                                fn_name: f.name,
+                                callee: minst.callee,
+                                str_val: call_args_str,
+                                label: block.label,
+                                type_name: minst.type_name,
+                                nest: 0,
+                                nest_ty: callTempMarker(minst.op),
+                                line: minst.line,
+                            };
+                            fn_instructions = push<SsaInstruction>(fn_instructions, s_inst);
+                            block_stack = push<int>(block_stack, inst_id);
+                            inst_id = inst_id + 1;
+                        }
+                    } else if (mkind == MirInstructionKind::Aggregate) {
+                        let alloc_id = inst_id;
+                        let s_inst = SsaInstruction {
+                            id: alloc_id,
+                            opcode: "struct_alloc",
+                            dest_var: alloc_id,
+                            op1: minst.op1,
+                            op2: 0,
+                            op3: 0,
+                            fn_name: f.name,
+                            callee: minst.type_name,
+                            str_val: minst.target_name,
+                            label: block.label,
+                            type_name: minst.type_name,
+                            nest: 0,
+                            nest_ty: "",
+                            line: minst.line,
+                        };
+                        fn_instructions = push<SsaInstruction>(fn_instructions, s_inst);
+                        inst_id = inst_id + 1;
+
+                        let num_fields = minst.op1;
+                        let st_len = veclen<int>(block_stack);
+                        if (num_fields > 0 && st_len >= num_fields) {
+                            let base_idx = st_len - num_fields;
+                            let mut f_idx = 0;
+                            while (f_idx < num_fields) {
+                                let f_val_id = get<int>(block_stack, base_idx + f_idx);
+                                let s_set = SsaInstruction {
+                                    id: inst_id,
+                                    opcode: "set_field",
+                                    dest_var: alloc_id,
+                                    op1: f_idx,
+                                    op2: f_val_id,
+                                    op3: 0,
+                                    fn_name: f.name,
+                                    callee: minst.type_name,
+                                    str_val: "",
+                                    label: block.label,
+                                    type_name: minst.type_name,
+                                    nest: 0,
+                                    nest_ty: "",
+                                    line: minst.line,
+                                };
+                                fn_instructions = push<SsaInstruction>(fn_instructions, s_set);
+                                inst_id = inst_id + 1;
+                                f_idx = f_idx + 1;
+                            }
+                            block_stack = truncateIntVec(block_stack, base_idx);
+                        }
+                        block_stack = push<int>(block_stack, alloc_id);
+                    } else if (mkind == MirInstructionKind::Drop) {
+                        // Resolve the reaching definition of exactly the binding named by the MIR drop.
+                        // An unresolvable binding is a compiler error: no stack value, first alloca, or MIR id is substituted.
+                        let mut resolved_drop_id = 0 - 1;
+                        if (minst.target_name != "") {
+                            let mut v_scan = veclen<string>(cur_var_names) - 1;
+                            while (v_scan >= 0) {
+                                if (get<string>(cur_var_names, v_scan) == minst.target_name) {
+                                    resolved_drop_id = get<int>(cur_var_ids, v_scan);
+                                    v_scan = 0 - 1;
+                                } else {
+                                    v_scan = v_scan - 1;
+                                }
+                            }
+                        }
+                        if (resolved_drop_id <= 0) {
+                            outln("[Stage 3 SSA Error] drop of '" + minst.target_name + "' (" + minst.type_name + ") has no reaching definition in block " + block.label + " of function " + f.name);
+                        }
+
+                        let mut drop_opcode = "drop_glue";
+                        let mut drop_str = minst.target_name;
+                        if (len(minst.op) > 11 && slice(minst.op, 0, 11) == "drop_field:") {
+                            drop_opcode = "drop_field";
+                            drop_str = minst.target_name + ":" + slice(minst.op, 11, len(minst.op));
+                        }
+                        let s_inst = SsaInstruction {
+                            id: inst_id,
+                            opcode: drop_opcode,
+                            dest_var: 0,
+                            op1: resolved_drop_id,
+                            op2: 0,
+                            op3: 0,
+                            fn_name: f.name,
+                            callee: minst.callee,
+                            str_val: drop_str,
+                            label: block.label,
+                            type_name: minst.type_name,
+                            nest: 0,
+                            nest_ty: "",
+                            line: minst.line,
+                        };
+                        fn_instructions = push<SsaInstruction>(fn_instructions, s_inst);
+                        inst_id = inst_id + 1;
+                    } else if (mkind == MirInstructionKind::BinaryOp) {
+                        let mut ssa_op = minst.op;
+                        if (ssa_op == "+") { ssa_op = "add"; }
+                        else if (ssa_op == "-") { ssa_op = "sub"; }
+                        else if (ssa_op == "*") { ssa_op = "mul"; }
+                        else if (ssa_op == "/") { ssa_op = "sdiv"; }
+                        else if (ssa_op == "%" || ssa_op == "srem") { ssa_op = "srem"; }
+                        else if (ssa_op == "==") { ssa_op = "icmp_eq"; }
+                        else if (ssa_op == "!=") { ssa_op = "icmp_ne"; }
+                        else if (ssa_op == "<") { ssa_op = "icmp_slt"; }
+                        else if (ssa_op == ">") { ssa_op = "icmp_sgt"; }
+                        else if (ssa_op == "<=") { ssa_op = "icmp_sle"; }
+                        else if (ssa_op == ">=") { ssa_op = "icmp_sge"; }
+                        else if (ssa_op == "||" || ssa_op == "or") { ssa_op = "or"; }
+                        else if (ssa_op == "&&" || ssa_op == "and") { ssa_op = "and"; }
+                        else if (ssa_op == "&") { ssa_op = "band"; }
+                        else if (ssa_op == "|") { ssa_op = "bor"; }
+                        else if (ssa_op == "^") { ssa_op = "bxor"; }
+                        else if (ssa_op == "<<") { ssa_op = "shl"; }
+                        else if (ssa_op == ">>") { ssa_op = "ashr"; }
+                        else if (ssa_op == "") { ssa_op = "const"; }
+
+                        let mut b_op1 = minst.op1;
+                        let mut b_op2 = minst.op2;
+                        let st_len = veclen<int>(block_stack);
+                        if (minst.op != "" && st_len >= 2) {
+                            b_op2 = get<int>(block_stack, st_len - 1);
+                            b_op1 = get<int>(block_stack, st_len - 2);
+                            block_stack = truncateIntVec(block_stack, st_len - 2);
+                        }
+                        let mut b_type_name = minst.type_name;
+                        if (ssa_op == "icmp_eq" || ssa_op == "icmp_ne" || ssa_op == "icmp_slt" || ssa_op == "icmp_sgt" || ssa_op == "icmp_sle" || ssa_op == "icmp_sge") {
+                            let mut is_str_cmp = false;
+                            let mut is_float_cmp = false;
+                            let mut is_scalar_cmp = false;
+                            let cand_ix = ssaOperandIndexes(fn_instructions, b_op1, b_op2);
+                            let mut opi = 0;
+                            while (opi < veclen<int>(cand_ix)) {
+                                let cand_inst = get<SsaInstruction>(fn_instructions, get<int>(cand_ix, opi));
+                                if (cand_inst.id == b_op1 || cand_inst.id == b_op2) {
+                                    if (cand_inst.type_name == "int" || cand_inst.type_name == "bool" || cand_inst.callee == "int" || cand_inst.callee == "bool") {
+                                        is_scalar_cmp = true;
+                                    }
+                                    if (cand_inst.type_name == "string" || cand_inst.type_name == "str" || cand_inst.type_name == "StrSlice" || cand_inst.callee == "slice" || cand_inst.callee == "asStr" || cand_inst.callee == "stringNew" || cand_inst.callee == "strConcat" || cand_inst.opcode == "str_concat") {
+                                        is_str_cmp = true;
+                                    }
+                                    if (cand_inst.type_name == "float" || cand_inst.type_name == "double" || cand_inst.callee == "float" || cand_inst.callee == "double") {
+                                        is_float_cmp = true;
+                                    }
+                                    if (cand_inst.opcode == "var" || cand_inst.opcode == "param") {
+                                        let mut v_scan2 = veclen<string>(cur_var_names) - 1;
+                                        while (v_scan2 >= 0) {
+                                            let vn2 = get<string>(cur_var_names, v_scan2);
+                                            if (vn2 != "" && vn2 == cand_inst.callee) {
+                                                let vty2 = get<string>(cur_var_types, v_scan2);
+                                                if (vty2 == "int" || vty2 == "bool") {
+                                                    is_scalar_cmp = true;
+                                                }
+                                                if (vty2 == "string" || vty2 == "str" || vty2 == "StrSlice") {
+                                                    is_str_cmp = true;
+                                                }
+                                                if (vty2 == "float" || vty2 == "double") {
+                                                    is_float_cmp = true;
+                                                }
+                                            }
+                                            v_scan2 = v_scan2 - 1;
+                                        }
+                                    }
+                                }
+                                opi = opi + 1;
+                            }
+                            if (is_scalar_cmp) {
+                                is_str_cmp = false;
+                                is_float_cmp = false;
+                            }
+                            if (is_str_cmp) {
+                                if (ssa_op == "icmp_eq") { ssa_op = "str_eq"; }
+                                else if (ssa_op == "icmp_ne") { ssa_op = "str_ne"; }
+                                else if (ssa_op == "icmp_slt") { ssa_op = "str_lt"; }
+                                else if (ssa_op == "icmp_sgt") { ssa_op = "str_gt"; }
+                                else if (ssa_op == "icmp_sle") { ssa_op = "str_le"; }
+                                else if (ssa_op == "icmp_sge") { ssa_op = "str_ge"; }
+                            } else if (is_float_cmp) {
+                                b_type_name = "float";
+                            }
+                        }
+                        if (ssa_op == "add" || ssa_op == "sub" || ssa_op == "mul" || ssa_op == "sdiv") {
+                            let mut is_str_add = false;
+                            let mut is_float_arith = false;
+                            if (minst.type_name == "string" || minst.type_name == "str" || minst.type_name == "StrSlice") {
+                                is_str_add = true;
+                            }
+                            if (minst.type_name == "float" || minst.type_name == "double") {
+                                is_float_arith = true;
+                            }
+                            let cand_ix = ssaOperandIndexes(fn_instructions, b_op1, b_op2);
+                            let mut opi = 0;
+                            while (opi < veclen<int>(cand_ix)) {
+                                let cand_inst = get<SsaInstruction>(fn_instructions, get<int>(cand_ix, opi));
+                                if (cand_inst.id == b_op1 || cand_inst.id == b_op2) {
+                                    if (cand_inst.type_name == "string" || cand_inst.type_name == "str" || cand_inst.type_name == "StrSlice" || cand_inst.callee == "slice" || cand_inst.callee == "asStr" || cand_inst.callee == "stringNew" || cand_inst.callee == "strConcat" || cand_inst.opcode == "str_concat") {
+                                        is_str_add = true;
+                                    }
+                                    if (cand_inst.type_name == "float" || cand_inst.type_name == "double") {
+                                        is_float_arith = true;
+                                    }
+                                    if (cand_inst.opcode == "var" || cand_inst.opcode == "param") {
+                                        let mut v_scan3 = veclen<string>(cur_var_names) - 1;
+                                        while (v_scan3 >= 0) {
+                                            let vn3 = get<string>(cur_var_names, v_scan3);
+                                            if (vn3 != "" && vn3 == cand_inst.callee) {
+                                                let vty3 = get<string>(cur_var_types, v_scan3);
+                                                if (vty3 == "string" || vty3 == "str" || vty3 == "StrSlice") {
+                                                    is_str_add = true;
+                                                }
+                                                if (vty3 == "float" || vty3 == "double") {
+                                                    is_float_arith = true;
+                                                }
+                                            }
+                                            v_scan3 = v_scan3 - 1;
+                                        }
+                                    }
+                                }
+                                opi = opi + 1;
+                            }
+                            if (is_str_add && ssa_op == "add") {
+                                ssa_op = "str_concat";
+                                b_type_name = "string";
+                            } else if (is_float_arith) {
+                                b_type_name = "float";
+                            }
+                        }
+                        let mut s_str_val = "";
+                        let mut s_callee = "";
+                        if (minst.op == "") {
+                            if (minst.type_name == "string" || minst.type_name == "str" || minst.type_name == "StrSlice" || minst.type_name == "float" || minst.type_name == "double") {
+                                s_str_val = minst.target_name;
+                            }
+                            let lookup_key = minst.callee;
+                            if (lookup_key != "" && lookup_key != "int" && lookup_key != "string" && lookup_key != "float" && lookup_key != "bool") {
+                                let mut v_scan = veclen<string>(cur_var_names) - 1;
+                                while (v_scan >= 0) {
+                                    let vn = get<string>(cur_var_names, v_scan);
+                                    if (vn != "" && vn == lookup_key) {
+                                        let found_id = get<int>(cur_var_ids, v_scan);
+                                        if (found_id == 0 - 1) {
+                                            ssa_op = "param";
+                                            s_callee = vn;
+                                        } else if (found_id == 0 - 999) {
+                                            outln("[Stage 3 SSA Error] Control-flow merge conflict for variable '" + lookup_key + "': multiple reaching definitions at block " + block.label + " in function " + f.name);
+                                            b_op1 = 0 - 999;
+                                            ssa_op = "var";
+                                            s_callee = vn;
+                                        } else {
+                                            b_op1 = found_id;
+                                            ssa_op = "var";
+                                            s_callee = vn;
+                                        }
+                                        let vty = get<string>(cur_var_types, v_scan);
+                                        if (vty != "" && vty != "void" && vty != "expr" && vty != "stmt") {
+                                            b_type_name = vty;
+                                        }
+                                        v_scan = 0 - 2;
+                                    } else {
+                                        v_scan = v_scan - 1;
+                                    }
+                                }
+                                if (s_callee == "") {
+                                    ssa_op = "var";
+                                    s_callee = lookup_key;
+                                }
+                            }
+                            if (ssa_op == "var" || ssa_op == "param") {
+                                s_str_val = "";
+                            }
+                        }
+                        let s_inst = SsaInstruction {
+                            id: inst_id,
+                            opcode: ssa_op,
+                            dest_var: inst_id,
+                            op1: b_op1,
+                            op2: b_op2,
+                            op3: 0,
+                            fn_name: f.name,
+                            callee: s_callee,
+                            str_val: s_str_val,
+                            label: block.label,
+                            type_name: b_type_name,
+                            nest: 0,
+                            nest_ty: "",
+                            line: minst.line,
+                        };
+                        fn_instructions = push<SsaInstruction>(fn_instructions, s_inst);
+                        block_stack = push<int>(block_stack, inst_id);
+                        inst_id = inst_id + 1;
+                    } else if (mkind == MirInstructionKind::UnaryOp) {
+                        let mut u_op = minst.op1;
+                        let st_len = veclen<int>(block_stack);
+                        if (st_len >= 1) {
+                            u_op = get<int>(block_stack, st_len - 1);
+                            block_stack = truncateIntVec(block_stack, st_len - 1);
+                        }
+                        let mut u_opcode = "sub";
+                        let mut u_op1 = 0;
+                        let mut u_op2 = u_op;
+                        if (minst.op == "!" || minst.target_name == "!" || minst.callee == "!") {
+                            u_opcode = "!";
+                            u_op1 = u_op;
+                            u_op2 = 0;
+                        } else if (minst.op == "~" || minst.target_name == "~" || minst.callee == "~") {
+                            u_opcode = "bnot";
+                            u_op1 = u_op;
+                            u_op2 = 0;
+                        }
+                        let s_inst = SsaInstruction {
+                            id: inst_id,
+                            opcode: u_opcode,
+                            dest_var: inst_id,
+                            op1: u_op1,
+                            op2: u_op2,
+                            op3: 0,
+                            fn_name: f.name,
+                            callee: "",
+                            str_val: "",
+                            label: block.label,
+                            type_name: minst.type_name,
+                            nest: 0,
+                            nest_ty: "",
+                            line: minst.line,
+                        };
+                        fn_instructions = push<SsaInstruction>(fn_instructions, s_inst);
+                        block_stack = push<int>(block_stack, inst_id);
+                        inst_id = inst_id + 1;
+                    }
+
+                    inst_i = inst_i + 1;
+                }
+
+                // Authentic lowering of MIR basic block terminator
+                let tkind = block.terminator.kind;
+                if (tkind == MirTerminatorKind::Return) {
+                    let mut ret_v = block.terminator.return_val;
+                    let mut ret_kind = "const";
+                    let st_len = veclen<int>(block_stack);
+                    if (st_len > 0 && f.return_type != "void") {
+                        ret_v = get<int>(block_stack, st_len - 1);
+                        ret_kind = "reg";
+                        block_stack = truncateIntVec(block_stack, st_len - 1);
+                    } else if (block.terminator.return_val != 0) {
+                        ret_v = block.terminator.return_val;
+                        ret_kind = "const";
+                    }
+                    let inst_ret = SsaInstruction {
+                        id: inst_id,
+                        opcode: "ret",
+                        dest_var: 0,
+                        op1: ret_v,
+                        op2: 0,
+                        op3: 0,
+                        fn_name: f.name,
+                        callee: "",
+                        str_val: ret_kind,
+                        label: block.label,
+                        type_name: f.return_type,
+                        nest: 0,
+                        nest_ty: "",
+                        line: 0,
+                    };
+                    fn_instructions = push<SsaInstruction>(fn_instructions, inst_ret);
+                    inst_id = inst_id + 1;
+                } else if (tkind == MirTerminatorKind::BranchCond) {
+                    let tid1 = block.terminator.target_block_1;
+                    let tid2 = block.terminator.target_block_2;
+                    let target_label = indexedBlockLabel(f.blocks, block_index, tid1);
+                    let else_label = indexedBlockLabel(f.blocks, block_index, tid2);
+                    if (target_label == "" || else_label == "") {
+                        outln("[Stage 3 SSA Error] BranchCond target block not found: " + intToStr(tid1) + " / " + intToStr(tid2) + " in function " + f.name);
+                    }
+                    let mut cond_val = 0 - 1;
+                    let st_len = veclen<int>(block_stack);
+                    if (st_len > 0) {
+                        cond_val = get<int>(block_stack, st_len - 1);
+                        block_stack = truncateIntVec(block_stack, st_len - 1);
+                    } else {
+                        outln("[Stage 3 SSA Error] BranchCond condition operand not found in block " + block.label + " in function " + f.name);
+                    }
+                    let inst_br = SsaInstruction {
+                        id: inst_id,
+                        opcode: "cond_br",
+                        dest_var: 0,
+                        op1: cond_val,
+                        op2: tid1,
+                        op3: tid2,
+                        fn_name: f.name,
+                        callee: target_label,
+                        str_val: "",
+                        label: else_label,
+                        type_name: "i1",
+                        nest: 0,
+                        nest_ty: "",
+                        line: 0,
+                    };
+                    fn_instructions = push<SsaInstruction>(fn_instructions, inst_br);
+                    inst_id = inst_id + 1;
+                } else if (tkind == MirTerminatorKind::Goto) {
+                    let tid = block.terminator.target_block_1;
+                    let tgt_lbl = indexedBlockLabel(f.blocks, block_index, tid);
+                    if (tgt_lbl == "") {
+                        outln("[Stage 3 SSA Error] Goto target block not found: " + intToStr(tid) + " in function " + f.name);
+                    }
+                    let inst_goto = SsaInstruction {
+                        id: inst_id,
+                        opcode: "br",
+                        dest_var: 0,
+                        op1: 0,
+                        op2: tid,
+                        op3: 0,
+                        fn_name: f.name,
+                        callee: "",
+                        str_val: "",
+                        label: tgt_lbl,
+                        type_name: "void",
+                        nest: 0,
+                        nest_ty: "",
+                        line: 0,
+                    };
+                    fn_instructions = push<SsaInstruction>(fn_instructions, inst_goto);
+                    inst_id = inst_id + 1;
+                } else if (tkind == MirTerminatorKind::Exit) {
+                    let inst_exit = SsaInstruction {
+                        id: inst_id,
+                        opcode: "ret",
+                        dest_var: 0,
+                        op1: 0,
+                        op2: 0,
+                        op3: 0,
+                        fn_name: f.name,
+                        callee: "",
+                        str_val: "",
+                        label: block.label,
+                        type_name: "void",
+                        nest: 0,
+                        nest_ty: "",
+                        line: 0,
+                    };
+                    fn_instructions = push<SsaInstruction>(fn_instructions, inst_exit);
+                    inst_id = inst_id + 1;
+                }
+
+                // Operands pending below a short-circuit split stay available in its blocks
+                let mut is_logic_split = false;
+                if (len(block.label) >= 10 && slice(block.label, 0, 10) == "logic_rhs_") {
+                    is_logic_split = true;
+                }
+                if (block.terminator.kind == MirTerminatorKind::BranchCond) {
+                    let split_true = indexedBlockLabel(f.blocks, block_index, block.terminator.target_block_1);
+                    let split_false = indexedBlockLabel(f.blocks, block_index, block.terminator.target_block_2);
+                    if (len(split_true) >= 6 && slice(split_true, 0, 6) == "logic_") {
+                        carry_labels = push<string>(carry_labels, split_true);
+                        carry_stacks = push<string>(carry_stacks, encodeIntList(block_stack));
+                        carry_labels = push<string>(carry_labels, split_false);
+                        carry_stacks = push<string>(carry_stacks, encodeIntList(block_stack));
+                    }
+                }
+                if (is_logic_split) {
+                    // the join block already inherits the stack recorded at the split
+                }
+                // Clear block-local expression temporary state after terminator
+                block_stack = vecNew<int>();
+
+                // Save exit variable definitions for successor blocks: lookups read the latest definition of
+                // each name, so only that entry is kept (in first-definition order)
+                let c_len = veclen<string>(cur_var_names);
+                let exit_start = veclen<int>(exit_bids);
+                // Last position of every name in one pass; its first occurrence then takes it and marks
+                // the name done (the per-name rescans were quadratic)
+                let pos_base = blk_stamp * 1048576;
+                let mut ci = 0;
+                while (ci < c_len) {
+                    pos_mark = put<string, int>(pos_mark, get<string>(cur_var_names, ci), pos_base + ci + 1);
+                    ci = ci + 1;
+                }
+                ci = 0;
+                while (ci < c_len) {
+                    let vn = get<string>(cur_var_names, ci);
+                    let mark = lookupOr<string, int>(pos_mark, vn, 0);
+                    if (mark > pos_base) {
+                        let last_at = mark - pos_base - 1;
+                        pos_mark = put<string, int>(pos_mark, vn, pos_base);
+                        let mut vn_id = lookupOr<string, int>(name_ids, vn, 0 - 1);
+                        if (vn_id < 0) {
+                            vn_id = next_name_id;
+                            next_name_id = next_name_id + 1;
+                            name_ids = put<string, int>(name_ids, vn, vn_id);
+                        }
+                        exit_index = put<int, int>(exit_index, block.id * 1048576 + vn_id, veclen<int>(exit_bids));
+                        exit_bids = push<int>(exit_bids, block.id);
+                        exit_vnames = push<string>(exit_vnames, vn);
+                        exit_vids = push<int>(exit_vids, get<int>(cur_var_ids, last_at));
+                        exit_vtypes = push<string>(exit_vtypes, get<string>(cur_var_types, last_at));
+                    }
+                    ci = ci + 1;
+                }
+                let exit_end = veclen<int>(exit_bids);
+                if (exit_end > exit_start) {
+                    rec_prev = push<int>(rec_prev, lookupOr<int, int>(rec_last, block.id, 0 - 1));
+                    rec_last = put<int, int>(rec_last, block.id, veclen<int>(rec_starts));
+                    rec_starts = push<int>(rec_starts, exit_start);
+                    rec_ends = push<int>(rec_ends, exit_end);
+                }
+                // A processed block is a predecessor even when its exit set is empty (only lazy params)
+                done_blocks = put<int, int>(done_blocks, block.id, 1);
+
+                // Save assignments made in this block
+                let a_len = veclen<string>(block_assigned_names);
+                let mut ai = 0;
+                while (ai < a_len) {
+                    let an = get<string>(block_assigned_names, ai);
+                    let aid = get<int>(block_assigned_ids, ai);
+                    let mut an_id = lookupOr<string, int>(name_ids, an, 0 - 1);
+                    if (an_id < 0) {
+                        an_id = next_name_id;
+                        next_name_id = next_name_id + 1;
+                        name_ids = put<string, int>(name_ids, an, an_id);
+                    }
+                    assigned_set = put<int, int>(assigned_set, block.id * 1048576 + an_id, 1);
+                    exit_assigned_bids = push<int>(exit_assigned_bids, block.id);
+                    exit_assigned_names = push<string>(exit_assigned_names, an);
+                    exit_assigned_ids = push<int>(exit_assigned_ids, aid);
+                    ai = ai + 1;
+                }
+            }
+            b = b + 1;
+        }
+
+        let ssa_fn = SsaFunction {
+            id: f.id,
+            name: f.name,
+            return_type: f.return_type,
+            param_count: f.param_count,
+            param_names: f.param_names,
+            param_types: f.param_types,
+            instructions: fn_instructions,
+        };
+        ssa_functions = push<SsaFunction>(ssa_functions, ssa_fn);
+        tot_inst = tot_inst + veclen<SsaInstruction>(fn_instructions);
+
+        dce_count = dce_count + 1;
+        i = i + 1;
+    }
+
+    let tot_phi = veclen<SsaPhi>(phi_nodes);
+
+    return SsaProgram {
+        functions: ssa_functions,
+        instructions: all_instructions,
+        phi_nodes: phi_nodes,
+        instruction_count: tot_inst,
+        phi_node_count: tot_phi,
+        optimized_dce_count: dce_count,
+    };
+}
+
+/// Validates SSA control-flow invariants:
+/// - Every 'br' instruction has a non-empty target label
+/// - Every 'cond_br' instruction has non-empty target and else labels and valid defined condition operand
+/// - Every 'ret' instruction with 'reg' has a valid defined operand
+/// - No instruction operand refers to a negative ID (such as merge conflict 0 - 999 or unresolvable 0 - 1)
+pub func validateSsa(ssa: SsaProgram) -> bool {
+    let f_len = veclen<SsaFunction>(ssa.functions);
+    let mut fi = 0;
+    while (fi < f_len) {
+        let ssa_fn = get<SsaFunction>(ssa.functions, fi);
+        let i_len = veclen<SsaInstruction>(ssa_fn.instructions);
+        let mut i = 0;
+        while (i < i_len) {
+            let inst = get<SsaInstruction>(ssa_fn.instructions, i);
+            if (inst.opcode == "br") {
+                if (inst.label == "" || len(inst.label) == 0) {
+                    return false;
+                }
+            } else if (inst.opcode == "cond_br") {
+                if (inst.callee == "" || len(inst.callee) == 0 || inst.label == "" || len(inst.label) == 0) {
+                    return false;
+                }
+                if (inst.op1 <= 0 || !isInstructionIdDefined(ssa_fn.instructions, inst.op1)) {
+                    return false;
+                }
+            } else if (inst.opcode == "ret") {
+                if (inst.str_val == "reg") {
+                    if (inst.op1 <= 0 || !isInstructionIdDefined(ssa_fn.instructions, inst.op1)) {
+                        return false;
+                    }
+                }
+            } else if (inst.opcode == "var") {
+                if (inst.op1 < 0) {
+                    return false;
+                }
+            } else if (inst.opcode == "drop_glue" || inst.opcode == "drop_field") {
+                if (inst.op1 <= 0 || !isInstructionIdDefined(ssa_fn.instructions, inst.op1)) {
+                    outln("[Stage 3 SSA Error] drop of '" + inst.str_val + "' references an undefined value in function " + ssa_fn.name);
+                    return false;
+                }
+                if (inst.type_name == "" || inst.type_name == "void" || inst.str_val == "" || inst.callee == "" || inst.callee == "drop") {
+                    outln("[Stage 3 SSA Error] drop of '" + inst.str_val + "' is missing its concrete type, binding, or destructor in function " + ssa_fn.name);
+                    return false;
+                }
+            } else if (inst.opcode == "phi") {
+                if (inst.op1 <= 0 || !isInstructionIdDefined(ssa_fn.instructions, inst.op1)) {
+                    return false;
+                }
+                if (inst.op2 <= 0 || !isInstructionIdDefined(ssa_fn.instructions, inst.op2)) {
+                    return false;
+                }
+            } else if (inst.opcode == "add" || inst.opcode == "sub" || inst.opcode == "mul" || inst.opcode == "sdiv" || inst.opcode == "srem" || inst.opcode == "or" || inst.opcode == "and" || inst.opcode == "str_concat") {
+                if (inst.op1 < 0 || inst.op2 < 0) {
+                    return false;
+                }
+            }
+            i = i + 1;
+        }
+        fi = fi + 1;
+    }
+
+    let p_len = veclen<SsaPhi>(ssa.phi_nodes);
+    let mut phi_var_ids = mapNew<int, int>();
+    let mut pi = 0;
+    while (pi < p_len) {
+        let phi = get<SsaPhi>(ssa.phi_nodes, pi);
+        if (phi.var_id <= 0 || phi.var_name == "") {
+            return false;
+        }
+        let inc_len = veclen<SsaPhiIncoming>(phi.incoming);
+        if (inc_len < 2) {
+            return false;
+        }
+        let mut ii = 0;
+        while (ii < inc_len) {
+            let inc = get<SsaPhiIncoming>(phi.incoming, ii);
+            if (inc.value_id <= 0) {
+                return false;
+            }
+            ii = ii + 1;
+        }
+        // Two phis defining one var_id are invalid (a set instead of rescanning every later phi)
+        if (has<int, int>(phi_var_ids, phi.var_id)) {
+            return false;
+        }
+        phi_var_ids = put<int, int>(phi_var_ids, phi.var_id, 1);
+        pi = pi + 1;
+    }
+
+    return true;
+}
+
+

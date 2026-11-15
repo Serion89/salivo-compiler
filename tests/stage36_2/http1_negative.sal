@@ -1,0 +1,245 @@
+module main;
+
+// Stage 36.2 HTTP/1.1 negative tests: malformed request lines and headers, request-smuggling
+// framing ambiguities (CL+TE, duplicate CL, whitespace variants, invalid codings, bad chunks),
+// size limits, then timeouts: slowloris header deadline, idle keep-alive, stalled body.
+// Every case must fail deterministically with the documented status.
+
+><salivo.std.core::{Result, ok, err, panic};
+><salivo.std.runtime::{
+    AioError, TcpListener, TcpStream, Buffer,
+    runtimeCreate, runtimeRun, runtimeShutdown, runtimeJoin, runtimeDestroy,
+    spawn, join, release, sleep, nowMicros, tcpListen, listenerPort, tcpAccept, listenerClose,
+    tcpConnect, tcpRead, tcpWriteText, tcpClose, bufferNew, bufferFree, bufferText
+};
+><salivo.std.http::{
+    HttpError, HttpStream, httpServer, nextRequest, respondText, nextChunk, path, freeStream,
+    httpClose, httpStat, protoAuto, setDefaultLimit, timeoutHeader, timeoutIdle, timeoutRead
+};
+
+func must(r: Result<int, AioError>, what: string) -> int {
+    if (!r.is_ok) { panic("FAIL: " + what); }
+    return r.value;
+}
+
+func check(c: bool, what: string) {
+    if (!c) { panic("FAIL: " + what); }
+}
+
+global let g_port = 0;
+
+func serveConn(h: int) -> int {
+    let c = httpServer(TcpStream { handle: h }, protoAuto()).value;
+    let mut open = true;
+    while (open) {
+        let r = nextRequest(c);
+        if (r.is_ok) {
+            let s = r.value;
+            let mut total = 0;
+            let mut reading = true;
+            let mut bad = false;
+            while (reading) {
+                let b = nextChunk(s);
+                if (b.is_ok) {
+                    total = total + b.value;
+                } else {
+                    reading = false;
+                    bad = b.error != HttpError::Eof;
+                }
+            }
+            // a body error still gets an answer when the socket allows it
+            if (bad) {
+                let x = respondText(s, 400, "bad body");
+            } else {
+                let y = respondText(s, 200, $"ok {total}");
+            }
+            let z = freeStream(s);
+        } else {
+            open = false;
+        }
+    }
+    let q = httpClose(c);
+    return 0;
+}
+
+func acceptLoop(lh: int) -> int {
+    let l = TcpListener { handle: lh };
+    let mut running = true;
+    while (running) {
+        let r = tcpAccept(l);
+        if (r.is_ok) {
+            must(release(spawn(serveConn, r.value.handle).value), "release");
+        } else {
+            running = false;
+        }
+    }
+    return 0;
+}
+
+// Sends raw bytes and returns everything the server answers until it closes.
+func raw(text: string) -> string {
+    let s = tcpConnect("127.0.0.1", g_port).value;
+    let w = tcpWriteText(s, text);
+    let b = bufferNew(65536).value;
+    let mut acc = "";
+    let mut open = true;
+    while (open) {
+        let r = tcpRead(s, b, 65536);
+        if (r.is_ok) {
+            acc = acc + bufferText(b, r.value);
+        } else {
+            open = false;
+        }
+    }
+    must(tcpClose(s), "close");
+    must(bufferFree(b), "free");
+    return acc;
+}
+
+global let g_cases = 0;
+
+func expect(name: string, text: string, status: string) {
+    let r = raw(text);
+    let want = "HTTP/1.1 " + status;
+    if (len(r) < len(want) || slice(r, 0, len(want)) != want) {
+        panic("FAIL: " + name + " expected " + status + " got: " + r);
+    }
+    g_cases = g_cases + 1;
+}
+
+func repeat(s: string, n: int) -> string {
+    let mut out = "";
+    let mut i = 0;
+    while (i < n) {
+        out = out + s;
+        i = i + 1;
+    }
+    return out;
+}
+
+func rootTask(arg: int) -> int {
+    let l = tcpListen("127.0.0.1", 0, 128).value;
+    g_port = listenerPort(l);
+    let accTask = spawn(acceptLoop, l.handle).value;
+    let H = "Host: x\r\nConnection: close\r\n";
+
+    expect("baseline", "GET / HTTP/1.1\r\n" + H + "\r\n", "200");
+    expect("baseline OWS", "POST / HTTP/1.1\r\n" + H + "Content-Length:\t 3 \r\n\r\nabc", "200");
+    expect("baseline TE tab", "POST / HTTP/1.1\r\n" + H + "Transfer-Encoding:\tchunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n", "200");
+
+    // request line
+    expect("double space", "GET  / HTTP/1.1\r\n" + H + "\r\n", "400");
+    expect("bad version token", "GET / HTTX/1.1\r\n" + H + "\r\n", "400");
+    expect("HTTP/3.0", "GET / HTTP/3.0\r\n" + H + "\r\n", "505");
+    expect("HTTP/0.9", "GET /\r\n\r\n", "400");
+    expect("bad method", "G(T / HTTP/1.1\r\n" + H + "\r\n", "400");
+    expect("target with space", "GET /a b HTTP/1.1\r\n" + H + "\r\n", "400");
+    expect("relative target", "GET a/b HTTP/1.1\r\n" + H + "\r\n", "400");
+    expect("asterisk non-OPTIONS", "GET * HTTP/1.1\r\n" + H + "\r\n", "400");
+    expect("request line too long", "GET /" + repeat("a", 9000) + " HTTP/1.1\r\n" + H + "\r\n", "414");
+
+    // header syntax
+    expect("space before colon", "GET / HTTP/1.1\r\nHost : x\r\nConnection: close\r\n\r\n", "400");
+    expect("obs-fold", "GET / HTTP/1.1\r\n" + H + "X-A: 1\r\n  folded\r\n\r\n", "400");
+    expect("leading whitespace line", "GET / HTTP/1.1\r\n Host: x\r\nConnection: close\r\n\r\n", "400");
+    expect("bare LF", "GET / HTTP/1.1\nHost: x\nConnection: close\n\n", "400");
+    expect("bare CR in value", "GET / HTTP/1.1\r\n" + H + "X-A: a\rb\r\n\r\n", "400");
+    expect("no colon", "GET / HTTP/1.1\r\n" + H + "X-A\r\n\r\n", "400");
+    expect("missing Host", "GET / HTTP/1.1\r\nConnection: close\r\n\r\n", "400");
+    expect("duplicate Host", "GET / HTTP/1.1\r\n" + H + "Host: y\r\n\r\n", "400");
+    expect("field too large", "GET / HTTP/1.1\r\n" + H + "X-Big: " + repeat("b", 9000) + "\r\n\r\n", "431");
+    expect("too many fields", "GET / HTTP/1.1\r\n" + H + repeat("X-N: 1\r\n", 101) + "\r\n", "431");
+
+    // framing / smuggling
+    expect("CL + TE", "POST / HTTP/1.1\r\n" + H + "Content-Length: 4\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n", "400");
+    expect("TE + CL", "POST / HTTP/1.1\r\n" + H + "Transfer-Encoding: chunked\r\nContent-Length: 4\r\n\r\n0\r\n\r\n", "400");
+    expect("duplicate CL same", "POST / HTTP/1.1\r\n" + H + "Content-Length: 3\r\nContent-Length: 3\r\n\r\nabc", "400");
+    expect("CL list", "POST / HTTP/1.1\r\n" + H + "Content-Length: 3, 3\r\n\r\nabc", "400");
+    expect("CL sign", "POST / HTTP/1.1\r\n" + H + "Content-Length: +3\r\n\r\nabc", "400");
+    expect("CL inner space", "POST / HTTP/1.1\r\n" + H + "Content-Length: 1 2\r\n\r\nabc", "400");
+    expect("CL hex", "POST / HTTP/1.1\r\n" + H + "Content-Length: 0x3\r\n\r\nabc", "400");
+    expect("CL too large", "POST / HTTP/1.1\r\n" + H + "Content-Length: 99999999999\r\n\r\n", "413");
+    expect("TE space before colon", "POST / HTTP/1.1\r\n" + H + "Transfer-Encoding : chunked\r\n\r\n0\r\n\r\n", "400");
+    expect("TE unknown coding", "POST / HTTP/1.1\r\n" + H + "Transfer-Encoding: gzip\r\n\r\n", "501");
+    expect("TE xchunked", "POST / HTTP/1.1\r\n" + H + "Transfer-Encoding: xchunked\r\n\r\n", "501");
+    expect("TE list", "POST / HTTP/1.1\r\n" + H + "Transfer-Encoding: gzip, chunked\r\n\r\n", "400");
+    expect("TE twice", "POST / HTTP/1.1\r\n" + H + "Transfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n", "400");
+    expect("TE in HTTP/1.0", "POST / HTTP/1.0\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n", "400");
+    expect("chunk size junk", "POST / HTTP/1.1\r\n" + H + "Transfer-Encoding: chunked\r\n\r\nzz\r\n", "400");
+    expect("chunk size empty", "POST / HTTP/1.1\r\n" + H + "Transfer-Encoding: chunked\r\n\r\n\r\n", "400");
+    expect("chunk missing CRLF", "POST / HTTP/1.1\r\n" + H + "Transfer-Encoding: chunked\r\n\r\n4\r\nWikiX\r\n0\r\n\r\n", "400");
+    expect("chunk bare LF", "POST / HTTP/1.1\r\n" + H + "Transfer-Encoding: chunked\r\n\r\n4\nWiki\r\n0\r\n\r\n", "400");
+    expect("chunk size overflow", "POST / HTTP/1.1\r\n" + H + "Transfer-Encoding: chunked\r\n\r\nffffffffffffffffffff\r\n", "400");
+    expect("chunk bad extension", "POST / HTTP/1.1\r\n" + H + "Transfer-Encoding: chunked\r\n\r\n3;a\rb\r\nabc\r\n0\r\n\r\n", "400");
+    expect("malformed trailer", "POST / HTTP/1.1\r\n" + H + "Transfer-Encoding: chunked\r\n\r\n0\r\nBad Trailer\r\n\r\n", "400");
+    expect("chunk longer than size", "POST / HTTP/1.1\r\n" + H + "Transfer-Encoding: chunked\r\n\r\n3\r\nabcd\r\n0\r\n\r\n", "400");
+    outln($"malformed / smuggling cases ok ({g_cases})");
+
+    // Slowloris: one header byte every 100 ms against a 300 ms header deadline
+    let hr = setDefaultLimit(timeoutHeader(), 300);
+    let t0 = nowMicros();
+    let to0 = httpStat(16);
+    let s = tcpConnect("127.0.0.1", g_port).value;
+    let slow = "GET / HTTP/1.1\r\nHost: x\r\n\r\n";
+    let mut i = 0;
+    let mut alive = true;
+    while (alive && i < len(slow)) {
+        let w = tcpWriteText(s, slice(slow, i, i + 1));
+        if (!w.is_ok) { alive = false; }
+        must(sleep(100), "drip");
+        i = i + 1;
+    }
+    let b = bufferNew(256).value;
+    let rr = tcpRead(s, b, 256);
+    check(!rr.is_ok, "slowloris connection closed without a response");
+    let elapsed = nowMicros() - t0;
+    check(elapsed < 1500000, $"slowloris cut off at the deadline ({elapsed} us)");
+    check(httpStat(16) > to0, "timeout counted");
+    must(tcpClose(s), "close");
+    outln($"slowloris ok (closed after {elapsed} us)");
+
+    // Idle keep-alive timeout
+    let ir = setDefaultLimit(timeoutIdle(), 200);
+    let t1 = nowMicros();
+    let s2 = tcpConnect("127.0.0.1", g_port).value;
+    let r2 = tcpRead(s2, b, 256);
+    check(!r2.is_ok, "idle connection closed");
+    check(nowMicros() - t1 < 1500000, "idle deadline");
+    must(tcpClose(s2), "close");
+    outln("idle timeout ok");
+
+    // Stalled body: read timeout
+    let rt2 = setDefaultLimit(timeoutRead(), 200);
+    let s3 = tcpConnect("127.0.0.1", g_port).value;
+    let w3 = tcpWriteText(s3, "POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 10\r\n\r\nabc");
+    let t2 = nowMicros();
+    let mut acc = "";
+    let mut open = true;
+    while (open) {
+        let r3 = tcpRead(s3, b, 256);
+        if (r3.is_ok) { acc = acc + bufferText(b, r3.value); } else { open = false; }
+    }
+    check(nowMicros() - t2 < 1500000, "stalled body cut off");
+    must(tcpClose(s3), "close");
+    outln("read timeout ok");
+
+    let a = setDefaultLimit(timeoutHeader(), 10000);
+    let c2 = setDefaultLimit(timeoutIdle(), 60000);
+    let d = setDefaultLimit(timeoutRead(), 30000);
+    must(bufferFree(b), "free");
+    must(listenerClose(l), "listener close");
+    must(join(accTask), "accept loop");
+    must(sleep(100), "wind down");
+    return 42;
+}
+
+pub func main() -> int {
+    let rt = runtimeCreate(4).value;
+    check(must(runtimeRun(rt, rootTask, 0), "run") == 42, "root");
+    must(runtimeShutdown(rt), "shutdown");
+    must(runtimeJoin(rt, 10000), "join");
+    must(runtimeDestroy(rt), "destroy");
+    check(httpStat(10) == 0 && httpStat(11) == 0 && httpStat(3) == 0, "no HTTP leaks");
+    outln("HTTP1 NEGATIVE OK");
+    return 0;
+}

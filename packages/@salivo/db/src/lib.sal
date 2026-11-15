@@ -1,0 +1,264 @@
+module salivodb;
+><salivo.std.core::{Option, some, none, Result, ok, err};
+><salivo.std.convert;
+><salivo.std.io::{readStr};
+><salivo.std.strings::{startsWith};
+
+pub struct DbConfig {
+    string driver;
+    string connection_string;
+    int max_connections;
+}
+
+pub func dbconfig(drv: string, conn_str: string, max_conn: int) -> DbConfig {
+    return DbConfig {
+        driver: drv,
+        connection_string: conn_str,
+        max_connections: max_conn,
+    };
+}
+
+pub func config(drv: string, conn_str: string, max_conn: int) -> DbConfig {
+    return dbconfig(drv, conn_str, max_conn);
+}
+
+/// Connection handle. SQLite serializes writers per database, so the driver keeps one
+/// connection; `max_connections` is accepted for config compatibility only.
+pub struct DbPool {
+    string driver;
+    int handle;
+    bool is_connected;
+}
+
+pub func connectpool(config: DbConfig) -> Result<DbPool, string> {
+    if (config.driver == "sqlite") {
+        let path = config.connection_string;
+        if (path == "") { path = ":memory:"; }
+        let h = rtsqliteopen(path);
+        if (h <= 0) {
+            return err<DbPool, string>("Failed to open database connection");
+        }
+        let pool = DbPool {
+            driver: config.driver,
+            handle: h,
+            is_connected: true,
+        };
+        return ok<DbPool, string>(pool);
+    }
+    return err<DbPool, string>("Unsupported database driver: " + config.driver);
+}
+
+pub struct QueryResult {
+    DbPool pool;
+    int rowsaffected;
+    int lastinsertid;
+    string json_data;
+    string data_json;
+    bool is_success;
+}
+
+pub func execquery(pool: DbPool, sql: string) -> Result<QueryResult, string> {
+    if (pool.is_connected == false) {
+        return err<QueryResult, string>("Not connected");
+    }
+    // Row-returning statements run once through the JSON query path; everything else through execute
+    let head = sql:trim:lower;
+    let mut json_res = "";
+    let mut affected = 0;
+    if (startsWith(head, "select") || startsWith(head, "with") || startsWith(head, "pragma") || startsWith(head, "values")) {
+        json_res = rtsqlitequeryjson(pool.handle, sql);
+    } else {
+        affected = rtsqliteexecute(pool.handle, sql);
+    }
+    let lid = rtsqlitelastinsertid(pool.handle);
+    let success = affected >= 0;
+    let qr = QueryResult {
+        pool: pool,
+        rowsaffected: affected,
+        lastinsertid: lid,
+        json_data: json_res,
+        data_json: json_res,
+        is_success: success,
+    };
+    if (success) {
+        return ok<QueryResult, string>(qr);
+    }
+    return err<QueryResult, string>("Query execution failed");
+}
+
+pub func queryjson(pool: DbPool, sql: string) -> string {
+    if (pool.is_connected == false) { return "[]"; }
+    return rtsqlitequeryjson(pool.handle, sql);
+}
+
+/// Executes every statement in `migration_file`; false if the file is unreadable or any statement fails
+pub func runmigrations(DbPool pool, string migration_file) -> bool {
+    if (pool.is_connected == false) {
+        return false;
+    }
+    let script = readStr(migration_file);
+    if (!script.is_ok) {
+        return false;
+    }
+    return rtsqliteexecute(pool.handle, script.value) >= 0;
+}
+
+// -----------------------------------------------------------------------------
+// Generic Row Access — returns actual database values
+// -----------------------------------------------------------------------------
+
+pub struct DbRow {
+    int id;
+    string name;
+    bool found;
+}
+
+pub func queryrow(pool: DbPool, sql: string) -> DbRow {
+    if (pool.is_connected == false) {
+        return DbRow { id: 0, name: "", found: false };
+    }
+    let stmt = rtsqliteprepare(pool.handle, sql);
+    if (stmt <= 0) {
+        return DbRow { id: 0, name: "", found: false };
+    }
+    let step_res = rtsqlitestep(stmt);
+    if (step_res != 1) {
+        rtsqlitefinalize(stmt);
+        return DbRow { id: 0, name: "", found: false };
+    }
+    let id_val = rtsqlitecolumnint(stmt, 0);
+    let name_val = rtsqlitecolumntext(stmt, 1);
+    rtsqlitefinalize(stmt);
+
+    return DbRow {
+        id: id_val,
+        name: name_val,
+        found: true,
+    };
+}
+
+pub func queryscalarint(pool: DbPool, sql: string) -> int {
+    if (pool.is_connected == false) {
+        return -1;
+    }
+    let stmt = rtsqliteprepare(pool.handle, sql);
+    if (stmt <= 0) {
+        return -1;
+    }
+    let step_res = rtsqlitestep(stmt);
+    if (step_res != 1) {
+        rtsqlitefinalize(stmt);
+        return -1;
+    }
+    let val = rtsqlitecolumnint(stmt, 0);
+    rtsqlitefinalize(stmt);
+    return val;
+}
+
+pub func queryscalartext(pool: DbPool, sql: string) -> string {
+    if (pool.is_connected == false) {
+        return "";
+    }
+    let stmt = rtsqliteprepare(pool.handle, sql);
+    if (stmt <= 0) {
+        return "";
+    }
+    let step_res = rtsqlitestep(stmt);
+    if (step_res != 1) {
+        rtsqlitefinalize(stmt);
+        return "";
+    }
+    let val = rtsqlitecolumntext(stmt, 0);
+    rtsqlitefinalize(stmt);
+    return val;
+}
+
+// -----------------------------------------------------------------------------
+// Multi-Row Query — iterate rows with prepare/step/finalize
+// -----------------------------------------------------------------------------
+
+pub struct DbStatement {
+    int stmt_handle;
+    int pool_handle;
+    bool is_valid;
+}
+
+pub func preparequery(pool: DbPool, sql: string) -> DbStatement {
+    if (pool.is_connected == false) {
+        return DbStatement { stmt_handle: 0, pool_handle: pool.handle, is_valid: false };
+    }
+    let stmt = rtsqliteprepare(pool.handle, sql);
+    return DbStatement {
+        stmt_handle: stmt,
+        pool_handle: pool.handle,
+        is_valid: stmt > 0,
+    };
+}
+
+/// Steps the statement. Returns true if a row is available, false if done.
+pub func stepquery(st: DbStatement) -> bool {
+    if (st.is_valid == false) { return false; }
+    let res = rtsqlitestep(st.stmt_handle);
+    return res == 1;
+}
+
+pub func colint(st: DbStatement, idx: int) -> int {
+    if (st.is_valid == false) { return 0; }
+    return rtsqlitecolumnint(st.stmt_handle, idx);
+}
+
+pub func coltext(st: DbStatement, idx: int) -> string {
+    if (st.is_valid == false) { return ""; }
+    return rtsqlitecolumntext(st.stmt_handle, idx);
+}
+
+pub func finalize(st: DbStatement) -> bool {
+    if (st.is_valid == false) { return true; }
+    let res = rtsqlitefinalize(st.stmt_handle);
+    return res >= 0;
+}
+
+// -----------------------------------------------------------------------------
+// Transactions — genuine BEGIN/COMMIT/ROLLBACK
+// -----------------------------------------------------------------------------
+
+pub func begintxn(pool: DbPool) -> bool {
+    let res = rtsqlitebegin(pool.handle);
+    return res >= 0;
+}
+
+pub func begin(pool: DbPool) -> bool {
+    return begintxn(pool);
+}
+
+pub func committxn(pool: DbPool) -> bool {
+    let res = rtsqlitecommit(pool.handle);
+    return res >= 0;
+}
+
+pub func commit(pool: DbPool) -> bool {
+    return committxn(pool);
+}
+
+pub func rollbacktxn(pool: DbPool) -> bool {
+    let res = rtsqliterollback(pool.handle);
+    return res >= 0;
+}
+
+pub func rollback(pool: DbPool) -> bool {
+    return rollbacktxn(pool);
+}
+
+pub func closepool(pool: DbPool) -> bool {
+    if (pool.is_connected == false) { return true; }
+    let res = rtsqliteclose(pool.handle);
+    return res >= 0;
+}
+
+pub func close(pool: DbPool) -> bool {
+    return closepool(pool);
+}
+
+pub func query(pool: DbPool, sql: string) -> Result<QueryResult, string> {
+    return execquery(pool, sql);
+}

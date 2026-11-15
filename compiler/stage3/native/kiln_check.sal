@@ -1,0 +1,2309 @@
+module compiler.stage3.native.kiln_check;
+// SPDX-License-Identifier: FSL-1.1-Apache-2.0
+
+// Kiln's machine-code checker (the user's idea 4): an independent validator of the x86-64 code in a
+// Kiln object (COFF or ELF). It reads only the object file, never the compiler's data, decodes every
+// instruction of every function, and proves:
+// - Decoding: each byte belongs to an instruction form Kiln emits; anything else is rejected
+//   (including `syscall`, which would bypass the capability check, D3.9).
+// - Frames: the prologue is `push rbp; mov rbp, rsp`, pushes of callee-saved registers in increasing
+//   order (S bytes), then `sub rsp, N` (or its stack-probe forms); rsp and rbp are written nowhere
+//   else (no other push or pop) except the epilogue `add rsp, N`, the pops in reverse order,
+//   `pop rbp; ret`, so the stack is balanced at every return.
+// - Stack memory: every rbp-relative access lies inside the frame [rbp - S - N, rbp - S) or the incoming
+//   argument area, every rsp-relative access inside [rsp, rsp + N); stack accesses are never indexed.
+// - Control flow: every jump lands on an instruction boundary inside its function; every direct call
+//   and rip-relative operand carries a relocation; indirect calls go through a register only.
+// - Stack bound: it rebuilds the call graph from relocations and recomputes the worst-case stack,
+//   which the driver compares with the Ledger's claim (ledger.sal).
+// Accesses through other pointers are counted, not proven: they rely on Salivo's bounds checks and
+// ownership, which the certificate states. Trusted input: each function's signature and stack-argument
+// count, and the signature of each indirect call site (k-th `call reg` of a function = its k-th
+// indirect call in LIR; the counts must agree), so an indirect call reaches only address-taken
+// functions of its signature.
+// Symbols are compared by index (a name has one symbol-table entry in Kiln objects) and names are
+// read from the object's bytes, so the checker holds no strings in structures.
+
+><salivo.std.collections::{Vec, vecNew, push, get, veclen};
+><compiler.stage3.native.rawvec::{rvNew, rvLen, rvGet, rvSet, rvPush, rvPop, rvFree, rvFilled, rvTruncate};
+><compiler.stage3.native.sys::{nsAllocZero, nsDealloc, nsRead64, nsRead8, nsChr, nsFileOpen, nsFileOk, nsFileSize, nsFileRead, nsFileClose};
+
+/// Result: "" or the first violation; the recomputed stack bounds (-1 Unknown) and access counts.
+pub struct KcOut { err: string, mainStack: int, taskStack: int, functions: int, frameAcc: int, globalAcc: int, tlsAcc: int, ptrAcc: int, mainInsns: int, mainCcalls: int, taskInsns: int, taskCcalls: int, insnWhy: string, loopsOk: int, loopsBad: int, loopsBy: string }
+
+func kcU16(a: int, o: int) -> int { return nsRead8(a, o) + nsRead8(a, o + 1) * 256; }
+func kcU32(a: int, o: int) -> int { return kcU16(a, o) + kcU16(a, o + 2) * 65536; }
+func kcS8(a: int, o: int) -> int {
+    let v = nsRead8(a, o);
+    if (v >= 128) { return v - 256; }
+    return v;
+}
+func kcS32(a: int, o: int) -> int {
+    let v = kcU32(a, o);
+    if (v >= 2147483648) { return v - 4294967296; }
+    return v;
+}
+
+func kcCLen(a: int, o: int, max: int) -> int {
+    let mut n = 0;
+    while (n < max && nsRead8(a, o + n) != 0) { n = n + 1; }
+    return n;
+}
+
+// ---- the object model (o: rawvec of columns) ----
+const KO_NADDR: int = 0;       // per symbol: name bytes address, length
+const KO_NLEN: int = 1;
+const KO_FSYM: int = 2;        // per function: symbol, code address, size, section
+const KO_FADDR: int = 3;
+const KO_FSIZE: int = 4;
+const KO_FSEC: int = 5;
+const KO_RSEC: int = 6;        // per relocation: section, position, symbol
+const KO_RPOS: int = 7;
+const KO_RSYM: int = 8;
+const KO_TAKEN: int = 9;       // address-taken symbols
+const KO_CODE: int = 10;       // per section (1-based slots): code section flag
+const KO_NCOLS: int = 11;
+
+func ko(o: int, c: int) -> int { return rvGet(o, c); }
+func kg(o: int, c: int, i: int) -> int { return rvGet(rvGet(o, c), i); }
+func kp(o: int, c: int, v: int) { rvPush(rvGet(o, c), v); }
+func kn(o: int, c: int) -> int { return rvLen(rvGet(o, c)); }
+
+func kcNew() -> int {
+    let o = rvNew();
+    for (let mut c = 0; c < KO_NCOLS; c = c + 1) { rvPush(o, rvNew()); }
+    return o;
+}
+
+func kcFree(o: int) {
+    for (let mut c = 0; c < KO_NCOLS; c = c + 1) { rvFree(ko(o, c)); }
+    rvFree(o);
+}
+
+/// Whether symbol s is named name.
+func kcSymIs(o: int, s: int, name: string) -> bool {
+    if (kg(o, KO_NLEN, s) != len(name)) { return false; }
+    let a = kg(o, KO_NADDR, s);
+    for (let mut i = 0; i < len(name); i = i + 1) {
+        if (nsRead8(a, i) != rtcharat(name, i)) { return false; }
+    }
+    return true;
+}
+
+func kcSymText(o: int, s: int) -> string {
+    let a = kg(o, KO_NADDR, s);
+    let mut t = "";
+    for (let mut i = 0; i < kg(o, KO_NLEN, s); i = i + 1) { t = t + nsChr(nsRead8(a, i)); }
+    return t;
+}
+
+/// Function index defined by symbol s, or -1.
+func kcFuncOf(o: int, s: int) -> int {
+    for (let mut f = 0; f < kn(o, KO_FSYM); f = f + 1) {
+        if (kg(o, KO_FSYM, f) == s) { return f; }
+    }
+    return -1;
+}
+
+func kcTaken(o: int, s: int) -> bool {
+    for (let mut k = 0; k < kn(o, KO_TAKEN); k = k + 1) {
+        if (kg(o, KO_TAKEN, k) == s) { return true; }
+    }
+    return false;
+}
+
+/// Reads a Kiln COFF object at a into o; returns "" or an error.
+func kcCoff(o: int, a: int) -> string {
+    if (kcU16(a, 0) != 34404) { return "not an x86-64 COFF object"; }
+    let nsec = kcU16(a, 2);
+    let symptr = kcU32(a, 8);
+    let nsym = kcU32(a, 12);
+    let strtab = symptr + 18 * nsym;
+    let secRaw = rvNew();
+    let secSize = rvNew();
+    let secPdata = rvNew();
+    kp(o, KO_CODE, 0);
+    for (let mut i = 0; i < nsec; i = i + 1) {
+        let h = 20 + 40 * i;
+        rvPush(secRaw, a + kcU32(a, h + 20));
+        rvPush(secSize, kcU32(a, h + 16));
+        if ((kcU32(a, h + 36) & 32) != 0) { kp(o, KO_CODE, 1); } else { kp(o, KO_CODE, 0); }
+        // ".pdata" inline name; discardable sections (.debug$S) hold no addresses the program uses
+        if (nsRead8(a, h) == 46 && nsRead8(a, h + 1) == 112 && nsRead8(a, h + 2) == 100 && nsRead8(a, h + 3) == 97) {
+            rvPush(secPdata, 1);
+        } else if ((kcU32(a, h + 36) & 33554432) != 0) {
+            rvPush(secPdata, 2);
+        } else {
+            rvPush(secPdata, 0);
+        }
+    }
+    let symSec = rvNew();
+    let symType = rvNew();
+    let mut s = 0;
+    while (s < nsym) {
+        let e = symptr + 18 * s;
+        if (kcU32(a, e) == 0) {
+            let so = strtab + kcU32(a, e + 4);
+            kp(o, KO_NADDR, a + so);
+            kp(o, KO_NLEN, kcCLen(a, so, 100000));
+        } else {
+            kp(o, KO_NADDR, a + e);
+            kp(o, KO_NLEN, kcCLen(a, e, 8));
+        }
+        rvPush(symSec, kcU16(a, e + 12));
+        rvPush(symType, kcU16(a, e + 14));
+        let naux = nsRead8(a, e + 17);
+        for (let mut k = 0; k < naux; k = k + 1) {
+            kp(o, KO_NADDR, a);
+            kp(o, KO_NLEN, 0);
+            rvPush(symSec, 0);
+            rvPush(symType, 0);
+        }
+        s = s + 1 + naux;
+    }
+    for (let mut i = 0; i < nsec; i = i + 1) {
+        let h = 20 + 40 * i;
+        let mut rp = kcU32(a, h + 24);
+        let mut nr = kcU16(a, h + 32);
+        if ((kcU32(a, h + 36) & 16777216) != 0) {
+            nr = kcU32(a, rp) - 1;
+            rp = rp + 10;
+        }
+        for (let mut r = 0; r < nr; r = r + 1) {
+            let ro = rp + 10 * r;
+            kp(o, KO_RSEC, i + 1);
+            kp(o, KO_RPOS, kcU32(a, ro));
+            kp(o, KO_RSYM, kcU32(a, ro + 4));
+        }
+    }
+    for (let mut q = 0; q < kn(o, KO_NLEN); q = q + 1) {
+        let sec = rvGet(symSec, q);
+        if (rvGet(symType, q) == 32 && sec > 0 && sec <= nsec && kg(o, KO_CODE, sec) != 0) {
+            kp(o, KO_FSYM, q);
+            kp(o, KO_FADDR, rvGet(secRaw, sec - 1));
+            kp(o, KO_FSIZE, rvGet(secSize, sec - 1));
+            kp(o, KO_FSEC, sec);
+        }
+    }
+    // code sizes from .pdata (end - begin, the addend at offset 4); data relocations take addresses
+    for (let mut r = 0; r < kn(o, KO_RSEC); r = r + 1) {
+        let sec = kg(o, KO_RSEC, r);
+        if (rvGet(secPdata, sec - 1) == 2) {
+            // debug info: not an address the program takes
+        } else if (rvGet(secPdata, sec - 1) != 0) {
+            if (kg(o, KO_RPOS, r) % 12 == 4) {
+                let fi = kcFuncOf(o, kg(o, KO_RSYM, r));
+                if (fi >= 0) { rvSet(ko(o, KO_FSIZE), fi, kcU32(rvGet(secRaw, sec - 1), kg(o, KO_RPOS, r))); }
+            }
+        } else if (kg(o, KO_CODE, sec) == 0) {
+            kp(o, KO_TAKEN, kg(o, KO_RSYM, r));
+        }
+    }
+    rvFree(secRaw);
+    rvFree(secSize);
+    rvFree(secPdata);
+    rvFree(symSec);
+    rvFree(symType);
+    return "";
+}
+
+/// Reads a Kiln ELF x86-64 object at a into o; returns "" or an error.
+func kcElf(o: int, a: int) -> string {
+    if (nsRead8(a, 0) != 127 || kcU16(a, 18) != 62) { return "not an x86-64 ELF object"; }
+    let shoff = nsRead64(a, 40);
+    let shnum = kcU16(a, 60);
+    let mut symtab = -1;
+    for (let mut i = 0; i < shnum; i = i + 1) {
+        let h = shoff + 64 * i;
+        if (kcU32(a, h + 4) == 2) { symtab = i; }
+        if ((nsRead64(a, h + 8) & 4) != 0) { kp(o, KO_CODE, 1); } else { kp(o, KO_CODE, 0); }
+    }
+    if (symtab < 0) { return "no symbol table"; }
+    let sh = shoff + 64 * symtab;
+    let so = nsRead64(a, sh + 24);
+    let nsym = nsRead64(a, sh + 32) / 24;
+    let str = nsRead64(a, shoff + 64 * kcU32(a, sh + 40) + 24);
+    for (let mut q = 0; q < nsym; q = q + 1) {
+        let e = so + 24 * q;
+        kp(o, KO_NADDR, a + str + kcU32(a, e));
+        kp(o, KO_NLEN, kcCLen(a, str + kcU32(a, e), 100000));
+        let sec = kcU16(a, e + 6);
+        if ((nsRead8(a, e + 4) & 15) == 2 && sec > 0 && sec < shnum) {
+            let h = shoff + 64 * sec;
+            kp(o, KO_FSYM, q);
+            kp(o, KO_FADDR, a + nsRead64(a, h + 24));
+            kp(o, KO_FSIZE, nsRead64(a, h + 32));
+            kp(o, KO_FSEC, sec);
+        }
+    }
+    for (let mut i = 0; i < shnum; i = i + 1) {
+        let h = shoff + 64 * i;
+        if (kcU32(a, h + 4) == 4) {
+            let target = kcU32(a, h + 44);
+            let off = nsRead64(a, h + 24);
+            let n = nsRead64(a, h + 32) / 24;
+            for (let mut r = 0; r < n; r = r + 1) {
+                let ro = off + 24 * r;
+                kp(o, KO_RSEC, target);
+                kp(o, KO_RPOS, nsRead64(a, ro));
+                kp(o, KO_RSYM, kcU32(a, ro + 12));
+                // unwind tables and debug sections (not loaded) reference functions without taking
+                // their addresses
+                let th = shoff + 64 * target;
+                let unwindOrDebug = kcU32(a, th + 4) == 1879048193 || (nsRead64(a, th + 8) & 2) == 0;
+                if (kg(o, KO_CODE, target) == 0 && !unwindOrDebug) { kp(o, KO_TAKEN, kcU32(a, ro + 12)); }
+            }
+        }
+    }
+    return "";
+}
+
+// ---- the decoder ----
+
+// d (rawvec) after kcDecode: length, memory operand present, base (-1 none, 16 rip), index (-1 none),
+// displacement, width, lea, branch kind (0 none, 1 jump, 2 call rel32, 3 call register, 4 ret),
+// branch target offset, displacement position, names rsp/rbp as a register, segment prefix.
+const KC_LEN: int = 0;
+const KC_MEM: int = 1;
+const KC_BASE: int = 2;
+const KC_INDEX: int = 3;
+const KC_DISP: int = 4;
+const KC_WIDTH: int = 5;
+const KC_LEA: int = 6;
+const KC_BR: int = 7;
+const KC_TARGET: int = 8;
+const KC_DPOS: int = 9;
+const KC_SPBP: int = 10;
+const KC_SEG: int = 11;
+const KC_NF: int = 12;
+const KC_FP: int = 12;   // past KC_NF (kcDecode keeps it): 1 when rbp is the frame pointer
+
+/// Whether register r (REX extension included) is rsp or rbp; byte registers 4/5 without a REX
+/// prefix are ah/ch.
+func kcSpBp(r: int, byteOp: bool, rex: bool, fp: bool) -> bool {
+    if (r != 4 && r != 5) { return false; }
+    if (r == 5 && !fp) { return false; }
+    return !(byteOp && !rex);
+}
+
+func kcImmZ(opsz: bool) -> int {
+    if (opsz) { return 2; }
+    return 4;
+}
+
+func kcSseWidth(rep: int) -> int {
+    if (rep == 242) { return 8; }
+    if (rep == 243) { return 4; }
+    return 16;
+}
+
+/// Second opcode bytes of the 66 0F xmm, xmm/m128 integer and packed forms Kiln's vector lowering emits:
+/// paddb/w/d/q, psubb/w/d/q, pmullw, pmulhuw, pand, por, pxor, punpcklbw, packuswb, unpcklpd, punpcklqdq,
+/// psubusb, pminub, psadbw.
+func kcIsPackedOp(o2: int) -> bool {
+    if (o2 == 216 || o2 == 218 || o2 == 246) { return true; }
+    if (o2 >= 252 && o2 <= 254) { return true; }
+    if (o2 >= 248 && o2 <= 251) { return true; }
+    return o2 == 212 || o2 == 213 || o2 == 228 || o2 == 219 || o2 == 235 || o2 == 239 || o2 == 96 || o2 == 103 || o2 == 20 || o2 == 108;
+}
+
+/// Decodes the instruction at code + p (function bytes [0, n)) into d; false on an unknown form.
+func kcDecode(code: int, p: int, n: int, d: int) -> bool {
+    for (let mut k = 0; k < KC_NF; k = k + 1) { rvSet(d, k, 0); }
+    rvSet(d, KC_BASE, -1);
+    rvSet(d, KC_INDEX, -1);
+    let mut i = p;
+    let mut opsz = false;
+    let mut rep = 0;
+    let mut more = true;
+    while (more && i < n) {
+        let b = nsRead8(code, i);
+        if (b == 240) {
+            i = i + 1;
+        } else if (b == 102) {
+            opsz = true;
+            i = i + 1;
+        } else if (b == 242 || b == 243) {
+            rep = b;
+            i = i + 1;
+        } else if (b == 100 || b == 101) {
+            rvSet(d, KC_SEG, b);
+            i = i + 1;
+        } else {
+            more = false;
+        }
+    }
+    let mut rexW = false;
+    let mut rexR = 0;
+    let mut rexX = 0;
+    let mut rexB = 0;
+    let mut rex = false;
+    let mut vex = false;
+    let mut vexMap = 0;
+    let mut vexPp = 0;
+    let mut vexL = 0;
+    let mut vexV = 0;
+    let mut vexW = 0;
+    if (i == p && i < n && (nsRead8(code, i) == 196 || nsRead8(code, i) == 197)) {
+        // VEX prefix (R, X, B and vvvv are stored inverted); only W0 forms are accepted, bar mulx
+        if (nsRead8(code, i) == 197) {
+            if (i + 2 > n) { return false; }
+            let b1 = nsRead8(code, i + 1);
+            rexR = 1 - b1 / 128;
+            vexMap = 1;
+            vexV = 15 - (b1 / 8) % 16;
+            vexL = (b1 / 4) % 2;
+            vexPp = b1 % 4;
+            i = i + 2;
+        } else {
+            if (i + 3 > n) { return false; }
+            let b1 = nsRead8(code, i + 1);
+            let b2 = nsRead8(code, i + 2);
+            vexW = b2 / 128;
+            rexR = 1 - b1 / 128;
+            rexX = 1 - (b1 / 64) % 2;
+            rexB = 1 - (b1 / 32) % 2;
+            vexMap = b1 % 32;
+            vexV = 15 - (b2 / 8) % 16;
+            vexL = (b2 / 4) % 2;
+            vexPp = b2 % 4;
+            i = i + 3;
+        }
+        vex = true;
+    }
+    // EVEX (62 P0 P1 P2): only the 512-bit forms on zmm0-15 that isel emits, unmasked except the one
+    // masked store (opmask in P2's aaa; checked below)
+    let mut evex = false;
+    let mut evexW = 0;
+    let mut evexK = 0;
+    if (i == p && i + 4 <= n && nsRead8(code, i) == 98) {
+        let p0 = nsRead8(code, i + 1);
+        let p1 = nsRead8(code, i + 2);
+        if ((p0 / 4) % 8 != 4 || (p1 / 4) % 2 != 1 || nsRead8(code, i + 3) < 72 || nsRead8(code, i + 3) > 79) { return false; }
+        evexK = nsRead8(code, i + 3) - 72;
+        rexR = 1 - p0 / 128;
+        rexX = 1 - (p0 / 64) % 2;
+        rexB = 1 - (p0 / 32) % 2;
+        vexMap = p0 % 4;
+        evexW = p1 / 128;
+        vexV = 15 - (p1 / 8) % 16;
+        vexPp = p1 % 4;
+        i = i + 4;
+        evex = true;
+    }
+    if (!vex && !evex && i < n && nsRead8(code, i) >= 64 && nsRead8(code, i) <= 79) {
+        let r = nsRead8(code, i);
+        rex = true;
+        rexW = (r & 8) != 0;
+        rexR = (r / 4) % 2;
+        rexX = (r / 2) % 2;
+        rexB = r % 2;
+        i = i + 1;
+    }
+    if (i >= n) { return false; }
+    let o = nsRead8(code, i);
+    i = i + 1;
+    let mut modrm = false;
+    let mut imm = 0;
+    let mut byteOp = false;
+    let mut regKind = 1;       // 0 opcode extension, 1 gpr, 2 xmm
+    let mut rmKind = 1;        // 1 gpr, 2 xmm
+    let mut width = 4;
+    let mut d8 = 1;
+    if (rexW) { width = 8; } else if (opsz) { width = 2; }
+    if (evex) {
+        // zmm moves and arithmetic (f64 forms W1), vpsrlw/vpsllw by an immediate, vpmovzxbw zmm,
+        // ymm/m256, vbroadcastsd, vpbroadcastw, vpmovuswb ymm, zmm (registers only); disp8 is
+        // scaled by the memory operand's size
+        modrm = true;
+        regKind = 2;
+        rmKind = 2;
+        width = 64;
+        let fp = o == 88 || o == 89 || o == 92 || o == 94;
+        if (vexMap == 1 && vexPp == 0 && (o == 16 || o == 17 || o == 40 || o == 41)) {
+            if (vexV != 0 || evexW != 0) { return false; }
+        } else if (vexMap == 1 && vexPp == 1 && (fp || kcIsPackedOp(o))) {
+            // (the q forms of paddq, psubq, pand, por, pxor are W1: i64 lanes)
+            if ((evexW == 1) != fp && !(evexW == 1 && (o == 212 || o == 251 || o == 219 || o == 235 || o == 239))) { return false; }
+        } else if (vexMap == 2 && vexPp == 1 && o == 64) {
+            // vpmullq zmm, zmm, zmm/m512 (AVX-512DQ)
+            if (evexW != 1) { return false; }
+        } else if (vexMap == 1 && vexPp == 1 && o == 113) {
+            if (i >= n || evexW != 0) { return false; }
+            let sm = nsRead8(code, i);
+            if (sm < 192 || ((sm / 8) % 8 != 2 && (sm / 8) % 8 != 6)) { return false; }
+            regKind = 0;
+            imm = 1;
+        } else if (vexMap == 2 && vexPp == 1 && o == 48) {
+            if (vexV != 0 || evexW != 0) { return false; }
+            width = 32;
+        } else if (vexMap == 2 && vexPp == 1 && (o == 25 || o == 89 || o == 121 || o == 120)) {
+            if (vexV != 0 || (evexW == 1) != (o == 25 || o == 89)) { return false; }
+            if (i >= n || nsRead8(code, i) < 192) { return false; }
+        } else if (vexMap == 2 && vexPp == 2 && o == 16) {
+            if (vexV != 0 || evexW != 0 || i >= n || nsRead8(code, i) < 192) { return false; }
+        } else if (vexMap == 3 && vexPp == 1 && (o == 30 || o == 31)) {
+            // vpcmpuq / vpcmpq k, zmm, zmm, imm8 (AVX-512F): the destination is an opmask register, the sources zmm registers
+            if (evexW != 1 || i >= n || nsRead8(code, i) < 192) { return false; }
+            imm = 1;
+        } else if (vexMap == 2 && vexPp == 2 && o == 56) {
+            // vpmovm2q zmm, k (AVX-512DQ): the source is an opmask register
+            if (vexV != 0 || evexW != 1 || i >= n || nsRead8(code, i) < 192) { return false; }
+        } else if (vexMap == 2 && vexPp == 2 && o == 41) {
+            // vpmovb2m k, zmm (AVX-512BW): the destination is an opmask register, the source a zmm register
+            if (vexV != 0 || evexW != 0 || i >= n || nsRead8(code, i) < 192) { return false; }
+        } else if (vexMap == 1 && vexPp == 3 && o == 127) {
+            // vmovdqu8 m512 {k}, zmm (AVX-512BW): a store under an opmask, memory destination only
+            if (vexV != 0 || evexW != 0 || evexK == 0 || i >= n || nsRead8(code, i) >= 192) { return false; }
+        } else {
+            return false;
+        }
+        if (evexK != 0 && !(vexMap == 1 && vexPp == 3 && o == 127)) { return false; }
+        d8 = width;
+    } else if (vex) {
+        // AVX/AVX2 forms Kiln's vector lowering emits (vzeroupper; xmm/ymm moves, packed arithmetic,
+        // shifts, vmovd, vpmovzxbw, broadcasts, vextracti128); forms that do not read vvvv need it unused
+        modrm = true;
+        regKind = 2;
+        rmKind = 2;
+        width = 16 + 16 * vexL;
+        if (vexW == 1 && !(vexMap == 2 && vexPp == 3 && o == 246) && !(vexMap == 1 && vexPp == 1 && o == 110)) { return false; }
+        if (vexMap == 2 && vexPp == 3 && o == 246) {
+            // mulx r64, r64, r/m64 (BMI2): hi in reg, lo in vvvv, rdx implicit; the register forms touch no memory
+            if (vexW != 1 || vexL != 0 || i >= n || nsRead8(code, i) < 192) { return false; }
+            regKind = 1;
+            rmKind = 1;
+            width = 8;
+            if (kcSpBp(vexV, false, true, rvGet(d, KC_FP) != 0)) { rvSet(d, KC_SPBP, 1); }
+        } else if (vexMap == 1 && o == 119) {
+            if (vexPp != 0 || vexL != 0 || vexV != 0) { return false; }
+            modrm = false;
+        } else if (vexMap == 1 && vexPp == 0 && (o == 16 || o == 17 || o == 40 || o == 41)) {
+            if (vexV != 0) { return false; }
+        } else if (vexMap == 1 && ((vexPp == 2 && o == 126) || (vexPp == 1 && o == 214))) {
+            // vmovq xmm, m64 / vmovq m64, xmm (8-byte vector loads and stores)
+            if (vexV != 0 || vexL != 0) { return false; }
+            width = 8;
+        } else if (vexMap == 1 && (vexPp == 2 || vexPp == 3) && (o == 88 || o == 89 || o == 92 || o == 94 || o == 81)) {
+            // vaddss/vaddsd, vmulss, vsubss, vdivss, vsqrtss and the sd forms (F3 / F2, VEX.LIG, L = 0 as isel emits
+            // it): xmm, vvvv, xmm/m32|m64
+            if (vexL != 0) { return false; }
+            width = 4 + 4 * (vexPp - 2);
+        } else if (vexMap == 1 && vexPp == 1 && (o == 88 || o == 89 || o == 92 || o == 94 || kcIsPackedOp(o))) {
+            // arithmetic and packed integer forms read vvvv
+        } else if (vexMap == 1 && vexPp == 1 && o >= 113 && o <= 115) {
+            // vpsrl* and vpsll* by an immediate: register operand only, vvvv is the destination
+            if (i >= n) { return false; }
+            let sm = nsRead8(code, i);
+            if (sm < 192 || ((sm / 8) % 8 != 2 && (sm / 8) % 8 != 6)) { return false; }
+            regKind = 0;
+            imm = 1;
+        } else if (vexMap == 1 && vexPp == 1 && o == 110) {
+            // vmovd / vmovq (W1) xmm, r
+            if (vexV != 0 || vexL != 0) { return false; }
+            rmKind = 1;
+            width = 4 + 4 * vexW;
+        } else if (vexMap == 2 && vexPp == 1 && o == 48) {
+            if (vexV != 0) { return false; }
+            width = 8 + 8 * vexL;
+        } else if (vexMap == 2 && vexPp == 1 && o == 25) {
+            if (vexV != 0 || vexL != 1) { return false; }
+            width = 8;
+        } else if (vexMap == 2 && vexPp == 1 && (o == 121 || o == 89 || o == 120)) {
+            // vpbroadcastw / vpbroadcastq / vpbroadcastb
+            if (vexV != 0) { return false; }
+            width = 2;
+            if (o == 89) { width = 8; }
+            if (o == 120) { width = 1; }
+        } else if (vexMap == 3 && vexPp == 1 && o == 57) {
+            if (vexV != 0 || vexL != 1) { return false; }
+            width = 16;
+            imm = 1;
+        } else {
+            return false;
+        }
+    } else if (o == 15) {
+        if (i >= n) { return false; }
+        let o2 = nsRead8(code, i);
+        i = i + 1;
+        if (o2 == 11) {
+            // ud2
+        } else if (o2 >= 200 && o2 <= 207) {
+            // bswap r32/r64: the register is in the opcode
+        } else if (o2 == 31) {
+            // nop r/m (isel's JCC-erratum padding): decoded for its length, touches nothing
+            modrm = true;
+            regKind = 0;
+        } else if (o2 == 16 || o2 == 17 || o2 == 81 || (o2 >= 88 && o2 <= 95) || o2 == 40 || o2 == 87) {
+            modrm = true;
+            regKind = 2;
+            rmKind = 2;
+            width = kcSseWidth(rep);
+            if (o2 == 90 && rep == 243) { width = 4; }
+        } else if (o2 == 42) {
+            modrm = true;
+            regKind = 2;
+            if (rexW) { width = 8; } else { width = 4; }
+        } else if (o2 == 44) {
+            modrm = true;
+            rmKind = 2;
+            if (rep == 242) { width = 8; } else { width = 4; }
+        } else if (o2 == 46) {
+            modrm = true;
+            regKind = 2;
+            rmKind = 2;
+            if (opsz) { width = 8; } else { width = 4; }
+        } else if (o2 >= 64 && o2 <= 79) {
+            modrm = true;
+        } else if ((o2 == 110 || o2 == 126) && opsz) {
+            modrm = true;
+            regKind = 2;
+            if (rexW) { width = 8; } else { width = 4; }
+        } else if (o2 >= 128 && o2 <= 143) {
+            if (i + 4 > n) { return false; }
+            rvSet(d, KC_BR, 1);
+            rvSet(d, KC_TARGET, i + 4 + kcS32(code, i));
+            i = i + 4;
+        } else if (o2 >= 144 && o2 <= 159) {
+            modrm = true;
+            regKind = 0;
+            byteOp = true;
+        } else if (o2 == 174) {
+            if (i >= n || nsRead8(code, i) != 240) { return false; }
+            i = i + 1;
+        } else if (o2 == 175 || o2 == 189) {
+            // imul, bsr (clz)
+            modrm = true;
+        } else if (o2 == 176 || o2 == 177 || o2 == 192 || o2 == 193) {
+            modrm = true;
+            byteOp = (o2 % 2) == 0;
+        } else if (o2 == 182 || o2 == 190) {
+            modrm = true;
+            width = 1;
+        } else if (o2 == 183 || o2 == 191) {
+            modrm = true;
+            width = 2;
+        } else if ((o2 == 126 && rep == 243) || (o2 == 214 && opsz && rep == 0)) {
+            // movq xmm, xmm/m64 (F3 0F 7E) and movq xmm/m64, xmm (66 0F D6)
+            modrm = true;
+            regKind = 2;
+            rmKind = 2;
+            width = 8;
+        } else if (opsz && rep == 0 && kcIsPackedOp(o2)) {
+            // 66 0F xx: packed integer and unpack forms, xmm, xmm/m128
+            modrm = true;
+            regKind = 2;
+            rmKind = 2;
+            width = 16;
+        } else if (opsz && rep == 0 && o2 >= 113 && o2 <= 115) {
+            // 66 0F 71/72/73 /2 ib and /6 ib: psrl* and psll* by an immediate, register operand only
+            if (i >= n) { return false; }
+            let sm = nsRead8(code, i);
+            if (sm < 192 || ((sm / 8) % 8 != 2 && (sm / 8) % 8 != 6)) { return false; }
+            modrm = true;
+            regKind = 0;
+            rmKind = 2;
+            imm = 1;
+        } else if (o2 == 112 && ((opsz && rep == 0) || (rep == 242 && !opsz))) {
+            // pshufd (66 0F 70) and pshuflw (F2 0F 70): xmm, xmm/m128, ib
+            modrm = true;
+            regKind = 2;
+            rmKind = 2;
+            width = 16;
+            imm = 1;
+        } else {
+            return false;
+        }
+    } else if (o < 64 && (o % 8) <= 5) {
+        byteOp = (o % 2) == 0;
+        if ((o % 8) < 4) { modrm = true; }
+        if ((o % 8) == 4) { imm = 1; }
+        if ((o % 8) == 5) { imm = kcImmZ(opsz); }
+    } else if (o >= 80 && o <= 95) {
+        rvSet(d, KC_SPBP, 1);   // push and pop move rsp
+    } else if (o == 99) {
+        modrm = true;
+        width = 4;
+    } else if (o == 105) {
+        modrm = true;
+        imm = kcImmZ(opsz);
+    } else if (o == 107) {
+        modrm = true;
+        imm = 1;
+    } else if (o >= 112 && o <= 127) {
+        if (i >= n) { return false; }
+        rvSet(d, KC_BR, 1);
+        rvSet(d, KC_TARGET, i + 1 + kcS8(code, i));
+        i = i + 1;
+    } else if (o == 128 || o == 129 || o == 131) {
+        modrm = true;
+        regKind = 0;
+        byteOp = o == 128;
+        if (o == 129) { imm = kcImmZ(opsz); } else { imm = 1; }
+    } else if (o >= 132 && o <= 139) {
+        modrm = true;
+        byteOp = (o % 2) == 0;
+    } else if (o == 141) {
+        modrm = true;
+        rvSet(d, KC_LEA, 1);
+    } else if (o >= 144 && o <= 151) {
+        if (o != 144 && kcSpBp((o % 8) + 8 * rexB, false, rex, rvGet(d, KC_FP) != 0)) { rvSet(d, KC_SPBP, 1); }
+    } else if (o == 153) {
+        // cqo
+    } else if (o == 168) {
+        imm = 1;
+    } else if (o == 169) {
+        imm = kcImmZ(opsz);
+    } else if (o >= 176 && o <= 183) {
+        imm = 1;
+        if (kcSpBp((o % 8) + 8 * rexB, true, rex, rvGet(d, KC_FP) != 0)) { rvSet(d, KC_SPBP, 1); }
+    } else if (o >= 184 && o <= 191) {
+        if (rexW) { imm = 8; } else { imm = kcImmZ(opsz); }
+        if (kcSpBp((o % 8) + 8 * rexB, false, rex, rvGet(d, KC_FP) != 0)) { rvSet(d, KC_SPBP, 1); }
+    } else if (o == 192 || o == 193) {
+        modrm = true;
+        regKind = 0;
+        byteOp = o == 192;
+        imm = 1;
+    } else if (o == 195) {
+        rvSet(d, KC_BR, 4);
+    } else if (o == 198 || o == 199) {
+        modrm = true;
+        regKind = 0;
+        byteOp = o == 198;
+        if (o == 198) { imm = 1; } else { imm = kcImmZ(opsz); }
+    } else if (o == 204) {
+        // int3
+    } else if (o >= 208 && o <= 211) {
+        modrm = true;
+        regKind = 0;
+        byteOp = (o % 2) == 0;
+    } else if (o == 232) {
+        if (i + 4 > n) { return false; }
+        rvSet(d, KC_BR, 2);
+        rvSet(d, KC_DPOS, i);
+        i = i + 4;
+    } else if (o == 233) {
+        if (i + 4 > n) { return false; }
+        rvSet(d, KC_BR, 1);
+        rvSet(d, KC_TARGET, i + 4 + kcS32(code, i));
+        i = i + 4;
+    } else if (o == 235) {
+        if (i >= n) { return false; }
+        rvSet(d, KC_BR, 1);
+        rvSet(d, KC_TARGET, i + 1 + kcS8(code, i));
+        i = i + 1;
+    } else if (o == 246 || o == 247) {
+        modrm = true;
+        regKind = 0;
+        byteOp = o == 246;
+        if (i < n && ((nsRead8(code, i) / 8) % 8) <= 1) {
+            if (o == 246) { imm = 1; } else { imm = kcImmZ(opsz); }
+        }
+    } else if (o == 255) {
+        modrm = true;
+        regKind = 0;
+        if (i >= n || (nsRead8(code, i) / 8) % 8 != 2 || nsRead8(code, i) < 192) { return false; }
+        rvSet(d, KC_BR, 3);
+    } else {
+        return false;
+    }
+    if (byteOp) { width = 1; }
+    if (modrm) {
+        if (i >= n) { return false; }
+        let m = nsRead8(code, i);
+        i = i + 1;
+        let md = m / 64;
+        let reg = (m / 8) % 8 + 8 * rexR;
+        let rmLow = m % 8;
+        if (regKind == 1 && kcSpBp(reg, byteOp, rex, rvGet(d, KC_FP) != 0)) { rvSet(d, KC_SPBP, 1); }
+        if (md == 3) {
+            if (rmKind == 1 && kcSpBp(rmLow + 8 * rexB, byteOp, rex, rvGet(d, KC_FP) != 0)) { rvSet(d, KC_SPBP, 1); }
+        } else {
+            rvSet(d, KC_MEM, 1);
+            rvSet(d, KC_WIDTH, width);
+            if (rmLow == 4) {
+                if (i >= n) { return false; }
+                let sib = nsRead8(code, i);
+                i = i + 1;
+                let idx = (sib / 8) % 8 + 8 * rexX;
+                if (idx != 4) { rvSet(d, KC_INDEX, idx); }
+                if (sib % 8 == 5 && md == 0) {
+                    if (i + 4 > n) { return false; }
+                    rvSet(d, KC_DISP, kcS32(code, i));
+                    rvSet(d, KC_DPOS, i);
+                    i = i + 4;
+                } else {
+                    rvSet(d, KC_BASE, sib % 8 + 8 * rexB);
+                }
+            } else if (rmLow == 5 && md == 0) {
+                rvSet(d, KC_BASE, 16);
+                if (i + 4 > n) { return false; }
+                rvSet(d, KC_DISP, kcS32(code, i));
+                rvSet(d, KC_DPOS, i);
+                i = i + 4;
+            } else {
+                rvSet(d, KC_BASE, rmLow + 8 * rexB);
+            }
+            if (md == 1) {
+                if (i >= n) { return false; }
+                rvSet(d, KC_DISP, kcS8(code, i) * d8);
+                i = i + 1;
+            } else if (md == 2) {
+                if (i + 4 > n) { return false; }
+                rvSet(d, KC_DISP, kcS32(code, i));
+                i = i + 4;
+            }
+        }
+    }
+    i = i + imm;
+    if (i > n) { return false; }
+    rvSet(d, KC_LEN, i - p);
+    return true;
+}
+
+func kcHex(c: int) -> int {
+    if (c >= 97) { return c - 87; }
+    if (c >= 65) { return c - 55; }
+    return c - 48;
+}
+
+/// Whether the bytes at code + p are the hex byte list.
+func kcBytesAre(code: int, p: int, n: int, list: string) -> bool {
+    let mut v = 0;
+    let mut k = 0;
+    for (let mut i = 0; i <= len(list); i = i + 1) {
+        let mut ch = 32;
+        if (i < len(list)) { ch = rtcharat(list, i); }
+        if (ch == 32) {
+            if (p + k >= n || nsRead8(code, p + k) != v) { return false; }
+            k = k + 1;
+            v = 0;
+        } else {
+            v = v * 16 + kcHex(ch);
+        }
+    }
+    return true;
+}
+
+/// Index of the relocation of section sec at position pos, or -1.
+func kcRelAt(o: int, sec: int, pos: int) -> int {
+    for (let mut r = 0; r < kn(o, KO_RSEC); r = r + 1) {
+        if (kg(o, KO_RSEC, r) == sec && kg(o, KO_RPOS, r) == pos) { return r; }
+    }
+    return -1;
+}
+
+/// The memory-operand rules for the instruction decoded in d; code relocations that are not call
+/// targets take their symbol's address (recorded in o's taken list).
+func kcMem(o: int, sec: int, d: int, frame: int, saved: int, stackArgs: int, name: string, q: int, stats: int) -> string {
+    let base = rvGet(d, KC_BASE);
+    let index = rvGet(d, KC_INDEX);
+    let disp = rvGet(d, KC_DISP);
+    let w = rvGet(d, KC_WIDTH);
+    let lea = rvGet(d, KC_LEA) != 0;
+    if (base == 16) {
+        let r = kcRelAt(o, sec, rvGet(d, KC_DPOS));
+        if (r < 0) { return name + ": rip-relative operand without a relocation at +" + intstr(q); }
+        kp(o, KO_TAKEN, kg(o, KO_RSYM, r));
+        if (!lea) { rvSet(stats, 1, rvGet(stats, 1) + 1); }
+        return "";
+    }
+    let fp = rvGet(d, KC_FP) != 0;
+    if (base == 4 || (base == 5 && fp)) {
+        if (index >= 0) { return name + ": indexed stack access at +" + intstr(q); }
+        if (lea) { return ""; }
+        let inFrame = base == 5 && disp >= 0 - frame - saved && disp + w <= 0 - saved;
+        let mut inArgs = base == 5 && disp >= 16 && disp + w <= 16 + 8 * stackArgs;
+        // without a frame pointer the incoming arguments sit above the frame, the pushes and the return address
+        if (!fp) { inArgs = base == 4 && disp >= frame + saved + 8 && disp + w <= frame + saved + 8 + 8 * stackArgs; }
+        let inOut = base == 4 && disp >= 0 && disp + w <= frame;
+        if (inFrame || inArgs || inOut) {
+            rvSet(stats, 0, rvGet(stats, 0) + 1);
+            return "";
+        }
+        return name + ": stack access outside the frame at +" + intstr(q) + " (disp " + intstr(disp) + ", frame " + intstr(frame) + ")";
+    }
+    if (base == -1) {
+        // absolute operands: only the thread pointer, gs:[0x58] (Windows) and fs:[0] (Linux)
+        let seg = rvGet(d, KC_SEG);
+        if (index < 0 && !lea && ((seg == 101 && disp == 88) || (seg == 100 && disp == 0))) {
+            rvSet(stats, 2, rvGet(stats, 2) + 1);
+            return "";
+        }
+        return name + ": absolute memory operand at +" + intstr(q);
+    }
+    if (!lea) { rvSet(stats, 3, rvGet(stats, 3) + 1); }
+    return "";
+}
+
+/// Checks function fi. Appends its frame bytes (incl. return address and saved rbp) to frames and
+/// its call edges to callFrom/callSym (-1 = indirect). Returns "" or an error.
+func kcFunc(o: int, fi: int, stackArgs: int, frames: int, callFrom: int, callSym: int, stats: int, indSigs: int, info: int) -> string {
+    let name = kcSymText(o, kg(o, KO_FSYM, fi));
+    let code = kg(o, KO_FADDR, fi);
+    let n = kg(o, KO_FSIZE, fi);
+    let sec = kg(o, KO_FSEC, fi);
+    // `push rbp; mov rbp, rsp` (System V), or no frame pointer (Win64: rbp is a callee-saved register)
+    let fp = kcBytesAre(code, 0, n, "55 48 89 E5");
+    // pushes of rbx (rbp) rsi rdi r12-r15 in increasing order; the epilogue that undoes them
+    let pushed = rvNew();
+    let mut b = 0;
+    if (fp) { b = 4; }
+    let mut last = -1;
+    let mut more = true;
+    while (more && b < n) {
+        let mut r = -1;
+        let c = nsRead8(code, b);
+        if (c == 83 || c == 86 || c == 87 || (c == 85 && !fp)) { r = c - 80; }
+        if (c == 65 && b + 1 < n && nsRead8(code, b + 1) >= 84 && nsRead8(code, b + 1) <= 87) { r = nsRead8(code, b + 1) - 72; }
+        if (r > last) {
+            rvPush(pushed, r);
+            last = r;
+            b = b + 1;
+            if (r >= 8) { b = b + 1; }
+        } else {
+            more = false;
+        }
+    }
+    let saved = 8 * rvLen(pushed);
+    let mut p = 0;
+    let mut frame = 0;
+    // instructions and C calls the frame allocation runs (D7.27)
+    let mut proI = 1;
+    let mut proC = 0;
+    if (kcBytesAre(code, b, n, "48 83 EC")) {
+        frame = nsRead8(code, b + 3);
+        p = b + 4;
+    } else if (kcBytesAre(code, b, n, "48 81 EC")) {
+        frame = kcU32(code, b + 3);
+        p = b + 7;
+    } else if (kcBytesAre(code, b, n, "B8") && kcBytesAre(code, b + 5, n, "E8") && kcBytesAre(code, b + 10, n, "48 29 C4")) {
+        frame = kcU32(code, b + 1);
+        p = b + 13;
+        proI = 3;
+        proC = 1;
+    } else if (kcBytesAre(code, b, n, "B8") && kcBytesAre(code, b + 5, n, "48 81 EC 00 10 00 00 C6 04 24 00 48 2D 00 10 00 00 48 3D 00 10 00 00 0F 87") && kcS32(code, b + 31) == 0 - 30 && kcBytesAre(code, b + 35, n, "48 29 C4")) {
+        frame = kcU32(code, b + 1);
+        p = b + 38;
+        proI = 2 + 5 * (frame / 4096 + 1);
+    } else {
+        rvFree(pushed);
+        return name + ": unrecognized frame allocation";
+    }
+    // the epilogue: add rsp, frame; the pops in reverse order; pop rbp; ret
+    let epi = rvNew();
+    rvPush(epi, 72);
+    if (frame < 128) {
+        rvPush(epi, 131); rvPush(epi, 196); rvPush(epi, frame);
+    } else {
+        rvPush(epi, 129); rvPush(epi, 196);
+        let mut x = frame;
+        for (let mut k = 0; k < 4; k = k + 1) {
+            rvPush(epi, x % 256);
+            x = x / 256;
+        }
+    }
+    for (let mut k = rvLen(pushed) - 1; k >= 0; k = k - 1) {
+        let r = rvGet(pushed, k);
+        if (r >= 8) { rvPush(epi, 65); }
+        rvPush(epi, 88 + r % 8);
+    }
+    if (fp) { rvPush(epi, 93); }
+    rvPush(epi, 195);
+    let mut pmask = 0;
+    for (let mut k = 0; k < rvLen(pushed); k = k + 1) { pmask = pmask | (1 << rvGet(pushed, k)); }
+    let mut fpn = 0;
+    if (fp) { fpn = 1; }
+    // per-function facts for the instruction bounds (KI_*)
+    rvPush(info, p);
+    rvPush(info, rvLen(pushed) + 2 * fpn + proI);
+    rvPush(info, proC);
+    rvPush(info, rvLen(epi));
+    rvPush(info, 2 + rvLen(pushed) + fpn);
+    rvPush(info, pmask);
+    rvPush(info, fpn);
+    rvPush(info, 0);
+    rvFree(pushed);
+    if (fp) { rvPush(frames, frame + 16 + saved); } else { rvPush(frames, frame + 8 + saved); }
+    let d = rvFilled(KC_NF + 1, 0);
+    if (fp) { rvSet(d, KC_FP, 1); }
+    let start = rvFilled(n + 1, 0);
+    let mut err = "";
+    // pass 1: instruction boundaries
+    let mut q = p;
+    while (q < n && err == "") {
+        if (kcDecode(code, q, n, d)) {
+            rvSet(start, q, 1);
+            q = q + rvGet(d, KC_LEN);
+        } else {
+            err = name + ": unknown instruction at +" + intstr(q);
+        }
+    }
+    // pass 2: the rules
+    q = p;
+    while (q < n && err == "") {
+        kcDecode(code, q, n, d);
+        err = kcRules(o, sec, d, code, q, n, p, frame, saved, epi, stackArgs, name, start, fi, callFrom, callSym, stats, indSigs);
+        if (rvGet(d, KC_SPBP) != 0) { q = q + rvLen(epi); } else { q = q + rvGet(d, KC_LEN); }
+    }
+    rvFree(epi);
+    rvFree(d);
+    rvFree(start);
+    return err;
+}
+
+/// The per-instruction rules for the instruction decoded in d at q.
+func kcRules(o: int, sec: int, d: int, code: int, q: int, n: int, p: int, frame: int, saved: int, epi: int, stackArgs: int, name: string, start: int, fi: int, callFrom: int, callSym: int, stats: int, indSigs: int) -> string {
+    let br = rvGet(d, KC_BR);
+    if (rvGet(d, KC_SPBP) != 0) {
+        // the only rsp/rbp write after the prologue: the epilogue
+        let mut same = q + rvLen(epi) <= n;
+        for (let mut k = 0; same && k < rvLen(epi); k = k + 1) {
+            if (nsRead8(code, q + k) != rvGet(epi, k)) { same = false; }
+        }
+        if (!same) { return name + ": rsp or rbp used as a register at +" + intstr(q); }
+        return "";
+    }
+    if (br == 4) { return name + ": ret without the epilogue at +" + intstr(q); }
+    if (br == 1) {
+        let t = rvGet(d, KC_TARGET);
+        if (t < p || t >= n || rvGet(start, t) == 0) { return name + ": jump to +" + intstr(t) + " is not an instruction of the function"; }
+    }
+    if (br == 2) {
+        let r = kcRelAt(o, sec, rvGet(d, KC_DPOS));
+        if (r < 0) { return name + ": direct call without a relocation at +" + intstr(q); }
+        rvPush(callFrom, fi);
+        rvPush(callSym, kg(o, KO_RSYM, r));
+    }
+    if (br == 3) {
+        // indirect: the next claimed call signature of this function (encoded as -2 - sig)
+        if (rvLen(indSigs) == 0) { return name + ": more indirect calls than the signatures claim"; }
+        rvPush(callFrom, fi);
+        rvPush(callSym, -2 - rvGet(indSigs, 0));
+        kcShift(indSigs);
+    }
+    if (rvGet(d, KC_MEM) != 0) { return kcMem(o, sec, d, frame, saved, stackArgs, name, q, stats); }
+    return "";
+}
+
+func kcShift(v: int) {
+    for (let mut k = 1; k < rvLen(v); k = k + 1) { rvSet(v, k - 1, rvGet(v, k)); }
+    rvTruncate(v, rvLen(v) - 1);
+}
+
+/// Worst-case stack per function from the machine code's frames and call edges: frame plus the
+/// deepest callee; a callee outside the object (C) costs the allowance; an indirect call may reach any
+/// address-taken function; a cycle gives -1. Iterative DFS with colors (0 new, 1 on the path, 2 done).
+func kcDepths(o: int, frames: int, callFrom: int, callSym: int, allowance: int, fnSig: int) -> int {
+    let nf = kn(o, KO_FSYM);
+    let eFrom = rvNew();
+    let eTo = rvNew();      // callee function, or -2 for C
+    for (let mut k = 0; k < rvLen(callFrom); k = k + 1) {
+        let s = rvGet(callSym, k);
+        if (s < 0) {
+            let sig = -2 - s;
+            for (let mut g = 0; g < nf; g = g + 1) {
+                if (kcTaken(o, kg(o, KO_FSYM, g)) && rvGet(fnSig, g) == sig) {
+                    rvPush(eFrom, rvGet(callFrom, k));
+                    rvPush(eTo, g);
+                }
+            }
+        } else {
+            rvPush(eFrom, rvGet(callFrom, k));
+            rvPush(eTo, kcFuncOf(o, s) + 0);
+            if (rvGet(eTo, rvLen(eTo) - 1) < 0) { rvSet(eTo, rvLen(eTo) - 1, -2); }
+        }
+    }
+    let depth = rvFilled(nf, 0);
+    let color = rvFilled(nf, 0);
+    let stack = rvNew();
+    let edgeIx = rvNew();
+    for (let mut root = 0; root < nf; root = root + 1) {
+        if (rvGet(color, root) == 0) {
+            rvPush(stack, root);
+            rvPush(edgeIx, 0);
+            rvSet(color, root, 1);
+            while (rvLen(stack) > 0) {
+                let top = rvLen(stack) - 1;
+                let v = rvGet(stack, top);
+                let next = kcNextChild(eFrom, eTo, color, depth, v, rvGet(edgeIx, top));
+                if (next >= 0) {
+                    rvSet(edgeIx, top, next + 1);
+                    let t = rvGet(eTo, next);
+                    rvSet(color, t, 1);
+                    rvPush(stack, t);
+                    rvPush(edgeIx, 0);
+                } else {
+                    let mut deep = 0;
+                    let mut unknown = rvGet(depth, v) < 0;
+                    for (let mut k = 0; k < rvLen(eFrom); k = k + 1) {
+                        if (rvGet(eFrom, k) == v) {
+                            let t = rvGet(eTo, k);
+                            if (t == -2 && allowance > deep) { deep = allowance; }
+                            if (t >= 0) {
+                                if (rvGet(depth, t) < 0) { unknown = true; } else if (rvGet(depth, t) > deep) { deep = rvGet(depth, t); }
+                            }
+                        }
+                    }
+                    if (unknown) { rvSet(depth, v, -1); } else { rvSet(depth, v, rvGet(frames, v) + deep); }
+                    rvSet(color, v, 2);
+                    rvPop(stack);
+                    rvPop(edgeIx);
+                }
+            }
+        }
+    }
+    rvFree(eFrom);
+    rvFree(eTo);
+    rvFree(color);
+    rvFree(stack);
+    rvFree(edgeIx);
+    return depth;
+}
+
+/// The next edge of v from index `from` whose callee is unvisited (it is then visited), or -1. An
+/// edge back to a function on the current path marks v recursive (-1 depth).
+func kcNextChild(eFrom: int, eTo: int, color: int, depth: int, v: int, from: int) -> int {
+    for (let mut k = from; k < rvLen(eFrom); k = k + 1) {
+        if (rvGet(eFrom, k) == v) {
+            let t = rvGet(eTo, k);
+            if (t >= 0 && rvGet(color, t) == 1) { rvSet(depth, v, -1); }
+            if (t >= 0 && rvGet(color, t) == 0) { return k; }
+        }
+    }
+    return -1;
+}
+
+// ---- phase 7e: certified instruction bounds (D7.27) ----
+// From the machine code alone: an upper bound on the instructions Kiln-compiled code executes per call
+// of a function, and on its calls into C. A loop is bounded only when its trip count is proven from an
+// exit test `cmp R, imm; jcc`, a single constant step of R and a constant entry value (kcTripAt); every
+// other case is unbounded, with the first reason. Instructions in C code are not counted.
+
+const KC_ALLW: int = 65535;    // kcWrites: not classified, may write any register
+const KC_ABI: int = 13;        // d slot (past KC_FP): 1 when the ABI is System V
+const KC_LIM: int = 4611686018427387904;
+
+func kcCallW(sysv: bool) -> int {
+    // caller-saved registers: rax rcx rdx r8-r11 (Win64), plus rsi rdi (System V)
+    if (sysv) { return 4039; }
+    return 3847;
+}
+
+/// Bit of register r written by a byte operation (without a REX prefix 4..7 are ah..bh).
+func kcRb(r: int, byteOp: bool, rex: bool) -> int {
+    if (byteOp && !rex && r >= 4 && r <= 7) { return 1 << (r - 4); }
+    return 1 << r;
+}
+
+/// The r/m destination of a ModRM instruction: a register only when mod == 3.
+func kcDstRm(md: int, rm: int, byteOp: bool, rex: bool) -> int {
+    if (md == 3) { return kcRb(rm, byteOp, rex); }
+    return 0;
+}
+
+/// VEX and EVEX forms (b0 at i): xmm or memory destinations write no register; mulx writes reg and vvvv.
+func kcWritesVex(code: int, i: int, n: int) -> int {
+    let b0 = nsRead8(code, i);
+    let mut map = 1;
+    let mut pp = 0;
+    let mut v = 0;
+    let mut r = 0;
+    let mut w = 0;
+    let mut oi = i + 2;
+    if (b0 == 197) {
+        if (i + 1 >= n) { return KC_ALLW; }
+        let b1 = nsRead8(code, i + 1);
+        r = 1 - b1 / 128;
+        pp = b1 % 4;
+    } else if (b0 == 196) {
+        if (i + 2 >= n) { return KC_ALLW; }
+        let b1 = nsRead8(code, i + 1);
+        let b2 = nsRead8(code, i + 2);
+        r = 1 - b1 / 128;
+        map = b1 % 32;
+        w = b2 / 128;
+        v = 15 - (b2 / 8) % 16;
+        pp = b2 % 4;
+        oi = i + 3;
+    } else {
+        if (i + 2 >= n) { return KC_ALLW; }
+        let p0 = nsRead8(code, i + 1);
+        let p1 = nsRead8(code, i + 2);
+        r = 1 - p0 / 128;
+        map = p0 % 4;
+        pp = p1 % 4;
+        oi = i + 4;
+    }
+    if (oi >= n) { return KC_ALLW; }
+    let o = nsRead8(code, oi);
+    if (b0 == 196 && map == 2 && pp == 3 && o == 246 && w == 1) {
+        if (oi + 1 >= n) { return KC_ALLW; }
+        let m = nsRead8(code, oi + 1);
+        return (1 << ((m / 8) % 8 + 8 * r)) | (1 << v);
+    }
+    // the other forms kcDecode accepts (moves, packed arithmetic, shifts, broadcasts, vmovd/vmovq to xmm)
+    if (o == 16 || o == 17 || o == 40 || o == 41 || o == 119 || o == 214 || o == 88 || o == 89 || o == 92 || o == 94) { return 0; }
+    if ((o >= 113 && o <= 115) || o == 110 || o == 48 || o == 25 || o == 121 || o == 120 || o == 127 || o == 57 || kcIsPackedOp(o)) { return 0; }
+    if (o == 126 && pp == 2) { return 0; }
+    return KC_ALLW;
+}
+
+/// Registers (bit r, REX numbering) the instruction at q writes, or KC_ALLW when its form is not
+/// listed. A positive list over the forms kcDecode accepts; a call writes the ABI's caller-saved registers.
+/// 8-, 16- and 32-bit writes count as writes of the full register.
+func kcWrites(code: int, q: int, n: int, d: int) -> int {
+    let sysv = rvGet(d, KC_ABI) != 0;
+    let mut i = q;
+    let mut opsz = false;
+    let mut rep = 0;
+    let mut more = true;
+    while (more && i < n) {
+        let b = nsRead8(code, i);
+        if (b == 240 || b == 100 || b == 101) {
+            i = i + 1;
+        } else if (b == 102) {
+            opsz = true;
+            i = i + 1;
+        } else if (b == 242 || b == 243) {
+            rep = b;
+            i = i + 1;
+        } else {
+            more = false;
+        }
+    }
+    if (i >= n) { return KC_ALLW; }
+    let b0 = nsRead8(code, i);
+    if (b0 == 196 || b0 == 197 || b0 == 98) { return kcWritesVex(code, i, n); }
+    let mut rex = false;
+    let mut rexR = 0;
+    let mut rexB = 0;
+    if (b0 >= 64 && b0 <= 79) {
+        rex = true;
+        rexR = (b0 / 4) % 2;
+        rexB = b0 % 2;
+        i = i + 1;
+    }
+    if (i >= n) { return KC_ALLW; }
+    let o = nsRead8(code, i);
+    let mut o2 = 0;
+    let mut mi = i + 1;
+    if (o == 15) {
+        if (i + 1 >= n) { return KC_ALLW; }
+        o2 = nsRead8(code, i + 1);
+        mi = i + 2;
+    }
+    let mut md = 0;
+    let mut reg = 0;
+    let mut rm = 0;
+    let mut sub = 0;
+    let mut hasM = false;
+    if (mi < n) {
+        let m = nsRead8(code, mi);
+        hasM = true;
+        md = m / 64;
+        reg = (m / 8) % 8 + 8 * rexR;
+        rm = m % 8 + 8 * rexB;
+        sub = (m / 8) % 8;
+    }
+    if (o == 15) {
+        // ud2, nop r/m, mfence; SSE moves, arithmetic, conversions to xmm, comparisons; jcc rel32
+        if (o2 == 11 || o2 == 31 || o2 == 174 || o2 == 16 || o2 == 17 || o2 == 40 || o2 == 42 || o2 == 46 || o2 == 47 || o2 == 81 || o2 == 87) { return 0; }
+        if ((o2 >= 88 && o2 <= 95) || (o2 >= 128 && o2 <= 143)) { return 0; }
+        // bswap: the register in the opcode
+        if (o2 >= 200 && o2 <= 207) { return 1 << ((o2 % 8) + 8 * rexB); }
+        if (!hasM) { return KC_ALLW; }
+        // cvtt*2si, cmovcc, imul, bsf/bsr/popcnt, movzx/movsx: the reg field is written
+        if (o2 == 44 || o2 == 45 || (o2 >= 64 && o2 <= 79) || o2 == 175 || o2 == 184 || o2 == 188 || o2 == 189 || o2 == 182 || o2 == 183 || o2 == 190 || o2 == 191) { return kcRb(reg, false, rex); }
+        if (o2 >= 144 && o2 <= 159) { return kcDstRm(md, rm, true, rex); }
+        if (opsz && o2 == 110) { return 0; }
+        if (opsz && o2 == 126) { return kcDstRm(md, rm, false, rex); }
+        if (!opsz && rep == 243 && o2 == 126) { return 0; }
+        if (opsz && (o2 == 214 || kcIsPackedOp(o2) || (o2 >= 112 && o2 <= 115))) { return 0; }
+        if (rep == 242 && o2 == 112) { return 0; }
+        // cmpxchg writes rax and r/m; xadd writes reg and r/m
+        if (o2 == 176 || o2 == 177) { return 1 | kcDstRm(md, rm, o2 == 176, rex); }
+        if (o2 == 192 || o2 == 193) { return kcRb(reg, o2 == 192, rex) | kcDstRm(md, rm, o2 == 192, rex); }
+        return KC_ALLW;
+    }
+    if (o < 64 && o % 8 <= 5) {
+        // add or adc sbb and sub xor cmp, in the eight operand orders
+        let k = o % 8;
+        if (o / 8 == 7) { return 0; }
+        if (k >= 4) { return 1; }
+        if (!hasM) { return KC_ALLW; }
+        if (k <= 1) { return kcDstRm(md, rm, k == 0, rex); }
+        return kcRb(reg, k == 2, rex);
+    }
+    // jcc rel8, nop, test al/eax, ret, int3, jmp, test r/m, r
+    if ((o >= 112 && o <= 127) || (o == 144 && rexB == 0) || o == 168 || o == 169 || o == 195 || o == 204 || o == 233 || o == 235 || o == 132 || o == 133) { return 0; }
+    if (o == 232) { return kcCallW(sysv); }
+    if (o == 153) { return 4; }
+    if (o == 144 && rexB == 1) { return 257; }
+    if (o >= 145 && o <= 151) { return 1 | (1 << ((o % 8) + 8 * rexB)); }
+    if (o >= 176 && o <= 183) { return kcRb((o % 8) + 8 * rexB, true, rex); }
+    if (o >= 184 && o <= 191) { return 1 << ((o % 8) + 8 * rexB); }
+    if (!hasM) { return KC_ALLW; }
+    if (o == 99 || o == 105 || o == 107 || o == 141 || o == 138 || o == 139) { return kcRb(reg, o == 138, rex); }
+    if (o == 136 || o == 137) { return kcDstRm(md, rm, o == 136, rex); }
+    if (o == 134 || o == 135) { return kcRb(reg, o == 134, rex) | kcDstRm(md, rm, o == 134, rex); }
+    if (o == 128 || o == 129 || o == 131) {
+        if (sub == 7) { return 0; }
+        return kcDstRm(md, rm, o == 128, rex);
+    }
+    if (o == 192 || o == 193 || (o >= 208 && o <= 211)) { return kcDstRm(md, rm, o % 2 == 0, rex); }
+    if ((o == 198 || o == 199) && sub == 0) { return kcDstRm(md, rm, o == 198, rex); }
+    if (o == 246 || o == 247) {
+        if (sub <= 1) { return 0; }
+        if (sub <= 3) { return kcDstRm(md, rm, o == 246, rex); }
+        // mul, imul, div, idiv: rax and rdx (ax for the byte form)
+        if (o == 247) { return 5; }
+        return 1;
+    }
+    if (o == 255) {
+        if (sub <= 1) { return kcDstRm(md, rm, false, rex); }
+        if (sub == 2) { return kcCallW(sysv); }
+    }
+    return KC_ALLW;
+}
+
+/// kcWrites for the single instruction in the n bytes at code; -1 when kcDecode rejects it.
+pub func kcWritesAt(code: int, n: int, sysv: bool) -> int {
+    let d = rvFilled(KC_NF + 2, 0);
+    if (sysv) { rvSet(d, KC_ABI, 1); }
+    let mut r = -1;
+    if (kcDecode(code, 0, n, d)) { r = kcWrites(code, 0, n, d); }
+    rvFree(d);
+    return r;
+}
+
+// saturating arithmetic; -1 is unbounded
+func kcAdd(a: int, b: int) -> int {
+    if (a < 0 || b < 0) { return -1; }
+    if (a >= KC_LIM - b) { return -1; }
+    return a + b;
+}
+
+func kcMul(a: int, b: int) -> int {
+    if (a < 0 || b < 0) { return -1; }
+    if (a == 0 || b == 0) { return 0; }
+    if (a >= KC_LIM / b) { return -1; }
+    return a * b;
+}
+
+func kcMax(a: int, b: int) -> int {
+    if (a < 0 || b < 0) { return -1; }
+    if (a > b) { return a; }
+    return b;
+}
+
+// per-function facts from kcFunc (stride KI_N)
+const KI_P: int = 0;        // first byte after the prologue
+const KI_PRO: int = 1;      // prologue instructions
+const KI_PROC: int = 2;     // prologue calls into C (__chkstk)
+const KI_EPILEN: int = 3;   // epilogue bytes
+const KI_EPICOST: int = 4;  // epilogue instructions
+const KI_PUSHED: int = 5;   // mask of the registers the prologue pushes
+const KI_FP: int = 6;
+const KI_N: int = 8;
+
+// per-function results (stride KR_N)
+const KR_I: int = 0;        // instruction bound, -1 unbounded
+const KR_C: int = 1;        // calls into C
+const KR_CLOB: int = 2;     // registers a call may leave changed
+const KR_WF: int = 3;       // first reason: function, code, loop requirement, offset
+const KR_WC: int = 4;       // 0 none, 1 recursion, 2 irreducible, 3 loop, 4 overflow, 5 falls off the end, 6 jump form
+const KR_WS: int = 5;
+const KR_WO: int = 6;
+const KR_DONE: int = 7;
+const KR_N: int = 8;
+
+// shared context (rawvec of handles)
+const CX_O: int = 0;
+const CX_INFO: int = 1;
+const CX_SYM: int = 2;      // callSym
+const CX_CE: int = 3;       // per call entry: Kiln callee, -2 C, -1 indirect
+const CX_CS: int = 4;       // per function: first call entry
+const CX_SIG: int = 5;
+const CX_TK: int = 6;       // per function: address taken
+const CX_RES: int = 7;
+const CX_ABI: int = 8;
+
+func kcRes(cx: int, f: int, k: int) -> int { return rvGet(rvGet(cx, CX_RES), f * KR_N + k); }
+func kcResSet(cx: int, f: int, k: int, v: int) { rvSet(rvGet(cx, CX_RES), f * KR_N + k, v); }
+
+/// Records the first reason function f has no bound.
+func kcWhy(cx: int, f: int, wf: int, wc: int, ws: int, wo: int) {
+    if (kcRes(cx, f, KR_WC) == 0) {
+        kcResSet(cx, f, KR_WF, wf);
+        kcResSet(cx, f, KR_WC, wc);
+        kcResSet(cx, f, KR_WS, ws);
+        kcResSet(cx, f, KR_WO, wo);
+    }
+}
+
+func kcInherit(cx: int, f: int, c: int) {
+    kcWhy(cx, f, kcRes(cx, c, KR_WF), kcRes(cx, c, KR_WC), kcRes(cx, c, KR_WS), kcRes(cx, c, KR_WO));
+}
+
+func kcReqText(s: int) -> string {
+    if (s == 1) { return "no exit test of the form cmp reg, imm before a conditional jump"; }
+    if (s == 2) { return "the exit condition is not jl, jle, jb, jbe or jne"; }
+    if (s == 3) { return "the exit test does not dominate every latch"; }
+    if (s == 4) { return "the counter is not written exactly once, by add, sub, inc or lea with a constant step"; }
+    if (s == 5) { return "the counter update is in an inner loop"; }
+    if (s == 6) { return "the counter update does not precede the exit test on every path"; }
+    if (s == 7) { return "the update and the compare differ in width"; }
+    if (s == 8) { return "the loop does not have exactly one entry edge"; }
+    if (s == 9) { return "the entry value is not a constant mov or xor"; }
+    return "the entry value, step or bound is outside the proven range";
+}
+
+/// The reason text for function f's first reason.
+func kcWhyText(o: int, wf: int, wc: int, ws: int, wo: int) -> string {
+    let name = kcSymText(o, kg(o, KO_FSYM, wf));
+    if (wc == 1) { return "recursion through " + name; }
+    if (wc == 2) { return name + ": irreducible control flow at +" + intstr(wo); }
+    if (wc == 3) { return name + ": loop at +" + intstr(wo) + ": " + kcReqText(ws); }
+    if (wc == 4) { return name + ": bound overflows"; }
+    if (wc == 5) { return name + ": falls off the end at +" + intstr(wo); }
+    return name + ": unclassified jump at +" + intstr(wo);
+}
+
+// ---- the per-function graph g (rawvec of column handles) ----
+const KG_POS: int = 0;      // per instruction: byte offset
+const KG_KIND: int = 1;     // 0 other, 1 jcc, 2 jmp, 3 call, 4 no successor (epilogue, ud2)
+const KG_TGT: int = 2;      // jumps: byte offset, then instruction
+const KG_W: int = 3;        // registers written, a call's callee clobbers included
+const KG_EI: int = 4;       // instructions the instruction runs, a callee's bound included (-1 unbounded)
+const KG_EC: int = 5;       // calls into C
+const KG_AT: int = 6;       // byte offset -> instruction (-1 none)
+const KG_BS: int = 7;       // per block: first instruction, end
+const KG_BE: int = 8;
+const KG_SA: int = 9;       // successors: block, -1 none, -2 falls off the end
+const KG_SB: int = 10;
+const KG_BOF: int = 11;     // instruction -> block
+const KG_RPO: int = 12;     // block -> reverse postorder number (-1 unreachable)
+const KG_ORD: int = 13;     // number -> block
+const KG_IDOM: int = 14;
+const KG_PS: int = 15;      // predecessors (reachable sources): offsets and entries
+const KG_PL: int = 16;
+const KG_CI: int = 17;      // per block (a folded loop: at its header): instructions, C calls
+const KG_CC: int = 18;
+const KG_REP: int = 19;     // block -> header of the outermost loop folded so far
+const KG_INNER: int = 20;   // block lies in a folded loop
+const KG_MARK: int = 21;    // loop stamp
+const KG_DP: int = 22;
+const KG_NCOLS: int = 23;
+
+func kcGet(g: int, c: int, i: int) -> int { return rvGet(rvGet(g, c), i); }
+func kcSet(g: int, c: int, i: int, v: int) { rvSet(rvGet(g, c), i, v); }
+func kcPut(g: int, c: int, v: int) { rvPush(rvGet(g, c), v); }
+func kcCnt(g: int, c: int) -> int { return rvLen(rvGet(g, c)); }
+
+func kcNewG() -> int {
+    let g = rvNew();
+    for (let mut c = 0; c < KG_NCOLS; c = c + 1) { rvPush(g, rvNew()); }
+    return g;
+}
+
+func kcFreeG(g: int) {
+    for (let mut c = 0; c < KG_NCOLS; c = c + 1) { rvFree(rvGet(g, c)); }
+    rvFree(g);
+}
+
+/// Replaces column c with a fresh one of n entries v.
+func kcFill(g: int, c: int, n: int, v: int) {
+    rvFree(rvGet(g, c));
+    rvSet(g, c, rvFilled(n, v));
+}
+
+/// The effect of call entry k: ef = instructions, C calls, clobbered registers, a callee not done, an
+/// unbounded callee. Several callees (an indirect call) take the maximum.
+func kcCallEff(cx: int, k: int, ef: int) {
+    let nf = rvLen(rvGet(cx, CX_TK));
+    let tk = rvGet(cx, CX_TK);
+    let sig = rvGet(cx, CX_SIG);
+    rvSet(ef, 0, 0);
+    rvSet(ef, 1, 0);
+    rvSet(ef, 2, 0);
+    rvSet(ef, 3, -1);
+    rvSet(ef, 4, -1);
+    let c = rvGet(rvGet(cx, CX_CE), k);
+    if (c == -2) { rvSet(ef, 1, 1); }
+    if (c >= 0) { kcAcc(cx, ef, c); }
+    if (c == -1) {
+        let s = -2 - rvGet(rvGet(cx, CX_SYM), k);
+        for (let mut g = 0; g < nf; g = g + 1) {
+            if (rvGet(tk, g) != 0 && rvGet(sig, g) == s) { kcAcc(cx, ef, g); }
+        }
+    }
+}
+
+func kcAcc(cx: int, ef: int, c: int) {
+    if (kcRes(cx, c, KR_DONE) == 0) {
+        if (rvGet(ef, 3) < 0) { rvSet(ef, 3, c); }
+        return;
+    }
+    let ib = kcRes(cx, c, KR_I);
+    let cb = kcRes(cx, c, KR_C);
+    if (ib < 0 && rvGet(ef, 4) < 0) { rvSet(ef, 4, c); }
+    rvSet(ef, 0, kcMax(rvGet(ef, 0), ib));
+    rvSet(ef, 1, kcMax(rvGet(ef, 1), cb));
+    rvSet(ef, 2, rvGet(ef, 2) | kcRes(cx, c, KR_CLOB));
+}
+
+/// Decodes function fi's body into g. False when it cannot be bounded (the reason is recorded).
+func kcBuild(cx: int, fi: int, g: int, d: int) -> bool {
+    let o = rvGet(cx, CX_O);
+    let info = rvGet(cx, CX_INFO);
+    let code = kg(o, KO_FADDR, fi);
+    let n = kg(o, KO_FSIZE, fi);
+    let p = rvGet(info, fi * KI_N + KI_P);
+    let epiLen = rvGet(info, fi * KI_N + KI_EPILEN);
+    let epiCost = rvGet(info, fi * KI_N + KI_EPICOST);
+    let mut ck = rvGet(rvGet(cx, CX_CS), fi);
+    let ef = rvFilled(5, 0);
+    kcFill(g, KG_AT, n + 1, -1);
+    let mut ok = true;
+    let mut q = p;
+    while (q < n && ok) {
+        kcDecode(code, q, n, d);
+        let mut step = rvGet(d, KC_LEN);
+        let ix = kcCnt(g, KG_POS);
+        kcSet(g, KG_AT, q, ix);
+        let br = rvGet(d, KC_BR);
+        let b0 = nsRead8(code, q);
+        let mut kind = 0;
+        let mut w = kcWrites(code, q, n, d);
+        let mut tgt = 0;
+        let mut ei = 1;
+        let mut ec = 0;
+        if (rvGet(d, KC_SPBP) != 0) {
+            // the epilogue, one pseudo-instruction (kcRules checked its bytes)
+            kind = 4;
+            w = 0;
+            step = epiLen;
+            ei = epiCost;
+        } else if (br == 1) {
+            tgt = rvGet(d, KC_TARGET);
+            if (b0 >= 112 && b0 <= 127) {
+                kind = 1;
+            } else if (b0 == 15 && q + 1 < n && nsRead8(code, q + 1) >= 128 && nsRead8(code, q + 1) <= 143) {
+                kind = 1;
+            } else if (b0 == 233 || b0 == 235) {
+                kind = 2;
+            } else {
+                kcWhy(cx, fi, fi, 6, 0, q);
+                ok = false;
+            }
+        } else if (br == 2 || br == 3) {
+            kind = 3;
+            kcCallEff(cx, ck, ef);
+            ck = ck + 1;
+            if (rvGet(ef, 3) >= 0) {
+                kcWhy(cx, fi, rvGet(ef, 3), 1, 0, q);
+                ok = false;
+            }
+            if (rvGet(ef, 4) >= 0) { kcInherit(cx, fi, rvGet(ef, 4)); }
+            ei = kcAdd(1, rvGet(ef, 0));
+            ec = rvGet(ef, 1);
+            w = w | rvGet(ef, 2);
+        } else if (b0 == 15 && q + 1 < n && nsRead8(code, q + 1) == 11) {
+            kind = 4;
+        }
+        kcPut(g, KG_POS, q);
+        kcPut(g, KG_KIND, kind);
+        kcPut(g, KG_TGT, tgt);
+        kcPut(g, KG_W, w);
+        kcPut(g, KG_EI, ei);
+        kcPut(g, KG_EC, ec);
+        q = q + step;
+    }
+    rvFree(ef);
+    let m = kcCnt(g, KG_POS);
+    if (ok && m == 0) {
+        kcWhy(cx, fi, fi, 5, 0, p);
+        ok = false;
+    }
+    // jump targets as instructions (kcRules proved they are instruction starts, but not epilogue-interior ones)
+    for (let mut i = 0; ok && i < m; i = i + 1) {
+        let k = kcGet(g, KG_KIND, i);
+        if (k == 1 || k == 2) {
+            let t = kcGet(g, KG_AT, kcGet(g, KG_TGT, i));
+            if (t < 0) {
+                kcWhy(cx, fi, fi, 6, 0, kcGet(g, KG_POS, i));
+                ok = false;
+            } else {
+                kcSet(g, KG_TGT, i, t);
+            }
+        }
+    }
+    return ok;
+}
+
+/// Basic blocks and successors of the decoded body.
+func kcBlocks(g: int) {
+    let m = kcCnt(g, KG_POS);
+    let lead = rvFilled(m + 1, 0);
+    rvSet(lead, 0, 1);
+    for (let mut i = 0; i < m; i = i + 1) {
+        let k = kcGet(g, KG_KIND, i);
+        if (k == 1 || k == 2) { rvSet(lead, kcGet(g, KG_TGT, i), 1); }
+        if (k == 1 || k == 2 || k == 4) { rvSet(lead, i + 1, 1); }
+    }
+    kcFill(g, KG_BOF, m, 0);
+    let mut nb = 0;
+    for (let mut i = 0; i < m; i = i + 1) {
+        if (rvGet(lead, i) != 0) {
+            if (nb > 0) { kcPut(g, KG_BE, i); }
+            kcPut(g, KG_BS, i);
+            nb = nb + 1;
+        }
+        kcSet(g, KG_BOF, i, nb - 1);
+    }
+    kcPut(g, KG_BE, m);
+    rvFree(lead);
+    for (let mut b = 0; b < nb; b = b + 1) {
+        let e = kcGet(g, KG_BE, b) - 1;
+        let k = kcGet(g, KG_KIND, e);
+        let mut sa = -1;
+        let mut sb = -1;
+        let mut nxt = -2;
+        if (e + 1 < m) { nxt = kcGet(g, KG_BOF, e + 1); }
+        if (k == 1) {
+            sa = kcGet(g, KG_BOF, kcGet(g, KG_TGT, e));
+            sb = nxt;
+            if (sa == sb) { sb = -1; }
+        } else if (k == 2) {
+            sa = kcGet(g, KG_BOF, kcGet(g, KG_TGT, e));
+        } else if (k != 4) {
+            sa = nxt;
+        }
+        kcPut(g, KG_SA, sa);
+        kcPut(g, KG_SB, sb);
+    }
+    kcFill(g, KG_RPO, nb, -1);
+    kcFill(g, KG_IDOM, nb, -1);
+    kcFill(g, KG_REP, nb, 0);
+    for (let mut b = 0; b < nb; b = b + 1) { kcSet(g, KG_REP, b, b); }
+    kcFill(g, KG_INNER, nb, 0);
+    kcFill(g, KG_MARK, nb, 0);
+    kcFill(g, KG_DP, nb, 0);
+    kcFill(g, KG_CI, nb, 0);
+    kcFill(g, KG_CC, nb, 0);
+    for (let mut b = 0; b < nb; b = b + 1) {
+        let mut ci = 0;
+        let mut cc = 0;
+        for (let mut i = kcGet(g, KG_BS, b); i < kcGet(g, KG_BE, b); i = i + 1) {
+            ci = kcAdd(ci, kcGet(g, KG_EI, i));
+            cc = kcAdd(cc, kcGet(g, KG_EC, i));
+        }
+        kcSet(g, KG_CI, b, ci);
+        kcSet(g, KG_CC, b, cc);
+    }
+}
+
+/// Reverse postorder of the blocks reachable from block 0; retreating edges (u, v) go to rets.
+/// Returns the reachable count, or -1 when a reachable block falls off the end of the function.
+func kcOrder(g: int, rets: int) -> int {
+    let nb = kcCnt(g, KG_BS);
+    let color = rvFilled(nb, 0);
+    let post = rvNew();
+    let stack = rvNew();
+    let nx = rvNew();
+    rvPush(stack, 0);
+    rvPush(nx, 0);
+    rvSet(color, 0, 1);
+    let mut fall = false;
+    while (rvLen(stack) > 0) {
+        let top = rvLen(stack) - 1;
+        let u = rvGet(stack, top);
+        let k = rvGet(nx, top);
+        if (k >= 2) {
+            rvSet(color, u, 2);
+            rvPush(post, u);
+            rvPop(stack);
+            rvPop(nx);
+        } else {
+            rvSet(nx, top, k + 1);
+            let mut v = kcGet(g, KG_SA, u);
+            if (k == 1) { v = kcGet(g, KG_SB, u); }
+            if (v == -2) { fall = true; }
+            if (v >= 0) {
+                let c = rvGet(color, v);
+                if (c == 0) {
+                    rvSet(color, v, 1);
+                    rvPush(stack, v);
+                    rvPush(nx, 0);
+                } else if (c == 1) {
+                    rvPush(rets, u);
+                    rvPush(rets, v);
+                }
+            }
+        }
+    }
+    let nr = rvLen(post);
+    for (let mut r = 0; r < nr; r = r + 1) {
+        let b = rvGet(post, nr - 1 - r);
+        kcPut(g, KG_ORD, b);
+        kcSet(g, KG_RPO, b, r);
+    }
+    rvFree(color);
+    rvFree(post);
+    rvFree(stack);
+    rvFree(nx);
+    if (fall) { return -1; }
+    return nr;
+}
+
+/// Predecessor lists (edges from reachable blocks).
+func kcPreds(g: int) {
+    let nb = kcCnt(g, KG_BS);
+    let nr = kcCnt(g, KG_ORD);
+    let cnt = rvFilled(nb + 1, 0);
+    for (let mut r = 0; r < nr; r = r + 1) {
+        let u = kcGet(g, KG_ORD, r);
+        for (let mut k = 0; k < 2; k = k + 1) {
+            let mut v = kcGet(g, KG_SA, u);
+            if (k == 1) { v = kcGet(g, KG_SB, u); }
+            if (v >= 0) { rvSet(cnt, v + 1, rvGet(cnt, v + 1) + 1); }
+        }
+    }
+    for (let mut b = 0; b < nb; b = b + 1) { rvSet(cnt, b + 1, rvGet(cnt, b + 1) + rvGet(cnt, b)); }
+    for (let mut b = 0; b <= nb; b = b + 1) { kcPut(g, KG_PS, rvGet(cnt, b)); }
+    kcFill(g, KG_PL, rvGet(cnt, nb), 0);
+    for (let mut r = 0; r < nr; r = r + 1) {
+        let u = kcGet(g, KG_ORD, r);
+        for (let mut k = 0; k < 2; k = k + 1) {
+            let mut v = kcGet(g, KG_SA, u);
+            if (k == 1) { v = kcGet(g, KG_SB, u); }
+            if (v >= 0) {
+                kcSet(g, KG_PL, rvGet(cnt, v), u);
+                rvSet(cnt, v, rvGet(cnt, v) + 1);
+            }
+        }
+    }
+    rvFree(cnt);
+}
+
+func kcIsect(g: int, a0: int, b0: int) -> int {
+    let rpo = rvGet(g, KG_RPO);
+    let idom = rvGet(g, KG_IDOM);
+    let mut a = a0;
+    let mut b = b0;
+    while (a != b) {
+        while (rvGet(rpo, a) > rvGet(rpo, b)) { a = rvGet(idom, a); }
+        while (rvGet(rpo, b) > rvGet(rpo, a)) { b = rvGet(idom, b); }
+    }
+    return a;
+}
+
+/// Immediate dominators (iterative, over reverse postorder).
+func kcIdoms(g: int) {
+    let nr = kcCnt(g, KG_ORD);
+    kcSet(g, KG_IDOM, 0, 0);
+    let mut changed = true;
+    while (changed) {
+        changed = false;
+        for (let mut r = 1; r < nr; r = r + 1) {
+            let b = kcGet(g, KG_ORD, r);
+            let mut nw = -1;
+            for (let mut k = kcGet(g, KG_PS, b); k < kcGet(g, KG_PS, b + 1); k = k + 1) {
+                let pr = kcGet(g, KG_PL, k);
+                if (kcGet(g, KG_IDOM, pr) != -1) {
+                    if (nw == -1) { nw = pr; } else { nw = kcIsect(g, pr, nw); }
+                }
+            }
+            if (nw != kcGet(g, KG_IDOM, b)) {
+                kcSet(g, KG_IDOM, b, nw);
+                changed = true;
+            }
+        }
+    }
+}
+
+/// Whether block a dominates block b (both reachable).
+func kcDom(g: int, a: int, b: int) -> bool {
+    let rpo = rvGet(g, KG_RPO);
+    let idom = rvGet(g, KG_IDOM);
+    let ra = rvGet(rpo, a);
+    let mut x = b;
+    while (rvGet(rpo, x) > ra) { x = rvGet(idom, x); }
+    return x == a;
+}
+
+// scratch slots of a trip proof
+const KT_R: int = 0;
+const KT_W: int = 1;
+const KT_K: int = 2;
+const KT_S: int = 3;
+const KT_V: int = 4;
+const KT_W2: int = 5;
+
+/// `cmp R, imm` at pos (REX.W or 32-bit, 83 /7 or 81 /7, register operand): fills R, width, K.
+func kcCmpAt(code: int, pos: int, t: int) -> bool {
+    let mut i = pos;
+    let mut rex = 0;
+    let b = nsRead8(code, i);
+    let mut w = 4;
+    if (b >= 64 && b <= 79) {
+        rex = b % 2;
+        if ((b & 8) != 0) { w = 8; }
+        i = i + 1;
+    }
+    let o = nsRead8(code, i);
+    let m = nsRead8(code, i + 1);
+    if ((o != 131 && o != 129) || m < 192 || (m / 8) % 8 != 7) { return false; }
+    rvSet(t, KT_R, m % 8 + 8 * rex);
+    rvSet(t, KT_W, w);
+    if (o == 131) { rvSet(t, KT_K, kcS8(code, i + 2)); } else { rvSet(t, KT_K, kcS32(code, i + 2)); }
+    return true;
+}
+
+/// The step s > 0 when the instruction at pos is `add R, imm`, `sub R, -imm`, `inc R` or
+/// `lea R, [R + disp]`; its width goes to KT_W2. 0 for any other form.
+func kcStepAt(code: int, pos: int, r: int, t: int) -> int {
+    let mut i = pos;
+    let mut rexB = 0;
+    let mut rexR = 0;
+    let b = nsRead8(code, i);
+    let mut w = 4;
+    if (b >= 64 && b <= 79) {
+        rexB = b % 2;
+        rexR = (b / 4) % 2;
+        if ((b & 8) != 0) { w = 8; }
+        i = i + 1;
+    }
+    rvSet(t, KT_W2, w);
+    let o = nsRead8(code, i);
+    let m = nsRead8(code, i + 1);
+    let md = m / 64;
+    let sub = (m / 8) % 8;
+    if ((o == 131 || o == 129) && md == 3 && m % 8 + 8 * rexB == r) {
+        let mut imm = kcS32(code, i + 2);
+        if (o == 131) { imm = kcS8(code, i + 2); }
+        if (sub == 0 && imm > 0) { return imm; }
+        if (sub == 5 && imm < 0) { return 0 - imm; }
+        return 0;
+    }
+    if (o == 255 && md == 3 && sub == 0 && m % 8 + 8 * rexB == r) { return 1; }
+    if (o == 141 && (md == 1 || md == 2) && m % 8 != 4 && m % 8 + 8 * rexB == r && sub + 8 * rexR == r) {
+        let mut disp = kcS32(code, i + 2);
+        if (md == 1) { disp = kcS8(code, i + 2); }
+        if (disp > 0) { return disp; }
+    }
+    return 0;
+}
+
+/// The constant the entry path leaves in R (the nearest writer, found through single-predecessor
+/// blocks from block pb, must be mov R, imm or xor R, R). Value to t[KT_V]; false otherwise.
+func kcEntryAt(g: int, code: int, pb: int, r: int, t: int) -> bool {
+    let mut b = pb;
+    let nb = kcCnt(g, KG_BS);
+    let mut found = -1;
+    let mut guard = 0;
+    while (found < 0 && guard <= nb) {
+        guard = guard + 1;
+        let mut i = kcGet(g, KG_BE, b) - 1;
+        while (found < 0 && i >= kcGet(g, KG_BS, b)) {
+            if ((kcGet(g, KG_W, i) >> r) % 2 == 1) { found = i; }
+            i = i - 1;
+        }
+        if (found < 0) {
+            if (kcGet(g, KG_PS, b + 1) - kcGet(g, KG_PS, b) != 1) { return false; }
+            b = kcGet(g, KG_PL, kcGet(g, KG_PS, b));
+        }
+    }
+    if (found < 0) { return false; }
+    let pos = kcGet(g, KG_POS, found);
+    let mut i = pos;
+    let b0 = nsRead8(code, i);
+    let mut rexB = 0;
+    let mut rexR = 0;
+    let mut wide = false;
+    if (b0 >= 64 && b0 <= 79) {
+        rexB = b0 % 2;
+        rexR = (b0 / 4) % 2;
+        wide = (b0 & 8) != 0;
+        i = i + 1;
+    }
+    let o = nsRead8(code, i);
+    if (o >= 184 && o <= 191 && (o % 8) + 8 * rexB == r && !wide) {
+        rvSet(t, KT_V, kcU32(code, i + 1));
+        return true;
+    }
+    let m = nsRead8(code, i + 1);
+    if (o == 199 && m >= 192 && (m / 8) % 8 == 0 && m % 8 + 8 * rexB == r) {
+        if (wide) { rvSet(t, KT_V, kcS32(code, i + 2)); } else { rvSet(t, KT_V, kcU32(code, i + 2)); }
+        return true;
+    }
+    if ((o == 49 || o == 51) && m >= 192 && (m / 8) % 8 + 8 * rexR == r && m % 8 + 8 * rexB == r) {
+        rvSet(t, KT_V, 0);
+        return true;
+    }
+    return false;
+}
+
+/// Trips T (header runs <= T + 1) proven from the exit test ending block jb of the loop with header h
+/// (blocks stamped `stamp`, listed in body), or -1 - requirement number (kcReqText).
+func kcTripAt(g: int, code: int, h: int, stamp: int, body: int, jb: int, t: int) -> int {
+    let e = kcGet(g, KG_BE, jb) - 1;
+    if (kcGet(g, KG_KIND, e) != 1 || e - 1 < kcGet(g, KG_BS, jb)) { return -2; }
+    let sa = kcGet(g, KG_SA, jb);
+    let sb = kcGet(g, KG_SB, jb);
+    if (sb < 0) { return -2; }
+    let inA = kcGet(g, KG_MARK, sa) == stamp;
+    let inB = kcGet(g, KG_MARK, sb) == stamp;
+    if (inA == inB) { return -2; }
+    let pos = kcGet(g, KG_POS, e);
+    let mut cc = nsRead8(code, pos) % 16;
+    if (nsRead8(code, pos) == 15) { cc = nsRead8(code, pos + 1) % 16; }
+    let mut stay = cc;
+    if (!inA) { stay = cc ^ 1; }
+    if (stay != 12 && stay != 14 && stay != 2 && stay != 6 && stay != 5) { return -3; }
+    if (!kcCmpAt(code, kcGet(g, KG_POS, e - 1), t)) { return -2; }
+    // 1. the exit test is on every path to a latch
+    for (let mut k = kcGet(g, KG_PS, h); k < kcGet(g, KG_PS, h + 1); k = k + 1) {
+        let pr = kcGet(g, KG_PL, k);
+        if (kcGet(g, KG_MARK, pr) == stamp && !kcDom(g, jb, pr)) { return -4; }
+    }
+    // 2. one instruction writes R: a constant positive step, before the test, outside inner loops
+    let r = rvGet(t, KT_R);
+    let mut count = 0;
+    let mut ins = -1;
+    for (let mut k = 0; k < rvLen(body); k = k + 1) {
+        let x = rvGet(body, k);
+        for (let mut i = kcGet(g, KG_BS, x); i < kcGet(g, KG_BE, x); i = i + 1) {
+            if ((kcGet(g, KG_W, i) >> r) % 2 == 1) {
+                count = count + 1;
+                ins = i;
+            }
+        }
+    }
+    if (count != 1) { return -5; }
+    let s = kcStepAt(code, kcGet(g, KG_POS, ins), r, t);
+    if (s <= 0) { return -5; }
+    rvSet(t, KT_S, s);
+    let ib = kcGet(g, KG_BOF, ins);
+    if (kcGet(g, KG_INNER, ib) != 0) { return -6; }
+    // the step runs before the test, or (a test at the top) after it on every path to a latch: then the
+    // k-th test sees r0 + (k - 1) s, which is the step-first count from the start r0 - s
+    let mut top = false;
+    if (ib != jb && !kcDom(g, ib, jb)) {
+        if (!kcDom(g, jb, ib)) { return -7; }
+        for (let mut k = kcGet(g, KG_PS, h); k < kcGet(g, KG_PS, h + 1); k = k + 1) {
+            let pr = kcGet(g, KG_PL, k);
+            if (kcGet(g, KG_MARK, pr) == stamp && !kcDom(g, ib, pr)) { return -7; }
+        }
+        top = true;
+    }
+    if (rvGet(t, KT_W2) != rvGet(t, KT_W)) { return -8; }
+    // 3. the entry value
+    let mut outside = 0;
+    let mut pb = -1;
+    for (let mut k = kcGet(g, KG_PS, h); k < kcGet(g, KG_PS, h + 1); k = k + 1) {
+        if (kcGet(g, KG_MARK, kcGet(g, KG_PL, k)) != stamp) {
+            outside = outside + 1;
+            pb = kcGet(g, KG_PL, k);
+        }
+    }
+    if (outside != 1) { return -9; }
+    if (!kcEntryAt(g, code, pb, r, t)) { return -10; }
+    let mut r0 = rvGet(t, KT_V);
+    let kk = rvGet(t, KT_K);
+    if (rvGet(t, KT_W) == 4) {
+        if (r0 < 0) { r0 = r0 + 4294967296; }
+        r0 = r0 % 4294967296;
+        if (r0 >= 2147483648) { r0 = r0 - 4294967296; }
+        if (kk + s > 2147483647) { return -11; }
+    }
+    if ((stay == 2 || stay == 6) && (r0 < 0 || kk < 0)) { return -11; }
+    if (top) { r0 = r0 - s; }
+    // 4. the trip count
+    if (stay == 5) {
+        if (s != 1 || r0 >= kk) { return -11; }
+        return kk - r0 - 1;
+    }
+    if (stay == 12 || stay == 2) {
+        if (r0 + s >= kk) { return 0; }
+        return (kk - 1 - r0) / s;
+    }
+    if (r0 + s > kk) { return 0; }
+    return (kk - r0) / s;
+}
+
+/// The smallest proven trip count over every candidate exit test, or -1 - the furthest failed requirement.
+func kcTrips(g: int, code: int, h: int, stamp: int, body: int) -> int {
+    let t = rvFilled(8, 0);
+    let mut best = -1;
+    let mut fail = 1;
+    for (let mut k = 0; k < rvLen(body); k = k + 1) {
+        let r = kcTripAt(g, code, h, stamp, body, rvGet(body, k), t);
+        if (r >= 0) {
+            if (best < 0 || r < best) { best = r; }
+        } else if (0 - r - 1 > fail) {
+            fail = 0 - r - 1;
+        }
+    }
+    rvFree(t);
+    if (best >= 0) { return best; }
+    return -1 - fail;
+}
+
+/// Longest path of one pass over the blocks stamped `stamp` (a loop from its header h, or the whole
+/// function from block 0), in costs col; folded inner loops are single nodes. A pass ends at a latch
+/// (loop mode), an edge out of the blocks, or a block with no successor. -1 when a reached node is unbounded.
+func kcPath(g: int, col: int, h: int, stamp: int, loopMode: bool, lo: int, hi: int) -> int {
+    for (let mut r = lo; r <= hi; r = r + 1) { kcSet(g, KG_DP, kcGet(g, KG_ORD, r), -2); }
+    kcSet(g, KG_DP, h, kcGet(g, col, h));
+    let mut ans = 0;
+    for (let mut r = lo; r <= hi; r = r + 1) {
+        let x = kcGet(g, KG_ORD, r);
+        if (kcGet(g, KG_MARK, x) == stamp) {
+            let u = kcGet(g, KG_REP, x);
+            let du = kcGet(g, KG_DP, u);
+            if (du != -2) {
+                if (du == -1) { ans = -1; }
+                let sa = kcGet(g, KG_SA, x);
+                let sb = kcGet(g, KG_SB, x);
+                if (sa < 0 && sb < 0) { ans = kcMax(ans, du); }
+                for (let mut k = 0; k < 2; k = k + 1) {
+                    let mut y = sa;
+                    if (k == 1) { y = sb; }
+                    if (y >= 0) {
+                        if (kcGet(g, KG_MARK, y) != stamp || (loopMode && y == h)) {
+                            ans = kcMax(ans, du);
+                        } else if (kcGet(g, KG_REP, y) != u) {
+                            let v = kcGet(g, KG_REP, y);
+                            let nv = kcAdd(du, kcGet(g, col, v));
+                            if (kcGet(g, KG_DP, v) == -2) { kcSet(g, KG_DP, v, nv); } else { kcSet(g, KG_DP, v, kcMax(kcGet(g, KG_DP, v), nv)); }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return ans;
+}
+
+/// Folds the natural loops (innermost first) into single nodes with their cost; returns false when the
+/// control flow is irreducible.
+func kcLoops(cx: int, fi: int, g: int, code: int, rets: int) -> bool {
+    let nr = kcCnt(g, KG_ORD);
+    for (let mut k = 0; k + 1 < rvLen(rets); k = k + 2) {
+        if (!kcDom(g, rvGet(rets, k + 1), rvGet(rets, k))) {
+            kcWhy(cx, fi, fi, 2, 0, kcGet(g, KG_POS, kcGet(g, KG_BS, rvGet(rets, k + 1))));
+            return false;
+        }
+    }
+    let mut stamp = 0;
+    for (let mut r = nr - 1; r >= 0; r = r - 1) {
+        let h = kcGet(g, KG_ORD, r);
+        let mut latch = false;
+        for (let mut k = kcGet(g, KG_PS, h); k < kcGet(g, KG_PS, h + 1); k = k + 1) {
+            if (kcDom(g, h, kcGet(g, KG_PL, k))) { latch = true; }
+        }
+        if (latch) {
+            stamp = stamp + 1;
+            let body = rvNew();
+            let work = rvNew();
+            kcSet(g, KG_MARK, h, stamp);
+            rvPush(body, h);
+            for (let mut k = kcGet(g, KG_PS, h); k < kcGet(g, KG_PS, h + 1); k = k + 1) {
+                let pr = kcGet(g, KG_PL, k);
+                if (kcDom(g, h, pr) && kcGet(g, KG_MARK, pr) != stamp) {
+                    kcSet(g, KG_MARK, pr, stamp);
+                    rvPush(body, pr);
+                    rvPush(work, pr);
+                }
+            }
+            while (rvLen(work) > 0) {
+                let x = rvPop(work);
+                for (let mut k = kcGet(g, KG_PS, x); k < kcGet(g, KG_PS, x + 1); k = k + 1) {
+                    let y = kcGet(g, KG_PL, k);
+                    if (kcGet(g, KG_MARK, y) != stamp) {
+                        kcSet(g, KG_MARK, y, stamp);
+                        rvPush(body, y);
+                        rvPush(work, y);
+                    }
+                }
+            }
+            let trips = kcTrips(g, code, h, stamp, body);
+            let mut hi = r;
+            for (let mut k = 0; k < rvLen(body); k = k + 1) {
+                let rp = kcGet(g, KG_RPO, rvGet(body, k));
+                if (rp > hi) { hi = rp; }
+            }
+            let pi = kcPath(g, KG_CI, h, stamp, true, r, hi);
+            let pc = kcPath(g, KG_CC, h, stamp, true, r, hi);
+            let off = kcGet(g, KG_POS, kcGet(g, KG_BS, h));
+            let lstat = rvLen(rvGet(cx, CX_TK)) * KR_N;
+            if (trips < 0) {
+                rvSet(rvGet(cx, CX_RES), lstat - 1 - trips, rvGet(rvGet(cx, CX_RES), lstat - 1 - trips) + 1);
+                kcWhy(cx, fi, fi, 3, 0 - trips - 1, off);
+                kcSet(g, KG_CI, h, -1);
+                kcSet(g, KG_CC, h, -1);
+            } else {
+                rvSet(rvGet(cx, CX_RES), lstat, rvGet(rvGet(cx, CX_RES), lstat) + 1);
+                kcSet(g, KG_CI, h, kcMul(trips + 1, pi));
+                kcSet(g, KG_CC, h, kcMul(trips + 1, pc));
+                if (pi >= 0 && kcGet(g, KG_CI, h) < 0) { kcWhy(cx, fi, fi, 4, 0, off); }
+            }
+            for (let mut k = 0; k < rvLen(body); k = k + 1) {
+                kcSet(g, KG_REP, rvGet(body, k), h);
+                kcSet(g, KG_INNER, rvGet(body, k), 1);
+            }
+            rvFree(body);
+            rvFree(work);
+        }
+    }
+    return true;
+}
+
+/// Bounds function fi (its callees are done) and records them in res.
+func kcFnBound(cx: int, fi: int, d: int) {
+    let o = rvGet(cx, CX_O);
+    let info = rvGet(cx, CX_INFO);
+    let code = kg(o, KO_FADDR, fi);
+    let g = kcNewG();
+    rvSet(d, KC_FP, rvGet(info, fi * KI_N + KI_FP));
+    let mut bi = -1;
+    let mut bc = -1;
+    if (kcBuild(cx, fi, g, d)) {
+        kcBlocks(g);
+        let rets = rvNew();
+        let nr = kcOrder(g, rets);
+        if (nr < 0) {
+            kcWhy(cx, fi, fi, 5, 0, kcGet(g, KG_POS, kcGet(g, KG_BS, kcCnt(g, KG_BS) - 1)));
+        } else {
+            kcPreds(g);
+            kcIdoms(g);
+            if (kcLoops(cx, fi, g, code, rets)) {
+                let stamp = kcCnt(g, KG_BS) + 1000000;
+                for (let mut r = 0; r < nr; r = r + 1) { kcSet(g, KG_MARK, kcGet(g, KG_ORD, r), stamp); }
+                let pi = kcPath(g, KG_CI, 0, stamp, false, 0, nr - 1);
+                let pc = kcPath(g, KG_CC, 0, stamp, false, 0, nr - 1);
+                bi = kcAdd(rvGet(info, fi * KI_N + KI_PRO), pi);
+                bc = kcAdd(rvGet(info, fi * KI_N + KI_PROC), pc);
+                // registers the callers see changed: everything written but the pushed and the frame registers
+                let mut clob = 0;
+                for (let mut i = 0; i < kcCnt(g, KG_POS); i = i + 1) { clob = clob | kcGet(g, KG_W, i); }
+                let mut keep = rvGet(info, fi * KI_N + KI_PUSHED) | 16;
+                if (rvGet(info, fi * KI_N + KI_FP) != 0) { keep = keep | 32; }
+                kcResSet(cx, fi, KR_CLOB, clob & (65535 - keep) & 65535);
+            }
+        }
+        rvFree(rets);
+    }
+    if ((bi < 0 || bc < 0) && kcRes(cx, fi, KR_WC) == 0) { kcWhy(cx, fi, fi, 4, 0, 0); }
+    if (bi < 0 || bc < 0) {
+        bi = -1;
+        bc = -1;
+        kcResSet(cx, fi, KR_CLOB, KC_ALLW);
+    }
+    kcResSet(cx, fi, KR_I, bi);
+    kcResSet(cx, fi, KR_C, bc);
+    kcResSet(cx, fi, KR_DONE, 1);
+    kcFreeG(g);
+}
+
+/// Instruction and C-call bounds of every function, callees first. Returns res (stride KR_N).
+func kcBounds(o: int, info: int, callFrom: int, callSym: int, fnSig: int, sysv: bool) -> int {
+    let nf = kn(o, KO_FSYM);
+    let nc = rvLen(callFrom);
+    let tk = rvFilled(nf, 0);
+    for (let mut f = 0; f < nf; f = f + 1) {
+        if (kcTaken(o, kg(o, KO_FSYM, f))) { rvSet(tk, f, 1); }
+    }
+    // after the per-function slots: loops proven (slot 0) and unproven by requirement number (slots 1-10)
+    let res = rvFilled(nf * KR_N + 12, 0);
+    let cs = rvFilled(nf + 1, 0);
+    for (let mut k = 0; k < nc; k = k + 1) { rvSet(cs, rvGet(callFrom, k) + 1, rvGet(cs, rvGet(callFrom, k) + 1) + 1); }
+    for (let mut f = 0; f < nf; f = f + 1) { rvSet(cs, f + 1, rvGet(cs, f + 1) + rvGet(cs, f)); }
+    let ce = rvNew();
+    for (let mut k = 0; k < nc; k = k + 1) {
+        let s = rvGet(callSym, k);
+        if (s < 0) {
+            rvPush(ce, -1);
+        } else {
+            let c = kcFuncOf(o, s);
+            if (c < 0) { rvPush(ce, -2); } else { rvPush(ce, c); }
+        }
+    }
+    let cx = rvNew();
+    rvPush(cx, o);
+    rvPush(cx, info);
+    rvPush(cx, callSym);
+    rvPush(cx, ce);
+    rvPush(cx, cs);
+    rvPush(cx, fnSig);
+    rvPush(cx, tk);
+    rvPush(cx, res);
+    rvPush(cx, 0);
+    // edges, grouped by caller (kcFunc appended the calls function by function)
+    let eFrom = rvNew();
+    let eTo = rvNew();
+    for (let mut k = 0; k < nc; k = k + 1) {
+        let c = rvGet(ce, k);
+        if (c >= 0) {
+            rvPush(eFrom, rvGet(callFrom, k));
+            rvPush(eTo, c);
+        }
+        if (c == -1) {
+            for (let mut g = 0; g < nf; g = g + 1) {
+                if (rvGet(tk, g) != 0 && rvGet(fnSig, g) == -2 - rvGet(callSym, k)) {
+                    rvPush(eFrom, rvGet(callFrom, k));
+                    rvPush(eTo, g);
+                }
+            }
+        }
+    }
+    let es = rvFilled(nf + 1, 0);
+    for (let mut k = 0; k < rvLen(eFrom); k = k + 1) { rvSet(es, rvGet(eFrom, k) + 1, rvGet(es, rvGet(eFrom, k) + 1) + 1); }
+    for (let mut f = 0; f < nf; f = f + 1) { rvSet(es, f + 1, rvGet(es, f + 1) + rvGet(es, f)); }
+    let d = rvFilled(KC_NF + 2, 0);
+    if (sysv) { rvSet(d, KC_ABI, 1); }
+    let color = rvFilled(nf, 0);
+    let stack = rvNew();
+    let nx = rvNew();
+    for (let mut root = 0; root < nf; root = root + 1) {
+        if (rvGet(color, root) == 0) {
+            rvPush(stack, root);
+            rvPush(nx, rvGet(es, root));
+            rvSet(color, root, 1);
+            while (rvLen(stack) > 0) {
+                let top = rvLen(stack) - 1;
+                let v = rvGet(stack, top);
+                let k = rvGet(nx, top);
+                if (k >= rvGet(es, v + 1)) {
+                    // postorder: every callee off a cycle is done
+                    kcFnBound(cx, v, d);
+                    rvSet(color, v, 2);
+                    rvPop(stack);
+                    rvPop(nx);
+                } else {
+                    rvSet(nx, top, k + 1);
+                    let t = rvGet(eTo, k);
+                    if (rvGet(color, t) == 0) {
+                        rvSet(color, t, 1);
+                        rvPush(stack, t);
+                        rvPush(nx, rvGet(es, t));
+                    }
+                }
+            }
+        }
+    }
+    rvFree(color);
+    rvFree(stack);
+    rvFree(nx);
+    rvFree(d);
+    rvFree(es);
+    rvFree(eFrom);
+    rvFree(eTo);
+    rvFree(cx);
+    rvFree(ce);
+    rvFree(cs);
+    rvFree(tk);
+    return res;
+}
+
+/// Checks the Kiln object at path (COFF when coff, else ELF x86-64). sigNames/sigArgs give each
+/// function's stack-argument count (its signature under the ABI). allowance: bytes per call into C.
+/// sigFn: each function's signature id; indSig/indCount: the signature ids of each function's indirect
+/// calls in code order (indCount[k] of them for function sigNames[k]).
+pub func kcCheckObject(path: string, coff: bool, sigNames: Vec<string>, sigArgs: Vec<int>, sigFn: Vec<int>, indSig: Vec<int>, indCount: Vec<int>, allowance: int) -> KcOut {
+    let f = nsFileOpen(path, "rb");
+    if (!nsFileOk(f)) { return KcOut { err: "cannot read " + path, mainStack: -1, taskStack: -1, functions: 0, frameAcc: 0, globalAcc: 0, tlsAcc: 0, ptrAcc: 0, mainInsns: -1, mainCcalls: -1, taskInsns: -1, taskCcalls: -1, insnWhy: "", loopsOk: 0, loopsBad: 0, loopsBy: "{}" }; }
+    let size = nsFileSize(f);
+    let buf = nsAllocZero(size + 16, 16);
+    nsFileRead(f, buf, size);
+    nsFileClose(f);
+    let o = kcNew();
+    let mut err = "";
+    if (coff) { err = kcCoff(o, buf); } else { err = kcElf(o, buf); }
+    let nf = kn(o, KO_FSYM);
+    let frames = rvNew();
+    let callFrom = rvNew();
+    let callSym = rvNew();
+    let stats = rvFilled(4, 0);
+    let info = rvNew();
+    let fnSig = rvFilled(nf, -1);
+    let pending = rvNew();
+    let mut fi = 0;
+    while (fi < nf && err == "") {
+        let fname = kcSymText(o, kg(o, KO_FSYM, fi));
+        let mut sa = 0;
+        rvTruncate(pending, 0);
+        let mut base = 0;
+        for (let mut k = 0; k < veclen<string>(sigNames); k = k + 1) {
+            if (get<string>(sigNames, k) == fname) {
+                sa = get<int>(sigArgs, k);
+                rvSet(fnSig, fi, get<int>(sigFn, k));
+                for (let mut q = 0; q < get<int>(indCount, k); q = q + 1) { rvPush(pending, get<int>(indSig, base + q)); }
+            }
+            base = base + get<int>(indCount, k);
+        }
+        err = kcFunc(o, fi, sa, frames, callFrom, callSym, stats, pending, info);
+        if (err == "" && rvLen(pending) != 0) { err = fname + ": fewer indirect calls than the signatures claim"; }
+        fi = fi + 1;
+    }
+    rvFree(pending);
+    let mut mainStack = -1;
+    let mut taskStack = -1;
+    let mut mainInsns = -1;
+    let mut mainCcalls = -1;
+    let mut taskInsns = -1;
+    let mut taskCcalls = -1;
+    let mut insnWhy = "";
+    let mut loopsOk = 0;
+    let mut loopsBad = 0;
+    let mut loopsBy = "{";
+    if (err == "") {
+        let depth = kcDepths(o, frames, callFrom, callSym, allowance, fnSig);
+        let res = kcBounds(o, info, callFrom, callSym, fnSig, !coff);
+        taskStack = 0;
+        taskInsns = 0;
+        taskCcalls = 0;
+        let mut taskWhy = "";
+        for (let mut g = 0; g < nf; g = g + 1) {
+            if (kcSymIs(o, kg(o, KO_FSYM, g), "main")) {
+                mainStack = rvGet(depth, g);
+                mainInsns = rvGet(res, g * KR_N + KR_I);
+                mainCcalls = rvGet(res, g * KR_N + KR_C);
+                if (mainInsns < 0 || mainCcalls < 0) { insnWhy = kcWhyText(o, rvGet(res, g * KR_N + KR_WF), rvGet(res, g * KR_N + KR_WC), rvGet(res, g * KR_N + KR_WS), rvGet(res, g * KR_N + KR_WO)); }
+            }
+            if (kcTaken(o, kg(o, KO_FSYM, g))) {
+                if (rvGet(depth, g) < 0 || taskStack < 0) { taskStack = -1; } else if (rvGet(depth, g) > taskStack) { taskStack = rvGet(depth, g); }
+                let ti = rvGet(res, g * KR_N + KR_I);
+                let tc = rvGet(res, g * KR_N + KR_C);
+                if ((ti < 0 || tc < 0) && taskWhy == "") { taskWhy = "tasks: " + kcWhyText(o, rvGet(res, g * KR_N + KR_WF), rvGet(res, g * KR_N + KR_WC), rvGet(res, g * KR_N + KR_WS), rvGet(res, g * KR_N + KR_WO)); }
+                taskInsns = kcMax(taskInsns, ti);
+                taskCcalls = kcMax(taskCcalls, tc);
+            }
+        }
+        if (insnWhy == "") { insnWhy = taskWhy; }
+        loopsOk = rvGet(res, nf * KR_N);
+        for (let mut k = 1; k <= 10; k = k + 1) {
+            let c = rvGet(res, nf * KR_N + k);
+            loopsBad = loopsBad + c;
+            if (c > 0) {
+                if (len(loopsBy) > 1) { loopsBy = loopsBy + ","; }
+                loopsBy = loopsBy + "\"" + intstr(k) + "\":" + intstr(c);
+            }
+        }
+        rvFree(res);
+        rvFree(depth);
+    }
+    let out = KcOut { err: err, mainStack: mainStack, taskStack: taskStack, functions: nf, frameAcc: rvGet(stats, 0), globalAcc: rvGet(stats, 1), tlsAcc: rvGet(stats, 2), ptrAcc: rvGet(stats, 3), mainInsns: mainInsns, mainCcalls: mainCcalls, taskInsns: taskInsns, taskCcalls: taskCcalls, insnWhy: insnWhy, loopsOk: loopsOk, loopsBad: loopsBad, loopsBy: loopsBy + "}" };
+    rvFree(info);
+    rvFree(frames);
+    rvFree(callFrom);
+    rvFree(callSym);
+    rvFree(stats);
+    rvFree(fnSig);
+    kcFree(o);
+    nsDealloc(buf, size + 16, 16);
+    return out;
+}

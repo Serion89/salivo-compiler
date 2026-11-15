@@ -1,0 +1,391 @@
+module main;
+
+// Stage 36.2 HTTP/2 end to end: handshake + PING (F), 100 multiplexed streams with a slow stream
+// that does not block the others (G), flow control with small windows (H), RST_STREAM (I),
+// GOAWAY (J), HPACK against the RFC 7541 C.4 vectors (Huffman + dynamic table).
+
+><salivo.std.core::{Result, ok, err, panic};
+><salivo.std.runtime::{
+    AioError, Runtime, Task, TcpListener, TcpStream, Buffer, Channel,
+    runtimeCreate, runtimeRun, runtimeShutdown, runtimeJoin, runtimeDestroy, runtimeStat,
+    spawn, join, release, sleep, nowMicros, channel, send, recv, freeChannel,
+    tcpListen, listenerPort, tcpAccept, listenerClose, tcpConnect, tcpRead, tcpWrite, tcpClose,
+    bufferNew, bufferFree, bufferText, bufferSet, bufferGet
+};
+><salivo.std.http::{
+    HttpError, HttpConn, HttpStream, httpServer, httpClient, nextRequest, request, addHeader,
+    respond, sendRequest, writeBody, finish, respondText, awaitResponse, readBody, nextChunk,
+    readAll, method, path, authority, scheme, header, freeStream, httpClose, httpStat, protoAuto,
+    protoHttp2, connProtocol, openStreams, ping, goaway, resetStream, setDefaultLimit,
+    limitStreamWindow, limitConnWindow, streamId, protocolName, setLimit, timeoutStream
+};
+
+func must(r: Result<int, AioError>, what: string) -> int {
+    if (!r.is_ok) { panic("FAIL: " + what); }
+    return r.value;
+}
+
+func mh(r: Result<int, HttpError>, what: string) -> int {
+    if (!r.is_ok) { panic("FAIL: " + what); }
+    return r.value;
+}
+
+func buf(n: int) -> Buffer {
+    let r = bufferNew(n);
+    if (!r.is_ok) { panic("FAIL: buffer"); }
+    return r.value;
+}
+
+func check(c: bool, what: string) {
+    if (!c) { panic("FAIL: " + what); }
+}
+
+global let g_port = 0;
+global let g_resets = 0;   // channel: server stream tasks report an observed reset
+global let g_hpack = 0;    // channel: HPACK vector results
+global let g_conn = 0;     // client connection shared by the multiplexing tasks
+global let g_done = 0;     // channel: client stream tasks report completion (value = elapsed µs)
+
+// ---- server ---------------------------------------------------------------------------------
+func fill(b: Buffer, n: int) {
+    let mut i = 0;
+    while (i < n) {
+        must(bufferSet(b, i, 97 + i % 26), "fill");
+        i = i + 1;
+    }
+}
+
+func drain(s: HttpStream) -> int {
+    let mut total = 0;
+    let mut open = true;
+    while (open) {
+        let r = nextChunk(s);
+        if (r.is_ok) {
+            total = total + r.value;
+        } else {
+            if (r.error == HttpError::StreamReset) { return -1; }
+            if (r.error != HttpError::Eof) { panic("FAIL: server body"); }
+            open = false;
+        }
+    }
+    return total;
+}
+
+// One task per stream: the connection keeps accepting while handlers run.
+func streamTask(h: int) -> int {
+    let s = HttpStream { handle: h };
+    let p = path(s);
+    if (p == "/") {
+        mh(respondText(s, 200, "hello " + protocolName(s)), "respond /");
+    } else if (p == "/slow") {
+        must(sleep(300), "slow");
+        mh(respondText(s, 200, "slow"), "respond slow");
+    } else if (p == "/echo") {
+        let n = drain(s);
+        mh(respondText(s, 200, $"{n}"), "respond echo");
+    } else if (p == "/big") {
+        let b = buf(65536);
+        fill(b, 65536);
+        mh(respond(s, 200, 1048576), "big head");
+        let mut sent = 0;
+        while (sent < 1048576) {
+            mh(writeBody(s, b, 65536), "big body");
+            sent = sent + 65536;
+        }
+        mh(finish(s), "big finish");
+        must(bufferFree(b), "free");
+    } else if (p == "/hang") {
+        // waits for a body that never ends; the client resets the stream
+        let n = drain(s);
+        must(send(Channel { handle: g_resets }, n), "report reset");
+    } else if (p == "/index.html") {
+        // RFC 7541 C.4.3 (the third request on a connection with a dynamic table)
+        let okv = header(s, "custom-key") == "custom-value" && scheme(s) == "https" && authority(s) == "www.example.com";
+        let mut v = 0;
+        if (okv) { v = 3; }
+        must(send(Channel { handle: g_hpack }, v), "hpack 3");
+    } else if (p == "/hpack") {
+        must(send(Channel { handle: g_hpack }, 0), "unused");
+    } else {
+        mh(respondText(s, 404, "missing"), "404");
+    }
+    mh(freeStream(s), "free stream");
+    return 0;
+}
+
+func serveConn(h: int) -> int {
+    let c = httpServer(TcpStream { handle: h }, protoAuto()).value;
+    let mut open = true;
+    let mut rfc = 0;
+    let fin = channel(0).value;
+    while (open) {
+        let r = nextRequest(c);
+        if (r.is_ok) {
+            let s = r.value;
+            let p = path(s);
+            if (p == "/goaway") {
+                mh(goaway(c, 0), "goaway");
+                mh(respondText(s, 200, "bye"), "bye");
+                mh(freeStream(s), "free");
+            } else if (authority(s) == "www.example.com" && p == "/") {
+                // RFC 7541 C.4.1 / C.4.2
+                rfc = rfc + 1;
+                let mut v = 0;
+                if (rfc == 1 && method(s) == "GET" && scheme(s) == "http" && header(s, "cache-control") == "") { v = 1; }
+                if (rfc == 2 && header(s, "cache-control") == "no-cache") { v = 2; }
+                must(send(Channel { handle: g_hpack }, v), "hpack");
+                mh(freeStream(s), "free");
+            } else {
+                must(release(spawn(streamTask, s.handle).value), "spawn stream");
+            }
+        } else {
+            open = false;
+        }
+    }
+    let derr = rtaiohttpinfo(c.handle, 5);
+    if (derr != 0 && derr != -6) { outln($"server conn ended with {derr}"); }
+    // graceful: permitted streams finish before the connection closes
+    let mut waited = 0;
+    while (openStreams(c) > 0 && waited < 5000) {
+        must(sleep(5), "drain");
+        waited = waited + 5;
+    }
+    mh(httpClose(c), "close conn");
+    must(freeChannel(fin), "free");
+    return 0;
+}
+
+func acceptLoop(lh: int) -> int {
+    let l = TcpListener { handle: lh };
+    let mut running = true;
+    while (running) {
+        let r = tcpAccept(l);
+        if (r.is_ok) {
+            must(release(spawn(serveConn, r.value.handle).value), "release");
+        } else {
+            running = false;
+        }
+    }
+    return 0;
+}
+
+// ---- client ---------------------------------------------------------------------------------
+func connect2() -> HttpConn {
+    let s = tcpConnect("127.0.0.1", g_port);
+    if (!s.is_ok) { panic("FAIL: connect"); }
+    let c = httpClient(s.value, protoHttp2());
+    if (!c.is_ok) { panic("FAIL: httpClient"); }
+    return c.value;
+}
+
+func get(c: HttpConn, t: string) -> string {
+    let s = request(c, "GET", t).value;
+    mh(addHeader(s, "host", "localhost"), "host");
+    mh(sendRequest(s, 0), "send");
+    let code = rtaiohttpresponse(s.handle);
+    if (code < 0) { panic($"FAIL: response {code} for " + t); }
+    let st = code;
+    let b = buf(65536);
+    let n = mh(readAll(s, b), "read all");
+    let text = $"{st} " + bufferText(b, n);
+    must(bufferFree(b), "free");
+    mh(freeStream(s), "free");
+    return text;
+}
+
+func streamClient(t: int) -> int {
+    let c = HttpConn { handle: g_conn };
+    let t0 = nowMicros();
+    let mut target = "/";
+    if (t == 1) { target = "/slow"; }
+    let r = get(c, target);
+    if (t == 1) { check(r == "200 slow", "slow stream"); } else { check(r == "200 hello HTTP/2", "stream " + r); }
+    must(send(Channel { handle: g_done }, nowMicros() - t0), "done");
+    return 0;
+}
+
+func hexNibble(ch: string) -> int {
+    let digits = "0123456789abcdef";
+    let mut i = 0;
+    while (i < 16) {
+        if (slice(digits, i, i + 1) == ch) { return i; }
+        i = i + 1;
+    }
+    panic("FAIL: hex");
+    return 0;
+}
+
+// Writes the bytes of a hex string into b at offset, returns the new offset.
+func putHex(b: Buffer, off: int, hex: string) -> int {
+    let mut i = 0;
+    let mut o = off;
+    while (i < len(hex)) {
+        must(bufferSet(b, o, hexNibble(slice(hex, i, i + 1)) * 16 + hexNibble(slice(hex, i + 1, i + 2))), "hex");
+        o = o + 1;
+        i = i + 2;
+    }
+    return o;
+}
+
+func rootTask(arg: int) -> int {
+    let l = tcpListen("127.0.0.1", 0, 512).value;
+    g_port = listenerPort(l);
+    let acc = spawn(acceptLoop, l.handle).value;
+    let resets = channel(0).value;
+    g_resets = resets.handle;
+    let hp = channel(0).value;
+    g_hpack = hp.handle;
+
+    // F: preface + SETTINGS exchange, then a request and a PING
+    let c = connect2();
+    check(get(c, "/") == "200 hello HTTP/2", "F request");
+    check(connProtocol(c) == 2, "F protocol");
+    let rtt = mh(ping(c), "F ping");
+    check(rtt >= 0, "F ping rtt");
+    // limits after start: deadlines change, SETTINGS-advertised sizes are fixed
+    check(setLimit(c, timeoutStream(), 30000).is_ok, "deadline changes after start");
+    let fixed = setLimit(c, limitStreamWindow(), 1000);
+    check(!fixed.is_ok && fixed.error == HttpError::InvalidArgument, "advertised window is fixed after start");
+    outln("F handshake ok");
+
+    // G: 100 concurrent streams on one connection; the slow stream completes last
+    g_conn = c.handle;
+    let done = channel(0).value;
+    g_done = done.handle;
+    let mut i = 0;
+    while (i < 100) {
+        must(release(spawn(streamClient, i + 1).value), "spawn client stream");
+        i = i + 1;
+    }
+    let mut fastMax = 0;
+    let mut k = 0;
+    while (k < 99) {
+        let us = must(recv(done), "stream done");
+        if (us > fastMax) { fastMax = us; }
+        k = k + 1;
+    }
+    let slowUs = must(recv(done), "slow done");
+    check(slowUs >= 290000, "G slow stream finished last");
+    check(openStreams(c) == 0, "G streams closed");
+    outln($"G multiplexing ok (fast max {fastMax} us, slow {slowUs} us)");
+
+    // H: small windows in both directions (4 KiB stream window) with 1 MiB bodies
+    mh(setDefaultLimit(limitStreamWindow(), 4096), "small window");
+    let c2 = connect2();
+    let s = request(c2, "POST", "/echo").value;
+    mh(addHeader(s, "host", "localhost"), "host");
+    mh(sendRequest(s, 1048576), "post head");
+    let b = buf(65536);
+    fill(b, 65536);
+    let mut sent = 0;
+    while (sent < 1048576) {
+        mh(writeBody(s, b, 65536), "post body");
+        sent = sent + 65536;
+    }
+    mh(finish(s), "post finish");
+    check(mh(awaitResponse(s), "post response") == 200, "post status");
+    let eb = buf(64);
+    check(bufferText(eb, mh(readAll(s, eb), "echo")) == "1048576", "H upload flow control");
+    mh(freeStream(s), "free");
+    let g = request(c2, "GET", "/big").value;
+    mh(addHeader(g, "host", "localhost"), "host");
+    mh(sendRequest(g, 0), "big send");
+    check(mh(awaitResponse(g), "big response") == 200, "big status");
+    let mut got = 0;
+    let mut open = true;
+    while (open) {
+        let r = readBody(g, b, 65536);
+        if (r.is_ok) {
+            got = got + r.value;
+            must(sleep(0), "yield");
+        } else {
+            check(r.error == HttpError::Eof, "big body");
+            open = false;
+        }
+    }
+    check(got == 1048576, "H download flow control");
+    mh(freeStream(g), "free");
+    mh(setDefaultLimit(limitStreamWindow(), 65535), "restore window");
+    outln("H flow control ok");
+
+    // I: RST_STREAM: the server handler observes the reset and every stream is released
+    let h = request(c2, "POST", "/hang").value;
+    mh(addHeader(h, "host", "localhost"), "host");
+    mh(sendRequest(h, -1), "hang head");
+    mh(writeBody(h, b, 100), "hang body");
+    must(sleep(50), "let the server start reading");
+    mh(resetStream(h, 8), "reset");
+    check(must(recv(resets), "server saw reset") == -1, "I server observed the reset");
+    mh(freeStream(h), "free");
+    must(sleep(20), "settle");
+    check(openStreams(c2) == 0, "I client streams released");
+    outln("I RST_STREAM ok");
+    mh(httpClose(c2), "close c2");
+
+    // J: GOAWAY: in-flight streams finish, new streams are refused, next() ends
+    let c3 = connect2();
+    g_conn = c3.handle;
+    let mut j = 0;
+    while (j < 3) {
+        must(release(spawn(streamClient, 1).value), "spawn slow");
+        j = j + 1;
+    }
+    must(sleep(50), "streams in flight");
+    check(get(c3, "/goaway") == "200 bye", "J goaway request");
+    let mut q = 0;
+    while (q < 3) {
+        check(must(recv(done), "slow finished") >= 290000, "J permitted stream finished");
+        q = q + 1;
+    }
+    let late = request(c3, "GET", "/");
+    let mut refused = !late.is_ok;
+    if (late.is_ok) {
+        mh(addHeader(late.value, "host", "localhost"), "host");
+        let sr = sendRequest(late.value, 0);
+        refused = !sr.is_ok && sr.error == HttpError::GoingAway;
+        mh(freeStream(late.value), "free");
+    }
+    check(refused, "J new stream refused after GOAWAY");
+    mh(httpClose(c3), "close c3");
+    outln("J GOAWAY ok");
+
+    // HPACK: RFC 7541 C.4.1-C.4.3 over one raw connection (Huffman strings + dynamic table)
+    let raw = tcpConnect("127.0.0.1", g_port).value;
+    let fb = buf(512);
+    let mut o = putHex(fb, 0, "505249202a20485454502f322e300d0a0d0a534d0d0a0d0a");
+    o = putHex(fb, o, "000000040000000000");
+    o = putHex(fb, o, "00001101050000000182868441" + "8cf1e3c2e5f23a6ba0ab90f4ff");
+    o = putHex(fb, o, "00000c0105000000038286" + "84be5886a8eb10649cbf");
+    o = putHex(fb, o, "00001801050000000582878" + "5bf408825a849e95ba97d7f8925a849e95bb8e8b4bf");
+    must(tcpWrite(raw, fb, o), "raw frames");
+    check(must(recv(hp), "C.4.1") == 1, "HPACK C.4.1");
+    check(must(recv(hp), "C.4.2") == 2, "HPACK C.4.2 (dynamic table)");
+    check(must(recv(hp), "C.4.3") == 3, "HPACK C.4.3 (dynamic table + Huffman)");
+    must(tcpClose(raw), "raw close");
+    outln("HPACK RFC 7541 vectors ok");
+
+    mh(httpClose(c), "close c");
+    must(listenerClose(l), "listener close");
+    must(join(acc), "accept loop");
+    must(sleep(100), "server connections wind down");
+    must(bufferFree(b), "free");
+    must(bufferFree(eb), "free");
+    must(bufferFree(fb), "free");
+    must(freeChannel(done), "free");
+    must(freeChannel(resets), "free");
+    must(freeChannel(hp), "free");
+    return 42;
+}
+
+pub func main() -> int {
+    let rt = runtimeCreate(4).value;
+    let r = must(runtimeRun(rt, rootTask, 0), "run");
+    check(r == 42, "root result");
+    must(runtimeShutdown(rt), "shutdown");
+    must(runtimeJoin(rt, 10000), "join");
+    must(runtimeDestroy(rt), "destroy");
+    outln($"live conns={httpStat(10)} exchanges={httpStat(11)} segments={httpStat(3)}");
+    check(httpStat(10) == 0 && httpStat(11) == 0 && httpStat(3) == 0, "no HTTP leaks");
+    outln("HTTP2 OK");
+    return 0;
+}
