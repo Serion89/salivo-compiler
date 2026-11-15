@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: FSL-1.1-Apache-2.0
+// SPDX-License-Identifier: FSL-1.1-ALv2
 //! Stage 34.11: Ecosystem Scale & Federation
 //! Production-grade federation engine providing:
 //! 1. Registry Identity & Capabilities (RFC 4122 v5 UUID + Ed25519 Authority Key)

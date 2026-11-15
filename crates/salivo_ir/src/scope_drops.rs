@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: FSL-1.1-Apache-2.0
+// SPDX-License-Identifier: FSL-1.1-ALv2
 //! Scope-end destruction for locals that provably own a collection.
 //!
 //! The Rust pipeline frees heap values only through explicit `drop(...)` calls. This pass adds the

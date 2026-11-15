@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: FSL-1.1-Apache-2.0
+# SPDX-License-Identifier: FSL-1.1-ALv2
 """kcWrites gate (D7.27): every x64 golden encoding, kcWrites against the registers its asm text writes.
 
     python writes_gate.py [--no-build]

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: FSL-1.1-Apache-2.0
+// SPDX-License-Identifier: FSL-1.1-ALv2
 // Stage 37.2 browser host for Salivo wasm32 modules (docs/STAGE_37_2_BROWSER.md).
 // Implements the `browser.*` imports declared in crates/salivo_backend/src/salivo_browser_abi.def
 // on top of the Stage 37.1 `salivo.*` imports. Runs in a browser page (ES module):

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: FSL-1.1-Apache-2.0
+# SPDX-License-Identifier: FSL-1.1-ALv2
 """Writes the third-party license notices that ship with Salivo.
 
 THIRD_PARTY_NOTICES.txt                   repo root and SDK: LLVM, the Rust crates compiled into the tools
@@ -65,7 +65,7 @@ def main():
     out = []
     out.append(
         "Salivo third-party notices\n\n"
-        "Salivo is licensed under FSL-1.1-Apache-2.0 (see LICENSE); std/ is Apache-2.0 (std/LICENSE). The Salivo SDK\n"
+        "Salivo is licensed under FSL-1.1-ALv2 (see LICENSE); std/ is Apache-2.0 (std/LICENSE). The Salivo SDK\n"
         "also contains the third-party software listed below, each under its own license.\n\n")
 
     # LLVM ----------------------------------------------------------------------------------

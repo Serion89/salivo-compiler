@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: FSL-1.1-Apache-2.0
+// SPDX-License-Identifier: FSL-1.1-ALv2
 /// SemanticType → LLVM Type lowering with interning.
 ///
 /// This module provides cached conversion from Salivo's `SemanticType` to

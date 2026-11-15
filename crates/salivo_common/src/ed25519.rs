@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: FSL-1.1-Apache-2.0
+// SPDX-License-Identifier: FSL-1.1-ALv2
 //! Ed25519 digital signature algorithm implementation (RFC 8032 compliant).
 //! Uses ed25519-dalek to perform cryptographically secure Ed25519 signing and verification.
 

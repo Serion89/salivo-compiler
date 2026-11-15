@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: FSL-1.1-Apache-2.0
+// SPDX-License-Identifier: FSL-1.1-ALv2
 use crate::cfg::ControlFlowGraph;
 use crate::ssa::{SsaFunction, SsaInstruction, SsaOperand, SsaTerminator, SsaVariableId};
 use std::collections::HashSet;

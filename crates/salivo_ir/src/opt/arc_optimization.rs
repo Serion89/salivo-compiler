@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: FSL-1.1-Apache-2.0
+// SPDX-License-Identifier: FSL-1.1-ALv2
 /// Automatic Reference Counting (ARC) Optimization for Salivo's SSA IR.
 ///
 /// This pass optimizes reference counting operations (`retain` and `release`) using metadata

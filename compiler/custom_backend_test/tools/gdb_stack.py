@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: FSL-1.1-Apache-2.0
+# SPDX-License-Identifier: FSL-1.1-ALv2
 """Phase 4 debugger gate (Linux): the call stack gdb shows at a crash of a Kiln-built executable.
 
     python compiler/custom_backend_test/tools/gdb_stack.py EXE --arch=x64|a64 [--expect=f1,f2,...] [--lines]

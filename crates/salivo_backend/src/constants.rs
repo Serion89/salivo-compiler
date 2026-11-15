@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: FSL-1.1-Apache-2.0
+// SPDX-License-Identifier: FSL-1.1-ALv2
 /// MirConstant → LLVM constant value lowering.
 ///
 /// This module converts integer, float, boolean, char, and string constants

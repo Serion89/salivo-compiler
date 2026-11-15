@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: FSL-1.1-Apache-2.0 */
+/* SPDX-License-Identifier: FSL-1.1-ALv2 */
 /* Stage 38.1 desktop canvas and Stage 38.2 2D game rendering on Linux (Salivo OS).
  *
  * Included by salivo_sys_runtime.c after salivo_gfx_runtime.inc (shares its error codes and string

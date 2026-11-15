@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: FSL-1.1-Apache-2.0 */
+/* SPDX-License-Identifier: FSL-1.1-ALv2 */
 /* Stage 38 salivo.std.sys: Windows system telemetry for Salivo programs.
  *
  * Process snapshots (NtQuerySystemInformation), performance counters (PDH, English counter

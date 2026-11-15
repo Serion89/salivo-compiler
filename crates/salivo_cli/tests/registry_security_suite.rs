@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: FSL-1.1-Apache-2.0
+// SPDX-License-Identifier: FSL-1.1-ALv2
 use salivo_cli::archive::PackageArchive;
 use salivo_cli::key_manager::KeyManager;
 use salivo_cli::manifest::validate_package_name;

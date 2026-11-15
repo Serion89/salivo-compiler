@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: FSL-1.1-Apache-2.0
+// SPDX-License-Identifier: FSL-1.1-ALv2
 //! Async desugaring (Stage 36.1). The self-hosted compiler runs the same transformation
 //! (`compiler/stage3/main.sal`, `desugarAsync`), so both compilers accept the same programs.
 //!

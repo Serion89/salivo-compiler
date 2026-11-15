@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: FSL-1.1-Apache-2.0
+# SPDX-License-Identifier: FSL-1.1-ALv2
 """Stage 37.2 (browser DOM + JavaScript FFI) and Stage 37.3 (reactive UI) verification.
 
 Builds the real test programs with the real toolchain (sf + the self-hosted Stage 3 compiler) at

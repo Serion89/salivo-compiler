@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: FSL-1.1-Apache-2.0
+// SPDX-License-Identifier: FSL-1.1-ALv2
 //! Runs the std library module tests in tests/stdlib (text, encoding, uuid, stats, datetime, json,
 //! csv, ini, template, log, regex, MongoDB offline). Each program asserts internally and prints
 //! "<name> ok". The live MongoDB test runs only when SALIVO_MONGO_URL is set.

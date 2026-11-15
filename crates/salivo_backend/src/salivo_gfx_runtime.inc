@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: FSL-1.1-Apache-2.0 */
+/* SPDX-License-Identifier: FSL-1.1-ALv2 */
 /* Stage 38.1 native desktop windowing / canvas and Stage 38.2 game rendering (Win32 + OpenGL).
  *
  * Included at the end of salivo_sys_runtime.c, so it shares that file's string helpers, error

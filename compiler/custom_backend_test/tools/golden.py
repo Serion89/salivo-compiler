@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: FSL-1.1-Apache-2.0
+# SPDX-License-Identifier: FSL-1.1-ALv2
 """Encoder golden tests.
 
     python golden.py gen   x64|a64   assemble the asm column with clang (dev only) and write golden_<isa>.txt

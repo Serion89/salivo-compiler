@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: FSL-1.1-Apache-2.0
+# SPDX-License-Identifier: FSL-1.1-ALv2
 """End-to-end check of the `spm new` project templates, with the toolchain in target/release.
 
   fullstack  scaffold; build the frontend (sf build . --target wasm32); run the backend (spm run);

@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: FSL-1.1-Apache-2.0
+# SPDX-License-Identifier: FSL-1.1-ALv2
 """Phase 2 self-host check: the Stage 3 compiler, round-tripped through LIR, must compile exactly
 like the original.
 

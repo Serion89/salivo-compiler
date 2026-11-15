@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: FSL-1.1-Apache-2.0
+// SPDX-License-Identifier: FSL-1.1-ALv2
 use salivo_common::error::{LexError, SemanticError};
 use std::fmt;
 // If ParseError is exposed from parser, we can import it, else we'll map on the fly.

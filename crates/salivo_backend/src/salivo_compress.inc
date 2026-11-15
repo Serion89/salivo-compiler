@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: FSL-1.1-Apache-2.0 */
+/* SPDX-License-Identifier: FSL-1.1-ALv2 */
 /*
  * salivo_compress.inc - DEFLATE (RFC 1951), zlib (RFC 1950), and gzip (RFC 1952) codec.
  * Pure C99, thread-safe (no written globals), no external dependencies.

@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: FSL-1.1-Apache-2.0
+# SPDX-License-Identifier: FSL-1.1-ALv2
 """Builds the distributable Salivo SDK for the host platform: dist/salivo-sdk-<version>-<platform>.zip on
 Windows (with "Salivo Setup.exe" and install.ps1), .tar.gz on Linux and macOS (with install.sh).
 
@@ -292,7 +292,7 @@ def build_linux_packages():
         spec = os.path.join(top, "salivo.spec")
         links = "\n".join("ln -s /opt/salivo/bin/%s %%{buildroot}/usr/bin/%s" % (t, t) for t in LINUX_TOOLS)
         with open(spec, "w") as fh:
-            fh.write("Name: salivo\nVersion: %s\nRelease: 1\nSummary: %s\nLicense: FSL-1.1-Apache-2.0\n"
+            fh.write("Name: salivo\nVersion: %s\nRelease: 1\nSummary: %s\nLicense: FSL-1.1-ALv2\n"
                      "URL: https://github.com/Serion89/Salivo\nRequires: clang\nRecommends: lld\n"
                      "AutoReqProv: no\n%%global debug_package %%{nil}\n%%global __os_install_post %%{nil}\n\n"
                      "%%description\n%s. The VS Code extension is in /opt/salivo/vscode.\n\n"

@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: FSL-1.1-Apache-2.0
+# SPDX-License-Identifier: FSL-1.1-ALv2
 """The phase 4 debugger probe: three Salivo frames, then an access violation (a read of address 0)
 in the innermost one. The source lives here, not as a .sal file, because a directory build of the
 sandbox compiles every .sal file under it.

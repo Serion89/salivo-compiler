@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: FSL-1.1-Apache-2.0
+# SPDX-License-Identifier: FSL-1.1-ALv2
 """Sampling profiler for Windows x64 executables (no admin, no debugger attach).
 
     python sample.py [--after=S] [--before=S] [--top=N] [--stacks] EXE [args...]

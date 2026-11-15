@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: FSL-1.1-Apache-2.0
+// SPDX-License-Identifier: FSL-1.1-ALv2
 //! Stage 35.4: Self-Hosting Bootstrap Stage 3 Freeze Integration Suite
 //!
 //! Comprehensive test suite validating:

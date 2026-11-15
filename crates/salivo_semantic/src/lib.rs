@@ -1,5 +1,5 @@
 #![allow(
-// SPDX-License-Identifier: FSL-1.1-Apache-2.0
+// SPDX-License-Identifier: FSL-1.1-ALv2
     clippy::manual_strip,
     clippy::collapsible_match,
     clippy::cloned_ref_to_slice_refs,

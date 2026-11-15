@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: FSL-1.1-Apache-2.0
+# SPDX-License-Identifier: FSL-1.1-ALv2
 """Stage 34.6 (cryptographic supply chain) and Stage 37.1 (wasm32 backend) verification.
 
 Runs the real test suites and the real toolchain, then writes two independent reports:

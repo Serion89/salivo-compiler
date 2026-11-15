@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: FSL-1.1-Apache-2.0 */
+/* SPDX-License-Identifier: FSL-1.1-ALv2 */
 /* std `rt*` intrinsics that the host backend lowers inline; Stage 3 links these instead. */
 #ifdef __wasm__
 #include "salivo_wasm_libc.h"

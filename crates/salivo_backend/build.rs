@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: FSL-1.1-Apache-2.0
+// SPDX-License-Identifier: FSL-1.1-ALv2
 // Build script for salivo_backend.
 //
 // Bypasses `llvm-config.exe` discovery failures on Windows by performing direct

@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: FSL-1.1-Apache-2.0
+# SPDX-License-Identifier: FSL-1.1-ALv2
 """Run a command inside a Windows Job Object with a memory cap, so a runaway compiler is killed
 instead of exhausting system commit (which has crashed the machine). Children inherit the job.
 

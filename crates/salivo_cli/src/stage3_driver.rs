@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: FSL-1.1-Apache-2.0
+// SPDX-License-Identifier: FSL-1.1-ALv2
 //! Drives the self-hosted Stage 3 compiler for `sf build` and `sf run`.
 //!
 //! Stage 3 is the default compiler for single-file programs. `sf` first runs its own front end and

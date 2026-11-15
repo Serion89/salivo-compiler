@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: FSL-1.1-Apache-2.0
+# SPDX-License-Identifier: FSL-1.1-ALv2
 """Stage 38.1 (native desktop windowing / canvas) and Stage 38.2 (2D/3D game bindings) verification.
 
 Builds the real test programs with sf + the self-hosted Stage 3 compiler at -O0..-O3, runs them on

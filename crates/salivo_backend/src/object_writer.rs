@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: FSL-1.1-Apache-2.0
+// SPDX-License-Identifier: FSL-1.1-ALv2
 /// Physical output file emission (.ll, .bc, .o, .s).
 ///
 /// Encapsulates LLVM file writer APIs, ensuring every module passes

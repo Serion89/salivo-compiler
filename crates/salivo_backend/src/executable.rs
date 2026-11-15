@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: FSL-1.1-Apache-2.0
+// SPDX-License-Identifier: FSL-1.1-ALv2
 /// End-to-end executable builder combining verification, object generation, and linking.
 use crate::diagnostics::BackendError;
 use crate::linker::{LinkerConfig, LinkerDriver};

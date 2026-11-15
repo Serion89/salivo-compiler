@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: FSL-1.1-Apache-2.0
+// SPDX-License-Identifier: FSL-1.1-ALv2
 // Real-browser end-to-end runner for Stage 37.2 / 37.3 (no npm dependencies).
 // Launches headless Chrome or Edge, drives it over the DevTools protocol with Node's built-in
 // WebSocket, serves the page, the host bridge, the module and HTTP fixtures from a local server,

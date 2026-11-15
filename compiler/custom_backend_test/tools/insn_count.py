@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: FSL-1.1-Apache-2.0
+# SPDX-License-Identifier: FSL-1.1-ALv2
 """Counts the instructions a Kiln executable runs in Kiln-compiled functions (phase 7e gate, D7.27).
 
     python insn_count.py X.exe --funcs FUNCS.txt [--cert X.json] [-- args]

@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: FSL-1.1-Apache-2.0
+# SPDX-License-Identifier: FSL-1.1-ALv2
 """Phase 4 debugger gate (Windows): the call stack dbghelp, the engine WinDbg and Visual Studio's
 native debugger share, reconstructs at a crash.
 

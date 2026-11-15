@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: FSL-1.1-Apache-2.0
+# SPDX-License-Identifier: FSL-1.1-ALv2
 """Stage 36.4 verification: unified database connection pooling (PostgreSQL, MySQL, SQLite) and the
 Stage 3 optimizer passes (SCCP, GVN, LICM). Runs the real programs in tests/stage36_4 against real
 servers in Docker and writes STAGE_36_4_VERIFICATION_REPORT.json.

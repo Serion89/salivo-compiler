@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: FSL-1.1-Apache-2.0
+// SPDX-License-Identifier: FSL-1.1-ALv2
 /// Backend diagnostic and error reporting.
 ///
 /// All backend errors are represented as structured `BackendError` values.

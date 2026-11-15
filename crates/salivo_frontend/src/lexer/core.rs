@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: FSL-1.1-Apache-2.0
+// SPDX-License-Identifier: FSL-1.1-ALv2
 use crate::lexer::token::{Token, TokenKind};
 use salivo_common::error::{LexError, LexErrorKind};
 use salivo_common::span::Span;

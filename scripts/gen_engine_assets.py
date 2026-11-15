@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: FSL-1.1-Apache-2.0
+# SPDX-License-Identifier: FSL-1.1-ALv2
 """Generates the Stage 38.3 test and example assets (deterministic; re-run to rebuild them).
 
   tests/stage38_3/assets/   sheet.png, colors.jpg, colors.gif, corrupt.png, beep.wav, blip.wav,

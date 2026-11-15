@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: FSL-1.1-Apache-2.0
+# SPDX-License-Identifier: FSL-1.1-ALv2
 """Stage 38.3 (engine layer: images, sprite sheets, animation, fonts, audio, 2D physics, tile maps,
 immediate-mode GUI, platformer example) verification.
 

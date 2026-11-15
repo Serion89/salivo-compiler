@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: FSL-1.1-Apache-2.0
+// SPDX-License-Identifier: FSL-1.1-ALv2
 //! Project templates of `spm new` / `spm init`: the `web` API package, the `game` package and the
 //! `fullstack` project (a native backend serving a WebAssembly frontend). Every generated program
 //! uses the standard library only (salivo.std.web, salivo.std.ui, salivo.std.game) and builds with

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: FSL-1.1-Apache-2.0
+// SPDX-License-Identifier: FSL-1.1-ALv2
 use crate::diagnostics::{
     format_lex_error, format_parse_error, format_semantic_error, CompilerError,
 };

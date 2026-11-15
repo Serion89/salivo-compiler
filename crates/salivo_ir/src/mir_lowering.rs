@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: FSL-1.1-Apache-2.0
+// SPDX-License-Identifier: FSL-1.1-ALv2
 use crate::hir::*;
 use crate::mir::*;
 use salivo_semantic::types::SemanticType;

@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: FSL-1.1-Apache-2.0 */
+/* SPDX-License-Identifier: FSL-1.1-ALv2 */
 /* Salivo Stage 36.1 - multi-threaded async I/O runtime.
  *
  * Canonical ABI: salivo_aio_abi.def (every exported function below is listed there; the Stage 36.1

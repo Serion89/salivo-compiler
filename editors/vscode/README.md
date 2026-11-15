@@ -156,4 +156,4 @@ Both installers check the SHA-256 of the download before installing.
 ## Links
 
 - Download, docs and source: [github.com/Serion89/Salivo](https://github.com/Serion89/Salivo)
-- License: FSL-1.1-Apache-2.0 (see LICENSE). Free to use, including commercial use that does not compete with Salivo.
+- License: FSL-1.1-ALv2 (see LICENSE). Free to use, including commercial use that does not compete with Salivo.

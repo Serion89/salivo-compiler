@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: FSL-1.1-Apache-2.0 */
+/* SPDX-License-Identifier: FSL-1.1-ALv2 */
 /* Stage 37.2: browser DOM + JavaScript FFI bridge for wasm32 modules (docs/STAGE_37_2_BROWSER.md).
  *
  * Linked into every wasm32 module next to salivo_wasm_runtime.c. wasm-ld drops the functions a

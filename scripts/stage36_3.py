@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: FSL-1.1-Apache-2.0
+# SPDX-License-Identifier: FSL-1.1-ALv2
 """Salivo Stage 36.3 certification driver - production web framework (salivo.std.web).
 
 Builds (or reuses) the self-hosted chain C0 -> C1 -> C2 -> C3, compiles every Stage 36.3 test,

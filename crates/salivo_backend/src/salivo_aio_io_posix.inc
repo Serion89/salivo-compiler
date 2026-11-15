@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: FSL-1.1-Apache-2.0 */
+/* SPDX-License-Identifier: FSL-1.1-ALv2 */
 /* Salivo Stage 36.1 async runtime - POSIX I/O backend (included by salivo_aio_runtime.c).
  *
  * Readiness model: sockets are non-blocking. An operation first tries the system call; on

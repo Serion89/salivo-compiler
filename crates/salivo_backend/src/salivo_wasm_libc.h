@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: FSL-1.1-Apache-2.0 */
+/* SPDX-License-Identifier: FSL-1.1-ALv2 */
 /* Stage 37.1: C prototypes matching the wasm32 runtime (salivo_wasm_runtime.c). Sizes are
  * long long because the Stage 3 IR declares these functions with i64 sizes; a size_t (i32)
  * prototype would give the same symbol two wasm signatures. */

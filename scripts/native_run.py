@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: FSL-1.1-Apache-2.0
+# SPDX-License-Identifier: FSL-1.1-ALv2
 """Run a native-backend binary for its target and pass through stdout, stderr and the exit code.
 
     python scripts/native_run.py <binary> [--target x86_64-windows|aarch64-linux|x86_64-linux] [args...]

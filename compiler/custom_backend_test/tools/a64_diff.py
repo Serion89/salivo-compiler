@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: FSL-1.1-Apache-2.0
+# SPDX-License-Identifier: FSL-1.1-ALv2
 """Linux oracle: Kiln's Linux code must behave like clang's build of the same IR.
 
     python compiler/custom_backend_test/tools/a64_diff.py [--arch=x64] [--no-build] [files.sal ...]

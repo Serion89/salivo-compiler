@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: FSL-1.1-Apache-2.0 */
+/* SPDX-License-Identifier: FSL-1.1-ALv2 */
 /* RSA PKCS#1 v1.5 with SHA-256 (JWT RS256), included at the end of salivo_task_runtime.c.
  *
  * Keys come from PEM (SubjectPublicKeyInfo, PKCS#1 public, PKCS#1 private, PKCS#8 private) or from a

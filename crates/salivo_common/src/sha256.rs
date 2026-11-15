@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: FSL-1.1-Apache-2.0
+// SPDX-License-Identifier: FSL-1.1-ALv2
 //! Standard SHA-256 implementation (FIPS 180-4).
 
 pub struct Sha256 {

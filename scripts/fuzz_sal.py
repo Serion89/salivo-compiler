@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: FSL-1.1-Apache-2.0
+# SPDX-License-Identifier: FSL-1.1-ALv2
 """Kiln codegen fuzzer (PLAN phase 4.5): random typed Salivo programs, LLVM against Kiln.
 
     python scripts/fuzz_sal.py [--count N] [--jobs J] [--seed S] [--minutes M] [--keep DIR] [--debug]

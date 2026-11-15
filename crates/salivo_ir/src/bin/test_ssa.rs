@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: FSL-1.1-Apache-2.0
+// SPDX-License-Identifier: FSL-1.1-ALv2
 use salivo_frontend::lexer::core::Lexer;
 use salivo_frontend::parser::Parser;
 use salivo_ir::cfg::CfgBuilder;

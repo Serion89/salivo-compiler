@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: FSL-1.1-Apache-2.0
+// SPDX-License-Identifier: FSL-1.1-ALv2
 //! Stage 34.12: Package Deprecation Machinery, Lifecycle Management & Migration Diagnostics
 //!
 //! Provides structured deprecation representations, SemVer-aware migration diagnostics,

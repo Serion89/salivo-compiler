@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: FSL-1.1-Apache-2.0
+// SPDX-License-Identifier: FSL-1.1-ALv2
 /// System linker driver for producing native executables.
 ///
 /// Invokes platform C compilers/linkers (clang, gcc, cc) to link generated

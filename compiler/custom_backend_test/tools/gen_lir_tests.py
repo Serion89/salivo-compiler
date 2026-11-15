@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: FSL-1.1-Apache-2.0
+# SPDX-License-Identifier: FSL-1.1-ALv2
 """Writes lir_tests/*.lir and lir_tests/bad/*.lir (canonical LIR text, expectations in comments).
 
 Expected values are computed here in Python, independently of the Salivo interpreter.

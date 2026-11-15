@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: FSL-1.1-Apache-2.0
+// SPDX-License-Identifier: FSL-1.1-ALv2
 //! Stage 36.1 async runtime ABI, read from the canonical definition file
 //! `crates/salivo_backend/src/salivo_aio_abi.def`. The semantic analyzer and the backend both use
 //! this reader, so neither keeps its own copy of the intrinsic table.

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: FSL-1.1-Apache-2.0
+// SPDX-License-Identifier: FSL-1.1-ALv2
 //! Stage 34.6: cryptographic supply chain.
 //!
 //! A publisher signs an [`Attestation`] that binds canonical package identity (name, version,

@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: FSL-1.1-Apache-2.0
+# SPDX-License-Identifier: FSL-1.1-ALv2
 """Phase 2 oracle: Stage 3 LLVM IR -> LIR -> LLVM IR must behave like the original.
 
     python compiler/custom_backend_test/tools/ll_diff.py [--no-build] [--native] [files.sal ...]

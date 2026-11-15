@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: FSL-1.1-Apache-2.0
+// SPDX-License-Identifier: FSL-1.1-ALv2
 /// Function declaration and definition lowering.
 ///
 /// This module is responsible for creating LLVM function skeletons,

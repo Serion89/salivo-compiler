@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: FSL-1.1-Apache-2.0
+// SPDX-License-Identifier: FSL-1.1-ALv2
 //! Caps the memory of `sf` and every compiler it starts. A runaway compiler that exhausts system
 //! commit can crash Windows (it has: CRITICAL_PROCESS_DIED / PAGE_FAULT_IN_NONPAGED_AREA). On
 //! Windows the process joins a Job Object with a per-process memory limit that child processes

@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: FSL-1.1-Apache-2.0
+# SPDX-License-Identifier: FSL-1.1-ALv2
 """D8.1 allocator harness: raw salivo_alloc / salivo_reallocate / salivo_deallocate at sizes 1 to 100 MB and
 alignments 8 to 4096, a block freed on another thread, page-region reuse and the live-allocation count.
 

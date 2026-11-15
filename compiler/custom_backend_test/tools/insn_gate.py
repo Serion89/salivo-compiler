@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: FSL-1.1-Apache-2.0
+# SPDX-License-Identifier: FSL-1.1-ALv2
 """Phase 7e gate 3 (D7.27): the certified instruction bound is never below what the program runs.
 
     python insn_gate.py [--fuzz N] [--seed S] [--keep DIR] [FILE.sal ...]

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: FSL-1.1-Apache-2.0
+// SPDX-License-Identifier: FSL-1.1-ALv2
 //! Stage 34.10: Production Release Engineering Test Suite
 //! Comprehensive property and integration verification for:
 //! 1. Release Channels & Metadata (nightly, beta, stable, LTS)

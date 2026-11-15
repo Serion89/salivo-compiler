@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: FSL-1.1-Apache-2.0
+# SPDX-License-Identifier: FSL-1.1-ALv2
 """Phase 6 benchmark gate: Kiln vs LLVM -O2 on the benchmarks/ suite (Windows x64).
 
 For each program, Stage 3 writes the .ll and its LLVM -O2 executable (the reference); the sandbox

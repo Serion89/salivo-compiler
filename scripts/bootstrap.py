@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: FSL-1.1-Apache-2.0
+# SPDX-License-Identifier: FSL-1.1-ALv2
 """
 Salivo Stage 35.4 — Self-Hosting Bootstrap Stage 3 Freeze Driver
 Authoritative cross-platform bootstrap script.

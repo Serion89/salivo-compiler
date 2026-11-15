@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: FSL-1.1-Apache-2.0
+# SPDX-License-Identifier: FSL-1.1-ALv2
 """Real-desktop E2E driver for Stage 38.1/38.2 (Windows): finds a window by title, captures its
 client area through the OS compositor (PrintWindow PW_RENDERFULLCONTENT, independent of the
 program's own OpenGL read-back) and sends real OS input with SendInput."""

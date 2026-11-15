@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: FSL-1.1-Apache-2.0 */
+/* SPDX-License-Identifier: FSL-1.1-ALv2 */
 /* Stage 37.1: freestanding wasm32 runtime for modules emitted by the Stage 3 compiler.
  *
  * Built with clang --target=wasm32-unknown-unknown -nostdlib -ffreestanding -fno-builtin.

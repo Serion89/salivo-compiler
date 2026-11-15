@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: FSL-1.1-Apache-2.0
+# SPDX-License-Identifier: FSL-1.1-ALv2
 """Runs the LIR tests: python compiler/custom_backend_test/tools/lir_tests.py [--no-build]
 
 lir_tests/*.lir must round-trip (parse, print == input without comment lines), verify, and run in

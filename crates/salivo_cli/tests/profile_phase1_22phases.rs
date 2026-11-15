@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: FSL-1.1-Apache-2.0
+// SPDX-License-Identifier: FSL-1.1-ALv2
 use inkwell::context::Context;
 use salivo_backend::linker::{LinkerConfig, LinkerDriver};
 use salivo_backend::object_writer::{ObjectWriter, OutputFileType};

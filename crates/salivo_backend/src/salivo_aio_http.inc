@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: FSL-1.1-Apache-2.0 */
+/* SPDX-License-Identifier: FSL-1.1-ALv2 */
 /* ============================================================================================
  * Salivo Stage 36.2 - HTTP/1.1 and HTTP/2 transport on the Stage 36.1 runtime.
  * Included by salivo_aio_runtime.c after the platform I/O backend. Design and guarantees:

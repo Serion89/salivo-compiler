@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: FSL-1.1-Apache-2.0
+# SPDX-License-Identifier: FSL-1.1-ALv2
 """Formatter safety check over the repository's Salivo sources (FORMATTER.md: semantics preservation).
 
 For every .sal file under std/, tests/, examples/ and compiler/ that `sf check` accepts:

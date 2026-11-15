@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: FSL-1.1-Apache-2.0
+// SPDX-License-Identifier: FSL-1.1-ALv2
 use crate::symbol_table::SymbolTable;
 use crate::types::SemanticType;
 use salivo_common::span::Span;

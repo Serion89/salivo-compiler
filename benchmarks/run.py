@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: FSL-1.1-Apache-2.0
+# SPDX-License-Identifier: FSL-1.1-ALv2
 """Kiln against LLVM (and against C where a reference exists) on the Salivo benchmark suites.
 
     python benchmarks/run.py [--suite bench50|bench100|gate|speed] [--runs 11] [--cpu N] [--only a,b] [--no-c]

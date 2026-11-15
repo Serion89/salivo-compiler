@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: FSL-1.1-Apache-2.0
+// SPDX-License-Identifier: FSL-1.1-ALv2
 use crate::mir::{BasicBlockId, MirConstant};
 use crate::opt::{OptimizationPass, OptimizationStats};
 use crate::ssa::{SsaFunction, SsaInstruction, SsaOperand, SsaProgram, SsaTerminator};

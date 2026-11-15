@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: FSL-1.1-Apache-2.0 */
+/* SPDX-License-Identifier: FSL-1.1-ALv2 */
 /* Salivo Stage 36.1 async runtime - platforms without a backend.
  *
  * Platforms without a Stage 36.1 backend (Windows IOCP, POSIX epoll/poll). Every entry point here fails with

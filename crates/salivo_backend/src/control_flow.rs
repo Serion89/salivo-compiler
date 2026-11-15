@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: FSL-1.1-Apache-2.0
+// SPDX-License-Identifier: FSL-1.1-ALv2
 /// SsaTerminator   LLVM control flow instruction lowering.
 ///
 /// This module is responsible for Pass 2c: Terminator Lowering.

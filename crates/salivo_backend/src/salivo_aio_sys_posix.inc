@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: FSL-1.1-Apache-2.0 */
+/* SPDX-License-Identifier: FSL-1.1-ALv2 */
 /* Salivo Stage 36.1 async runtime - POSIX system primitives (Linux, macOS, BSD).
  *
  * Everything the portable core (salivo_aio_runtime.c) needs from the OS apart from I/O:

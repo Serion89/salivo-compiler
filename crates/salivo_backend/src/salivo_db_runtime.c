@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: FSL-1.1-Apache-2.0 */
+/* SPDX-License-Identifier: FSL-1.1-ALv2 */
 /* Stage 36.4: unified database connection pooling with native PostgreSQL and MySQL wire-protocol
  * drivers and the embedded SQLite engine. ABI: salivo_db_abi.def (intrinsics `rtdb*`).
  *
