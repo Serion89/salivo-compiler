@@ -234,6 +234,20 @@ fn host_bmi2() -> bool {
     }
 }
 
+/// Whether this machine is an Intel CPU (Kiln pads against the JCC erratum only there under `--native`).
+fn host_intel() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        // SAFETY: cpuid is available on every x86_64 CPU
+        let r = unsafe { std::arch::x86_64::__cpuid(0) };
+        r.ebx == 0x756e_6547 && r.edx == 0x4965_6e69 && r.ecx == 0x6c65_746e
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
 fn opt_digit(level: SalivoOptLevel) -> &'static str {
     match level {
         SalivoOptLevel::Debug => "0",
@@ -284,6 +298,10 @@ pub fn compile(
         .env(
             "SALIVO_CPU_BMI2",
             if native_cpu && host_bmi2() { "1" } else { "0" },
+        )
+        .env(
+            "SALIVO_CPU_INTEL",
+            if native_cpu && host_intel() { "1" } else { "0" },
         )
         .env_remove("SALIVO_BOOTSTRAP_SELF");
     // Stage 3 runs clang through the shell; make a default LLVM install reachable like `sf` itself

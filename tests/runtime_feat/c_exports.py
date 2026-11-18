@@ -31,7 +31,7 @@ def run(path,defs):
             else: st.pop()
             continue
         if all(x[0] for x in st):
-            m=re.match(r'^(?:long long|char\s*\*|int64_t|uint64_t|double|int|void)\s*\*?\s*(salivo_\w+)\s*\(.*\)\s*\{',l)
+            m=re.match(r'^(?:long long|(?:const )?char\s*\*|int64_t|uint64_t|double|int|void|SalivoString|SalivoStrSlice)\s*\*?\s*((?:salivo_|rt)\w+)\s*\(.*\)\s*\{',l)
             if m: out.append(m.group(1))
     return st,out
 path=sys.argv[1]; defs=set(sys.argv[2].split(','))

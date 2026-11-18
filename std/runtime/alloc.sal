@@ -1,0 +1,334 @@
+module runtime.alloc;
+// SPDX-License-Identifier: Apache-2.0
+
+// =============================================================================
+// Phase 8, unit U3 (group 2): the C runtime's allocator, its ARC control blocks and rtpanic in Salivo.
+//
+// Exported (the symbols the program links; Stage 3's IR defines its own salivo_alloc and friends, so the C file is built
+// with -Dname=salivo_crt_name for eight names and Stage 3's intrinsic table maps rtalloc to salivo_crt_salivo_alloc):
+//   salivo_crt_salivo_alloc, _alloc_zeroed, _deallocate, _reallocate, _is_allocated, _get_active_allocations,
+//   salivo_crt_rtpanic, salivo_free, salivo_free_format_temp, salivo_get_format_temp_free_count, salivo_checked_add_len,
+//   salivo_alloc_format_buffer, salivo_arc_{weak_release_i, retain, release, init_i, retain_i, release_i, count_i,
+//   downgrade_i, upgrade_i, weak_count_i}.
+//
+// Block layout, as in the C: a 48-byte header in front of the user address (raw_ptr +0, user_ptr +8, size +16,
+// alignment +24, magic +32, class +40). Blocks of at most 512 bytes with alignment <= 16 come in 16-byte classes and are
+// recycled through a per-thread cache (head[32] at +0, count[32] at +256 of the thread-local block).
+// Runtime-module arithmetic wraps: a size that wraps reaches malloc as the same huge size_t the C passes (it fails).
+// =============================================================================
+
+extern "c" func salivo_alloc_x_malloc(n: int) -> int = "malloc";
+extern "c" func salivo_alloc_x_free(p: int) = "free";
+extern "c" func salivo_alloc_x_out_str(s: int) = "salivo_out_str";
+extern "c" func salivo_alloc_x_fflush(f: int) -> i32 = "fflush";
+extern "c" func salivo_alloc_x_exit(code: i32) = "_Exit";
+
+// the per-thread block cache: head[32] at +0, count[32] at +256
+threadlocal let mut salivo_alloc_tc: [int; 64];
+// +0 active allocations, +8 format temporaries freed, +16 1 once the statistics are known to be off
+shared let mut salivo_alloc_state: [int; 3];
+
+/// Prints "panic: <msg>" and ends the process without CRT teardown (worker threads may still run)
+pub func salivo_crt_rtpanic(p: int) {
+    salivo_alloc_x_out_str(rtstrtoptr("panic: "));
+    if (p == 0) {
+        salivo_alloc_x_out_str(rtstrtoptr("Assertion failed"));
+    } else {
+        salivo_alloc_x_out_str(p);
+    }
+    salivo_alloc_x_out_str(rtstrtoptr("\n"));
+    salivo_alloc_x_fflush(0);
+    salivo_alloc_x_exit(1);
+}
+
+/// The header of a live block at addr, else 0 (the C's salivo_get_valid_header)
+func salivo_alloc_header(addr: int) -> int {
+    if (addr == 0 || (addr > 0 && addr < 48)) { return 0; }
+    let h = addr - 48;
+    if (rtmemreadi64(h, 32) == 5999160056498572613 && rtmemreadi64(h, 8) == addr) { return h; }
+    return 0;
+}
+
+pub func salivo_crt_salivo_get_active_allocations() -> int {
+    return atomicLoad(salivo_alloc_state);
+}
+
+/// The hot case, written without a call: statistics off, a small block of the usual alignment, one waiting in this thread's cache
+pub func salivo_crt_salivo_alloc(size: int, alignment: int) -> int {
+    if (size > 0 && size <= 512 && alignment <= 16 && rtmemreadi64(salivo_alloc_state, 16) == 1) {
+        let cls = (size + 15) >> 4;
+        let tc = salivo_alloc_tc;
+        let raw = rtmemreadi64(tc, cls * 8 - 8);
+        if (raw != 0) {
+            rtmemwritei64(tc, cls * 8 - 8, rtmemreadi64(raw, 0));
+            rtmemwritei64(tc, cls * 8 + 248, rtmemreadi64(tc, cls * 8 + 248) - 1);
+            let user = raw + 48;
+            let mut al = alignment;
+            if (al < 8) { al = 8; }
+            rtmemwritei64(raw, 0, raw);
+            rtmemwritei64(raw, 8, user);
+            rtmemwritei64(raw, 16, size);
+            rtmemwritei64(raw, 24, al);
+            rtmemwritei64(raw, 32, 5999160056498572613);
+            rtmemwritei64(raw, 40, cls);
+            atomicAdd(salivo_alloc_state, 1);
+            return user;
+        }
+    }
+    // the general case is reached through a function value, so the hot path above stays a function of its own
+    return rtcallptr2(fnaddr_salivo_alloc_gen(), size, alignment);
+}
+
+func salivo_alloc_gen(size: int, alignment: int) -> int {
+    if (rtmemreadi64(salivo_alloc_state, 16) != 1) {
+        if (salivo_rtstr_stat(3, size) == 1) { rtmemwritei64(salivo_alloc_state, 16, 1); }
+    }
+    if (size <= 0) { return 0; }
+    let mut al = alignment;
+    if (al < 8) { al = 8; }
+    // blocks of a page or more start on a cache line
+    if (size >= 4096 && al < 64) { al = 64; }
+    if (al <= 16) {
+        let mut cls = 0;
+        let mut raw = 0;
+        if (size <= 512) {
+            cls = (size + 15) >> 4;
+            let tc = salivo_alloc_tc;
+            raw = rtmemreadi64(tc, (cls - 1) * 8);
+            if (raw != 0) {
+                rtmemwritei64(tc, (cls - 1) * 8, rtmemreadi64(raw, 0));
+                rtmemwritei64(tc, 256 + (cls - 1) * 8, rtmemreadi64(tc, 256 + (cls - 1) * 8) - 1);
+            } else {
+                raw = salivo_alloc_x_malloc(48 + cls * 16);
+            }
+        } else {
+            raw = salivo_alloc_x_malloc(48 + size);
+        }
+        if (raw == 0) { return 0; }
+        let user = raw + 48;
+        rtmemwritei64(raw, 0, raw);
+        rtmemwritei64(raw, 8, user);
+        rtmemwritei64(raw, 16, size);
+        rtmemwritei64(raw, 24, al);
+        rtmemwritei64(raw, 32, 5999160056498572613);
+        rtmemwritei64(raw, 40, cls);
+        atomicAdd(salivo_alloc_state, 1);
+        return user;
+    }
+    // alignment above 16: round it up to a power of two (above 2^62 no block can be had)
+    if (al > 4611686018427387904) { return 0; }
+    let mut align = al;
+    if ((align & (align - 1)) != 0) {
+        let mut a = 1;
+        while (a < align) { a = a << 1; }
+        align = a;
+    }
+    let raw = salivo_alloc_x_malloc(48 + align + size);
+    if (raw == 0) { return 0; }
+    let user = (raw + 48 + align - 1) & (0 - align);
+    let h = user - 48;
+    rtmemwritei64(h, 0, raw);
+    rtmemwritei64(h, 8, user);
+    rtmemwritei64(h, 16, size);
+    rtmemwritei64(h, 24, align);
+    rtmemwritei64(h, 32, 5999160056498572613);
+    rtmemwritei64(h, 40, 0);
+    atomicAdd(salivo_alloc_state, 1);
+    return user;
+}
+
+pub func salivo_crt_salivo_alloc_zeroed(size: int, alignment: int) -> int {
+    let addr = salivo_crt_salivo_alloc(size, alignment);
+    if (addr != 0) {
+        // zero eight words (64 bytes) per step, then the words and bytes that are left
+        let words = size >> 3;
+        let mut i = 0;
+        while (i + 8 <= words) {
+            let o = i << 3;
+            rtmemwritei64(addr, o, 0); rtmemwritei64(addr, o + 8, 0); rtmemwritei64(addr, o + 16, 0); rtmemwritei64(addr, o + 24, 0);
+            rtmemwritei64(addr, o + 32, 0); rtmemwritei64(addr, o + 40, 0); rtmemwritei64(addr, o + 48, 0); rtmemwritei64(addr, o + 56, 0);
+            i = i + 8;
+        }
+        while (i < words) { rtmemwritei64(addr, i << 3, 0); i = i + 1; }
+        let mut b = words << 3;
+        while (b < size) { rtmemwritebyte(addr, b, 0); b = b + 1; }
+    }
+    return addr;
+}
+
+/// The hot case, written without a call: a live small block goes back to this thread's cache
+pub func salivo_crt_salivo_deallocate(addr: int, size: int, alignment: int) {
+    if (addr > 48) {
+        let h = addr - 48;
+        if (rtmemreadi64(h, 32) == 5999160056498572613 && rtmemreadi64(h, 8) == addr) {
+            let cls = rtmemreadi64(h, 40);
+            if (cls >= 1 && cls <= 32 && rtmemreadi64(h, 0) == h) {
+                let tc = salivo_alloc_tc;
+                let n = rtmemreadi64(tc, cls * 8 + 248);
+                if (n < 64) {
+                    rtmemwritei64(h, 32, 0);
+                    rtmemwritei64(h, 0, rtmemreadi64(tc, cls * 8 - 8));
+                    rtmemwritei64(tc, cls * 8 - 8, h);
+                    rtmemwritei64(tc, cls * 8 + 248, n + 1);
+                    atomicAdd(salivo_alloc_state, 0 - 1);
+                    return;
+                }
+            }
+        }
+    }
+    rtcallptr1(fnaddr_salivo_alloc_free_gen(), addr);
+}
+
+func salivo_alloc_free_gen(addr: int) {
+    if (addr == 0) { return; }
+    let h = salivo_alloc_header(addr);
+    if (h == 0) { return; }
+    rtmemwritei64(h, 32, 0);
+    let cls = rtmemreadi64(h, 40);
+    let raw = rtmemreadi64(h, 0);
+    if (cls >= 1 && cls <= 32 && raw == h) {
+        let tc = salivo_alloc_tc;
+        let n = rtmemreadi64(tc, 256 + (cls - 1) * 8);
+        if (n < 64) {
+            rtmemwritei64(h, 0, rtmemreadi64(tc, (cls - 1) * 8));
+            rtmemwritei64(tc, (cls - 1) * 8, h);
+            rtmemwritei64(tc, 256 + (cls - 1) * 8, n + 1);
+            atomicAdd(salivo_alloc_state, 0 - 1);
+            return;
+        }
+    }
+    salivo_alloc_x_free(raw);
+    atomicAdd(salivo_alloc_state, 0 - 1);
+}
+
+pub func salivo_crt_salivo_is_allocated(addr: int) -> int {
+    if (salivo_alloc_header(addr) != 0) { return 1; }
+    return 0;
+}
+
+pub func salivo_crt_salivo_reallocate(addr: int, old_size: int, new_size: int, alignment: int) -> int {
+    if (addr == 0) { return salivo_crt_salivo_alloc(new_size, alignment); }
+    if (new_size <= 0) {
+        salivo_crt_salivo_deallocate(addr, old_size, alignment);
+        return 0;
+    }
+    let h = salivo_alloc_header(addr);
+    if (h != 0 && rtmemreadi64(h, 16) >= new_size) {
+        // in-place reuse: no heap allocation, no copy
+        rtmemwritei64(h, 16, new_size);
+        return addr;
+    }
+    let mut actual = old_size;
+    if (h != 0) { actual = rtmemreadi64(h, 16); }
+    let new_addr = salivo_crt_salivo_alloc(new_size, alignment);
+    if (new_addr == 0) { return 0; }
+    // actual is a size_t in the C: a negative old_size (no header) is huge
+    let mut copy = actual;
+    if (actual < 0 || actual > new_size) { copy = new_size; }
+    if (copy > 0) { salivo_rtstr_copy(addr, new_addr, copy); }
+    salivo_crt_salivo_deallocate(addr, old_size, alignment);
+    return new_addr;
+}
+
+pub func salivo_free(ptr: int) {
+    if (ptr != 0) { salivo_crt_salivo_deallocate(ptr, 0, 8); }
+}
+
+pub func salivo_free_format_temp(ptr: int) {
+    if (ptr == 0) { return; }
+    if (salivo_alloc_header(ptr) != 0) {
+        salivo_crt_salivo_deallocate(ptr, 0, 1);
+        atomicAdd(salivo_alloc_state + 8, 1);
+    }
+}
+
+pub func salivo_get_format_temp_free_count() -> int {
+    return atomicLoad(salivo_alloc_state + 8);
+}
+
+pub func salivo_checked_add_len(a: int, b: int) -> int {
+    if (b < 0 || a < 0) { salivo_crt_rtpanic(rtstrtoptr("runtime panic: formatted string length negative")); }
+    // both are non-negative: the unsigned sum is above LLONG_MAX - 1 exactly when this one is negative or LLONG_MAX
+    let sum = a + b;
+    if (sum < 0 || sum == 9223372036854775807) { salivo_crt_rtpanic(rtstrtoptr("runtime panic: formatted string allocation overflow")); }
+    return sum;
+}
+
+pub func salivo_alloc_format_buffer(total_len: int) -> int {
+    if (total_len < 0 || total_len >= 9223372036854775806) { salivo_crt_rtpanic(rtstrtoptr("runtime panic: formatted string allocation overflow")); }
+    return salivo_crt_salivo_alloc(total_len + 1, 1);
+}
+
+// -----------------------------------------------------------------------------
+// ARC control block: strong count at +0, weak count at +8 (the strong references jointly hold one weak reference,
+// so the block is freed when the weak count reaches 0)
+// -----------------------------------------------------------------------------
+
+pub func salivo_arc_weak_release_i(addr: int) -> int {
+    if (addr == 0) { return 0; }
+    let w = atomicAdd(addr + 8, 0 - 1) - 1;
+    if (w == 0) { salivo_crt_salivo_deallocate(addr, 0, 8); }
+    if (w < 0) { return 0; }
+    return w;
+}
+
+pub func salivo_arc_retain(ptr: int) {
+    if (ptr != 0) { atomicAdd(ptr, 1); }
+}
+
+pub func salivo_arc_release(ptr: int) {
+    if (ptr == 0) { return; }
+    if (atomicAdd(ptr, 0 - 1) - 1 == 0) { salivo_arc_weak_release_i(ptr); }
+}
+
+pub func salivo_arc_init_i(addr: int) -> int {
+    if (addr != 0) {
+        rtmemwritei64(addr, 0, 1);
+        rtmemwritei64(addr, 8, 1);
+    }
+    return addr;
+}
+
+pub func salivo_arc_retain_i(addr: int) -> int {
+    if (addr == 0) { return 0; }
+    return atomicAdd(addr, 1) + 1;
+}
+
+pub func salivo_arc_release_i(addr: int) -> int {
+    if (addr == 0) { return 0; }
+    let remaining = atomicAdd(addr, 0 - 1) - 1;
+    if (remaining == 0) { salivo_arc_weak_release_i(addr); }
+    if (remaining < 0) { return 0; }
+    return remaining;
+}
+
+pub func salivo_arc_count_i(addr: int) -> int {
+    if (addr == 0) { return 0; }
+    return atomicLoad(addr);
+}
+
+pub func salivo_arc_downgrade_i(addr: int) -> int {
+    if (addr == 0) { return 0; }
+    atomicAdd(addr + 8, 1);
+    return addr;
+}
+
+/// Takes a strong reference only while one still exists; returns the new strong count or 0
+pub func salivo_arc_upgrade_i(addr: int) -> int {
+    if (addr == 0) { return 0; }
+    while (true) {
+        let cur = atomicLoad(addr);
+        if (cur <= 0) { return 0; }
+        if (atomicCas(addr, cur, cur + 1) == cur) { return cur + 1; }
+    }
+    return 0;
+}
+
+/// Weak references excluding the one held jointly by the strong references
+pub func salivo_arc_weak_count_i(addr: int) -> int {
+    if (addr == 0) { return 0; }
+    let mut w = atomicLoad(addr + 8);
+    if (atomicLoad(addr) > 0) { w = w - 1; }
+    if (w < 0) { return 0; }
+    return w;
+}

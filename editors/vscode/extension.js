@@ -124,9 +124,9 @@ function promptInstallSdk(requiredBin = 'sf') {
         if (choice === 'Install Salivo SDK') {
             installSalivoSdk();
         } else if (choice === 'Download from GitHub') {
-            vscode.env.openExternal(vscode.Uri.parse('https://github.com/Serion89/salivo-sdk-public/releases/latest'));
+            vscode.env.openExternal(vscode.Uri.parse('https://github.com/Serion89/Salivo/releases/latest'));
         } else if (choice === 'Learn More') {
-            vscode.env.openExternal(vscode.Uri.parse('https://github.com/Serion89/salivo-sdk-public#readme'));
+            vscode.env.openExternal(vscode.Uri.parse('https://github.com/Serion89/Salivo#readme'));
         }
     });
 }
@@ -144,7 +144,7 @@ function installSalivoSdk() {
         installTerminal.sendText([
             "Write-Host '==> Finding the latest Salivo SDK...' -ForegroundColor Cyan",
             '[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12',
-            "$rel = Invoke-RestMethod -Uri 'https://api.github.com/repos/Serion89/salivo-sdk-public/releases/latest'",
+            "$rel = Invoke-RestMethod -Uri 'https://api.github.com/repos/Serion89/Salivo/releases/latest'",
             "$url = ($rel.assets | Where-Object { $_.name -like '*windows-x64.zip' } | Select-Object -First 1).browser_download_url",
             "Write-Host ('==> ' + $rel.tag_name + ': ' + $url) -ForegroundColor Cyan",
             "$zip = Join-Path $env:TEMP 'salivo-sdk.zip'",
@@ -159,7 +159,7 @@ function installSalivoSdk() {
         const installTerminal = vscode.window.createTerminal({ name: 'Salivo SDK Installer' });
         installTerminal.show();
         installTerminal.sendText(`sh -c 'echo "==> Downloading latest Salivo SDK for Linux..."; ` +
-            `url=$(curl -sSL https://api.github.com/repos/Serion89/salivo-sdk-public/releases/latest | grep -o "https://[^\\"]*linux-x64.tar.gz" | head -n 1) && ` +
+            `url=$(curl -sSL https://api.github.com/repos/Serion89/Salivo/releases/latest | grep -o "https://[^\\"]*linux-x64.tar.gz" | head -n 1) && ` +
             `curl -sSL "$url" -o /tmp/salivo-sdk.tar.gz && rm -rf /tmp/salivo-sdk && mkdir -p /tmp/salivo-sdk && ` +
             `tar -xzf /tmp/salivo-sdk.tar.gz -C /tmp/salivo-sdk && sh /tmp/salivo-sdk/*/install.sh'`);
     }

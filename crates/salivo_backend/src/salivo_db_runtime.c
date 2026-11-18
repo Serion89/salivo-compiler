@@ -90,7 +90,9 @@ static void net_init(void) {}
 #endif
 
 /* Strings handed to Salivo come from the program's string allocator (salivo_task_runtime.c). */
-void* salivo_rt_smalloc(long long n);
+/* D8.17-U3: the program string allocator of salivo_task_runtime.c (the Salivo salivo_rt_smalloc is IR when ported) */
+void* salivo_c_rt_smalloc(long long n);
+#define salivo_rt_smalloc salivo_c_rt_smalloc
 static char* out_str(const char* s, size_t n) {
     char* r = (char*)salivo_rt_smalloc((long long)n + 1);
     if (!r) return NULL;

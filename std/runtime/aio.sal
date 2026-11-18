@@ -1,0 +1,988 @@
+module runtime.aio;
+// SPDX-License-Identifier: Apache-2.0
+
+// =============================================================================
+// Phase 8, unit U4 (group 2): the portable core of the async runtime (crates/salivo_backend/src/salivo_aio_runtime.c) in
+// Salivo, same exported names and signatures (salivo_aio_abi.def): runtimes, workers, run queues and stealing, fibers (their
+// OS calls are in aiowin.sal / aiolinux.sal), waiters, timers, the blocking pool, tasks, channels, the sysmon thread, stats,
+// buffers, argument blocks, request heaps. The I/O (reactor, sockets, files) is in aiowin.sal / aiolinux.sal, HTTP in
+// aiohttp.sal.
+//
+// Every structure is a block of 8-byte words (a field is at a literal offset, written next to its use); locks, condition
+// variables and rwlocks are 64-byte slots of the OS file. Layouts:
+//   object      +0 type, +8 refs, +16 runtime, +24 destroy function value                                   (32 bytes)
+//   table slot  +0 object, +8 generation (u32), +12 next free (i32)                                         (16 bytes)
+//   task        object, +32 handle, +40 state, +48 sched, +56 cancel_req, +64 cancel_observed, +72 exit_reason, +80 wait_kind,
+//               +88 started, +96 fail_set, +104 running_on, +112 budget, +120 owns_arg, +128 fn, +136 arg, +144 result,
+//               +152 fail_code, +160 last_value, +168 last_os_error, +176 last_text, +184 fiber, +192 heap, +200 heap_own,
+//               +208 joiners, +216 qnext, +224 all_prev, +232 all_next, +240 last_peer (64 bytes), +304 frame stack
+//               pointer, +320 lock (64), +384 frame stack (1024 bytes)                                      (1408 bytes)
+//   waiter      +0 task, +8 parker, +16 fired, +24 value, +32 status, +40 prev, +48 next                       (64 bytes)
+//   timer       +0 deadline_ns, +8 seq, +16 heap index, +24 waiter, +32 callback                               (48 bytes)
+//   job         +0 run, +8 a, +16 b, +24 c, +32 p, +40 q, +48 result, +56 os_error, +64 state, +72 next, +80 waiter  (144 bytes)
+//   worker      +0 runtime, +8 id, +16 thread, +24 scheduler fiber, +32 current task, +40 heap_save (36 words), +328 qhead,
+//               +336 qtail, +344 qlen, +352 nfibers, +360 tick, +368 rng, +376 running_since_ns, +384 preempt,
+//               +392 preempted_since, +400 reported_since_ns, +408 runs, +416 busy_ns, +424 fibers (64), +960 qlock   (1024)
+//   channel     object, +32 cap, +40 buf, +48 bufcap, +56 head, +64 count, +72 closed, +80 text, +88 rq_h, +96 rq_t, +104 sq_h,
+//               +112 sq_t, +128 lock                                                                         (192 bytes)
+//   runtime     +0 handle, +8 slot, +16 inc, +24 state, +32 nworkers, +40 workers, +48 stack_size, +64 gq_head, +72 gq_tail,
+//               +80 gq_len, +104 nidle, +112 runnable, +136 all_tasks, +144 live_tasks, +152 shutting_down, +160 workers_exit,
+//               +168 net_inited, +184 slots, +192 tab_cap, +200 tab_used, +208 free_head, +224 heap, +232 heap_n, +240 heap_cap,
+//               +248 tm_seq, +256 reactor_deadline_ns, +264 reactor, +272 reactor thread, +280 reactor_running, +288 reactor_stop,
+//               +312 pool_head, +320 pool_tail, +328 pool_n, +336 pool_cap, +344 pool_slot_head, +352 pool_slot_tail,
+//               +360 pool_nthreads, +368 pool_stop, +376 pool_th, +400 mon thread, +408 mon_started, +416 mon_stop,
+//               +424 mon_sleeping, +432 slice_ms, +440 detect_ms, statistics +448 (st_created, st_destroyed, st_objects,
+//               st_switches, st_steals, st_violations, st_fibers, st_running, st_max_running, st_pending_io, st_chan_waiters,
+//               st_blocking, st_os_threads, st_waiting, st_chans, st_socks, st_files, st_pool_threads, st_timers_fired,
+//               st_preemptions: +448 + 8 * index), locks: gq +1024, idle +1088, idle cond +1152, tasks +1216, tasks cond +1280,
+//               tab rwlock +1344, timers +1408, pool +1472, pool cond +1536, mon +1600, mon cond +1664      (1728 bytes)
+// Process state, one zeroed block (salivo_aio_g): +0 TLS accessor, +8 heap_swap, +16 heap_release, +24 str_alloc, +32 block_free,
+// +40 heap_pool, +48 heap_pool_n, +56 started_runtimes, +64 buffers_live, +72 last_destroy_leaks, +128 heap pool lock,
+// +192 registry lock, +256 g_rts (32), +512 g_rt_inc (32), +768 on: the OS file's words.
+// Per-thread state: a threadlocal block of 32 words, reached only through an indirect call (salivo_aio_tb): a fiber may resume
+// on another thread, and a compiler may keep a thread-local address across a call (the C marks its accessors noinline).
+//   +0 worker, +8 last_value, +16 last_os_error, +24 last_text, +32 default runtime, +40 last_peer (64), +104 parker inited,
+//   +112 parker mutex (48), +160 parker condition (48)
+// A waiter, timer, job or I/O operation lives in a frame: a block of the task's 1 KB frame stack (any other thread: calloc),
+// freed in the order it was taken, one block per operation.
+// =============================================================================
+
+extern "c" func salivo_aio_x_calloc(n: int, m: int) -> int = "calloc";
+extern "c" func salivo_aio_x_malloc(n: int) -> int = "malloc";
+extern "c" func salivo_aio_x_realloc(p: int, n: int) -> int = "realloc";
+extern "c" func salivo_aio_x_free(p: int) = "free";
+extern "c" func salivo_aio_x_strlen(p: int) -> int = "strlen";
+extern "c" func salivo_aio_x_getenv(p: int) -> int = "getenv";
+extern "c" func salivo_aio_x_strtoll(p: int, e: int, b: i32) -> int = "strtoll";
+extern "c" func salivo_aio_x_set_offload_hook(p: int) = "salivo_c_set_offload_hook";
+
+shared let mut salivo_aio_cell: [int; 1];
+threadlocal let mut salivo_aio_tls: [int; 32];
+
+func salivo_aio_r(p: int, o: int) -> int { return rtmemreadi64(p, o); }
+func salivo_aio_w(p: int, o: int, v: int) { rtmemwritei64(p, o, v); }
+
+/// The process state block, made on first use
+func salivo_aio_g() -> int {
+    let g = atomicLoad(salivo_aio_cell);
+    if (g != 0) { return g; }
+    return salivo_aio_ginit();
+}
+
+func salivo_aio_ginit() -> int {
+    let cell = salivo_aio_cell;
+    let fresh = salivo_aio_x_calloc(1, 1280);
+    if (fresh == 0) { return 0; }
+    rtmemwritei64(fresh, 0, fnaddr_salivo_aio_tb_impl());
+    let prev = atomicCas(cell, 0, fresh);
+    if (prev != 0) {
+        salivo_aio_x_free(fresh);
+        return prev;
+    }
+    return fresh;
+}
+
+/// The address of this thread's block; only this function touches the thread-local (it is reached by an indirect call)
+func salivo_aio_tb_impl() -> int { return salivo_aio_tls; }
+
+func salivo_aio_tb() -> int {
+    return rtcallptr0(atomicLoad(salivo_aio_g()));
+}
+
+func salivo_aio_cur_worker() -> int { return rtmemreadi64(salivo_aio_tb(), 0); }
+
+func salivo_aio_cur_task() -> int {
+    let w = rtmemreadi64(salivo_aio_tb(), 0);
+    if (w == 0) { return 0; }
+    return rtmemreadi64(w, 32);
+}
+
+func salivo_aio_parker() -> int {
+    let tb = salivo_aio_tb();
+    if (rtmemreadi64(tb, 104) == 0) {
+        salivo_aio_os_mx_init(tb + 112);
+        salivo_aio_os_cv_init(tb + 160);
+        rtmemwritei64(tb, 104, 1);
+    }
+    return tb + 112;
+}
+
+/// A zeroed block of n bytes (a multiple of 8) from the calling task's frame stack, else from calloc
+func salivo_aio_frame(n: int) -> int {
+    let t = salivo_aio_cur_task();
+    if (t != 0) {
+        let sp = rtmemreadi64(t, 304);
+        if (sp + n <= 1024) {
+            rtmemwritei64(t, 304, sp + n);
+            let p = t + 384 + sp;
+            rtmemfill(p, 0, n);
+            return p;
+        }
+    }
+    return salivo_aio_x_calloc(1, n);
+}
+
+func salivo_aio_frame_free(p: int, n: int) {
+    let t = salivo_aio_cur_task();
+    if (t != 0) {
+        let base = t + 384;
+        if (p >= base) {
+            if (p < base + 1024) {
+                rtmemwritei64(t, 304, rtmemreadi64(t, 304) - n);
+                return;
+            }
+        }
+    }
+    salivo_aio_x_free(p);
+}
+
+func salivo_aio_inc(p: int, o: int) { atomicAdd(p + o, 1); }
+func salivo_aio_dec(p: int, o: int) { atomicAdd(p + o, 0 - 1); }
+
+/// A_CAS on a plain word: 1 when the word held e and now holds d
+func salivo_aio_cas(p: int, e: int, d: int) -> int {
+    if (atomicCas(p, e, d) == e) { return 1; }
+    return 0;
+}
+
+func salivo_aio_lock(m: int) { salivo_aio_os_mx_lock(m); }
+func salivo_aio_unlock(m: int) { salivo_aio_os_mx_unlock(m); }
+
+/// Writes a message to standard error (diagnostics only)
+func salivo_aio_stderr(msg: string) {
+    salivo_aio_os_stderr(rtstrtoptr(msg), len(msg));
+}
+
+func salivo_aio_env_int(name: string, dflt: int) -> int {
+    let v = salivo_aio_x_getenv(rtstrtoptr(name));
+    if (v == 0) { return dflt; }
+    if (rtmemreadbyte(v, 0) == 0) { return dflt; }
+    return salivo_aio_x_strtoll(v, 0, 10);
+}
+
+// ---- last value, last error, last text, last peer of the calling task, else of the calling thread ------------------------
+func salivo_aio_set_last(v: int) {
+    let t = salivo_aio_cur_task();
+    if (t != 0) { rtmemwritei64(t, 160, v); return; }
+    rtmemwritei64(salivo_aio_tb(), 8, v);
+}
+
+func salivo_aio_set_os_error(e: int) {
+    let t = salivo_aio_cur_task();
+    if (t != 0) { rtmemwritei64(t, 168, e); return; }
+    rtmemwritei64(salivo_aio_tb(), 16, e);
+}
+
+/// Takes ownership of the malloc'd text s (may be 0)
+func salivo_aio_set_last_text(s: int) {
+    let t = salivo_aio_cur_task();
+    let mut slot = 0;
+    if (t != 0) { slot = t + 176; } else { slot = salivo_aio_tb() + 24; }
+    salivo_aio_x_free(rtmemreadi64(slot, 0));
+    rtmemwritei64(slot, 0, s);
+}
+
+/// Copies the NUL-terminated text s (at most 63 bytes) to the last-peer slot
+func salivo_aio_set_last_peer(s: int) {
+    let t = salivo_aio_cur_task();
+    let mut dst = 0;
+    if (t != 0) { dst = t + 240; } else { dst = salivo_aio_tb() + 40; }
+    let mut n = salivo_aio_x_strlen(s);
+    if (n > 63) { n = 63; }
+    rtmemcopy(s, dst, n);
+    rtmemwritebyte(dst, n, 0);
+}
+
+func salivo_aio_violation(rt: int, what: string) {
+    salivo_aio_inc(rt, 488);
+    salivo_aio_stderr("[salivo-aio] scheduler invariant violated: " + what + "\n");
+}
+
+// ---- runtime registry and runtime resolution ---------------------------------------------------------------------------
+
+func salivo_aio_rt_from(h: int) -> int {
+    if ((h & 255) != 161) { return 0; }
+    let s = (h >> 8) & 255;
+    if (s >= 32) { return 0; }
+    let rt = atomicLoad(salivo_aio_g() + 256 + s * 8);
+    if (rt == 0) { return 0; }
+    if (rtmemreadi64(rt, 0) == h) { return rt; }
+    return 0;
+}
+
+func salivo_aio_rt_of_handle(h: int) -> int {
+    if (h <= 0) { return 0; }
+    let rt = atomicLoad(salivo_aio_g() + 256 + ((h >> 44) & 31) * 8);
+    if (rt == 0) { return 0; }
+    if (rtmemreadi64(rt, 16) == ((h >> 49) & 8191)) { return rt; }
+    return 0;
+}
+
+/// The runtime an operation without a handle applies to: the calling task's runtime, else the thread's runtimeUse() choice,
+/// else the only live runtime. A negative error code (Shutdown without any runtime, InvalidArgument for several) when there is none.
+func salivo_aio_ctx_rt() -> int {
+    let tb = salivo_aio_tb();
+    let w = rtmemreadi64(tb, 0);
+    if (w != 0) { return rtmemreadi64(w, 0); }
+    let d = rtmemreadi64(tb, 32);
+    if (d != 0) {
+        let rt = salivo_aio_rt_from(d);
+        if (rt != 0) { return rt; }
+    }
+    let g = salivo_aio_g();
+    let mut only = 0;
+    let mut n = 0;
+    salivo_aio_lock(g + 192);
+    let mut i = 0;
+    while (i < 32) {
+        let r = atomicLoad(g + 256 + i * 8);
+        if (r != 0) {
+            only = r;
+            n = n + 1;
+        }
+        i = i + 1;
+    }
+    salivo_aio_unlock(g + 192);
+    if (n == 1) { return only; }
+    if (n == 0) { return 0 - 9; }
+    return 0 - 7;
+}
+
+// ---- objects and the handle table --------------------------------------------------------------------------------------
+// Handle = inc << 49 | rt_slot << 44 | gen << 20 | (slot + 1); runtime handle = inc << 16 | rt_slot << 8 | 0xA1.
+
+func salivo_aio_obj_init(rt: int, o: int, ty: int, refs: int, destroy: int) {
+    rtmemwritei64(o, 0, ty);
+    atomicStore(o + 8, refs);
+    rtmemwritei64(o, 16, rt);
+    rtmemwritei64(o, 24, destroy);
+    salivo_aio_inc(rt, 464);
+}
+
+func salivo_aio_obj_ref(o: int) { atomicAdd(o + 8, 1); }
+
+func salivo_aio_obj_unref(o: int) {
+    if (atomicAdd(o + 8, 0 - 1) == 1) {
+        let rt = rtmemreadi64(o, 16);
+        rtcallptr1(rtmemreadi64(o, 24), o);
+        salivo_aio_dec(rt, 464);
+    }
+}
+
+/// Inserts the object into the handle table; its handle, or 0 when the table is full
+func salivo_aio_tab_insert(rt: int, o: int) -> int {
+    salivo_aio_os_rw_wrlock(rt + 1344);
+    let mut idx = 0;
+    let fh = rtmemreadi64(rt, 208);
+    if (fh >= 0) {
+        idx = fh;
+        rtmemwritei64(rt, 208, rtmemreadi32(rtmemreadi64(rt, 184) + idx * 16, 12));
+    } else {
+        if (rtmemreadi64(rt, 200) == rtmemreadi64(rt, 192)) {
+            let cap = rtmemreadi64(rt, 192);
+            let mut ncap = 1024;
+            if (cap != 0) { ncap = cap * 2; }
+            if (ncap > 1048574) { ncap = 1048574; }
+            if (ncap == cap) {
+                salivo_aio_os_rw_wrunlock(rt + 1344);
+                return 0;
+            }
+            let ns = salivo_aio_x_realloc(rtmemreadi64(rt, 184), 16 * ncap);
+            if (ns == 0) {
+                salivo_aio_os_rw_wrunlock(rt + 1344);
+                return 0;
+            }
+            rtmemfill(ns + 16 * cap, 0, 16 * (ncap - cap));
+            rtmemwritei64(rt, 184, ns);
+            rtmemwritei64(rt, 192, ncap);
+        }
+        idx = rtmemreadi64(rt, 200);
+        rtmemwritei64(rt, 200, idx + 1);
+    }
+    let s = rtmemreadi64(rt, 184) + idx * 16;
+    let mut gen = rtmemreadu32(s, 8);
+    if (gen == 0) { gen = 1; }
+    rtmemwritei64(s, 0, o);
+    rtmemwritei32(s, 8, gen);
+    rtmemwritei32(s, 12, 0 - 1);
+    let h = (rtmemreadi64(rt, 16) << 49) | (rtmemreadi64(rt, 8) << 44) | (gen << 20) | (idx + 1);
+    salivo_aio_os_rw_wrunlock(rt + 1344);
+    return h;
+}
+
+/// The table slot index of handle h, or -1 (the table lock is held)
+func salivo_aio_tab_decode(rt: int, h: int) -> int {
+    let i = (h & 1048575) - 1;
+    if (i < 0) { return 0 - 1; }
+    if (i >= rtmemreadi64(rt, 200)) { return 0 - 1; }
+    let s = rtmemreadi64(rt, 184) + i * 16;
+    if (rtmemreadi64(s, 0) == 0) { return 0 - 1; }
+    if (rtmemreadu32(s, 8) != ((h >> 20) & 16777215)) { return 0 - 1; }
+    return i;
+}
+
+/// A new reference to the object of handle h, or 0 for a stale, unknown or wrong-typed handle; type 0 = any
+func salivo_aio_lookup(h: int, ty: int) -> int {
+    let rt = salivo_aio_rt_of_handle(h);
+    if (rt == 0) { return 0; }
+    let mut o = 0;
+    salivo_aio_os_rw_rdlock(rt + 1344);
+    let idx = salivo_aio_tab_decode(rt, h);
+    if (idx >= 0) {
+        let c = rtmemreadi64(rtmemreadi64(rt, 184) + idx * 16, 0);
+        if (ty == 0 || rtmemreadi64(c, 0) == ty) {
+            salivo_aio_obj_ref(c);
+            o = c;
+        }
+    }
+    salivo_aio_os_rw_rdunlock(rt + 1344);
+    return o;
+}
+
+/// Removes the handle; the caller inherits the table's reference
+func salivo_aio_tab_remove(h: int, ty: int) -> int {
+    let rt = salivo_aio_rt_of_handle(h);
+    if (rt == 0) { return 0; }
+    let mut o = 0;
+    salivo_aio_os_rw_wrlock(rt + 1344);
+    let idx = salivo_aio_tab_decode(rt, h);
+    if (idx >= 0) {
+        let s = rtmemreadi64(rt, 184) + idx * 16;
+        let c = rtmemreadi64(s, 0);
+        if (ty == 0 || rtmemreadi64(c, 0) == ty) {
+            o = c;
+            rtmemwritei64(s, 0, 0);
+            let mut gen = (rtmemreadu32(s, 8) + 1) & 16777215;
+            if (gen == 0) { gen = 1; }
+            rtmemwritei32(s, 8, gen);
+            rtmemwritei32(s, 12, rtmemreadi64(rt, 208));
+            rtmemwritei64(rt, 208, idx);
+        }
+    }
+    salivo_aio_os_rw_wrunlock(rt + 1344);
+    return o;
+}
+
+// ---- scheduler -------------------------------------------------------------------------------------------------------------
+// States: task +40: 0 created, 1 runnable, 2 running, 3 waiting, 4 completed, 5 cancelled, 6 failed. Scheduling word +48: 0 idle,
+// 1 queued, 2 running, 3 notified, 4 done. Exit reason +72: 0 none, 1 yield, 2 park, 3 done. Wait kinds +80: 0 none, 1 io,
+// 2 timer, 3 channel, 4 join, 5 blocking.
+
+/// Appends task t to the queue whose head and tail words are at hp and tp
+func salivo_aio_q_push(hp: int, tp: int, t: int) {
+    rtmemwritei64(t, 216, 0);
+    let tail = rtmemreadi64(tp, 0);
+    if (tail != 0) { rtmemwritei64(tail, 216, t); } else { rtmemwritei64(hp, 0, t); }
+    rtmemwritei64(tp, 0, t);
+}
+
+func salivo_aio_q_pop(hp: int, tp: int) -> int {
+    let t = rtmemreadi64(hp, 0);
+    if (t != 0) {
+        let nx = rtmemreadi64(t, 216);
+        rtmemwritei64(hp, 0, nx);
+        if (nx == 0) { rtmemwritei64(tp, 0, 0); }
+        rtmemwritei64(t, 216, 0);
+    }
+    return t;
+}
+
+func salivo_aio_notify_idle(rt: int) {
+    if (atomicLoad(rt + 104) > 0) {
+        salivo_aio_lock(rt + 1088);
+        salivo_aio_os_cv_signal(rt + 1152);
+        salivo_aio_unlock(rt + 1088);
+    }
+}
+
+/// Local queue when called on one of this runtime's workers, global otherwise (to_global forces the global queue)
+func salivo_aio_enqueue(rt: int, t: int, to_global: int) {
+    let w = salivo_aio_cur_worker();
+    if (w != 0 && rtmemreadi64(w, 0) == rt && to_global == 0) {
+        salivo_aio_lock(w + 960);
+        salivo_aio_q_push(w + 328, w + 336, t);
+        atomicAdd(w + 344, 1);
+        salivo_aio_unlock(w + 960);
+    } else {
+        salivo_aio_lock(rt + 1024);
+        salivo_aio_q_push(rt + 64, rt + 72, t);
+        atomicAdd(rt + 80, 1);
+        salivo_aio_unlock(rt + 1024);
+    }
+    atomicAdd(rt + 112, 1);
+    salivo_aio_notify_idle(rt);
+}
+
+func salivo_aio_task_wake(t: int) {
+    let rt = rtmemreadi64(t, 16);
+    while (true) {
+        let s = atomicLoad(t + 48);
+        if (s == 2) {
+            if (salivo_aio_cas(t + 48, 2, 3) == 1) { return; }
+            continue;
+        }
+        if (s == 0) {
+            if (salivo_aio_cas(t + 48, 0, 1) == 1) {
+                atomicStore(t + 40, 1);
+                salivo_aio_enqueue(rt, t, 0);
+                return;
+            }
+            continue;
+        }
+        return;
+    }
+}
+
+func salivo_aio_pop_local(w: int) -> int {
+    if (atomicLoad(w + 344) == 0) { return 0; }
+    salivo_aio_lock(w + 960);
+    let t = salivo_aio_q_pop(w + 328, w + 336);
+    if (t != 0) { atomicAdd(w + 344, 0 - 1); }
+    salivo_aio_unlock(w + 960);
+    return t;
+}
+
+func salivo_aio_pop_global(rt: int) -> int {
+    if (atomicLoad(rt + 80) == 0) { return 0; }
+    salivo_aio_lock(rt + 1024);
+    let t = salivo_aio_q_pop(rt + 64, rt + 72);
+    if (t != 0) { atomicAdd(rt + 80, 0 - 1); }
+    salivo_aio_unlock(rt + 1024);
+    return t;
+}
+
+/// Steals half of a victim's local queue; returns one task and keeps the rest locally
+func salivo_aio_steal(rt: int, w: int) -> int {
+    let n = rtmemreadi64(rt, 32);
+    if (n < 2) { return 0; }
+    // xorshift64 on the worker's state; >> is arithmetic, so the logical shifts mask the sign copies
+    let mut x = rtmemreadi64(w, 368);
+    x = x ^ (x << 13);
+    x = x ^ ((x >> 7) & 144115188075855871);
+    x = x ^ (x << 17);
+    rtmemwritei64(w, 368, x);
+    // x mod n as an unsigned 64-bit value
+    let start = (((((x >> 1) & 9223372036854775807) % n) * 2) + (x & 1)) % n;
+    let workers = rtmemreadi64(rt, 40);
+    let mut i = 0;
+    while (i < n) {
+        let v = workers + ((start + i) % n) * 1024;
+        i = i + 1;
+        if (v == w) { continue; }
+        if (atomicLoad(v + 344) == 0) { continue; }
+        let tmp = salivo_aio_frame(16);
+        let mut took = 0;
+        salivo_aio_lock(v + 960);
+        let want = (atomicLoad(v + 344) + 1) / 2;
+        while (took < want) {
+            let t = salivo_aio_q_pop(v + 328, v + 336);
+            if (t == 0) { break; }
+            salivo_aio_q_push(tmp, tmp + 8, t);
+            took = took + 1;
+        }
+        if (took != 0) { atomicAdd(v + 344, 0 - took); }
+        salivo_aio_unlock(v + 960);
+        if (took == 0) {
+            salivo_aio_frame_free(tmp, 16);
+            continue;
+        }
+        salivo_aio_inc(rt, 480);
+        let first = salivo_aio_q_pop(tmp, tmp + 8);
+        if (rtmemreadi64(tmp, 0) != 0) {
+            salivo_aio_lock(w + 960);
+            while (rtmemreadi64(tmp, 0) != 0) {
+                let t2 = salivo_aio_q_pop(tmp, tmp + 8);
+                salivo_aio_q_push(w + 328, w + 336, t2);
+                atomicAdd(w + 344, 1);
+            }
+            salivo_aio_unlock(w + 960);
+        }
+        salivo_aio_frame_free(tmp, 16);
+        return first;
+    }
+    return 0;
+}
+
+func salivo_aio_next_task(rt: int, w: int) -> int {
+    let mut t = 0;
+    // Every 31st pick checks the global queue first, so injected and yielded tasks cannot be starved
+    let tick = rtmemreadi64(w, 360) + 1;
+    rtmemwritei64(w, 360, tick);
+    if ((tick & 4294967295) % 31 == 0) { t = salivo_aio_pop_global(rt); }
+    if (t == 0) { t = salivo_aio_pop_local(w); }
+    if (t == 0) { t = salivo_aio_pop_global(rt); }
+    if (t == 0) { t = salivo_aio_steal(rt, w); }
+    if (t != 0) { atomicAdd(rt + 112, 0 - 1); }
+    return t;
+}
+
+func salivo_aio_switch_to_scheduler() {
+    salivo_aio_os_fiber_switch(rtmemreadi64(salivo_aio_cur_worker(), 24));
+}
+
+/// The body of every fiber; the fiber is reused for successive tasks, so the task is re-read from the worker after every switch.
+/// It never returns.
+func salivo_aio_fiber_main(unused: int) -> int {
+    while (true) {
+        let t = salivo_aio_cur_task();
+        let res = rtcallptr1(rtmemreadi64(t, 128), rtmemreadi64(t, 136));
+        rtmemwritei64(t, 144, res);
+        rtmemwritei64(t, 72, 3);
+        salivo_aio_switch_to_scheduler();
+    }
+    return 0;
+}
+
+func salivo_aio_fiber_get(rt: int, w: int) -> int {
+    let n = rtmemreadi64(w, 352);
+    if (n > 0) {
+        rtmemwritei64(w, 352, n - 1);
+        return rtmemreadi64(w, 424 + (n - 1) * 8);
+    }
+    let f = salivo_aio_os_fiber_new(rtmemreadi64(rt, 48));
+    if (f != 0) { salivo_aio_inc(rt, 496); }
+    return f;
+}
+
+func salivo_aio_fiber_put(rt: int, w: int, f: int) {
+    let n = rtmemreadi64(w, 352);
+    if (n < 64) {
+        rtmemwritei64(w, 424 + n * 8, f);
+        rtmemwritei64(w, 352, n + 1);
+    } else {
+        salivo_aio_os_fiber_free(f);
+        salivo_aio_dec(rt, 496);
+    }
+}
+
+func salivo_aio_run_task(rt: int, w: int, t: int) {
+    if (salivo_aio_cas(t + 48, 1, 2) == 0) {
+        salivo_aio_violation(rt, "dequeued task was not in the QUEUED state");
+        return;
+    }
+    if (rtmemreadi64(t, 88) == 0 && atomicLoad(t + 56) != 0) {
+        // Cancelled before it ever ran: the body is never entered, so a handle it owned is released here
+        if (rtmemreadi64(t, 120) != 0) { salivo_aio_release_owned(rtmemreadi64(t, 136)); }
+        salivo_aio_task_finalize(rt, t, 5);
+        return;
+    }
+    if (salivo_aio_cas(t + 104, 0 - 1, rtmemreadi64(w, 8)) == 0) {
+        salivo_aio_violation(rt, "task already running on another worker");
+        return;
+    }
+    if (rtmemreadi64(t, 184) == 0) {
+        let f = salivo_aio_fiber_get(rt, w);
+        rtmemwritei64(t, 184, f);
+        if (f == 0) {
+            atomicStore(t + 104, 0 - 1);
+            rtmemwritei64(t, 96, 1);
+            rtmemwritei64(t, 152, 0 - 8);
+            if (rtmemreadi64(t, 120) != 0) { salivo_aio_release_owned(rtmemreadi64(t, 136)); }
+            salivo_aio_task_finalize(rt, t, 6);
+            return;
+        }
+    }
+    rtmemwritei64(t, 88, 1);
+    rtmemwritei64(t, 72, 0);
+    rtmemwritei64(t, 112, 128);
+    atomicStore(t + 40, 2);
+    let running = atomicAdd(rt + 504, 1) + 1;
+    let mut mx = atomicLoad(rt + 512);
+    while (running > mx) {
+        let prev = atomicCas(rt + 512, mx, running);
+        if (prev == mx) { break; }
+        mx = prev;
+    }
+    salivo_aio_mon_kick(rt);
+    rtmemwritei64(w, 32, t);
+    atomicStore(w + 384, 0);
+    let t0 = salivo_aio_os_now_ns();
+    atomicStore(w + 376, t0);
+    let g = salivo_aio_g();
+    if (rtmemreadi64(t, 192) != 0) { rtcallptr2(rtmemreadi64(g, 8), w + 40, rtmemreadi64(t, 192)); }
+    salivo_aio_os_fiber_switch(rtmemreadi64(t, 184));
+    if (rtmemreadi64(t, 192) != 0) { rtcallptr2(rtmemreadi64(g, 8), rtmemreadi64(t, 192), w + 40); }
+    // Back on the scheduler fiber: the task has fully switched out, so another worker may resume it
+    atomicStore(w + 376, 0);
+    atomicAdd(w + 416, salivo_aio_os_now_ns() - t0);
+    atomicAdd(w + 408, 1);
+    rtmemwritei64(w, 32, 0);
+    atomicAdd(rt + 504, 0 - 1);
+    atomicAdd(rt + 472, 1);
+    atomicStore(t + 104, 0 - 1);
+    let why = rtmemreadi64(t, 72);
+    if (why == 1) {
+        atomicStore(t + 40, 1);
+        atomicStore(t + 48, 1);
+        salivo_aio_enqueue(rt, t, 1);
+    } else if (why == 2) {
+        if (salivo_aio_cas(t + 48, 2, 0) == 0) {
+            // A wake arrived while the task was switching out (notified): run it again
+            atomicStore(t + 40, 1);
+            atomicStore(t + 48, 1);
+            salivo_aio_enqueue(rt, t, 0);
+        }
+    } else if (why == 3) {
+        salivo_aio_fiber_put(rt, w, rtmemreadi64(t, 184));
+        rtmemwritei64(t, 184, 0);
+        let mut fin = 4;
+        if (rtmemreadi64(t, 96) != 0) { fin = 6; } else if (rtmemreadi64(t, 64) != 0) { fin = 5; }
+        salivo_aio_task_finalize(rt, t, fin);
+    } else {
+        salivo_aio_violation(rt, "task switched out without an exit reason");
+    }
+}
+
+/// Parks the calling task until something wakes it. Must be called on the task's fiber.
+func salivo_aio_park_task(t: int, kind: int) {
+    let rt = rtmemreadi64(t, 16);
+    rtmemwritei64(t, 80, kind);
+    atomicStore(t + 40, 3);
+    salivo_aio_inc(rt, 552);
+    rtmemwritei64(t, 72, 2);
+    salivo_aio_switch_to_scheduler();
+    salivo_aio_dec(rt, 552);
+    rtmemwritei64(t, 80, 0);
+}
+
+// ---- waiters ---------------------------------------------------------------------------------------------------------------
+
+func salivo_aio_waiter_init(wp: int) {
+    rtmemfill(wp, 0, 64);
+    let t = salivo_aio_cur_task();
+    rtmemwritei64(wp, 0, t);
+    if (t == 0) { rtmemwritei64(wp, 8, salivo_aio_parker()); }
+}
+
+/// The caller holds the lock protecting the waiter (or a reference on its task)
+func salivo_aio_waiter_fire(wp: int) {
+    let t = rtmemreadi64(wp, 0);
+    if (t != 0) {
+        atomicStore(wp + 16, 1);
+        salivo_aio_task_wake(t);
+    } else {
+        let p = rtmemreadi64(wp, 8);
+        salivo_aio_lock(p);
+        atomicStore(wp + 16, 1);
+        salivo_aio_os_cv_broadcast(p + 48);
+        salivo_aio_unlock(p);
+    }
+}
+
+/// Waits until a (or b, may be 0) fires. 1 if fired, 0 if the calling task was cancelled first. OS threads wait until fired.
+func salivo_aio_wait2(a: int, b: int, kind: int, cancellable: int) -> int {
+    let t = rtmemreadi64(a, 0);
+    if (t != 0) {
+        while (true) {
+            if (atomicLoad(a + 16) != 0) { return 1; }
+            if (b != 0) {
+                if (atomicLoad(b + 16) != 0) { return 1; }
+            }
+            if (cancellable != 0) {
+                if (atomicLoad(t + 56) != 0) { return 0; }
+            }
+            salivo_aio_park_task(t, kind);
+        }
+    }
+    let p = rtmemreadi64(a, 8);
+    salivo_aio_lock(p);
+    while (true) {
+        if (atomicLoad(a + 16) != 0) { break; }
+        if (b != 0) {
+            if (atomicLoad(b + 16) != 0) { break; }
+        }
+        salivo_aio_os_cv_wait(p + 48, p);
+    }
+    salivo_aio_unlock(p);
+    return 1;
+}
+
+func salivo_aio_wait(wp: int, kind: int) -> int { return salivo_aio_wait2(wp, 0, kind, 1); }
+
+/// The waiter list has head word hp and tail word tp
+func salivo_aio_list_push(hp: int, tp: int, wp: int) {
+    rtmemwritei64(wp, 48, 0);
+    let tail = rtmemreadi64(tp, 0);
+    rtmemwritei64(wp, 40, tail);
+    if (tail != 0) { rtmemwritei64(tail, 48, wp); } else { rtmemwritei64(hp, 0, wp); }
+    rtmemwritei64(tp, 0, wp);
+}
+
+func salivo_aio_list_unlink(hp: int, tp: int, wp: int) {
+    let prev = rtmemreadi64(wp, 40);
+    let next = rtmemreadi64(wp, 48);
+    if (prev != 0) { rtmemwritei64(prev, 48, next); } else { rtmemwritei64(hp, 0, next); }
+    if (next != 0) { rtmemwritei64(next, 40, prev); } else { rtmemwritei64(tp, 0, prev); }
+    rtmemwritei64(wp, 40, 0);
+    rtmemwritei64(wp, 48, 0);
+}
+
+func salivo_aio_list_pop(hp: int, tp: int) -> int {
+    let wp = rtmemreadi64(hp, 0);
+    if (wp != 0) { salivo_aio_list_unlink(hp, tp, wp); }
+    return wp;
+}
+
+func salivo_aio_cancelled_here() -> int {
+    let t = salivo_aio_cur_task();
+    if (t != 0) { rtmemwritei64(t, 64, 1); }
+    return 0 - 5;
+}
+
+/// Cooperative budget: a task that keeps completing ready operations yields periodically
+func salivo_aio_coop() {
+    let t = salivo_aio_cur_task();
+    if (t != 0) {
+        let b = rtmemreadi64(t, 112) - 1;
+        rtmemwritei64(t, 112, b);
+        if (b <= 0) { salivo_aio_yield(); }
+    }
+}
+
+// ---- timers: a min-heap ordered by deadline, then arming order; serviced by the reactor thread ---------------------------
+
+func salivo_aio_tm_less(a: int, b: int) -> int {
+    let da = rtmemreadi64(a, 0);
+    let db = rtmemreadi64(b, 0);
+    if (da < db) { return 1; }
+    if (da == db) {
+        // seq is unsigned in the C; it never reaches 2^63
+        if (rtmemreadi64(a, 8) < rtmemreadi64(b, 8)) { return 1; }
+    }
+    return 0;
+}
+
+func salivo_aio_heap_set(rt: int, i: int, t: int) {
+    rtmemwritei64(rtmemreadi64(rt, 224) + i * 8, 0, t);
+    rtmemwritei64(t, 16, i);
+}
+
+func salivo_aio_heap_get(rt: int, i: int) -> int {
+    return rtmemreadi64(rtmemreadi64(rt, 224) + i * 8, 0);
+}
+
+func salivo_aio_heap_up(rt: int, i0: int) {
+    let mut i = i0;
+    let t = salivo_aio_heap_get(rt, i);
+    while (i > 0) {
+        let p = (i - 1) / 2;
+        if (salivo_aio_tm_less(t, salivo_aio_heap_get(rt, p)) == 0) { break; }
+        salivo_aio_heap_set(rt, i, salivo_aio_heap_get(rt, p));
+        i = p;
+    }
+    salivo_aio_heap_set(rt, i, t);
+}
+
+func salivo_aio_heap_down(rt: int, i0: int) {
+    let mut i = i0;
+    let t = salivo_aio_heap_get(rt, i);
+    let n = rtmemreadi64(rt, 232);
+    while (true) {
+        let l = 2 * i + 1;
+        let r = l + 1;
+        let mut m = i;
+        let mut best = t;
+        if (l < n) {
+            if (salivo_aio_tm_less(salivo_aio_heap_get(rt, l), best) == 1) { m = l; best = salivo_aio_heap_get(rt, l); }
+        }
+        if (r < n) {
+            if (salivo_aio_tm_less(salivo_aio_heap_get(rt, r), best) == 1) { m = r; best = salivo_aio_heap_get(rt, r); }
+        }
+        if (m == i) { break; }
+        salivo_aio_heap_set(rt, i, salivo_aio_heap_get(rt, m));
+        i = m;
+    }
+    salivo_aio_heap_set(rt, i, t);
+}
+
+func salivo_aio_heap_remove(rt: int, i: int) {
+    let gone = salivo_aio_heap_get(rt, i);
+    let n = rtmemreadi64(rt, 232) - 1;
+    rtmemwritei64(rt, 232, n);
+    if (i != n) {
+        salivo_aio_heap_set(rt, i, salivo_aio_heap_get(rt, n));
+        salivo_aio_heap_down(rt, i);
+        salivo_aio_heap_up(rt, rtmemreadi64(salivo_aio_heap_get(rt, i), 16));
+    }
+    rtmemwritei64(gone, 16, 0 - 1);
+}
+
+/// Absolute deadline ms milliseconds from now, saturating: a huge timeout means never
+func salivo_aio_deadline_after_ms(ms: int) -> int {
+    let now = salivo_aio_os_now_ns();
+    if (ms <= 0) { return now; }
+    if (ms > (9223372036854775807 - now) / 1000000) { return 9223372036854775807; }
+    return now + ms * 1000000;
+}
+
+/// Arms timer tm (waiter w or callback cb); 0 when the heap could not grow
+func salivo_aio_timer_arm_ex(rt: int, tm: int, wp: int, ms: int, cb: int) -> int {
+    let mut notify = 0;
+    rtmemwritei64(tm, 24, wp);
+    rtmemwritei64(tm, 32, cb);
+    salivo_aio_lock(rt + 1408);
+    if (rtmemreadi64(rt, 232) == rtmemreadi64(rt, 240)) {
+        let cap = rtmemreadi64(rt, 240);
+        let mut ncap = 256;
+        if (cap != 0) { ncap = cap * 2; }
+        let nh = salivo_aio_x_realloc(rtmemreadi64(rt, 224), 8 * ncap);
+        if (nh == 0) {
+            salivo_aio_unlock(rt + 1408);
+            rtmemwritei64(tm, 16, 0 - 1);
+            return 0;
+        }
+        rtmemwritei64(rt, 224, nh);
+        rtmemwritei64(rt, 240, ncap);
+    }
+    rtmemwritei64(tm, 0, salivo_aio_deadline_after_ms(ms));
+    let seq = rtmemreadi64(rt, 248);
+    rtmemwritei64(tm, 8, seq);
+    rtmemwritei64(rt, 248, seq + 1);
+    let n = rtmemreadi64(rt, 232) + 1;
+    rtmemwritei64(rt, 232, n);
+    salivo_aio_heap_set(rt, n - 1, tm);
+    salivo_aio_heap_up(rt, n - 1);
+    if (rtmemreadi64(tm, 16) == 0) {
+        if (rtmemreadi64(tm, 0) < rtmemreadi64(rt, 256)) { notify = 1; }
+    }
+    salivo_aio_unlock(rt + 1408);
+    if (notify != 0) { salivo_aio_os_reactor_notify(rt); }
+    return 1;
+}
+
+func salivo_aio_timer_arm(rt: int, tm: int, wp: int, ms: int) -> int {
+    return salivo_aio_timer_arm_ex(rt, tm, wp, ms, 0);
+}
+
+/// Always takes the timer lock, even if the timer already fired: this orders the task's return after the reactor's wake
+func salivo_aio_timer_disarm(rt: int, tm: int) {
+    salivo_aio_lock(rt + 1408);
+    let i = rtmemreadi64(tm, 16);
+    if (i >= 0) { salivo_aio_heap_remove(rt, i); }
+    salivo_aio_unlock(rt + 1408);
+}
+
+/// Reactor side: fires due timers, returns the next deadline (INT64_MAX when none)
+func salivo_aio_timers_run(rt: int) -> int {
+    salivo_aio_lock(rt + 1408);
+    let now = salivo_aio_os_now_ns();
+    while (rtmemreadi64(rt, 232) > 0) {
+        let tm = salivo_aio_heap_get(rt, 0);
+        if (rtmemreadi64(tm, 0) > now) { break; }
+        salivo_aio_heap_remove(rt, 0);
+        salivo_aio_inc(rt, 592);
+        let cb = rtmemreadi64(tm, 32);
+        if (cb != 0) { rtcallptr1(cb, tm); } else { salivo_aio_waiter_fire(rtmemreadi64(tm, 24)); }
+    }
+    let mut next = 9223372036854775807;
+    if (rtmemreadi64(rt, 232) > 0) { next = rtmemreadi64(salivo_aio_heap_get(rt, 0), 0); }
+    rtmemwritei64(rt, 256, next);
+    salivo_aio_unlock(rt + 1408);
+    return next;
+}
+
+// ---- blocking pool: a bounded queue and fixed threads ---------------------------------------------------------------------
+
+/// A pool thread; arg is the runtime
+func salivo_aio_pool_main(rt: int) -> int {
+    salivo_aio_inc(rt, 544);
+    salivo_thread_run_enter();
+    rtmemwritei64(salivo_aio_tb(), 32, rtmemreadi64(rt, 0));
+    salivo_aio_lock(rt + 1472);
+    while (true) {
+        while (true) {
+            if (rtmemreadi64(rt, 312) != 0) { break; }
+            if (rtmemreadi64(rt, 368) != 0) { break; }
+            salivo_aio_os_cv_wait(rt + 1536, rt + 1472);
+        }
+        let j = rtmemreadi64(rt, 312);
+        if (j == 0) { break; }
+        rtmemwritei64(rt, 312, rtmemreadi64(j, 72));
+        if (rtmemreadi64(rt, 312) == 0) { rtmemwritei64(rt, 320, 0); }
+        rtmemwritei64(rt, 328, rtmemreadi64(rt, 328) - 1);
+        rtmemwritei64(j, 64, 1);
+        let s = salivo_aio_list_pop(rt + 344, rt + 352);
+        if (s != 0) { salivo_aio_waiter_fire(s); }
+        salivo_aio_unlock(rt + 1472);
+        let r = rtcallptr1(rtmemreadi64(j, 0), j);
+        salivo_aio_lock(rt + 1472);
+        rtmemwritei64(j, 48, r);
+        rtmemwritei64(j, 64, 2);
+        salivo_aio_waiter_fire(j + 80);
+    }
+    salivo_aio_unlock(rt + 1472);
+    rtmemwritei64(salivo_aio_tb(), 32, 0);
+    salivo_thread_run_exit();
+    salivo_aio_dec(rt, 544);
+    return 0;
+}
+
+/// Runs job j (a 144-byte frame of the caller) on the pool and waits. A job still queued when the caller is cancelled is
+/// withdrawn (Cancelled); a running job cannot be interrupted, so its real result is returned.
+func salivo_aio_pool_run_ex(rt: int, j: int, cancellable: int) -> int {
+    if (atomicLoad(rt + 280) == 0) { return 0 - 9; }
+    salivo_aio_waiter_init(j + 80);
+    rtmemwritei64(j, 72, 0);
+    salivo_aio_lock(rt + 1472);
+    while (rtmemreadi64(rt, 328) >= rtmemreadi64(rt, 336)) {
+        // backpressure: wait for capacity, never grow
+        let sw = salivo_aio_frame(64);
+        salivo_aio_waiter_init(sw);
+        salivo_aio_list_push(rt + 344, rt + 352, sw);
+        salivo_aio_unlock(rt + 1472);
+        salivo_aio_wait2(sw, 0, 5, cancellable);
+        salivo_aio_lock(rt + 1472);
+        if (atomicLoad(sw + 16) == 0) {
+            salivo_aio_list_unlink(rt + 344, rt + 352, sw);
+            salivo_aio_unlock(rt + 1472);
+            salivo_aio_frame_free(sw, 64);
+            return salivo_aio_cancelled_here();
+        }
+        salivo_aio_frame_free(sw, 64);
+    }
+    if (rtmemreadi64(rt, 368) != 0) {
+        salivo_aio_unlock(rt + 1472);
+        return 0 - 9;
+    }
+    rtmemwritei64(j, 64, 0);
+    let tail = rtmemreadi64(rt, 320);
+    if (tail != 0) { rtmemwritei64(tail, 72, j); } else { rtmemwritei64(rt, 312, j); }
+    rtmemwritei64(rt, 320, j);
+    rtmemwritei64(rt, 328, rtmemreadi64(rt, 328) + 1);
+    salivo_aio_os_cv_signal(rt + 1536);
+    salivo_aio_unlock(rt + 1472);
+
+    salivo_aio_wait2(j + 80, 0, 5, cancellable);
+    salivo_aio_lock(rt + 1472);
+    if (atomicLoad(j + 96) == 0) {
+        if (rtmemreadi64(j, 64) == 0) {
+            // still queued: withdraw it
+            let mut pp = rt + 312;
+            let mut prev = 0;
+            while (rtmemreadi64(pp, 0) != 0 && rtmemreadi64(pp, 0) != j) {
+                prev = rtmemreadi64(pp, 0);
+                pp = prev + 72;
+            }
+            if (rtmemreadi64(pp, 0) != 0) {
+                rtmemwritei64(pp, 0, rtmemreadi64(j, 72));
+                if (rtmemreadi64(rt, 320) == j) { rtmemwritei64(rt, 320, prev); }
+                rtmemwritei64(rt, 328, rtmemreadi64(rt, 328) - 1);
+            }
+            let s = salivo_aio_list_pop(rt + 344, rt + 352);
+            if (s != 0) { salivo_aio_waiter_fire(s); }
+            salivo_aio_unlock(rt + 1472);
+            return salivo_aio_cancelled_here();
+        }
+        salivo_aio_unlock(rt + 1472);
+        salivo_aio_wait2(j + 80, 0, 5, 0);
+        salivo_aio_lock(rt + 1472);
+    }
+    salivo_aio_unlock(rt + 1472);
+    return rtmemreadi64(j, 48);
+}
+
+func salivo_aio_pool_run(rt: int, j: int) -> int { return salivo_aio_pool_run_ex(rt, j, 1); }
+
+func salivo_aio_job_user_fn(j: int) -> int {
+    return rtcallptr1(rtmemreadi64(j, 8), rtmemreadi64(j, 16));
+}

@@ -1,0 +1,128 @@
+module runtime.thread;
+// SPDX-License-Identifier: Apache-2.0
+
+// =============================================================================
+// Phase 8, unit U4 (group 1): the OS threads and the runtime hooks of crates/salivo_backend/src/salivo_task_runtime.c in
+// Salivo, same exported names and signatures: salivo_thread_spawn, salivo_thread_join, salivo_thread_hooks, salivo_rt_blocking.
+//
+// State: one cell of 4 words, shared by every thread, read with plain atomic loads (the C reads plain pointers):
+//   +0 thread enter hook, +8 thread exit hook (installed by the IR main through salivo_thread_hooks),
+//   +16 blocking hook (installed by a started Salivo async runtime through salivo_thread_set_blocking; the C async runtime
+//   keeps its own C variable, read through salivo_c_get_blocking_hook), +24 thread slot table.
+// The slot table (257 slots of 48 bytes, slot 0 unused) is allocated on first use and published with atomicCas:
+//   fn +0, arg +8, result +16, OS handle +24, finished flag +32. Handles are the slot numbers 1..256, as in the C.
+// The C takes no lock in spawn and join; neither does this port.
+// =============================================================================
+
+extern "c" func salivo_thread_x_calloc(n: int, m: int) -> int = "calloc";
+extern "c" func salivo_thread_x_free(p: int) = "free";
+extern "c" func salivo_thread_x_set_hooks(enter: int, exit_fn: int) = "salivo_c_set_thread_hooks";
+extern "c" func salivo_thread_x_blocking_hook() -> int = "salivo_c_get_blocking_hook";
+
+shared let mut salivo_thread_cell: [int; 4];
+
+/// The slot table, made on first use
+func salivo_thread_tab() -> int {
+    let c = salivo_thread_cell;
+    let t = atomicLoad(c + 24);
+    if (t != 0) { return t; }
+    let fresh = salivo_thread_x_calloc(257, 48);
+    if (fresh == 0) { return 0; }
+    let prev = atomicCas(c + 24, 0, fresh);
+    if (prev != 0) {
+        salivo_thread_x_free(fresh);
+        return prev;
+    }
+    return fresh;
+}
+
+pub func salivo_thread_hooks(enter: int, exit_fn: int) {
+    let c = salivo_thread_cell;
+    atomicStore(c, enter);
+    atomicStore(c + 8, exit_fn);
+    // the C async runtime (salivo_aio_runtime.c) calls the hooks from its own threads, through C variables
+    salivo_thread_x_set_hooks(enter, exit_fn);
+}
+
+/// Called by every runtime thread that can run Salivo code, at its start and end (the aio threads too)
+pub func salivo_thread_run_enter() {
+    let f = atomicLoad(salivo_thread_cell);
+    if (f != 0) { rtcallptr0(f); }
+}
+
+pub func salivo_thread_run_exit() {
+    let f = atomicLoad(salivo_thread_cell + 8);
+    if (f != 0) { rtcallptr0(f); }
+}
+
+/// Installed (or cleared with 0) by a started async runtime: called with the name of a blocking primitive
+pub func salivo_thread_set_blocking(f: int) {
+    atomicStore(salivo_thread_cell + 16, f);
+}
+
+pub func salivo_rt_blocking(what: int) {
+    let mut f = atomicLoad(salivo_thread_cell + 16);
+    if (f == 0) { f = salivo_thread_x_blocking_hook(); } // installed by the C async runtime while it is live
+    if (f != 0) { rtcallptr1(f, what); }
+}
+
+/// The OS start routine of a spawned thread (a Win32 DWORD WINAPI (LPVOID) or a pthread void* (void*)); the parameter is the slot
+func salivo_thread_os_proc(param: int) -> int {
+    if (param < 1) { return 0; }
+    if (param > 256) { return 0; }
+    let s = salivo_thread_tab() + param * 48;
+    let fn_addr = rtmemreadi64(s, 0);
+    let arg = rtmemreadi64(s, 8);
+    salivo_thread_run_enter();
+    let mut res = 0;
+    if (arg != 0) {
+        res = rtcallptr1(fn_addr, arg);
+    } else {
+        res = rtcallptr0(fn_addr);
+    }
+    salivo_thread_run_exit();
+    rtmemwritei64(s, 16, res);
+    rtmemwritei64(s, 32, 1);
+    return res;
+}
+
+pub func salivo_thread_spawn(fn_ptr: int, arg_ptr: int) -> int {
+    let t = salivo_thread_tab();
+    if (t == 0) { return 0 - 1; }
+    let mut i = 1;
+    while (i <= 256) {
+        let s = t + i * 48;
+        if (rtmemreadi64(s, 24) == 0) {
+            if (rtmemreadi64(s, 32) == 0) {
+                rtmemwritei64(s, 0, fn_ptr);
+                rtmemwritei64(s, 8, arg_ptr);
+                rtmemwritei64(s, 16, 0);
+                rtmemwritei64(s, 32, 0);
+                let h = salivo_thread_os_start(i);
+                if (h == 0) { return 0 - 1; }
+                rtmemwritei64(s, 24, h);
+                return i;
+            }
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+pub func salivo_thread_join(thread_handle: int) -> int {
+    salivo_rt_blocking(rtstrtoptr("thread_join"));
+    if (thread_handle < 1) { return 0 - 1; }
+    if (thread_handle > 256) { return 0 - 1; }
+    let s = salivo_thread_tab() + thread_handle * 48;
+    let h = rtmemreadi64(s, 24);
+    if (h == 0) {
+        if (rtmemreadi64(s, 32) == 0) { return 0 - 1; }
+    }
+    if (h != 0) {
+        salivo_thread_os_join(h);
+        rtmemwritei64(s, 24, 0);
+    }
+    let res = rtmemreadi64(s, 16);
+    rtmemwritei64(s, 32, 0);
+    return res;
+}

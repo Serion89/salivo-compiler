@@ -1,0 +1,847 @@
+module runtime.task;
+// SPDX-License-Identifier: Apache-2.0
+
+// =============================================================================
+// Phase 8, unit U3 (group 4): the task scheduler, structured-concurrency scopes, cancellation tokens, timers, the clock and
+// the pseudo-random generator of crates/salivo_backend/src/salivo_task_runtime.c in Salivo, same exported names and
+// signatures: salivo_task_* (19), salivo_scope_* (8), salivo_token_* (3), salivo_timer_* (4), salivo_runtime_process_timers,
+// salivo_time_now_ms, salivo_random_int. Channels are in chan.sal. The lock and the condition variable are the CRITICAL_SECTION /
+// CONDITION_VARIABLE or pthread_mutex_t / pthread_cond_t of the sync module (salivo_sync_os_*).
+//
+// State: one zeroed block of 290816 bytes allocated on first use and published with atomicCas (the loser frees its copy):
+//   +0 task mutex, +192 task condition variable (64 bytes each)
+//   +512 queue head, +520 queue tail, +528 queue count, +536 id of the last task handed out minus 1, +544 last poll result,
+//   +552 task table (20447544 bytes: 65537 slots of 312), +560 scope table (33691672 bytes: 257 slots of 131096),
+//   +568 timer generation, +576 timer spin lock
+//   +768 token table (257 x 12: id +0, cancelled +4, active +8), +4096 timer table (1024 x 24: id +0, active +8, expire +16),
+//   +28672 ready queue (65536 x 4)
+// The two big tables are allocated separately the first time a task or a scope is made, so a process that never spawns one
+// does not commit them (as in the C).
+// Task slot (312 bytes): id +0, state +4, active +8, running +12 (4 bytes each), fn +16, arg +24, result +32, scope id +40,
+// cancelled +44, failed +48, error text +52 (256 bytes). Scope slot (131096 bytes): id +0, active +4, task count +8,
+// completed count +12, cancelled +16, task ids +24 (16384 x 8). States: 0 created, 1 ready, 2 running, 3 pending,
+// 4 completed, 5 destroyed, 6 failed.
+// =============================================================================
+
+extern "c" func salivo_task_x_calloc(n: int, m: int) -> int = "calloc";
+extern "c" func salivo_task_x_malloc(n: int) -> int = "malloc";
+extern "c" func salivo_task_x_free(p: int) = "free";
+extern "c" func salivo_task_x_fatal() = "salivo_c_task_oom";
+
+shared let mut salivo_task_cell: [int; 1];
+threadlocal let mut salivo_task_cur: int = 0;
+threadlocal let mut salivo_task_seed: [int; 1];
+threadlocal let mut salivo_task_rbuf: [int; 1];
+
+/// The state block, made on first use (the mutex and condition variable are initialized before it is published)
+func salivo_task_st() -> int {
+    let t = atomicLoad(salivo_task_cell);
+    if (t != 0) { return t; }
+    return salivo_task_init();
+}
+
+func salivo_task_init() -> int {
+    let cell = salivo_task_cell;
+    let fresh = salivo_task_x_calloc(1, 290816);
+    if (fresh == 0) { salivo_task_x_fatal(); }
+    salivo_sync_os_mutex_init(fresh);
+    salivo_sync_os_cv_init(fresh + 192);
+    let prev = atomicCas(cell, 0, fresh);
+    if (prev != 0) {
+        salivo_sync_os_mutex_destroy(fresh);
+        salivo_task_x_free(fresh);
+        return prev;
+    }
+    return fresh;
+}
+
+/// A big table whose pointer is at st + off: allocated on first use, published with atomicCas
+func salivo_task_table(st: int, off: int, bytes: int) -> int {
+    let t = atomicLoad(st + off);
+    if (t != 0) { return t; }
+    let fresh = salivo_task_x_calloc(1, bytes);
+    if (fresh == 0) { salivo_task_x_fatal(); }
+    let prev = atomicCas(st + off, 0, fresh);
+    if (prev != 0) {
+        salivo_task_x_free(fresh);
+        return prev;
+    }
+    return fresh;
+}
+
+func salivo_task_ttab(st: int) -> int { return salivo_task_table(st, 552, 20447544); }
+func salivo_task_stab(st: int) -> int { return salivo_task_table(st, 560, 33691672); }
+
+/// A C int argument: the low 32 bits of an i64, sign-extended
+func salivo_task_i32(v: int) -> int {
+    return ((v & 4294967295) ^ 2147483648) - 2147483648;
+}
+
+func salivo_task_lock(st: int) { salivo_sync_os_mutex_lock(st); }
+func salivo_task_unlock(st: int) { salivo_sync_os_mutex_unlock(st); }
+func salivo_task_wait(st: int) { salivo_sync_os_cv_wait(st + 192, st); }
+func salivo_task_notify(st: int) { salivo_sync_os_cv_notify_all(st + 192); }
+
+/// A free task slot id, handed out round-robin from the last one; -1 when all 65536 are in use (the task lock is held)
+func salivo_task_alloc_slot(st: int, tt: int) -> int {
+    let next = rtmemreadi64(st, 536) + 1;
+    let mut i = 1;
+    while (i <= 65536) {
+        let id = ((next + i - 1) % 65536) + 1;
+        if (rtmemreadi32(tt + id * 312, 8) == 0) {
+            rtmemwritei64(st, 536, id - 1);
+            return id;
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+/// Makes a ready task and queues it; its id, or -1 when the queue is full or no slot is free. The task lock is held.
+func salivo_task_make(st: int, fn_ptr: int, arg: int, res: int, scope_id: int) -> int {
+    if (rtmemreadi64(st, 528) >= 65536) { return 0 - 1; }
+    let tt = salivo_task_ttab(st);
+    let id = salivo_task_alloc_slot(st, tt);
+    if (id < 0) { return 0 - 1; }
+    let s = tt + id * 312;
+    rtmemwritei32(s, 0, id);
+    rtmemwritei32(s, 4, 1);
+    rtmemwritei32(s, 8, 1);
+    rtmemwritei64(s, 16, fn_ptr);
+    rtmemwritei64(s, 24, arg);
+    rtmemwritei64(s, 32, res);
+    rtmemwritei32(s, 40, scope_id);
+    rtmemwritei32(s, 44, 0);
+    rtmemwritei32(s, 48, 0);
+    rtmemwritebyte(s, 52, 0);
+    let tail = rtmemreadi64(st, 520);
+    rtmemwritei32(st + 28672, tail * 4, id);
+    rtmemwritei64(st, 520, (tail + 1) % 65536);
+    rtmemwritei64(st, 528, rtmemreadi64(st, 528) + 1);
+    return id;
+}
+
+pub func salivo_task_spawn(task_id: int) -> int {
+    let st = salivo_task_st();
+    salivo_task_lock(st);
+    let id = salivo_task_make(st, 0, 0, task_id, 0);
+    salivo_task_unlock(st);
+    return id;
+}
+
+pub func salivo_task_spawn_val(res_val: int) -> int {
+    let st = salivo_task_st();
+    salivo_task_lock(st);
+    let id = salivo_task_make(st, 0, 0, res_val, 0);
+    salivo_task_unlock(st);
+    return id;
+}
+
+pub func salivo_task_spawn_fn(fn_ptr: int, arg_val: int) -> int {
+    let st = salivo_task_st();
+    salivo_task_lock(st);
+    let id = salivo_task_make(st, fn_ptr, arg_val, 0, 0);
+    salivo_task_unlock(st);
+    return id;
+}
+
+pub func salivo_task_fail(task_id: int, msg: int) -> int {
+    let st = salivo_task_st();
+    salivo_task_lock(st);
+    let tt = salivo_task_ttab(st);
+    let mut id = task_id;
+    if (id < 1 || id > 65536 || rtmemreadi32(tt + id * 312, 8) == 0) {
+        let cur = salivo_task_cur;
+        if (cur >= 1 && cur <= 65536 && rtmemreadi32(tt + cur * 312, 8) != 0) {
+            id = cur;
+        } else {
+            salivo_task_unlock(st);
+            return 0 - 1;
+        }
+    }
+    let s = tt + id * 312;
+    if (rtmemreadi32(s, 44) != 0 || rtmemreadi32(s, 4) >= 4) {
+        salivo_task_unlock(st);
+        return 0 - 1;
+    }
+    rtmemwritei32(s, 4, 6);
+    rtmemwritei32(s, 48, 1);
+    let p = msg;
+    if (p != 0) {
+        // strncpy(error, msg, 255) and a NUL after it
+        let mut i = 0;
+        while (i < 255) {
+            let c = rtmemreadbyte(p, i);
+            if (c == 0) { break; }
+            rtmemwritebyte(s, 52 + i, c);
+            i = i + 1;
+        }
+        rtmemwritebyte(s, 52 + i, 0);
+    } else {
+        rtmemcopy(rtstrtoptr("Task failed"), s + 52, 12);
+    }
+    salivo_task_unlock(st);
+    return 0;
+}
+
+pub func salivo_task_is_failed(task_id: int) -> int {
+    let st = salivo_task_st();
+    salivo_task_lock(st);
+    if (task_id < 1 || task_id > 65536) {
+        salivo_task_unlock(st);
+        return 0;
+    }
+    let s = salivo_task_ttab(st) + task_id * 312;
+    let mut r = 0;
+    if (rtmemreadi32(s, 48) != 0 || rtmemreadi32(s, 4) == 6) { r = 1; }
+    salivo_task_unlock(st);
+    return r;
+}
+
+pub func salivo_task_enqueue_ready(task_id_in: int) -> int {
+    let task_id = salivo_task_i32(task_id_in);
+    let st = salivo_task_st();
+    salivo_task_lock(st);
+    if (task_id < 1 || task_id > 65536) {
+        salivo_task_unlock(st);
+        return 0 - 1;
+    }
+    let s = salivo_task_ttab(st) + task_id * 312;
+    if (rtmemreadi32(s, 8) == 0 || rtmemreadi32(s, 44) != 0 || rtmemreadi32(s, 4) >= 4 || rtmemreadi32(s, 12) != 0) {
+        salivo_task_unlock(st);
+        return 0 - 1;
+    }
+    if (rtmemreadi64(st, 528) >= 65536) {
+        salivo_task_unlock(st);
+        return 0 - 1;
+    }
+    let tail = rtmemreadi64(st, 520);
+    rtmemwritei32(st + 28672, tail * 4, task_id);
+    rtmemwritei64(st, 520, (tail + 1) % 65536);
+    rtmemwritei64(st, 528, rtmemreadi64(st, 528) + 1);
+    salivo_task_unlock(st);
+    return 0;
+}
+
+pub func salivo_task_dequeue_ready() -> int {
+    let st = salivo_task_st();
+    salivo_task_lock(st);
+    if (rtmemreadi64(st, 528) <= 0) {
+        salivo_task_unlock(st);
+        return 0;
+    }
+    let head = rtmemreadi64(st, 512);
+    let id = rtmemreadi32(st + 28672, head * 4);
+    rtmemwritei64(st, 512, (head + 1) % 65536);
+    rtmemwritei64(st, 528, rtmemreadi64(st, 528) - 1);
+    salivo_task_unlock(st);
+    return id;
+}
+
+pub func salivo_task_ready_queue_empty() -> int {
+    let st = salivo_task_st();
+    salivo_task_lock(st);
+    let mut r = 0;
+    if (rtmemreadi64(st, 528) == 0) { r = 1; }
+    salivo_task_unlock(st);
+    return r;
+}
+
+pub func salivo_task_ready_queue_size() -> int {
+    let st = salivo_task_st();
+    salivo_task_lock(st);
+    let r = rtmemreadi64(st, 528);
+    salivo_task_unlock(st);
+    return r;
+}
+
+pub func salivo_task_get_state(task_id_in: int) -> int {
+    let task_id = salivo_task_i32(task_id_in);
+    let st = salivo_task_st();
+    salivo_task_lock(st);
+    if (task_id < 1 || task_id > 65536) {
+        salivo_task_unlock(st);
+        return 0;
+    }
+    let s = salivo_task_ttab(st) + task_id * 312;
+    if (rtmemreadi32(s, 8) == 0) {
+        salivo_task_unlock(st);
+        return 0;
+    }
+    let r = rtmemreadi32(s, 4);
+    salivo_task_unlock(st);
+    return r;
+}
+
+pub func salivo_task_set_state(task_id_in: int, state_in: int) -> int {
+    let task_id = salivo_task_i32(task_id_in);
+    let state = salivo_task_i32(state_in);
+    let st = salivo_task_st();
+    salivo_task_lock(st);
+    if (task_id < 1 || task_id > 65536) {
+        salivo_task_unlock(st);
+        return 0 - 1;
+    }
+    let s = salivo_task_ttab(st) + task_id * 312;
+    if (rtmemreadi32(s, 8) == 0 || state < 0 || state > 6) {
+        salivo_task_unlock(st);
+        return 0 - 1;
+    }
+    let cur = rtmemreadi32(s, 4);
+    let mut valid = false;
+    if (cur == state) { valid = true; }
+    else if (cur == 0 && state == 1) { valid = true; }
+    else if (cur == 1 && state == 2) { valid = true; }
+    else if (cur == 2 && state == 3) { valid = true; }
+    else if (cur == 2 && state == 4) { valid = true; }
+    else if (cur == 2 && state == 6) { valid = true; }
+    else if (cur == 3 && state == 1) { valid = true; }
+    else if (state == 5) { valid = true; }
+    if (!valid) {
+        salivo_task_unlock(st);
+        return 0 - 1;
+    }
+    rtmemwritei32(s, 4, state);
+    if (state == 5) { rtmemwritei32(s, 8, 0); }
+    salivo_task_notify(st);
+    salivo_task_unlock(st);
+    return 0;
+}
+
+pub func salivo_task_destroy(task_id_in: int) -> int {
+    let task_id = salivo_task_i32(task_id_in);
+    let st = salivo_task_st();
+    salivo_task_lock(st);
+    if (task_id < 1 || task_id > 65536) {
+        salivo_task_unlock(st);
+        return 0 - 1;
+    }
+    let s = salivo_task_ttab(st) + task_id * 312;
+    rtmemwritei32(s, 44, 1);
+    rtmemwritei32(s, 4, 5);
+    if (rtmemreadi32(s, 12) == 0) { rtmemwritei32(s, 8, 0); }
+    salivo_task_notify(st);
+    salivo_task_unlock(st);
+    return 0;
+}
+
+pub func salivo_task_execute(task_id: int) -> int {
+    let st = salivo_task_st();
+    salivo_task_lock(st);
+    if (task_id < 1 || task_id > 65536) {
+        salivo_task_unlock(st);
+        return 0;
+    }
+    let tt = salivo_task_ttab(st);
+    let s = tt + task_id * 312;
+    if (rtmemreadi32(s, 8) == 0) {
+        salivo_task_unlock(st);
+        return 0;
+    }
+    // another thread is running this task: wait on the condition variable
+    while (rtmemreadi32(s, 8) != 0 && rtmemreadi32(s, 4) == 2 && rtmemreadi32(s, 12) != 0) {
+        salivo_task_wait(st);
+        if (rtmemreadi32(s, 8) == 0) {
+            salivo_task_unlock(st);
+            return 0;
+        }
+    }
+    if (rtmemreadi32(s, 44) != 0 || rtmemreadi32(s, 4) == 5) {
+        rtmemwritei32(s, 4, 5);
+        if (rtmemreadi32(s, 12) == 0) { rtmemwritei32(s, 8, 0); }
+        salivo_task_unlock(st);
+        return 0;
+    }
+    if (rtmemreadi32(s, 4) == 4) {
+        let r = rtmemreadi64(s, 32);
+        salivo_task_unlock(st);
+        return r;
+    }
+    if (rtmemreadi32(s, 4) == 6 || rtmemreadi32(s, 48) != 0) {
+        salivo_task_unlock(st);
+        return 0;
+    }
+    rtmemwritei32(s, 4, 2);
+    rtmemwritei32(s, 12, 1);
+    let fn_ptr = rtmemreadi64(s, 16);
+    let arg = rtmemreadi64(s, 24);
+    let mut res = rtmemreadi64(s, 32);
+    salivo_task_unlock(st);
+
+    if (fn_ptr != 0) {
+        salivo_task_cur = task_id;
+        res = rtcallptr1(fn_ptr, arg);
+        salivo_task_cur = 0;
+    }
+
+    salivo_task_lock(st);
+    rtmemwritei32(s, 12, 0);
+    if (rtmemreadi32(s, 44) != 0 || rtmemreadi32(s, 4) == 5) {
+        rtmemwritei32(s, 4, 5);
+        rtmemwritei32(s, 8, 0);
+    } else if (rtmemreadi32(s, 8) != 0 && rtmemreadi32(s, 48) == 0 && rtmemreadi32(s, 4) != 6) {
+        rtmemwritei64(s, 32, res);
+        rtmemwritei32(s, 4, 4);
+        let sc = rtmemreadi32(s, 40);
+        if (sc > 0 && sc <= 256) {
+            let sp = salivo_task_stab(st) + sc * 131096;
+            rtmemwritei32(sp, 12, rtmemreadi32(sp, 12) + 1);
+        }
+    }
+    let final_res = rtmemreadi64(s, 32);
+    rtmemwritei64(st, 544, final_res);
+    salivo_task_notify(st);
+    salivo_task_unlock(st);
+    return final_res;
+}
+
+pub func salivo_task_get_result(task_id: int) -> int {
+    let st = salivo_task_st();
+    salivo_task_lock(st);
+    if (task_id < 1 || task_id > 65536) {
+        salivo_task_unlock(st);
+        return 0;
+    }
+    let r = rtmemreadi64(salivo_task_ttab(st) + task_id * 312, 32);
+    rtmemwritei64(st, 544, r);
+    salivo_task_unlock(st);
+    return r;
+}
+
+pub func salivo_task_get_last_poll_result() -> int {
+    let st = salivo_task_st();
+    salivo_task_lock(st);
+    let r = rtmemreadi64(st, 544);
+    salivo_task_unlock(st);
+    return r;
+}
+
+pub func salivo_task_set_last_poll_result(val: int) -> int {
+    let st = salivo_task_st();
+    salivo_task_lock(st);
+    rtmemwritei64(st, 544, val);
+    salivo_task_unlock(st);
+    return 0;
+}
+
+pub func salivo_task_set_result(task_id: int, val: int) -> int {
+    let st = salivo_task_st();
+    salivo_task_lock(st);
+    if (task_id < 1 || task_id > 65536) {
+        salivo_task_unlock(st);
+        return 0 - 1;
+    }
+    let s = salivo_task_ttab(st) + task_id * 312;
+    if (rtmemreadi32(s, 8) == 0 || rtmemreadi32(s, 12) != 0 || rtmemreadi32(s, 44) != 0 || rtmemreadi32(s, 4) == 5) {
+        salivo_task_unlock(st);
+        return 0 - 1;
+    }
+    rtmemwritei64(s, 32, val);
+    salivo_task_unlock(st);
+    return 0;
+}
+
+pub func salivo_task_cancel(task_id: int) -> int {
+    let st = salivo_task_st();
+    salivo_task_lock(st);
+    if (task_id < 1 || task_id > 65536) {
+        salivo_task_unlock(st);
+        return 0 - 1;
+    }
+    let s = salivo_task_ttab(st) + task_id * 312;
+    rtmemwritei32(s, 44, 1);
+    rtmemwritei32(s, 4, 5);
+    if (rtmemreadi32(s, 12) == 0) { rtmemwritei32(s, 8, 0); }
+    salivo_task_notify(st);
+    salivo_task_unlock(st);
+    return 0;
+}
+
+pub func salivo_task_is_cancelled(task_id: int) -> int {
+    let st = salivo_task_st();
+    salivo_task_lock(st);
+    if (task_id < 1 || task_id > 65536) {
+        salivo_task_unlock(st);
+        return 1;
+    }
+    let s = salivo_task_ttab(st) + task_id * 312;
+    let mut r = 0;
+    if (rtmemreadi32(s, 44) != 0 || rtmemreadi32(s, 4) == 5) { r = 1; }
+    salivo_task_unlock(st);
+    return r;
+}
+
+// -----------------------------------------------------------------------------
+// Structured concurrency scopes
+// -----------------------------------------------------------------------------
+
+pub func salivo_scope_create() -> int {
+    let st = salivo_task_st();
+    salivo_task_lock(st);
+    let sc = salivo_task_stab(st);
+    let mut i = 1;
+    while (i <= 256) {
+        let p = sc + i * 131096;
+        if (rtmemreadi32(p, 4) == 0) {
+            rtmemwritei32(p, 0, i);
+            rtmemwritei32(p, 4, 1);
+            rtmemwritei32(p, 8, 0);
+            rtmemwritei32(p, 12, 0);
+            rtmemwritei32(p, 16, 0);
+            salivo_task_unlock(st);
+            return i;
+        }
+        i = i + 1;
+    }
+    salivo_task_unlock(st);
+    return 0 - 1;
+}
+
+pub func salivo_scope_spawn(scope_id: int, res_val: int) -> int {
+    let st = salivo_task_st();
+    salivo_task_lock(st);
+    if (scope_id < 1 || scope_id > 256) {
+        salivo_task_unlock(st);
+        return 0 - 1;
+    }
+    let p = salivo_task_stab(st) + scope_id * 131096;
+    if (rtmemreadi32(p, 4) == 0 || rtmemreadi32(p, 16) != 0) {
+        salivo_task_unlock(st);
+        return 0 - 1;
+    }
+    let count = rtmemreadi32(p, 8);
+    if (rtmemreadi64(st, 528) >= 65536 || count >= 16384) {
+        salivo_task_unlock(st);
+        return 0 - 1;
+    }
+    let id = salivo_task_make(st, 0, 0, res_val, scope_id);
+    if (id < 0) {
+        salivo_task_unlock(st);
+        return 0 - 1;
+    }
+    rtmemwritei64(p, 24 + count * 8, id);
+    rtmemwritei32(p, 8, count + 1);
+    salivo_task_unlock(st);
+    return id;
+}
+
+pub func salivo_scope_join(scope_id: int, task_id: int) -> int {
+    if (task_id < 1 || task_id > 65536) { return 0 - 1; }
+    let st = salivo_task_st();
+    salivo_task_lock(st);
+    let s = salivo_task_ttab(st) + task_id * 312;
+    let mut bad = rtmemreadi32(s, 44) != 0;
+    if (!bad && scope_id >= 1 && scope_id <= 256) {
+        if (rtmemreadi32(salivo_task_stab(st) + scope_id * 131096, 16) != 0) { bad = true; }
+    }
+    salivo_task_unlock(st);
+    if (bad) { return 0 - 1; }
+    return salivo_task_execute(task_id);
+}
+
+/// A malloc'd copy of the first `count` task ids of the scope at p (the task lock is held); 0 for none or no memory
+func salivo_scope_ids(p: int, count: int) -> int {
+    if (count <= 0) { return 0; }
+    let ids = salivo_task_x_malloc(count * 8);
+    if (ids != 0) { rtmemcopy(p + 24, ids, count * 8); }
+    return ids;
+}
+
+pub func salivo_scope_cancel(scope_id: int) -> int {
+    let st = salivo_task_st();
+    salivo_task_lock(st);
+    if (scope_id < 1 || scope_id > 256) {
+        salivo_task_unlock(st);
+        return 0 - 1;
+    }
+    let p = salivo_task_stab(st) + scope_id * 131096;
+    if (rtmemreadi32(p, 4) == 0) {
+        salivo_task_unlock(st);
+        return 0 - 1;
+    }
+    rtmemwritei32(p, 16, 1);
+    let mut count = rtmemreadi32(p, 8);
+    if (count > 16384) { count = 16384; }
+    let ids = salivo_scope_ids(p, count);
+    salivo_task_unlock(st);
+    if (ids != 0) {
+        let mut i = 0;
+        while (i < count) {
+            salivo_task_cancel(rtmemreadi64(ids, i * 8));
+            i = i + 1;
+        }
+        salivo_task_x_free(ids);
+    }
+    return 0;
+}
+
+pub func salivo_scope_wait(scope_id: int) -> int {
+    let st = salivo_task_st();
+    salivo_task_lock(st);
+    if (scope_id < 1 || scope_id > 256) {
+        salivo_task_unlock(st);
+        return 0 - 1;
+    }
+    let p = salivo_task_stab(st) + scope_id * 131096;
+    if (rtmemreadi32(p, 4) == 0) {
+        salivo_task_unlock(st);
+        return 0 - 1;
+    }
+    let mut count = rtmemreadi32(p, 8);
+    if (count > 16384) { count = 16384; }
+    let ids = salivo_scope_ids(p, count);
+    salivo_task_unlock(st);
+    if (ids != 0) {
+        let mut i = 0;
+        while (i < count) {
+            salivo_task_execute(rtmemreadi64(ids, i * 8));
+            i = i + 1;
+        }
+        salivo_task_x_free(ids);
+    }
+    return 0;
+}
+
+pub func salivo_scope_join_all(scope_id: int) -> int {
+    let st = salivo_task_st();
+    salivo_task_lock(st);
+    if (scope_id < 1 || scope_id > 256) {
+        salivo_task_unlock(st);
+        return 0;
+    }
+    let p = salivo_task_stab(st) + scope_id * 131096;
+    if (rtmemreadi32(p, 4) == 0) {
+        salivo_task_unlock(st);
+        return 0;
+    }
+    let mut count = rtmemreadi32(p, 8);
+    if (count > 16384) { count = 16384; }
+    let ids = salivo_scope_ids(p, count);
+    salivo_task_unlock(st);
+    let mut total = 0;
+    if (ids != 0) {
+        let mut i = 0;
+        while (i < count) {
+            total = total + salivo_task_execute(rtmemreadi64(ids, i * 8));
+            i = i + 1;
+        }
+        salivo_task_x_free(ids);
+    }
+    return total;
+}
+
+pub func salivo_scope_wait_any(scope_id: int) -> int {
+    let st = salivo_task_st();
+    salivo_task_lock(st);
+    if (scope_id < 1 || scope_id > 256) {
+        salivo_task_unlock(st);
+        return 0;
+    }
+    let p = salivo_task_stab(st) + scope_id * 131096;
+    if (rtmemreadi32(p, 4) == 0 || rtmemreadi32(p, 8) <= 0) {
+        salivo_task_unlock(st);
+        return 0;
+    }
+    let mut count = rtmemreadi32(p, 8);
+    if (count > 16384) { count = 16384; }
+    let tt = salivo_task_ttab(st);
+    while (true) {
+        let mut all_terminal = true;
+        let mut i = 0;
+        while (i < count) {
+            // (int)scope->task_ids[i]
+            let tid = rtmemreadi32(p, 24 + i * 8);
+            if (tid >= 1 && tid <= 65536 && rtmemreadi32(tt + tid * 312, 8) != 0) {
+                let state = rtmemreadi32(tt + tid * 312, 4);
+                if (state == 4 || state == 6) {
+                    let r = rtmemreadi64(tt + tid * 312, 32);
+                    salivo_task_unlock(st);
+                    return r;
+                }
+                all_terminal = false;
+            }
+            i = i + 1;
+        }
+        if (all_terminal) {
+            salivo_task_unlock(st);
+            return 0;
+        }
+        salivo_task_wait(st);
+    }
+    return 0;
+}
+
+pub func salivo_scope_wait_all(scope_id: int) -> int {
+    return salivo_scope_wait(scope_id);
+}
+
+// -----------------------------------------------------------------------------
+// Cancellation tokens
+// -----------------------------------------------------------------------------
+
+pub func salivo_token_create() -> int {
+    let st = salivo_task_st();
+    salivo_task_lock(st);
+    let mut i = 1;
+    while (i <= 256) {
+        let p = st + 768 + i * 12;
+        if (rtmemreadi32(p, 8) == 0) {
+            rtmemwritei32(p, 0, i);
+            rtmemwritei32(p, 8, 1);
+            rtmemwritei32(p, 4, 0);
+            salivo_task_unlock(st);
+            return i;
+        }
+        i = i + 1;
+    }
+    salivo_task_unlock(st);
+    return 0 - 1;
+}
+
+pub func salivo_token_cancel(token_id: int) -> int {
+    let st = salivo_task_st();
+    salivo_task_lock(st);
+    if (token_id < 1 || token_id > 256 || rtmemreadi32(st + 768 + token_id * 12, 8) == 0) {
+        salivo_task_unlock(st);
+        return 0 - 1;
+    }
+    rtmemwritei32(st + 768 + token_id * 12, 4, 1);
+    salivo_task_unlock(st);
+    return 0;
+}
+
+pub func salivo_token_is_cancelled(token_id: int) -> int {
+    let st = salivo_task_st();
+    salivo_task_lock(st);
+    if (token_id < 1 || token_id > 256 || rtmemreadi32(st + 768 + token_id * 12, 8) == 0) {
+        salivo_task_unlock(st);
+        return 1;
+    }
+    let r = rtmemreadi32(st + 768 + token_id * 12, 4);
+    salivo_task_unlock(st);
+    return r;
+}
+
+// -----------------------------------------------------------------------------
+// Timers: id = generation * 1024 + slot, so a freed slot is reused and a stale id never matches; 0 = table full
+// -----------------------------------------------------------------------------
+
+func salivo_timer_lock(st: int) {
+    let l = st + 576;
+    while (atomicXchg(l, 1) != 0) { }
+}
+
+func salivo_timer_unlock(st: int) {
+    atomicStore(st + 576, 0);
+}
+
+pub func salivo_timer_create(delay_ms: int) -> int {
+    let st = salivo_task_st();
+    let mut id = 0;
+    salivo_timer_lock(st);
+    let mut i = 1;
+    while (i < 1024) {
+        let p = st + 4096 + i * 24;
+        if (rtmemreadi32(p, 8) == 0) {
+            let gen = rtmemreadi64(st, 568) + 1;
+            rtmemwritei64(st, 568, gen);
+            id = gen * 1024 + i;
+            rtmemwritei64(p, 0, id);
+            rtmemwritei32(p, 8, 1);
+            rtmemwritei64(p, 16, salivo_time_now_ms() + delay_ms);
+            break;
+        }
+        i = i + 1;
+    }
+    salivo_timer_unlock(st);
+    return id;
+}
+
+/// The slot of an active timer with this id, else 0 (the timer lock is held)
+func salivo_timer_slot(st: int, timer_id: int) -> int {
+    if (timer_id < 1024) { return 0; }
+    let p = st + 4096 + (timer_id % 1024) * 24;
+    if (rtmemreadi64(p, 0) == timer_id && rtmemreadi32(p, 8) != 0) { return p; }
+    return 0;
+}
+
+pub func salivo_timer_is_active(timer_id: int) -> int {
+    let st = salivo_task_st();
+    salivo_timer_lock(st);
+    let mut r = 0;
+    if (salivo_timer_slot(st, timer_id) != 0) { r = 1; }
+    salivo_timer_unlock(st);
+    return r;
+}
+
+pub func salivo_timer_cancel(timer_id: int) -> int {
+    let st = salivo_task_st();
+    salivo_timer_lock(st);
+    let p = salivo_timer_slot(st, timer_id);
+    let mut r = 0;
+    if (p != 0) {
+        rtmemwritei32(p, 8, 0);
+        r = 1;
+    }
+    salivo_timer_unlock(st);
+    return r;
+}
+
+/// Waits for the earliest active timer (10 ms past its time) and cancels it; its result, or 0 when none is active
+pub func salivo_runtime_process_timers() -> int {
+    let st = salivo_task_st();
+    let mut min_expire = 0;
+    let mut min_id = 0;
+    salivo_timer_lock(st);
+    let mut i = 1;
+    while (i < 1024) {
+        let p = st + 4096 + i * 24;
+        if (rtmemreadi32(p, 8) != 0 && (min_id == 0 || rtmemreadi64(p, 16) < min_expire)) {
+            min_expire = rtmemreadi64(p, 16);
+            min_id = rtmemreadi64(p, 0);
+        }
+        i = i + 1;
+    }
+    salivo_timer_unlock(st);
+    if (min_id == 0) { return 0; }
+    let mut now = salivo_time_now_ms();
+    while (min_expire + 10 > now) {
+        // the C passes (int)(min_expire + 10 - now) to its sleep
+        let d = min_expire + 10 - now;
+        let d32 = (((d & 4294967295) ^ 2147483648) - 2147483648);
+        salivo_sleep_ms(d32);
+        now = salivo_time_now_ms();
+    }
+    return salivo_timer_cancel(min_id);
+}
+
+// -----------------------------------------------------------------------------
+// Clock and random numbers
+// -----------------------------------------------------------------------------
+
+/// Wall-clock milliseconds since the Unix epoch
+pub func salivo_time_now_ms() -> int {
+    return salivo_task_os_now_ms();
+}
+
+/// Non-negative 63-bit pseudo-random integer (xorshift64*, one state per thread, seeded from the OS RNG; not for secrets)
+pub func salivo_random_int() -> int {
+    // the seed lives in a one-word thread-local array, so its address is computed once per call
+    let sp = salivo_task_seed;
+    let mut x = rtmemreadi64(sp, 0);
+    if (x == 0) {
+        let buf = salivo_task_rbuf;
+        rtmemwritei64(buf, 0, 0);
+        let rc = salivo_crypto_os_random(buf, 8);
+        x = rtmemreadi64(buf, 0);
+        if (rc != 0 || x == 0) {
+            x = salivo_clock_nanos() ^ (buf << 17) ^ -7046029254386353131;
+        }
+        if (x == 0) { x = -7046029254386353131; }
+    }
+    x = x ^ ((x >> 12) & 4503599627370495);
+    x = x ^ (x << 25);
+    x = x ^ ((x >> 27) & 137438953471);
+    rtmemwritei64(sp, 0, x);
+    return ((x * 2685821657736338717) >> 1) & 9223372036854775807;
+}

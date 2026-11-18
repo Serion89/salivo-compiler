@@ -39,7 +39,9 @@ static salivo_io_len_t salivo_io_len(long long n) { return (size_t)n; }
 
 /* Strings returned to Salivo code come from the program's string allocator (salivo_task_runtime.c),
    so Stage 3 reclaims them like any other string */
-void* salivo_rt_smalloc(long long n);
+/* D8.17-U3: the program string allocator of salivo_task_runtime.c (the Salivo salivo_rt_smalloc is IR when ported) */
+void* salivo_c_rt_smalloc(long long n);
+#define salivo_rt_smalloc salivo_c_rt_smalloc
 static char* net_out_str(const char* s, size_t n) {
     char* r = (char*)salivo_rt_smalloc((long long)n + 1);
     if (!r) return 0;

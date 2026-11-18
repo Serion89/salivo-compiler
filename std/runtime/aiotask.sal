@@ -1,0 +1,465 @@
+module runtime.aiotask;
+// SPDX-License-Identifier: Apache-2.0
+
+// ---- request heaps (Stage 36.3) ----------------------------------------------------------------------------------------
+
+/// Stage 3 programs register their allocator's state-swap and release functions at startup (main's IR calls this with four
+/// function addresses)
+pub func salivo_heap_hooks(swap: int, release: int, str_alloc: int, block_free: int) {
+    let g = salivo_aio_g();
+    atomicStore(g + 32, block_free);
+    atomicStore(g + 8, swap);
+    atomicStore(g + 16, release);
+    atomicStore(g + 24, str_alloc);
+}
+
+/// Moves chunks from list word w of heap state st into the pool while it has room (the pool lock is held)
+func salivo_aio_heap_park(g: int, st: int, w: int) {
+    while (rtmemreadi64(st, w * 8) != 0 && rtmemreadi64(g, 48) < 16) {
+        let c = rtmemreadi64(st, w * 8);
+        rtmemwritei64(st, w * 8, rtmemreadi64(c, 0));
+        rtmemwritei64(c, 0, rtmemreadi64(g, 40));
+        rtmemwritei64(g, 40, c);
+        rtmemwritei64(g, 48, rtmemreadi64(g, 48) + 1);
+    }
+}
+
+/// Ends request heap st: parks chunks for reuse, releases the rest and frees the state
+func salivo_aio_heap_end(st: int) {
+    let g = salivo_aio_g();
+    salivo_aio_lock(g + 128);
+    salivo_aio_heap_park(g, st, 2);
+    salivo_aio_heap_park(g, st, 3);
+    salivo_aio_unlock(g + 128);
+    rtcallptr1(rtmemreadi64(g, 16), st);
+    salivo_aio_x_free(st);
+}
+
+/// Synchronous indirect call of a Salivo func(int) -> int value
+pub func salivo_aio_call(fn: int, arg: int) -> int {
+    if (fn == 0) { return 0 - 7; }
+    return rtcallptr1(fn, arg);
+}
+
+/// Request heap of the calling task. op 0: create and attach a new heap (returns it); 1: detach the attached heap; 2: attach
+/// heap h; 3: end heap h (detach, free its memory); 4: free block h of the shared heap (a value built for this task alone)
+pub func salivo_aio_heap(op: int, h: int) -> int {
+    let w = salivo_aio_cur_worker();
+    let mut t = 0;
+    if (w != 0) { t = rtmemreadi64(w, 32); }
+    if (t == 0) { return 0 - 13; }
+    let g = salivo_aio_g();
+    let swap = rtmemreadi64(g, 8);
+    if (swap == 0) { return 0 - 12; }
+    if (op == 0) {
+        if (rtmemreadi64(t, 192) != 0) { return 0 - 7; }
+        if (rtmemreadi64(t, 200) != 0) { return 0 - 7; }
+        let st = salivo_aio_x_calloc(36, 8);
+        if (st == 0) { return 0 - 8; }
+        salivo_aio_lock(g + 128);
+        let pool = rtmemreadi64(g, 40);
+        if (pool != 0) {
+            // start with a pooled chunk as the spare
+            rtmemwritei64(g, 40, rtmemreadi64(pool, 0));
+            rtmemwritei64(g, 48, rtmemreadi64(g, 48) - 1);
+            rtmemwritei64(pool, 0, 0);
+            rtmemwritei64(st, 24, pool);
+        }
+        salivo_aio_unlock(g + 128);
+        rtcallptr2(swap, w + 40, st);
+        rtmemwritei64(t, 192, st);
+        rtmemwritei64(t, 200, st);
+        return st;
+    }
+    if (op == 1) {
+        if (rtmemreadi64(t, 192) != 0) {
+            rtcallptr2(swap, rtmemreadi64(t, 192), w + 40);
+            rtmemwritei64(t, 192, 0);
+        }
+        return 0;
+    }
+    if (op == 2) {
+        if (rtmemreadi64(t, 192) != 0 || h == 0) { return 0 - 7; }
+        rtcallptr2(swap, w + 40, h);
+        rtmemwritei64(t, 192, h);
+        return 0;
+    }
+    if (op == 3) {
+        if (h == 0 || h != rtmemreadi64(t, 200)) { return 0 - 7; }
+        if (rtmemreadi64(t, 192) == h) {
+            rtcallptr2(swap, h, w + 40);
+            rtmemwritei64(t, 192, 0);
+        }
+        salivo_aio_heap_end(h);
+        rtmemwritei64(t, 200, 0);
+        return 0;
+    }
+    if (op == 4) {
+        let bf = rtmemreadi64(g, 32);
+        if (h == 0 || rtmemreadi64(t, 192) != 0 || bf == 0) { return 0 - 7; }
+        rtcallptr1(bf, h);
+        return 0;
+    }
+    return 0 - 7;
+}
+
+// ---- tasks: spawn, finalize, await, cancel ------------------------------------------------------------------------------
+
+func salivo_aio_task_destroy(o: int) {
+    salivo_aio_inc(rtmemreadi64(o, 16), 456);
+    salivo_aio_x_free(rtmemreadi64(o, 176));
+    salivo_aio_x_free(o);
+}
+
+func salivo_aio_task_finalize(rt: int, t: int, final_state: int) {
+    if (rtmemreadi64(t, 200) != 0) {
+        // a request heap its creator never ended
+        salivo_aio_heap_end(rtmemreadi64(t, 200));
+        rtmemwritei64(t, 200, 0);
+    }
+    rtmemwritei64(t, 192, 0);
+    salivo_aio_lock(t + 320);
+    atomicStore(t + 40, final_state);
+    atomicStore(t + 48, 4);
+    while (rtmemreadi64(t, 208) != 0) {
+        // head-linked, doubly linked list
+        let j = rtmemreadi64(t, 208);
+        let nx = rtmemreadi64(j, 48);
+        rtmemwritei64(t, 208, nx);
+        if (nx != 0) { rtmemwritei64(nx, 40, 0); }
+        rtmemwritei64(j, 48, 0);
+        rtmemwritei64(j, 40, 0);
+        salivo_aio_waiter_fire(j);
+    }
+    salivo_aio_unlock(t + 320);
+
+    salivo_aio_lock(rt + 1216);
+    let prev = rtmemreadi64(t, 224);
+    let next = rtmemreadi64(t, 232);
+    if (prev != 0) { rtmemwritei64(prev, 232, next); } else { rtmemwritei64(rt, 136, next); }
+    if (next != 0) { rtmemwritei64(next, 224, prev); }
+    rtmemwritei64(t, 224, 0);
+    rtmemwritei64(t, 232, 0);
+    atomicAdd(rt + 144, 0 - 1);
+    let mut none_left = 0;
+    if (atomicLoad(rt + 144) == 0) { none_left = 1; }
+    if (none_left != 0) { salivo_aio_os_cv_broadcast(rt + 1280); }
+    salivo_aio_unlock(rt + 1216);
+    if (none_left != 0) {
+        if (atomicLoad(rt + 160) != 0) {
+            salivo_aio_lock(rt + 1088);
+            salivo_aio_os_cv_broadcast(rt + 1152);
+            salivo_aio_unlock(rt + 1088);
+        }
+    }
+    salivo_aio_obj_unref(t); // the "alive" reference
+}
+
+func salivo_aio_spawn_in_ex(rt: int, fn: int, arg: int, owns: int) -> int {
+    if (rtmemreadi64(rt, 24) != 1) { return 0 - 9; }
+    if (fn == 0) { return 0 - 7; }
+    let t = salivo_aio_x_calloc(1, 1408);
+    if (t == 0) { return 0 - 8; }
+    salivo_aio_obj_init(rt, t, 1, 2, fnaddr_salivo_aio_task_destroy());
+    rtmemwritei64(t, 128, fn);
+    rtmemwritei64(t, 136, arg);
+    rtmemwritei64(t, 120, owns);
+    rtmemwritei64(t, 104, 0 - 1);
+    rtmemwritei64(t, 40, 0);
+
+    salivo_aio_lock(rt + 1216);
+    if (atomicLoad(rt + 152) != 0) {
+        salivo_aio_unlock(rt + 1216);
+        salivo_aio_dec(rt, 464);
+        salivo_aio_x_free(t);
+        return 0 - 9;
+    }
+    atomicAdd(rt + 144, 1);
+    let head = rtmemreadi64(rt, 136);
+    rtmemwritei64(t, 232, head);
+    if (head != 0) { rtmemwritei64(head, 224, t); }
+    rtmemwritei64(rt, 136, t);
+    salivo_aio_unlock(rt + 1216);
+
+    salivo_aio_inc(rt, 448);
+    let h = salivo_aio_tab_insert(rt, t);
+    rtmemwritei64(t, 32, h);
+    if (h == 0) {
+        // Table exhausted: run nothing, finish as failed, drop both references
+        rtmemwritei64(t, 96, 1);
+        rtmemwritei64(t, 152, 0 - 8);
+        rtmemwritei64(t, 48, 2);
+        salivo_aio_task_finalize(rt, t, 6);
+        salivo_aio_obj_unref(t);
+        return 0 - 8;
+    }
+    rtmemwritei64(t, 48, 1);
+    atomicStore(t + 40, 1);
+    salivo_aio_enqueue(rt, t, 0);
+    return h;
+}
+
+func salivo_aio_spawn_in(rt: int, fn: int, arg: int) -> int { return salivo_aio_spawn_in_ex(rt, fn, arg, 0); }
+
+func salivo_aio_release_owned(h: int) {
+    let o = salivo_aio_lookup(h, 0);
+    if (o == 0) { return; }
+    let ty = rtmemreadi64(o, 0);
+    salivo_aio_obj_unref(o);
+    if (ty == 8) { salivo_aio_http_free(h); }
+    else if (ty == 7) { salivo_aio_http_close(h); }
+    else if (ty == 1) {
+        salivo_aio_cancel(h);
+        salivo_aio_release(h);
+    } else { salivo_aio_close(h); }
+}
+
+/// Like spawn, but the task owns h (the argument): a task cancelled before it ever runs releases it
+pub func salivo_aio_spawn_owning(fn: int, h: int) -> int {
+    let rt = salivo_aio_ctx_rt();
+    if (rt < 0) { return rt; }
+    return salivo_aio_spawn_in_ex(rt, fn, h, 1);
+}
+
+pub func salivo_aio_spawn(fn: int, arg: int) -> int {
+    let rt = salivo_aio_ctx_rt();
+    if (rt < 0) { return rt; }
+    return salivo_aio_spawn_in(rt, fn, arg);
+}
+
+pub func salivo_aio_spawn_on(rth: int, fn: int, arg: int) -> int {
+    let rt = salivo_aio_rt_from(rth);
+    if (rt == 0) { return 0 - 10; }
+    return salivo_aio_spawn_in(rt, fn, arg);
+}
+
+func salivo_aio_terminal(s: int) -> int {
+    if (s == 4 || s == 5 || s == 6) { return 1; }
+    return 0;
+}
+
+func salivo_aio_task_request_cancel(t: int) {
+    atomicStore(t + 56, 1);
+    salivo_aio_task_wake(t);
+}
+
+/// Waits for t to finish, optionally with a timeout (a negative one waits for ever). The frame holds the joiner waiter +0, the
+/// timeout waiter +64, the timer +128. The result value goes through salivo_aio_set_last.
+func salivo_aio_join_body(t: int, timeout_ms: int, f: int) -> int {
+    let rt = rtmemreadi64(t, 16);
+    let jw = f;
+    let tw = f + 64;
+    let tm = f + 128;
+    let mut armed = 0;
+    salivo_aio_waiter_init(jw);
+    salivo_aio_lock(t + 320);
+    let mut done = salivo_aio_terminal(atomicLoad(t + 40));
+    if (done == 0) {
+        rtmemwritei64(jw, 40, 0);
+        let jh = rtmemreadi64(t, 208);
+        rtmemwritei64(jw, 48, jh);
+        if (jh != 0) { rtmemwritei64(jh, 40, jw); }
+        rtmemwritei64(t, 208, jw);
+    }
+    salivo_aio_unlock(t + 320);
+
+    if (done == 0) {
+        if (timeout_ms >= 0) {
+            salivo_aio_waiter_init(tw);
+            armed = salivo_aio_timer_arm(rt, tm, tw, timeout_ms);
+        }
+        let mut b = 0;
+        if (armed != 0) { b = tw; }
+        salivo_aio_wait2(jw, b, 4, 1);
+        salivo_aio_lock(t + 320);
+        if (atomicLoad(jw + 16) != 0) { done = 1; }
+        if (done == 0) {
+            let prev = rtmemreadi64(jw, 40);
+            let next = rtmemreadi64(jw, 48);
+            if (prev != 0) { rtmemwritei64(prev, 48, next); } else { rtmemwritei64(t, 208, next); }
+            if (next != 0) { rtmemwritei64(next, 40, prev); }
+        }
+        salivo_aio_unlock(t + 320);
+        if (armed != 0) { salivo_aio_timer_disarm(rt, tm); }
+        if (done == 0) {
+            if (armed != 0) {
+                if (atomicLoad(tw + 16) != 0) {
+                    salivo_aio_task_request_cancel(t);
+                    return 0 - 4;
+                }
+            }
+            return salivo_aio_cancelled_here();
+        }
+    }
+    let st = atomicLoad(t + 40);
+    if (st == 4) {
+        salivo_aio_set_last(rtmemreadi64(t, 144));
+        return 0;
+    }
+    if (st == 6) {
+        salivo_aio_set_last(rtmemreadi64(t, 152));
+        return 0 - 17;
+    }
+    return 0 - 5;
+}
+
+func salivo_aio_join_task(t: int, timeout_ms: int) -> int {
+    let f = salivo_aio_frame(176);
+    let r = salivo_aio_join_body(t, timeout_ms, f);
+    salivo_aio_frame_free(f, 176);
+    return r;
+}
+
+func salivo_aio_await_common(h: int, timeout_ms: int) -> int {
+    let t = salivo_aio_lookup(h, 1);
+    if (t == 0) { return 0 - 10; }
+    if (t == salivo_aio_cur_task()) {
+        // a task awaiting itself would never wake
+        salivo_aio_obj_unref(t);
+        return 0 - 7;
+    }
+    let r = salivo_aio_join_task(t, timeout_ms);
+    salivo_aio_obj_unref(t);
+    return r;
+}
+
+pub func salivo_aio_await(h: int) -> int {
+    // A Task built from a failed spawn carries the spawn's error code as its handle: awaiting it reports that error
+    if (h < 0 && h >= 0 - 17) { return h; }
+    return salivo_aio_await_common(h, 0 - 1);
+}
+
+pub func salivo_aio_await_timeout(h: int, ms: int) -> int {
+    if (ms < 0) { return 0 - 7; }
+    return salivo_aio_await_common(h, ms);
+}
+
+pub func salivo_aio_release(h: int) -> int {
+    let o = salivo_aio_tab_remove(h, 1);
+    if (o == 0) { return 0 - 10; }
+    salivo_aio_obj_unref(o);
+    return 0;
+}
+
+pub func salivo_aio_cancel(h: int) -> int {
+    let t = salivo_aio_lookup(h, 1);
+    if (t == 0) { return 0 - 10; }
+    let mut r = 0;
+    if (salivo_aio_terminal(atomicLoad(t + 40)) == 1) { r = 0 - 7; }
+    if (r == 0) { salivo_aio_task_request_cancel(t); }
+    salivo_aio_obj_unref(t);
+    return r;
+}
+
+pub func salivo_aio_is_cancelled(h: int) -> int {
+    if (h == 0) {
+        let t = salivo_aio_cur_task();
+        if (t == 0) { return 0 - 13; }
+        if (atomicLoad(t + 56) != 0) {
+            rtmemwritei64(t, 64, 1);
+            return 1;
+        }
+        return 0;
+    }
+    let t = salivo_aio_lookup(h, 1);
+    if (t == 0) { return 0 - 10; }
+    let mut r = 0;
+    if (atomicLoad(t + 56) != 0) { r = 1; }
+    salivo_aio_obj_unref(t);
+    return r;
+}
+
+pub func salivo_aio_task_state(h: int) -> int {
+    let t = salivo_aio_lookup(h, 1);
+    if (t == 0) { return 0 - 10; }
+    let s = atomicLoad(t + 40);
+    salivo_aio_obj_unref(t);
+    return s;
+}
+
+pub func salivo_aio_yield() -> int {
+    let mut t = salivo_aio_cur_task();
+    if (t == 0) {
+        salivo_aio_os_thread_yield();
+        return 0;
+    }
+    rtmemwritei64(t, 72, 1);
+    salivo_aio_switch_to_scheduler();
+    t = salivo_aio_cur_task();
+    rtmemwritei64(t, 112, 128);
+    if (atomicLoad(t + 56) != 0) { return salivo_aio_cancelled_here(); }
+    return 0;
+}
+
+/// Inserted by the compiler at loop back-edges of programs that use salivo.std.runtime: yields when the sysmon asked this
+/// worker's task to give up the CPU
+pub func salivo_aio_safepoint() -> int {
+    let w = salivo_aio_cur_worker();
+    if (w == 0) { return 0; }
+    let t = rtmemreadi64(w, 32);
+    if (t == 0) { return 0; }
+    if (atomicLoad(w + 384) == 0) { return 0; }
+    atomicStore(w + 384, 0);
+    salivo_aio_inc(rtmemreadi64(w, 0), 600);
+    rtmemwritei64(t, 72, 1);
+    salivo_aio_switch_to_scheduler();
+    return 1;
+}
+
+pub func salivo_aio_current() -> int {
+    let t = salivo_aio_cur_task();
+    if (t == 0) { return 0; }
+    return rtmemreadi64(t, 32);
+}
+
+pub func salivo_aio_fail(code: int) -> int {
+    let t = salivo_aio_cur_task();
+    if (t == 0) { return 0 - 13; }
+    rtmemwritei64(t, 96, 1);
+    rtmemwritei64(t, 152, code);
+    return 0;
+}
+
+func salivo_aio_sleep_body(rt: int, ms: int, f: int) -> int {
+    let w = f;
+    let tm = f + 64;
+    salivo_aio_waiter_init(w);
+    if (salivo_aio_timer_arm(rt, tm, w, ms) == 0) { return 0 - 8; }
+    let fired = salivo_aio_wait(w, 2);
+    salivo_aio_timer_disarm(rt, tm);
+    if (fired == 0) {
+        if (atomicLoad(w + 16) == 0) { return salivo_aio_cancelled_here(); }
+    }
+    return 0;
+}
+
+pub func salivo_aio_sleep(ms: int) -> int {
+    if (ms < 0) { return 0 - 7; }
+    let rt = salivo_aio_ctx_rt();
+    if (rt < 0) { return rt; }
+    if (atomicLoad(rt + 280) == 0) { return 0 - 9; }
+    let self = salivo_aio_cur_task();
+    if (self != 0) {
+        if (atomicLoad(self + 56) != 0) { return salivo_aio_cancelled_here(); }
+    }
+    if (ms == 0) { return salivo_aio_yield(); }
+    let f = salivo_aio_frame(112);
+    let r = salivo_aio_sleep_body(rt, ms, f);
+    salivo_aio_frame_free(f, 112);
+    return r;
+}
+
+pub func salivo_aio_blocking(fn: int, arg: int) -> int {
+    if (fn == 0) { return 0 - 7; }
+    let rt = salivo_aio_ctx_rt();
+    if (rt < 0) { return rt; }
+    let j = salivo_aio_frame(144);
+    rtmemwritei64(j, 0, fnaddr_salivo_aio_job_user_fn());
+    rtmemwritei64(j, 8, fn);
+    rtmemwritei64(j, 16, arg);
+    let r = salivo_aio_pool_run(rt, j);
+    salivo_aio_frame_free(j, 144);
+    if (r == 0 - 5 || r == 0 - 9) { return r; }
+    salivo_aio_set_last(r);
+    return 0;
+}

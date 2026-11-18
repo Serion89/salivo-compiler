@@ -1,0 +1,468 @@
+module runtime.cfile;
+// SPDX-License-Identifier: Apache-2.0
+
+// =============================================================================
+// Phase 8, unit U3 (group 3): the legacy C file and directory API of crates/salivo_backend/src/salivo_task_runtime.c in
+// Salivo, same exported names and signatures: salivo_c_file_{open, close, is_open, read, write, seek, tell, read_byte,
+// write_byte, eof, copy, read_string, write_buf, sync, truncate, metadata_size/mtime/ctime/permissions/type/is_dir, flush,
+// size, exists, remove}, salivo_c_dir_{list, list_string, exists, create, remove, change_directory},
+// salivo_flush_dirty_files, salivo_system, salivo_process_cwd.
+// The OS parts (stat, fileno, commit, directory scans, the width of `long`) are in cfilewin.sal and cfilelinux.sal.
+//
+// State (one zeroed block per process, filled on first use): the handle table is 4097 slots of 24 bytes (id +0, active +4,
+// FILE* +8, dirty +16), allocated lazily and published with atomicCas. Handles are slot indices handed out round-robin
+// (the first one is 2, as in the C), so a closed handle is not reused at once.
+//   state: +0 table, +8 last handle (minus 1), +16 spin lock, +24 dirty flag, +32 scratch word for the directory scans
+//
+// What stays C: salivo_run_parallel (the IR header declares it with a ptr; fork/execl are variadic), salivo_split_ir_module.
+// A C caller of the dirty-file flush (salivo_run_parallel) reaches it through a hook the first dirty write registers.
+// =============================================================================
+
+extern "c" func salivo_cfile_x_malloc(n: int) -> int = "malloc";
+extern "c" func salivo_cfile_x_calloc(n: int, m: int) -> int = "calloc";
+extern "c" func salivo_cfile_x_realloc(p: int, n: int) -> int = "realloc";
+extern "c" func salivo_cfile_x_free(p: int) = "free";
+extern "c" func salivo_cfile_x_fopen(path: int, mode: int) -> int = "fopen";
+extern "c" func salivo_cfile_x_fclose(f: int) -> i32 = "fclose";
+extern "c" func salivo_cfile_x_fread(buf: int, size: int, n: int, f: int) -> int = "fread";
+extern "c" func salivo_cfile_x_fwrite(buf: int, size: int, n: int, f: int) -> int = "fwrite";
+extern "c" func salivo_cfile_x_fseek(f: int, off: int, whence: i32) -> i32 = "fseek";
+extern "c" func salivo_cfile_x_fflush(f: int) -> i32 = "fflush";
+extern "c" func salivo_cfile_x_fgetc(f: int) -> i32 = "fgetc";
+extern "c" func salivo_cfile_x_ungetc(c: i32, f: int) -> i32 = "ungetc";
+extern "c" func salivo_cfile_x_feof(f: int) -> i32 = "feof";
+extern "c" func salivo_cfile_x_remove(path: int) -> i32 = "remove";
+extern "c" func salivo_cfile_x_system(cmd: int) -> i32 = "system";
+extern "c" func salivo_cfile_x_set_hook(f: int) = "salivo_c_set_flush_hook";
+
+shared let mut salivo_cfile_state: [int; 6];
+threadlocal let mut salivo_cfile_tb: [int; 1];
+
+/// The handle table (4097 slots), allocated on first use; 0 when memory is short
+func salivo_cfile_tab() -> int {
+    let cell = salivo_cfile_state;
+    let t = atomicLoad(cell);
+    if (t != 0) { return t; }
+    let fresh = salivo_cfile_x_calloc(4097, 24);
+    if (fresh == 0) { return 0; }
+    let prev = atomicCas(cell, 0, fresh);
+    if (prev != 0) {
+        salivo_cfile_x_free(fresh);
+        return prev;
+    }
+    return fresh;
+}
+
+func salivo_cfile_lock() {
+    let l = salivo_cfile_state + 16;
+    while (atomicXchg(l, 1) != 0) { }
+}
+
+func salivo_cfile_unlock() {
+    atomicStore(salivo_cfile_state + 16, 0);
+}
+
+/// The slot of an open handle (active, with a FILE*), else 0
+func salivo_cfile_slot(h: int) -> int {
+    if (h < 1 || h > 4096) { return 0; }
+    let t = atomicLoad(salivo_cfile_state);
+    if (t == 0) { return 0; }
+    let s = t + h * 24;
+    if (rtmemreadi32(s, 4) == 0 || rtmemreadi64(s, 8) == 0) { return 0; }
+    return s;
+}
+
+/// Flushes the handle if it has unflushed writes (before its own reads, seeks and position queries)
+func salivo_cfile_settle(h: int) {
+    let s = salivo_cfile_slot(h);
+    if (s != 0 && rtmemreadi32(s, 16) != 0) {
+        salivo_cfile_x_fflush(rtmemreadi64(s, 8));
+        rtmemwritei32(s, 16, 0);
+    }
+}
+
+/// The slot of an open handle after flushing its unflushed writes, else 0 (settle then slot, in one lookup)
+func salivo_cfile_slot_settle(h: int) -> int {
+    let s = salivo_cfile_slot(h);
+    if (s != 0 && rtmemreadi32(s, 16) != 0) {
+        salivo_cfile_x_fflush(rtmemreadi64(s, 8));
+        rtmemwritei32(s, 16, 0);
+    }
+    return s;
+}
+
+func salivo_cfile_mark_dirty(s: int) {
+    rtmemwritei32(s, 16, 1);
+    let st = salivo_cfile_state;
+    // a C caller (salivo_run_parallel) flushes through this hook; it is set the first time anything is dirty
+    if (atomicXchg(st + 24, 1) == 0 && atomicLoadRelaxed(st + 40) == 0) {
+        atomicStoreRelaxed(st + 40, 1);
+        salivo_cfile_x_set_hook(fnaddr_salivo_flush_dirty_files());
+    }
+}
+
+/// Flushes every handle with unflushed writes: before anything that reaches a file by path or starts a process
+pub func salivo_flush_dirty_files() {
+    let st = salivo_cfile_state;
+    if (atomicXchg(st + 24, 0) == 0) { return; }
+    let t = atomicLoad(st);
+    if (t == 0) { return; }
+    salivo_cfile_lock();
+    let mut i = 1;
+    while (i <= 4096) {
+        salivo_cfile_settle(i);
+        i = i + 1;
+    }
+    salivo_cfile_unlock();
+}
+
+/// "" for a null C string argument
+func salivo_cfile_str(s: int, dflt: int) -> int {
+    let p = s;
+    if (p == 0) { return dflt; }
+    return p;
+}
+
+pub func salivo_c_file_open(path: int, mode: int) -> int {
+    salivo_flush_dirty_files();
+    let pp = salivo_cfile_str(path, rtstrtoptr(""));
+    let pm = salivo_cfile_str(mode, rtstrtoptr("rb"));
+    let f = salivo_cfile_x_fopen(pp, pm);
+    if (f == 0) { return 0 - 1; }
+    let t = salivo_cfile_tab();
+    if (t == 0) {
+        salivo_cfile_x_fclose(f);
+        return 0 - 1;
+    }
+    let st = salivo_cfile_state;
+    // slots are claimed under the lock and handed out round-robin, which delays handle reuse
+    let mut handle = 0 - 1;
+    salivo_cfile_lock();
+    let next = rtmemreadi64(st, 8) + 1;
+    let mut k = 0;
+    while (k < 4096) {
+        let i = ((next + k) % 4096) + 1;
+        let s = t + i * 24;
+        if (rtmemreadi32(s, 4) == 0) {
+            rtmemwritei64(st, 8, i - 1);
+            rtmemwritei32(s, 0, i);
+            rtmemwritei64(s, 8, f);
+            rtmemwritei32(s, 16, 0);
+            rtmemwritei32(s, 4, 1);
+            handle = i;
+            break;
+        }
+        k = k + 1;
+    }
+    salivo_cfile_unlock();
+    if (handle < 0) { salivo_cfile_x_fclose(f); }
+    return handle;
+}
+
+pub func salivo_c_file_close(h: int) -> int {
+    if (h < 1 || h > 4096) { return 0 - 1; }
+    let t = atomicLoad(salivo_cfile_state);
+    if (t == 0) { return 0 - 1; }
+    let s = t + h * 24;
+    if (rtmemreadi32(s, 4) == 0) { return 0 - 1; }
+    // detach under the lock so concurrent closes release the FILE exactly once
+    salivo_cfile_lock();
+    let was = rtmemreadi32(s, 4);
+    let mut fp = 0;
+    if (was != 0) { fp = rtmemreadi64(s, 8); }
+    rtmemwritei64(s, 8, 0);
+    rtmemwritei32(s, 16, 0);
+    rtmemwritei32(s, 4, 0);
+    salivo_cfile_unlock();
+    if (was == 0) { return 0 - 1; }
+    if (fp != 0) { salivo_cfile_x_fclose(fp); }
+    return 0;
+}
+
+pub func salivo_c_file_is_open(h: int) -> int {
+    if (salivo_cfile_slot(h) == 0) { return 0; }
+    return 1;
+}
+
+pub func salivo_c_file_read(h: int, buf: int, max_bytes: int) -> int {
+    let s = salivo_cfile_slot_settle(h);
+    if (s == 0) { return 0 - 1; }
+    let b = buf;
+    if (b == 0 || max_bytes <= 0) { return 0; }
+    return salivo_cfile_x_fread(b, 1, max_bytes, rtmemreadi64(s, 8));
+}
+
+pub func salivo_c_file_write(h: int, buf: int, count: int) -> int {
+    let s = salivo_cfile_slot(h);
+    if (s == 0) { return 0 - 1; }
+    let b = buf;
+    if (b == 0 || count <= 0) { return 0; }
+    let w = salivo_cfile_x_fwrite(b, 1, count, rtmemreadi64(s, 8));
+    salivo_cfile_mark_dirty(s);
+    return w;
+}
+
+pub func salivo_c_file_write_buf(h: int, buf: int, count: int) -> int {
+    return salivo_c_file_write(h, buf, count);
+}
+
+pub func salivo_c_file_seek(h: int, offset: int, whence: int) -> int {
+    let s = salivo_cfile_slot_settle(h);
+    if (s == 0) { return 0 - 1; }
+    let mut origin = 0;
+    if (whence == 1) { origin = 1; } else if (whence == 2) { origin = 2; }
+    // the C passes (long)offset: the OS file widens or truncates it
+    if (salivo_cfile_x_fseek(rtmemreadi64(s, 8), offset, origin) == 0) { return 0; }
+    return 0 - 1;
+}
+
+pub func salivo_c_file_tell(h: int) -> int {
+    let s = salivo_cfile_slot_settle(h);
+    if (s == 0) { return 0 - 1; }
+    return salivo_cfile_os_tell(rtmemreadi64(s, 8));
+}
+
+pub func salivo_c_file_read_byte(h: int) -> int {
+    let s = salivo_cfile_slot_settle(h);
+    if (s == 0) { return 0 - 1; }
+    let b = salivo_cfile_tb;
+    rtmemwritei64(b, 0, 0);
+    if (salivo_cfile_x_fread(b, 1, 1, rtmemreadi64(s, 8)) != 1) { return 0 - 1; }
+    return rtmemreadbyte(b, 0);
+}
+
+pub func salivo_c_file_write_byte(h: int, v: int) -> int {
+    let s = salivo_cfile_slot(h);
+    if (s == 0) { return 0 - 1; }
+    let b = salivo_cfile_tb;
+    rtmemwritebyte(b, 0, v & 255);
+    let w = salivo_cfile_x_fwrite(b, 1, 1, rtmemreadi64(s, 8));
+    salivo_cfile_mark_dirty(s);
+    return w;
+}
+
+pub func salivo_c_file_eof(h: int) -> int {
+    salivo_cfile_settle(h);
+    let s = salivo_cfile_slot(h);
+    if (s == 0) { return 1; }
+    let fp = rtmemreadi64(s, 8);
+    if (salivo_cfile_x_feof(fp) != 0) { return 1; }
+    let c: int = salivo_cfile_x_fgetc(fp);
+    if (c == 0 - 1) { return 1; }
+    salivo_cfile_x_ungetc(c, fp);
+    return 0;
+}
+
+pub func salivo_c_file_copy(src: int, dest: int) -> int {
+    salivo_flush_dirty_files();
+    let ps = src;
+    let pd = dest;
+    if (ps == 0 || pd == 0) { return 0 - 1; }
+    let f = salivo_cfile_x_fopen(ps, rtstrtoptr("rb"));
+    if (f == 0) { return 0 - 1; }
+    let g = salivo_cfile_x_fopen(pd, rtstrtoptr("wb"));
+    if (g == 0) {
+        salivo_cfile_x_fclose(f);
+        return 0 - 1;
+    }
+    let buf = salivo_cfile_x_malloc(4096);
+    if (buf != 0) {
+        while (true) {
+            let n = salivo_cfile_x_fread(buf, 1, 4096, f);
+            if (n <= 0) { break; }
+            salivo_cfile_x_fwrite(buf, 1, n, g);
+        }
+        salivo_cfile_x_free(buf);
+    }
+    salivo_cfile_x_fclose(f);
+    salivo_cfile_x_fclose(g);
+    return 0;
+}
+
+pub func salivo_crt_salivo_system(cmd: int) -> int {
+    salivo_flush_dirty_files();
+    let p = cmd;
+    if (p == 0) { return 0 - 1; }
+    let r: int = salivo_cfile_x_system(p);
+    return r;
+}
+
+/// The rest of the file from the current position as one string (a file under /proc reports no size: read until EOF)
+pub func salivo_c_file_read_string(h: int) -> int {
+    let s = salivo_cfile_slot_settle(h);
+    if (s == 0) {
+        // a program string like the adopted result below (the C's malloc(1) here was never freed by the program)
+        return salivo_rtstr_out_cstr(0);
+    }
+    let fp = rtmemreadi64(s, 8);
+    let cur = salivo_cfile_os_tell(fp);
+    salivo_cfile_x_fseek(fp, 0, 2);
+    let mut size = salivo_cfile_os_tell(fp) - cur;
+    if (size <= 0) { size = 0; }
+    salivo_cfile_x_fseek(fp, cur, 0);
+    let mut cap = 4096;
+    if (size > 0) { cap = size + 1; }
+    let mut buf = salivo_cfile_x_malloc(cap + 1);
+    if (buf == 0) {
+        // a program string like the adopted result below (the C's malloc(1) here was never freed by the program)
+        return salivo_rtstr_out_cstr(0);
+    }
+    let mut got = 0;
+    while (true) {
+        let r = salivo_cfile_x_fread(buf + got, 1, cap - got, fp);
+        got = got + r;
+        if (r == 0 || got < cap) { break; }
+        let nb = salivo_cfile_x_realloc(buf, cap * 2 + 1);
+        if (nb == 0) { break; }
+        buf = nb;
+        cap = cap * 2;
+    }
+    rtmemwritebyte(buf, got, 0);
+    return salivo_rtstr_adopt(buf, got);
+}
+
+pub func salivo_c_file_flush(h: int) -> int {
+    let s = salivo_cfile_slot_settle(h);
+    if (s == 0) { return 0 - 1; }
+    if (salivo_cfile_x_fflush(rtmemreadi64(s, 8)) == 0) { return 0; }
+    return 0 - 1;
+}
+
+pub func salivo_c_file_sync(h: int) -> int {
+    let s = salivo_cfile_slot_settle(h);
+    if (s == 0) { return 0 - 1; }
+    let fp = rtmemreadi64(s, 8);
+    salivo_cfile_x_fflush(fp);
+    return salivo_cfile_os_sync(fp);
+}
+
+pub func salivo_c_file_truncate(h: int, size: int) -> int {
+    salivo_cfile_settle(h);
+    let s = salivo_cfile_slot(h);
+    if (s == 0) { return 0 - 1; }
+    let fp = rtmemreadi64(s, 8);
+    salivo_cfile_x_fflush(fp);
+    return salivo_cfile_os_truncate(fp, size);
+}
+
+/// A field of the handle's file status, or 0 when the handle or the call fails: 0 size, 1 mtime, 2 ctime, 3 mode
+func salivo_cfile_meta(h: int, which: int) -> int {
+    salivo_cfile_settle(h);
+    let s = salivo_cfile_slot(h);
+    if (s == 0) { return 0; }
+    return salivo_cfile_os_fstat(rtmemreadi64(s, 8), which);
+}
+
+pub func salivo_c_file_metadata_size(h: int) -> int { return salivo_cfile_meta(h, 0); }
+pub func salivo_c_file_metadata_mtime(h: int) -> int { return salivo_cfile_meta(h, 1); }
+pub func salivo_c_file_metadata_ctime(h: int) -> int { return salivo_cfile_meta(h, 2); }
+pub func salivo_c_file_metadata_permissions(h: int) -> int { return salivo_cfile_meta(h, 3) & 511; }
+
+pub func salivo_c_file_metadata_type(h: int) -> int {
+    let m = salivo_cfile_meta(h, 3);
+    return salivo_cfile_os_mode_type(m);
+}
+
+pub func salivo_c_file_metadata_is_dir(h: int) -> int {
+    let m = salivo_cfile_meta(h, 3);
+    return salivo_cfile_os_mode_isdir(m);
+}
+
+// -----------------------------------------------------------------------------
+// By path
+// -----------------------------------------------------------------------------
+
+/// The C string of a path argument, or 0 when it is null or empty
+func salivo_cfile_path(s: int) -> int {
+    let p = s;
+    if (p == 0 || rtmemreadbyte(p, 0) == 0) { return 0; }
+    return p;
+}
+
+pub func salivo_c_file_exists(path: int) -> int {
+    salivo_flush_dirty_files();
+    let p = salivo_cfile_path(path);
+    if (p == 0) { return 0; }
+    let m = salivo_cfile_os_stat(p, 0);
+    if (m < 0) { return 0; }
+    return salivo_cfile_os_mode_isreg(m);
+}
+
+pub func salivo_c_file_size(path: string) -> int {
+    salivo_flush_dirty_files();
+    let p = salivo_cfile_path(rtstrtoptr(path));
+    if (p == 0) { return 0; }
+    let r = salivo_cfile_os_stat(p, 1);
+    if (r < 0) { return 0; }
+    return r;
+}
+
+pub func salivo_c_file_remove(path: int) -> int {
+    salivo_flush_dirty_files();
+    let p = salivo_cfile_path(path);
+    if (p == 0) { return 0 - 1; }
+    if (salivo_cfile_x_remove(p) == 0) { return 0; }
+    return 0 - 1;
+}
+
+pub func salivo_c_dir_exists(path: int) -> int {
+    let p = salivo_cfile_path(path);
+    if (p == 0) { return 0; }
+    return salivo_cfile_os_dir_exists(p);
+}
+
+pub func salivo_c_dir_create(path: int) -> int {
+    let p = salivo_cfile_path(path);
+    if (p == 0) { return 0 - 1; }
+    return salivo_cfile_os_dir_create(p);
+}
+
+pub func salivo_c_dir_remove(path: int) -> int {
+    let p = salivo_cfile_path(path);
+    if (p == 0) { return 0 - 1; }
+    return salivo_cfile_os_dir_remove(p);
+}
+
+pub func salivo_c_dir_change_directory(path: int) -> int {
+    let p = salivo_cfile_path(path);
+    if (p == 0) { return 0 - 1; }
+    return salivo_cfile_os_chdir(p);
+}
+
+pub func salivo_c_dir_list(path: int) -> int {
+    salivo_flush_dirty_files();
+    let p = path;
+    if (p == 0) { return 0; }
+    return salivo_cfile_os_dir_count(p);
+}
+
+/// The names in a directory, one per line ("." and ".." left out); "" when the directory cannot be read
+pub func salivo_c_dir_list_string(path: int) -> int {
+    salivo_flush_dirty_files();
+    let mut p = path;
+    if (p == 0 || rtmemreadbyte(p, 0) == 0) { p = rtstrtoptr("."); }
+    let cell = salivo_cfile_x_malloc(8);
+    if (cell == 0) { return salivo_rtstr_out_cstr(0); }
+    rtmemwritei64(cell, 0, 0);
+    let buf = salivo_cfile_os_dir_list(p, cell);
+    let n = rtmemreadi64(cell, 0);
+    salivo_cfile_x_free(cell);
+    if (buf == 0) { return salivo_rtstr_out_cstr(0); }
+    return salivo_rtstr_adopt(buf, n);
+}
+
+pub func salivo_process_cwd() -> int {
+    let buf = salivo_cfile_x_malloc(4096);
+    if (buf == 0) { return salivo_rtstr_out_cstr(0); }
+    if (salivo_cfile_os_getcwd(buf, 4096) != 0) {
+        let r = salivo_rtstr_out_cstr(buf);
+        salivo_cfile_x_free(buf);
+        return r;
+    }
+    salivo_cfile_x_free(buf);
+    return salivo_rtstr_out_cstr(0);
+}
+
+/// Indirect calls of Salivo function values (func(int) -> int, func(int, int) -> int)
+pub func salivo_call_fn1(f: int, a: int) -> int { return rtcallptr1(f, a); }
+pub func salivo_call_fn2(f: int, a: int, b: int) -> int { return rtcallptr2(f, a, b); }

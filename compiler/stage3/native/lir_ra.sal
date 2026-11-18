@@ -24,7 +24,7 @@ module compiler.stage3.native.lir_ra;
 // Limit: no interval splitting; splitting first if spills inside loops show up in profiles.
 
 ><compiler.stage3.native.rawvec::{rvNew, rvLen, rvGet, rvSet, rvPush, rvPop, rvFree, rvFilled, rvTruncate};
-><compiler.stage3.native.lir::{LirFunc, lirNumBlocks, lirNumInsts, lirNumVregs, lirNumLaid, lirLaid, lirFirst, lirNext, lirOp, lirDst, lirBlockParam, lirBlockParamCount, lirLast, lirArg, lirVregType, lirIsFloat, fget, F_POOL, F_IA, OP_BR, OP_SEXT, OP_ZEXT, OP_TRUNC, OP_BITCAST, OP_CBR, OP_ADD, OP_MUL, OP_SDIV, OP_UDIV, OP_SREM, OP_UREM, OP_AND, OP_OR, OP_XOR, OP_ASHR, OP_FADD, OP_FMUL, OP_FDIV, OP_ICONST, OP_FCONST, OP_CALL, OP_CALLIND, OP_MEMCPY, OP_MEMSET, OP_MEMMOVE, OP_ATOMIC};
+><compiler.stage3.native.lir::{LirFunc, lirNumBlocks, lirNumInsts, lirNumVregs, lirNumLaid, lirLaid, lirFirst, lirNext, lirOp, lirDst, lirBlockParam, lirBlockParamCount, lirLast, lirArg, lirVregType, lirIsFloat, fget, F_POOL, F_IA, OP_BR, OP_SEXT, OP_ZEXT, OP_TRUNC, OP_BITCAST, OP_CBR, OP_ADD, OP_MUL, OP_SDIV, OP_UDIV, OP_SREM, OP_UREM, OP_AND, OP_OR, OP_XOR, OP_ASHR, OP_FADD, OP_FMUL, OP_FDIV, OP_ICONST, OP_FCONST, OP_CALL, OP_CALLIND, OP_MEMCPY, OP_MEMSET, OP_MEMMOVE, OP_ATOMIC, OP_TRAP, OP_UNREACHABLE};
 ><compiler.stage3.native.lir_opt::{loVregPos};
 ><compiler.stage3.native.lir_verify::{lirSuccs};
 
@@ -181,9 +181,78 @@ func raConflicts(o: int, r: int, v: int, lo: int, hi: int, wt: int, rS: int, rE:
     rvSet(ch, r, e);
 }
 
+/// Per instruction: 1 for a call (OP_CALL, OP_CALLIND) in a cold block, a block from which every path ends in a
+/// trap or unreachable (a panic path), else 0. The one definition of "cold" (SALIVO_KILN_COLDCALL).
+pub func raColdCalls(f: LirFunc) -> int {
+    let nb = lirNumBlocks(f);
+    let cold = rvFilled(nb, 0);
+    // one sweep from the last laid-out block back (successors mostly lie later): a chain that runs against the layout is
+    // simply not cold, which only costs speed
+    let mut any = false;
+    for (let mut k = lirNumLaid(f) - 1; k >= 0; k = k - 1) {
+        let b = lirLaid(f, k);
+        if (rvGet(cold, b) == 0 && lirFirst(f, b) >= 0) {
+            let last = lirLast(f, b);
+            let mut c = lirOp(f, last) == OP_TRAP || lirOp(f, last) == OP_UNREACHABLE;
+            if (!c) {
+                let sc = lirSuccs(f, b);
+                c = rvLen(sc) > 0;
+                for (let mut j = 0; j < rvLen(sc); j = j + 1) {
+                    if (rvGet(cold, rvGet(sc, j)) == 0) { c = false; }
+                }
+                rvFree(sc);
+            }
+            if (c) {
+                rvSet(cold, b, 1);
+                any = true;
+            }
+        }
+    }
+    let res = rvFilled(lirNumInsts(f), 0);
+    if (!any) {
+        rvFree(cold);
+        return res;
+    }
+    for (let mut k = 0; k < lirNumLaid(f); k = k + 1) {
+        let b = lirLaid(f, k);
+        if (rvGet(cold, b) != 0) {
+            let mut i = lirFirst(f, b);
+            while (i >= 0) {
+                if (lirOp(f, i) == OP_CALL || lirOp(f, i) == OP_CALLIND) { rvSet(res, i, 1); }
+                i = lirNext(f, i);
+            }
+        }
+    }
+    rvFree(cold);
+    return res;
+}
+
+pub func raAlloc(f: LirFunc, nregs: int, ncaller: int, nsafe: int, want: int) -> int {
+    return raAllocX(f, nregs, ncaller, nsafe, want, -1, -1, 0, -1);
+}
+
+// Limit: the cost of a callee-saved register is one push and one pop (2 memory operations, once per call of the
+// function); a value whose spill (a store and a reload) costs less than this does not buy one. 3 = a value with one
+// definition and one use outside loops is spilled; raise it if prologues still show up in profiles.
+pub const RA_CSCOST: int = 3;
+// Limit: only in functions of at most this many instructions. In a long straight-line function (sha_block) every
+// short temporary would be rejected for an unused callee-saved register in turn, and the spills cost far more than
+// the prologue; where the prologue is a large part of the call (der_tlv: a few hundred instructions) the saving holds.
+pub const RA_CSSMALL: int = 200;
+
 /// Register index for each vreg of f with want[v] != 0 (one register class per call), else -1, as a
 /// new rawvec: 0 to nregs - 1 are callee-saved registers, nregs to nregs + ncaller - 1 caller-saved.
-pub func raAlloc(f: LirFunc, nregs: int, ncaller: int, nsafe: int, want: int) -> int {
+/// Phase B options (-1 or 0 each: the behaviour of raAlloc):
+///  - pref (rawvec by vreg of a register index, -1 none): in a function with no clobber at all the entry clobbers nothing
+///    (parameters may take any caller-saved register); otherwise a parameter may live in the argument register it
+///    arrives in when no call touches it (isel moves the parameters as a parallel move), and takes that register when it fits;
+///  - stk (rawvec by vreg, 1 = parameter that already lives in the caller's stack): its definition costs no store;
+///  - csCost > 0: the first value placed in a callee-saved register not used before is spilled instead when its
+///    weight (uses and definition, 8 per loop level) is below csCost;
+///  - cold (rawvec by instruction from raColdCalls): a cold call does not clobber the caller-saved registers across it;
+///    res then also holds, at nv + i for such a call i, the mask (bit r - nregs) of the caller-saved registers whose value
+///    lives across it, which isel saves and reloads around the call.
+pub func raAllocX(f: LirFunc, nregs: int, ncaller: int, nsafe: int, want: int, pref: int, stk: int, csCost: int, cold: int) -> int {
     let nv = lirNumVregs(f);
     let nb = lirNumBlocks(f);
     let ni = lirNumInsts(f);
@@ -335,10 +404,13 @@ pub func raAlloc(f: LirFunc, nregs: int, ncaller: int, nsafe: int, want: int) ->
     }
     for (let mut k = 1; k <= pos; k = k + 1) { rvSet(dep, k, rvGet(dep, k) + rvGet(dep, k - 1)); }
     let wt = rvFilled(nv, 0);
+    let rw = rvFilled(nv, 0);
     for (let mut v = 0; v < nv; v = v + 1) {
         if (rvGet(defB, v) >= 0) {
             let mut w = raLevel(rvGet(dep, rvGet(bstart, rvGet(defB, v))));
+            if (stk >= 0 && rvGet(stk, v) != 0) { w = 0; }
             for (let mut u = rvGet(uoff, v); u < rvGet(uoff, v + 1); u = u + 1) { w = w + raLevel(rvGet(dep, rvGet(ipos, rvGet(uses, u)))); }
+            rvSet(rw, v, w);
             // per position live (scaled by 1024): long intervals with few uses are spilled before
             // short temporaries, whose spill would put a store and reload on the dependency chain
             let mut len = 0;
@@ -369,23 +441,38 @@ pub func raAlloc(f: LirFunc, nregs: int, ncaller: int, nsafe: int, want: int) ->
     // ct at both halves plus the entry (an interval touches it); prefix sums
     let cl = rvFilled(2 * pos + 2, 0);
     let ct = rvFilled(2 * pos + 2, 0);
-    rvSet(ct, 0, 1);
-    rvSet(ct, 1, 1);
+    // ct2: the same without the entry, for a parameter that stays in the register it arrives in (pref)
+    let mut ct2 = -1;
+    if (pref >= 0) { ct2 = rvFilled(2 * pos + 2, 0); }
     for (let mut k = 0; k < lirNumLaid(f); k = k + 1) {
         let mut i = lirFirst(f, lirLaid(f, k));
         while (i >= 0) {
             let op = lirOp(f, i);
             if (op == OP_CALL || op == OP_CALLIND || op == OP_MEMCPY || op == OP_MEMSET || op == OP_MEMMOVE || op == OP_ATOMIC) {
                 let p = rvGet(ipos, i);
-                rvSet(cl, 2 * p + 1, 1);
+                if (cold < 0 || rvGet(cold, i) == 0) { rvSet(cl, 2 * p + 1, 1); }
                 rvSet(ct, 2 * p, 1);
                 rvSet(ct, 2 * p + 1, 1);
+                if (ct2 >= 0) {
+                    rvSet(ct2, 2 * p, 1);
+                    rvSet(ct2, 2 * p + 1, 1);
+                }
             }
             i = lirNext(f, i);
         }
     }
+    // the entry clobbers the argument registers; a function without any clobber has none to protect (SALIVO_KILN_PMOV)
+    let mut anyClob = false;
+    for (let mut x = 0; x < rvLen(ct); x = x + 1) {
+        if (rvGet(ct, x) != 0) { anyClob = true; }
+    }
+    if (pref < 0 || anyClob) {
+        rvSet(ct, 0, 1);
+        rvSet(ct, 1, 1);
+    }
     raPrefix2(cl);
     raPrefix2(ct);
+    if (ct2 >= 0) { raPrefix2(ct2); }
     // hints: argument <-> parameter pairs of every branch edge (CSR by vreg)
     let hA = rvNew();
     let hB = rvNew();
@@ -441,6 +528,7 @@ pub func raAlloc(f: LirFunc, nregs: int, ncaller: int, nsafe: int, want: int) ->
     // less than v, else v is spilled.
     let res = rvFilled(nv, -1);
     let total = nregs + ncaller;
+    let csUsed = rvFilled(total, 0);
     let occ = rvFilled(total, 0);
     for (let mut r = 0; r < total; r = r + 1) { rvSet(occ, r, rvNew()); }
     let cw = rvFilled(total, -1);
@@ -448,12 +536,15 @@ pub func raAlloc(f: LirFunc, nregs: int, ncaller: int, nsafe: int, want: int) ->
     for (let mut k = 0; k < rvLen(order); k = k + 1) {
         let v = rvGet(order, k);
         let touch = raHits(ct, rS, rE, roff, v, true);
+        // a parameter's own incoming register is free of the entry clobber when no call touches it
+        let mut pv = -1;
+        if (pref >= 0 && !raHits(ct2, rS, rE, roff, v, true)) { pv = rvGet(pref, v); }
         let cross = raHits(cl, rS, rE, roff, v, false);
         let mut free = -1;
         let mut low = -1;
         for (let mut r = 0; r < total; r = r + 1) {
             rvSet(cw, r, -1);
-            if (r < nregs || (r >= total - nsafe && !cross) || (r < total - nsafe && !touch)) {
+            if (r < nregs || (r >= total - nsafe && !cross) || (r < total - nsafe && (!touch || r == pv))) {
                 raConflicts(rvGet(occ, r), r, v, lo, hi, wt, rS, rE, roff, cw, ch);
                 if (rvGet(cw, r) == 0) {
                     if (free < 0 || (free < nregs && r >= nregs)) { free = r; }
@@ -485,8 +576,14 @@ pub func raAlloc(f: LirFunc, nregs: int, ncaller: int, nsafe: int, want: int) ->
                     h = rvGet(hoff, v + 1);
                 }
             }
-            rvPush(rvGet(occ, free), v);
-            rvSet(res, v, free);
+            if (pref >= 0 && rvGet(pref, v) >= 0 && rvGet(cw, rvGet(pref, v)) == 0) { free = rvGet(pref, v); }
+            if (csCost > 0 && free < nregs && rvGet(csUsed, free) == 0 && rvGet(rw, v) < csCost) {
+                // not worth a push and a pop: stays spilled
+            } else {
+                rvPush(rvGet(occ, free), v);
+                rvSet(res, v, free);
+                if (free < nregs) { rvSet(csUsed, free, 1); }
+            }
         } else if (low >= 0 && (rvGet(cw, low) < rvGet(wt, v) || (rvGet(cw, low) == rvGet(wt, v) && rvGet(ch, low) > rvGet(hi, v)))) {
             let o = rvGet(occ, low);
             let mut q = 0;
@@ -502,8 +599,39 @@ pub func raAlloc(f: LirFunc, nregs: int, ncaller: int, nsafe: int, want: int) ->
             }
             rvPush(o, v);
             rvSet(res, v, low);
+            if (low < nregs) { rvSet(csUsed, low, 1); }
         }
     }
+    if (cold >= 0) {
+        for (let mut i = 0; i < ni; i = i + 1) { rvPush(res, 0); }
+        let csv = rvNew();
+        for (let mut v = 0; v < nv; v = v + 1) {
+            if (rvGet(res, v) >= nregs) { rvPush(csv, v); }
+        }
+        for (let mut i = 0; i < ni; i = i + 1) {
+            if (rvGet(cold, i) != 0 && rvLen(csv) > 0) {
+                let p = rvGet(ipos, i);
+                let mut m = 0;
+                for (let mut q = 0; q < rvLen(csv); q = q + 1) {
+                    let v = rvGet(csv, q);
+                    let r = rvGet(res, v);
+                    if (((m / (1 << (r - nregs))) % 2) == 0) {
+                        for (let mut j = rvGet(roff, v); j < rvGet(roff, v + 1); j = j + 1) {
+                            if (rvGet(rS, j) <= 2 * p && rvGet(rE, j) >= 2 * p + 1) {
+                                m = m + (1 << (r - nregs));
+                                j = rvGet(roff, v + 1);
+                            }
+                        }
+                    }
+                }
+                rvSet(res, nv + i, m);
+            }
+        }
+        rvFree(csv);
+    }
+    rvFree(csUsed);
+    rvFree(rw);
+    if (ct2 >= 0) { rvFree(ct2); }
     for (let mut r = 0; r < total; r = r + 1) { rvFree(rvGet(occ, r)); }
     rvFree(occ);
     rvFree(cw);

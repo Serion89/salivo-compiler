@@ -1,0 +1,1109 @@
+module runtime.rtstr;
+// SPDX-License-Identifier: Apache-2.0
+
+// =============================================================================
+// Phase 8, unit U3 (group 1): the string and UTF-8 helpers of crates/salivo_backend/src/salivo_task_runtime.c in
+// Salivo, same exported names and signatures: rtfreestr, rtconcat, rtupper, rtlower, rtstrupper, rtstrlower, rtsubstr,
+// rtdebugstr, rttrim, rtutf8valid/bound/charat/next/count/slice, rtreplace, rtpush, rtpushchar, rtreserve, rtclear,
+// rtrepeat, rtpadstart, rtpadend, rtfmtdebug, rtintstr, rtstrint, rtboolstr, rtcharstr, rtdebugchar, rtidentitystr,
+// salivo_codepoint_str, salivo_buf_str, rtgetenv, rtflushstdout, rtreadline, rtreadint, salivo_c_read_line_malloc and the
+// program string allocator (salivo_rt_smalloc).
+//
+// What stays C, and why:
+//   salivo_string_new, salivo_str_slice_borrow   return a three-word struct by value (no Salivo spelling); no Stage 3
+//                                                program calls them (the IR defines its own salivo_string_new)
+//   salivo_concat_str_len                        no Stage 3 caller (Rust pipeline only)
+//   salivo_ptr_to_str                            one instruction (inttoptr), like rtstrtoptr
+//   salivo_set_str_alloc                         main's IR calls it with a ptr argument (wasm32 shares that main)
+//   the allocation statistics                    atexit + fprintf: salivo_c_stat_enable / salivo_c_stat_add
+//   the slice error message                      fprintf + exit(1): salivo_c_slice_error
+// Strings the C returns from malloc come from malloc here (extern), so a caller may still free them.
+// Runtime-module arithmetic wraps: every length is checked before it sizes a block.
+// =============================================================================
+
+extern "c" func salivo_rtstr_x_malloc(n: int) -> int = "malloc";
+extern "c" func salivo_rtstr_x_realloc(p: int, n: int) -> int = "realloc";
+extern "c" func salivo_rtstr_x_free(p: int) = "free";
+extern "c" func salivo_rtstr_x_getenv(name: int) -> int = "getenv";
+extern "c" func salivo_rtstr_x_atoll(s: int) -> int = "atoll";
+extern "c" func salivo_rtstr_x_getchar() -> i32 = "getchar";
+extern "c" func salivo_rtstr_x_flush() = "salivo_flush_stdout";
+extern "c" func salivo_rtstr_x_get_c_alloc() -> int = "salivo_c_get_str_alloc";
+extern "c" func salivo_rtstr_x_stat_enable() = "salivo_c_stat_enable";
+extern "c" func salivo_rtstr_x_stat_add(kind: int, bytes: int) = "salivo_c_stat_add";
+extern "c" func salivo_rtstr_x_slice_error(start: int, end: int, total: int, kind: int) = "salivo_c_slice_error";
+
+// state: +0 the registered string allocator (g_rt_str_alloc), +8 stats (0 not looked at, 1 off, 2 on)
+shared let mut salivo_rtstr_state: [int; 2];
+// the shared empty string returned on allocation failure (never freed, never written)
+shared let mut salivo_rtstr_empty: [int; 1];
+
+// -----------------------------------------------------------------------------
+// The program string allocator
+// -----------------------------------------------------------------------------
+
+/// n bytes from the program's string allocator, else from malloc (n is a size_t: a negative n fails). The allocator is
+/// registered once, by main's IR, through the C salivo_set_str_alloc (which stays C: its argument is a ptr and wasm32
+/// shares that main); it is read back from there until it is set, then kept.
+pub func salivo_rt_smalloc(n: int) -> int {
+    let mut f = rtmemreadi64(salivo_rtstr_state, 0);
+    if (f == 0) {
+        f = salivo_rtstr_x_get_c_alloc();
+        if (f != 0) { rtmemwritei64(salivo_rtstr_state, 0, f); }
+    }
+    if (f != 0) { return rtcallptr1(f, n); }
+    return salivo_rtstr_x_malloc(n);
+}
+
+/// Returns the statistics state: 1 off, 2 on (the callers keep a copy of "off" to skip the call)
+pub func salivo_rtstr_stat(kind: int, bytes: int) -> int {
+    let st = rtmemreadi64(salivo_rtstr_state, 8);
+    if (st == 1) { return 1; }
+    if (st == 0) {
+        if (salivo_rtstr_x_getenv(rtstrtoptr("SALIVO_ALLOC_STATS")) == 0) {
+            rtmemwritei64(salivo_rtstr_state, 8, 1);
+            return 1;
+        }
+        salivo_rtstr_x_stat_enable();
+        rtmemwritei64(salivo_rtstr_state, 8, 2);
+    }
+    salivo_rtstr_x_stat_add(kind, bytes);
+    return 2;
+}
+
+/// Hands a malloc'd result string to the program: with a registered allocator it is copied there and the block freed
+pub func salivo_rtstr_adopt(buf: int, n: int) -> int {
+    let f = rtmemreadi64(salivo_rtstr_state, 0);
+    if (f == 0 || buf == 0) { return buf; }
+    let r = rtcallptr1(f, n + 1);
+    if (r == 0) { return buf; }
+    salivo_rtstr_copy(buf, r, n);
+    rtmemwritebyte(r, n, 0);
+    salivo_rtstr_x_free(buf);
+    return r;
+}
+
+/// A copy of the first n bytes at s as a program string; the shared empty string when out of memory
+pub func salivo_rtstr_out(s: int, n: int) -> int {
+    let mut r = 0;
+    let fa1 = rtmemreadi64(salivo_rtstr_state, 0);
+    if (fa1 != 0) { r = rtcallptr1(fa1, n + 1); } else { r = salivo_rt_smalloc(n + 1); }
+    if (r == 0) { return salivo_rtstr_empty; }
+    if (n > 0) { salivo_rtstr_copy(s, r, n); }
+    rtmemwritebyte(r, n, 0);
+    return r;
+}
+
+/// A copy of the C string at s (null reads as "")
+pub func salivo_rtstr_out_cstr(s: int) -> int {
+    if (s == 0) { return salivo_rtstr_out(salivo_rtstr_empty, 0); }
+    return salivo_rtstr_out(s, salivo_rtstr_len(s));
+}
+
+/// Copies n bytes (n >= 0, source and destination blocks do not overlap, both valid): eight bytes per step and one overlapping word,
+/// or two overlapping narrower words (the rtmemcopy of mem.sal without its argument checks and byte tail)
+pub func salivo_rtstr_copy(src: int, dst: int, n: int) {
+    if (n >= 8) {
+        let mut i = 0;
+        while (i + 8 <= n) {
+            rtmemwritei64(dst, i, rtmemreadi64(src, i));
+            i = i + 8;
+        }
+        // the last word may overlap the one before (source and destination do not overlap each other)
+        if (i < n) { rtmemwritei64(dst, n - 8, rtmemreadi64(src, n - 8)); }
+        return;
+    }
+    if (n >= 4) {
+        rtmemwritei32(dst, 0, rtmemreadi32(src, 0));
+        rtmemwritei32(dst, n - 4, rtmemreadi32(src, n - 4));
+        return;
+    }
+    if (n >= 2) {
+        rtmemwritei16(dst, 0, rtmemreadu16(src, 0));
+        rtmemwritei16(dst, n - 2, rtmemreadu16(src, n - 2));
+        return;
+    }
+    if (n == 1) { rtmemwritebyte(dst, 0, rtmemreadbyte(src, 0)); }
+}
+
+/// strlen (the tuned loop of crypto.sal): eight-byte words tested for a zero byte with the usual (v - 0x01..01) & ~v & 0x80..80,
+/// starting with the aligned word that holds p (the bytes before p are set to 0xFF so they cannot match), then four words per
+/// branch once 32-byte aligned. An aligned word that holds one byte of the string lies in one page, so reading it cannot fault.
+pub func salivo_rtstr_len(p: int) -> int {
+    if (p == 0) { return 0; }
+    let mut a = p & -8;
+    let mut v = rtmemreadi64(a, 0) | ((1 << ((p - a) * 8)) - 1);
+    let mut z = (v - 72340172838076673) & (~v) & -9187201950435737472;
+    while (z == 0) {
+        a = a + 8;
+        if ((a & 31) == 0) {
+            while (true) {
+                let v0 = rtmemreadi64(a, 0);
+                let v1 = rtmemreadi64(a, 8);
+                let v2 = rtmemreadi64(a, 16);
+                let v3 = rtmemreadi64(a, 24);
+                let z0 = (v0 - 72340172838076673) & (~v0);
+                let z1 = (v1 - 72340172838076673) & (~v1);
+                let z2 = (v2 - 72340172838076673) & (~v2);
+                let z3 = (v3 - 72340172838076673) & (~v3);
+                if (((z0 | z1 | z2 | z3) & -9187201950435737472) != 0) { break; }
+                a = a + 32;
+            }
+        }
+        v = rtmemreadi64(a, 0);
+        z = (v - 72340172838076673) & (~v) & -9187201950435737472;
+    }
+    // index of the first flagged byte: the bytes below the lowest flag, counted by one multiplication
+    let low = z & (0 - z);
+    return a + (((((low - 1) >> 7) & 72340172838076673) * 72340172838076673) >> 56 & 255) - p;
+}
+
+/// A fresh malloc'd copy of n bytes at s plus a NUL; 0 when out of memory
+func salivo_rtstr_dup(s: int, n: int) -> int {
+    let r = salivo_rtstr_x_malloc(n + 1);
+    if (r == 0) { return 0; }
+    if (n > 0) { salivo_rtstr_copy(s, r, n); }
+    rtmemwritebyte(r, n, 0);
+    return r;
+}
+
+/// The empty string as a fresh one-byte malloc block; 0 when out of memory
+func salivo_rtstr_new_empty() -> int {
+    let r = salivo_rtstr_x_malloc(1);
+    if (r != 0) { rtmemwritebyte(r, 0, 0); }
+    return r;
+}
+
+/// Frees a heap string produced by rtconcat/rtsubstr/rtintstr (the shared empty string is never freed)
+pub func rtfreestr(s: string) {
+    let p = rtstrtoptr(s);
+    if (p != 0 && p != salivo_rtstr_empty) { salivo_rtstr_x_free(p); }
+}
+
+// -----------------------------------------------------------------------------
+// Concatenation and copies
+// -----------------------------------------------------------------------------
+
+pub func rtconcat(a: string, b: string) -> string {
+    let mut pa = rtstrtoptr(a);
+    let mut pb = rtstrtoptr(b);
+    if (pa == 0) { pa = salivo_rtstr_empty; }
+    if (pb == 0) { pb = salivo_rtstr_empty; }
+    let la = salivo_rtstr_len(pa);
+    let lb = salivo_rtstr_len(pb);
+    if (rtmemreadi64(salivo_rtstr_state, 8) != 1) { salivo_rtstr_stat(0, la + lb + 1); }
+    let res = salivo_rtstr_x_malloc(la + lb + 1);
+    if (res == 0) { return rtptrtostr(salivo_rtstr_empty); }
+    salivo_rtstr_copy(pa, res, la);
+    salivo_rtstr_copy(pb, res + la, lb);
+    rtmemwritebyte(res, la + lb, 0);
+    return rtptrtostr(res);
+}
+
+pub func rtpush(s: string, app: string) -> string {
+    let mut ps = rtstrtoptr(s);
+    let mut pa = rtstrtoptr(app);
+    if (ps == 0) { ps = salivo_rtstr_empty; }
+    if (pa == 0) { pa = salivo_rtstr_empty; }
+    let ls = salivo_rtstr_len(ps);
+    let la = salivo_rtstr_len(pa);
+    let res = salivo_rtstr_x_malloc(ls + la + 1);
+    if (res == 0) { return ""; }
+    salivo_rtstr_copy(ps, res, ls);
+    salivo_rtstr_copy(pa, res + ls, la);
+    rtmemwritebyte(res, ls + la, 0);
+    return rtptrtostr(res);
+}
+
+pub func rtidentitystr(s: string) -> string {
+    let p = rtstrtoptr(s);
+    if (p == 0) { return ""; }
+    let n = salivo_rtstr_len(p);
+    let r = salivo_rtstr_dup(p, n);
+    if (r == 0) { return ""; }
+    return rtptrtostr(r);
+}
+
+pub func rtreserve(s: string, cap: int) -> string {
+    let mut p = rtstrtoptr(s);
+    if (p == 0) { p = salivo_rtstr_empty; }
+    let n = salivo_rtstr_len(p);
+    let mut size = n + 1;
+    // a negative cap would be a huge size_t in the C (then a heap overflow): it gets the length of s
+    if (cap > n) { size = cap + 1; }
+    let res = salivo_rtstr_x_malloc(size);
+    if (res == 0) { return ""; }
+    salivo_rtstr_copy(p, res, n + 1);
+    return rtptrtostr(res);
+}
+
+pub func rtclear(s: string) -> string {
+    let r = salivo_rtstr_new_empty();
+    if (r == 0) { return ""; }
+    return rtptrtostr(r);
+}
+
+pub func rtrepeat(s: string, count: int) -> string {
+    let p = rtstrtoptr(s);
+    if (p == 0 || count <= 0) {
+        let e = salivo_rtstr_new_empty();
+        if (e == 0) { return ""; }
+        return rtptrtostr(e);
+    }
+    let n = salivo_rtstr_len(p);
+    let total = n * count;
+    if (n != 0 && total / n != count) { return ""; }
+    if (total < 0) { return ""; }
+    let res = salivo_rtstr_x_malloc(total + 1);
+    if (res == 0) { return ""; }
+    let mut i = 0;
+    while (i < count) {
+        salivo_rtstr_copy(p, res + i * n, n);
+        i = i + 1;
+    }
+    rtmemwritebyte(res, total, 0);
+    return rtptrtostr(res);
+}
+
+// -----------------------------------------------------------------------------
+// Case mapping (Latin-1, Latin Extended-A, Greek, Cyrillic, fullwidth ASCII) and UTF-8 encoding
+// -----------------------------------------------------------------------------
+
+func salivo_rtstr_toupper(cp: int) -> int {
+    if (cp >= 97 && cp <= 122) { return cp - 32; }
+    if (cp < 128) { return cp; }
+    if (cp >= 224 && cp <= 246) { return cp - 32; }
+    if (cp >= 248 && cp <= 254) { return cp - 32; }
+    if (cp == 255) { return 376; }
+    if (cp >= 256 && cp <= 375) {
+        if ((cp % 2) == 1) { return cp - 1; }
+        return cp;
+    }
+    if (cp >= 377 && cp <= 382) {
+        if ((cp % 2) == 0) { return cp - 1; }
+        return cp;
+    }
+    if (cp >= 945 && cp <= 969) { return cp - 32; }
+    if (cp == 962) { return 931; }
+    if (cp == 940) { return 902; }
+    if (cp == 941) { return 904; }
+    if (cp == 942) { return 905; }
+    if (cp == 943) { return 906; }
+    if (cp == 972) { return 908; }
+    if (cp == 973) { return 910; }
+    if (cp == 974) { return 911; }
+    if (cp >= 1072 && cp <= 1103) { return cp - 32; }
+    if (cp >= 1104 && cp <= 1119) { return cp - 80; }
+    if (cp == 1169) { return 1168; }
+    if (cp >= 65345 && cp <= 65370) { return cp - 32; }
+    return cp;
+}
+
+func salivo_rtstr_tolower(cp: int) -> int {
+    if (cp >= 65 && cp <= 90) { return cp + 32; }
+    if (cp < 128) { return cp; }
+    if (cp >= 192 && cp <= 214) { return cp + 32; }
+    if (cp >= 216 && cp <= 222) { return cp + 32; }
+    if (cp == 376) { return 255; }
+    if (cp >= 256 && cp <= 375) {
+        if ((cp % 2) == 0) { return cp + 1; }
+        return cp;
+    }
+    if (cp >= 377 && cp <= 382) {
+        if ((cp % 2) == 1) { return cp + 1; }
+        return cp;
+    }
+    if (cp >= 913 && cp <= 937 && cp != 930) { return cp + 32; }
+    if (cp == 902) { return 940; }
+    if (cp == 904) { return 941; }
+    if (cp == 905) { return 942; }
+    if (cp == 906) { return 943; }
+    if (cp == 908) { return 972; }
+    if (cp == 910) { return 973; }
+    if (cp == 911) { return 974; }
+    if (cp >= 1040 && cp <= 1071) { return cp + 32; }
+    if (cp >= 1024 && cp <= 1039) { return cp + 80; }
+    if (cp == 1168) { return 1169; }
+    if (cp >= 65313 && cp <= 65338) { return cp + 32; }
+    return cp;
+}
+
+/// Writes the UTF-8 bytes of cp at out + at; returns their count (0 for a code point outside 0..0x10FFFF)
+func salivo_rtstr_encode(cp: int, out: int, at: int) -> int {
+    if (cp < 0 || cp > 1114111) { return 0; }
+    if (cp <= 127) {
+        rtmemwritebyte(out, at, cp);
+        return 1;
+    }
+    if (cp <= 2047) {
+        rtmemwritebyte(out, at, 192 | ((cp >> 6) & 31));
+        rtmemwritebyte(out, at + 1, 128 | (cp & 63));
+        return 2;
+    }
+    if (cp <= 65535) {
+        rtmemwritebyte(out, at, 224 | ((cp >> 12) & 15));
+        rtmemwritebyte(out, at + 1, 128 | ((cp >> 6) & 63));
+        rtmemwritebyte(out, at + 2, 128 | (cp & 63));
+        return 3;
+    }
+    rtmemwritebyte(out, at, 240 | ((cp >> 18) & 7));
+    rtmemwritebyte(out, at + 1, 128 | ((cp >> 12) & 63));
+    rtmemwritebyte(out, at + 2, 128 | ((cp >> 6) & 63));
+    rtmemwritebyte(out, at + 3, 128 | (cp & 63));
+    return 4;
+}
+
+/// rtupper (lower == 0) and rtlower (lower != 0): a malformed or truncated sequence is copied byte for byte
+func salivo_rtstr_case(s: int, lower: int) -> int {
+    if (s == 0) { return salivo_rtstr_out_cstr(0); }
+    let slen = salivo_rtstr_len(s);
+    if (slen > 2305843009213693950) { return salivo_rtstr_out_cstr(0); }
+    let mut res = 0;
+    let fa2 = rtmemreadi64(salivo_rtstr_state, 0);
+    if (fa2 != 0) { res = rtcallptr1(fa2, slen * 4 + 4); } else { res = salivo_rt_smalloc(slen * 4 + 4); }
+    if (res == 0) { return salivo_rtstr_out_cstr(0); }
+    let mut offset = 0;
+    let mut out_len = 0;
+    while (offset < slen) {
+        let c = rtmemreadbyte(s, offset);
+        if (c <= 127) {
+            // ASCII: one byte in, one byte out
+            let mut m = c;
+            if (lower != 0) {
+                if (c >= 65 && c <= 90) { m = c + 32; }
+            } else {
+                if (c >= 97 && c <= 122) { m = c - 32; }
+            }
+            rtmemwritebyte(res, out_len, m);
+            out_len = out_len + 1;
+            offset = offset + 1;
+            continue;
+        }
+        let mut cp = 0;
+        let mut seq = 0;
+        if (c <= 127) {
+            cp = c;
+            seq = 1;
+        } else if (c >= 194 && c <= 223) {
+            if (offset + 1 < slen) {
+                cp = ((c & 31) << 6) | (rtmemreadbyte(s, offset + 1) & 63);
+                seq = 2;
+            }
+        } else if (c >= 224 && c <= 239) {
+            if (offset + 2 < slen) {
+                cp = ((c & 15) << 12) | ((rtmemreadbyte(s, offset + 1) & 63) << 6) | (rtmemreadbyte(s, offset + 2) & 63);
+                seq = 3;
+            }
+        } else if (c >= 240 && c <= 244) {
+            if (offset + 3 < slen) {
+                cp = ((c & 7) << 18) | ((rtmemreadbyte(s, offset + 1) & 63) << 12) | ((rtmemreadbyte(s, offset + 2) & 63) << 6) | (rtmemreadbyte(s, offset + 3) & 63);
+                seq = 4;
+            }
+        }
+        if (seq == 0) {
+            rtmemwritebyte(res, out_len, c);
+            out_len = out_len + 1;
+            offset = offset + 1;
+        } else {
+            offset = offset + seq;
+            let mut m = 0;
+            if (lower != 0) { m = salivo_rtstr_tolower(cp); } else { m = salivo_rtstr_toupper(cp); }
+            out_len = out_len + salivo_rtstr_encode(m, res, out_len);
+        }
+    }
+    rtmemwritebyte(res, out_len, 0);
+    return res;
+}
+
+pub func rtupper(s: int) -> int { return salivo_rtstr_case(s, 0); }
+pub func rtlower(s: int) -> int { return salivo_rtstr_case(s, 1); }
+pub func rtstrupper(s: string) -> string { return rtptrtostr(salivo_rtstr_case(rtstrtoptr(s), 0)); }
+pub func rtstrlower(s: string) -> string { return rtptrtostr(salivo_rtstr_case(rtstrtoptr(s), 1)); }
+
+// -----------------------------------------------------------------------------
+// Substrings, trimming, padding, replacing
+// -----------------------------------------------------------------------------
+
+pub func rtsubstr(s: int, start: int, len: int) -> int {
+    let p = s;
+    let mut total = 0;
+    if (p != 0) { total = salivo_rtstr_len(p); }
+    let mut st = start;
+    let mut n = len;
+    if (st < 0) { st = 0; }
+    if (st >= total) {
+        let mut e = 0;
+        let fa3 = rtmemreadi64(salivo_rtstr_state, 0);
+        if (fa3 != 0) { e = rtcallptr1(fa3, 1); } else { e = salivo_rt_smalloc(1); }
+        if (e != 0) {
+            rtmemwritebyte(e, 0, 0);
+            return e;
+        }
+        return salivo_rtstr_empty;
+    }
+    if (n < 0) { n = 0; }
+    if (n > total - st) { n = total - st; }
+    if (rtmemreadi64(salivo_rtstr_state, 8) != 1) { salivo_rtstr_stat(1, n + 1); }
+    let mut res = 0;
+    let fa4 = rtmemreadi64(salivo_rtstr_state, 0);
+    if (fa4 != 0) { res = rtcallptr1(fa4, n + 1); } else { res = salivo_rt_smalloc(n + 1); }
+    if (res == 0) { return salivo_rtstr_empty; }
+    salivo_rtstr_copy(p + st, res, n);
+    rtmemwritebyte(res, n, 0);
+    return res;
+}
+
+pub func rtdebugstr(s: int) -> int {
+    let p = s;
+    if (p == 0) {
+        let e = salivo_crt_salivo_alloc(3, 1);
+        if (e != 0) {
+            rtmemwritebyte(e, 0, 34);
+            rtmemwritebyte(e, 1, 34);
+            rtmemwritebyte(e, 2, 0);
+            return e;
+        }
+        return rtstrtoptr("\"\"");
+    }
+    let n = salivo_rtstr_len(p);
+    if (n > 4611686018427387900) { return rtstrtoptr("\"\""); }
+    let res = salivo_crt_salivo_alloc(n * 2 + 3, 1);
+    if (res == 0) { return rtstrtoptr("\"\""); }
+    rtmemwritebyte(res, 0, 34);
+    let mut out = 1;
+    let mut i = 0;
+    while (i < n) {
+        let c = rtmemreadbyte(p, i);
+        if (c == 10) {
+            rtmemwritebyte(res, out, 92); rtmemwritebyte(res, out + 1, 110); out = out + 2;
+        } else if (c == 9) {
+            rtmemwritebyte(res, out, 92); rtmemwritebyte(res, out + 1, 116); out = out + 2;
+        } else if (c == 13) {
+            rtmemwritebyte(res, out, 92); rtmemwritebyte(res, out + 1, 114); out = out + 2;
+        } else if (c == 92) {
+            rtmemwritebyte(res, out, 92); rtmemwritebyte(res, out + 1, 92); out = out + 2;
+        } else if (c == 34) {
+            rtmemwritebyte(res, out, 92); rtmemwritebyte(res, out + 1, 34); out = out + 2;
+        } else {
+            rtmemwritebyte(res, out, c); out = out + 1;
+        }
+        i = i + 1;
+    }
+    rtmemwritebyte(res, out, 34);
+    rtmemwritebyte(res, out + 1, 0);
+    return res;
+}
+
+pub func rtfmtdebug(s: string) -> string {
+    let p = rtstrtoptr(s);
+    if (p == 0) {
+        let q = salivo_rtstr_x_malloc(7);
+        if (q == 0) { return "\"null\""; }
+        rtmemwritebyte(q, 0, 34); rtmemwritebyte(q, 1, 110); rtmemwritebyte(q, 2, 117); rtmemwritebyte(q, 3, 108);
+        rtmemwritebyte(q, 4, 108); rtmemwritebyte(q, 5, 34); rtmemwritebyte(q, 6, 0);
+        return rtptrtostr(q);
+    }
+    let n = salivo_rtstr_len(p);
+    if (n > 4611686018427387900) { return ""; }
+    let res = salivo_rtstr_x_malloc(n * 2 + 3);
+    if (res == 0) { return ""; }
+    rtmemwritebyte(res, 0, 34);
+    let mut out = 1;
+    let mut i = 0;
+    while (i < n) {
+        let c = rtmemreadbyte(p, i);
+        if (c == 34) {
+            rtmemwritebyte(res, out, 92); rtmemwritebyte(res, out + 1, 34); out = out + 2;
+        } else if (c == 92) {
+            rtmemwritebyte(res, out, 92); rtmemwritebyte(res, out + 1, 92); out = out + 2;
+        } else if (c == 10) {
+            rtmemwritebyte(res, out, 92); rtmemwritebyte(res, out + 1, 110); out = out + 2;
+        } else if (c == 9) {
+            rtmemwritebyte(res, out, 92); rtmemwritebyte(res, out + 1, 116); out = out + 2;
+        } else if (c == 13) {
+            rtmemwritebyte(res, out, 92); rtmemwritebyte(res, out + 1, 114); out = out + 2;
+        } else {
+            rtmemwritebyte(res, out, c); out = out + 1;
+        }
+        i = i + 1;
+    }
+    rtmemwritebyte(res, out, 34);
+    rtmemwritebyte(res, out + 1, 0);
+    return rtptrtostr(res);
+}
+
+pub func rttrim(p: int) -> int {
+    if (p == 0) { return salivo_rtstr_out_cstr(0); }
+    let mut a = 0;
+    let mut c = rtmemreadbyte(p, 0);
+    while (c == 32 || c == 9 || c == 10 || c == 13) {
+        a = a + 1;
+        c = rtmemreadbyte(p, a);
+    }
+    if (c == 0) {
+        let mut e = 0;
+        let fa5 = rtmemreadi64(salivo_rtstr_state, 0);
+        if (fa5 != 0) { e = rtcallptr1(fa5, 1); } else { e = salivo_rt_smalloc(1); }
+        if (e != 0) {
+            rtmemwritebyte(e, 0, 0);
+            return e;
+        }
+        return salivo_rtstr_empty;
+    }
+    let mut b = salivo_rtstr_len(p + a) - 1 + a;
+    c = rtmemreadbyte(p, b);
+    while (b > a && (c == 32 || c == 9 || c == 10 || c == 13)) {
+        b = b - 1;
+        c = rtmemreadbyte(p, b);
+    }
+    let n = b - a + 1;
+    let mut res = 0;
+    let fa6 = rtmemreadi64(salivo_rtstr_state, 0);
+    if (fa6 != 0) { res = rtcallptr1(fa6, n + 1); } else { res = salivo_rt_smalloc(n + 1); }
+    if (res == 0) { return salivo_rtstr_out_cstr(0); }
+    salivo_rtstr_copy(p + a, res, n);
+    rtmemwritebyte(res, n, 0);
+    return res;
+}
+
+/// Pads to target with pad repeated (a blank for an empty pad); at_start != 0 pads in front
+func salivo_rtstr_pad(s: string, target: int, pad: string, at_start: int) -> string {
+    let mut p = rtstrtoptr(s);
+    let mut pd = rtstrtoptr(pad);
+    if (p == 0) { p = salivo_rtstr_empty; }
+    if (pd == 0 || rtmemreadbyte(pd, 0) == 0) { pd = rtstrtoptr(" "); }
+    let cur = salivo_rtstr_len(p);
+    if (cur >= target) {
+        let dup = salivo_rtstr_dup(p, cur);
+        if (dup == 0) { return ""; }
+        return rtptrtostr(dup);
+    }
+    let need = target - cur;
+    let plen = salivo_rtstr_len(pd);
+    let res = salivo_rtstr_x_malloc(target + 1);
+    if (res == 0) { return ""; }
+    let mut base = cur;
+    let mut pbase = 0;
+    if (at_start != 0) { pbase = 0; base = need; } else { pbase = cur; base = 0; }
+    let mut i = 0;
+    let mut k = 0;
+    while (i < need) {
+        rtmemwritebyte(res, pbase + i, rtmemreadbyte(pd, k));
+        k = k + 1;
+        if (k == plen) { k = 0; }
+        i = i + 1;
+    }
+    salivo_rtstr_copy(p, res + base, cur);
+    rtmemwritebyte(res, target, 0);
+    return rtptrtostr(res);
+}
+
+pub func rtpadstart(s: string, target: int, pad: string) -> string { return salivo_rtstr_pad(s, target, pad, 1); }
+pub func rtpadend(s: string, target: int, pad: string) -> string { return salivo_rtstr_pad(s, target, pad, 0); }
+
+/// 1 when the from_len bytes at b + i equal those at from
+func salivo_rtstr_match(b: int, i: int, from: int, from_len: int) -> int {
+    let mut j = 0;
+    while (j < from_len) {
+        if (rtmemreadbyte(b, i + j) != rtmemreadbyte(from, j)) { return 0; }
+        j = j + 1;
+    }
+    return 1;
+}
+
+pub func rtreplace(s: string, from: string, to: string) -> string {
+    let ps = rtstrtoptr(s);
+    if (ps == 0) { return ""; }
+    let pf = rtstrtoptr(from);
+    let pt = rtstrtoptr(to);
+    let slen = salivo_rtstr_len(ps);
+    let mut fl = 0;
+    if (pf != 0 && pt != 0) { fl = salivo_rtstr_len(pf); }
+    if (fl == 0) {
+        let dup = salivo_rtstr_dup(ps, slen);
+        if (dup == 0) { return ""; }
+        return rtptrtostr(dup);
+    }
+    let tl = salivo_rtstr_len(pt);
+    let mut count = 0;
+    let mut i = 0;
+    while (i <= slen - fl) {
+        if (salivo_rtstr_match(ps, i, pf, fl) != 0) {
+            count = count + 1;
+            i = i + fl;
+        } else {
+            i = i + 1;
+        }
+    }
+    if (count == 0) {
+        let dup = salivo_rtstr_dup(ps, slen);
+        if (dup == 0) { return ""; }
+        return rtptrtostr(dup);
+    }
+    let grow = tl - fl;
+    let new_len = slen + count * grow;
+    // a result longer than the address space (the multiplication wrapped) is refused
+    if (grow > 0 && count > 4611686018427387900 / grow) { return ""; }
+    if (new_len < 0) { return ""; }
+    let res = salivo_rtstr_x_malloc(new_len + 1);
+    if (res == 0) { return ""; }
+    let mut d = 0;
+    i = 0;
+    while (i < slen) {
+        if (i <= slen - fl && salivo_rtstr_match(ps, i, pf, fl) != 0) {
+            if (tl > 0) {
+                salivo_rtstr_copy(pt, res + d, tl);
+                d = d + tl;
+            }
+            i = i + fl;
+        } else {
+            rtmemwritebyte(res, d, rtmemreadbyte(ps, i));
+            d = d + 1;
+            i = i + 1;
+        }
+    }
+    rtmemwritebyte(res, d, 0);
+    return rtptrtostr(res);
+}
+
+// -----------------------------------------------------------------------------
+// UTF-8
+// -----------------------------------------------------------------------------
+
+pub func rtutf8valid(s: string, len: int) -> int {
+    let p = rtstrtoptr(s);
+    if (p == 0) {
+        if (len == 0) { return 1; }
+        return 0;
+    }
+    if (len < 0) { return 0; }
+    let mut i = 0;
+    while (i < len) {
+        let c = rtmemreadbyte(p, i);
+        i = i + 1;
+        if (c <= 127) {
+            continue;
+        } else if (c >= 194 && c <= 223) {
+            if (i >= len) { return 0; }
+            let c2 = rtmemreadbyte(p, i);
+            i = i + 1;
+            if ((c2 & 192) != 128) { return 0; }
+        } else if (c >= 224 && c <= 239) {
+            if (i + 1 >= len) { return 0; }
+            let c2 = rtmemreadbyte(p, i);
+            let c3 = rtmemreadbyte(p, i + 1);
+            i = i + 2;
+            if ((c3 & 192) != 128) { return 0; }
+            if (c == 224) {
+                if (c2 < 160 || c2 > 191) { return 0; }
+            } else if (c == 237) {
+                if (c2 < 128 || c2 > 159) { return 0; }
+            } else {
+                if ((c2 & 192) != 128) { return 0; }
+            }
+        } else if (c >= 240 && c <= 244) {
+            if (i + 2 >= len) { return 0; }
+            let c2 = rtmemreadbyte(p, i);
+            let c3 = rtmemreadbyte(p, i + 1);
+            let c4 = rtmemreadbyte(p, i + 2);
+            i = i + 3;
+            if ((c3 & 192) != 128 || (c4 & 192) != 128) { return 0; }
+            if (c == 240) {
+                if (c2 < 144 || c2 > 191) { return 0; }
+            } else if (c == 244) {
+                if (c2 < 128 || c2 > 143) { return 0; }
+            } else {
+                if ((c2 & 192) != 128) { return 0; }
+            }
+        } else {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+pub func rtutf8bound(s: string, len: int, offset: int) -> int {
+    let p = rtstrtoptr(s);
+    if (p == 0 || len < 0) { return 0; }
+    if (offset < 0 || offset > len) { return 0; }
+    if (offset == 0 || offset == len) { return 1; }
+    let c = rtmemreadbyte(p, offset);
+    if ((c & 192) != 128) { return 1; }
+    return 0;
+}
+
+pub func rtutf8charat(s: string, char_index: int) -> int {
+    let p = rtstrtoptr(s);
+    if (p == 0 || char_index < 0) { return 0 - 1; }
+    let mut i = 0;
+    let mut cur = 0;
+    while (true) {
+        let c = rtmemreadbyte(p, i);
+        if (c == 0) { break; }
+        let mut cp = 0;
+        let mut seq = 0;
+        if (c <= 127) {
+            cp = c;
+            seq = 1;
+        } else if (c >= 194 && c <= 223) {
+            let b1 = rtmemreadbyte(p, i + 1);
+            if (b1 == 0) { return 0 - 1; }
+            cp = ((c & 31) << 6) | (b1 & 63);
+            seq = 2;
+        } else if (c >= 224 && c <= 239) {
+            let b1 = rtmemreadbyte(p, i + 1);
+            if (b1 == 0) { return 0 - 1; }
+            let b2 = rtmemreadbyte(p, i + 2);
+            if (b2 == 0) { return 0 - 1; }
+            cp = ((c & 15) << 12) | ((b1 & 63) << 6) | (b2 & 63);
+            seq = 3;
+        } else if (c >= 240 && c <= 244) {
+            let b1 = rtmemreadbyte(p, i + 1);
+            if (b1 == 0) { return 0 - 1; }
+            let b2 = rtmemreadbyte(p, i + 2);
+            if (b2 == 0) { return 0 - 1; }
+            let b3 = rtmemreadbyte(p, i + 3);
+            if (b3 == 0) { return 0 - 1; }
+            cp = ((c & 7) << 18) | ((b1 & 63) << 12) | ((b2 & 63) << 6) | (b3 & 63);
+            seq = 4;
+        } else {
+            return 0 - 1;
+        }
+        if (cur == char_index) { return cp; }
+        cur = cur + 1;
+        i = i + seq;
+    }
+    return 0 - 1;
+}
+
+/// Decodes the code point at *inout_offset (a pointer to an i64) and advances it; -1 at the end or on a bad sequence
+pub func rtutf8next(s: string, len: int, inout_offset: int) -> int {
+    let p = rtstrtoptr(s);
+    if (p == 0 || inout_offset == 0) { return 0 - 1; }
+    let off = rtmemreadi64(inout_offset, 0);
+    if (off < 0 || off >= len) { return 0 - 1; }
+    let c = rtmemreadbyte(p, off);
+    let mut cp = 0;
+    let mut seq = 0;
+    if (c <= 127) {
+        cp = c;
+        seq = 1;
+    } else if (c >= 194 && c <= 223) {
+        if (off + 1 >= len) { return 0 - 1; }
+        cp = ((c & 31) << 6) | (rtmemreadbyte(p, off + 1) & 63);
+        seq = 2;
+    } else if (c >= 224 && c <= 239) {
+        if (off + 2 >= len) { return 0 - 1; }
+        cp = ((c & 15) << 12) | ((rtmemreadbyte(p, off + 1) & 63) << 6) | (rtmemreadbyte(p, off + 2) & 63);
+        seq = 3;
+    } else if (c >= 240 && c <= 244) {
+        if (off + 3 >= len) { return 0 - 1; }
+        cp = ((c & 7) << 18) | ((rtmemreadbyte(p, off + 1) & 63) << 12) | ((rtmemreadbyte(p, off + 2) & 63) << 6) | (rtmemreadbyte(p, off + 3) & 63);
+        seq = 4;
+    } else {
+        return 0 - 1;
+    }
+    rtmemwritei64(inout_offset, 0, off + seq);
+    return cp;
+}
+
+/// Counts the bytes that are not continuation bytes (10xxxxxx): eight at a time while the word lies in one page
+pub func rtutf8count(s: string) -> int {
+    let p = rtstrtoptr(s);
+    if (p == 0) { return 0; }
+    let mut n = 0;
+    let mut i = 0;
+    while (true) {
+        if (((p + i) & 4095) > 4088) { break; }
+        let v = rtmemreadi64(p, i);
+        if (((v - 72340172838076673) & (~v) & -9187201950435737472) != 0) { break; }
+        // bit 7 set and bit 6 clear marks a continuation byte; the flags are summed by one multiplication
+        let cont = (v & (~(v << 1)) & -9187201950435737472) >> 7;
+        n = n + 8 - ((((cont & 72340172838076673) * 72340172838076673) >> 56) & 255);
+        i = i + 8;
+    }
+    while (true) {
+        let c = rtmemreadbyte(p, i);
+        if (c == 0) { break; }
+        if ((c & 192) != 128) { n = n + 1; }
+        i = i + 1;
+    }
+    return n;
+}
+
+pub func rtutf8slice(s: string, start: int, end: int) -> string {
+    let p = rtstrtoptr(s);
+    if (p == 0) { return ""; }
+    let total = salivo_rtstr_len(p);
+    if (start < 0 || end < start || end > total) {
+        salivo_rtstr_x_slice_error(start, end, total, 0);
+    }
+    if (rtutf8bound(s, total, start) == 0 || rtutf8bound(s, total, end) == 0) {
+        salivo_rtstr_x_slice_error(start, end, total, 1);
+    }
+    let n = end - start;
+    let res = salivo_rtstr_x_malloc(n + 1);
+    if (res == 0) { return ""; }
+    if (n > 0) { salivo_rtstr_copy(p + start, res, n); }
+    rtmemwritebyte(res, n, 0);
+    return rtptrtostr(res);
+}
+
+/// The UTF-8 bytes of cp as the C's rtpushchar writes them (a surrogate or a value above 0x10FFFF gives U+FFFD)
+func salivo_rtstr_pushcp(buf: int, at: int, cp: int) -> int {
+    if (cp >= 0 && cp <= 127) {
+        rtmemwritebyte(buf, at, cp);
+        return 1;
+    }
+    if (cp <= 2047) {
+        rtmemwritebyte(buf, at, 192 | ((cp >> 6) & 31));
+        rtmemwritebyte(buf, at + 1, 128 | (cp & 63));
+        return 2;
+    }
+    if (cp <= 65535) {
+        if (cp >= 55296 && cp <= 57343) {
+            rtmemwritebyte(buf, at, 239); rtmemwritebyte(buf, at + 1, 191); rtmemwritebyte(buf, at + 2, 189);
+        } else {
+            rtmemwritebyte(buf, at, 224 | ((cp >> 12) & 15));
+            rtmemwritebyte(buf, at + 1, 128 | ((cp >> 6) & 63));
+            rtmemwritebyte(buf, at + 2, 128 | (cp & 63));
+        }
+        return 3;
+    }
+    if (cp <= 1114111) {
+        rtmemwritebyte(buf, at, 240 | ((cp >> 18) & 7));
+        rtmemwritebyte(buf, at + 1, 128 | ((cp >> 12) & 63));
+        rtmemwritebyte(buf, at + 2, 128 | ((cp >> 6) & 63));
+        rtmemwritebyte(buf, at + 3, 128 | (cp & 63));
+        return 4;
+    }
+    rtmemwritebyte(buf, at, 239); rtmemwritebyte(buf, at + 1, 191); rtmemwritebyte(buf, at + 2, 189);
+    return 3;
+}
+
+pub func rtpushchar(s: string, cp: int) -> string {
+    let mut p = rtstrtoptr(s);
+    if (p == 0) { p = salivo_rtstr_empty; }
+    let slen = salivo_rtstr_len(p);
+    let buf = salivo_rtstr_x_malloc(slen + 5);
+    if (buf == 0) { return ""; }
+    salivo_rtstr_copy(p, buf, slen);
+    let clen = salivo_rtstr_pushcp(buf, slen, cp);
+    rtmemwritebyte(buf, slen + clen, 0);
+    return rtptrtostr(buf);
+}
+
+// -----------------------------------------------------------------------------
+// Numbers and characters as strings
+// -----------------------------------------------------------------------------
+
+/// The decimal text of val and a NUL at the front of the 32-byte block buf (snprintf "%lld"); returns the digit count
+pub func salivo_rtstr_fmt(buf: int, val: int) -> int {
+    // digits of |val| from the end of the block (the magnitude of the most negative value is 2^63)
+    let neg = val < 0;
+    let mut mag = val;
+    let mut pos = 31;
+    rtmemwritebyte(buf, 31, 0);
+    if (neg) {
+        // peel one digit with a signed remainder (the quotient then fits), so no negation can overflow
+        let q = val / 10;
+        let r = val - q * 10;
+        pos = pos - 1;
+        rtmemwritebyte(buf, pos, 48 - r);
+        mag = 0 - q;
+    }
+    if (mag == 0 && pos == 31) {
+        pos = pos - 1;
+        rtmemwritebyte(buf, pos, 48);
+    }
+    while (mag > 0) {
+        let q = mag / 10;
+        pos = pos - 1;
+        rtmemwritebyte(buf, pos, 48 + (mag - q * 10));
+        mag = q;
+    }
+    if (neg) {
+        pos = pos - 1;
+        rtmemwritebyte(buf, pos, 45);
+    }
+    // move the digits to the front of the block
+    let n = 31 - pos;
+    let mut i = 0;
+    while (i <= n) {
+        rtmemwritebyte(buf, i, rtmemreadbyte(buf, pos + i));
+        i = i + 1;
+    }
+    return n;
+}
+
+pub func rtintstr(val: int) -> int {
+    if (rtmemreadi64(salivo_rtstr_state, 8) != 1) { salivo_rtstr_stat(2, 32); }
+    let mut buf = 0;
+    let fa7 = rtmemreadi64(salivo_rtstr_state, 0);
+    if (fa7 != 0) { buf = rtcallptr1(fa7, 32); } else { buf = salivo_rt_smalloc(32); }
+    if (buf == 0) { return salivo_rtstr_empty; }
+    salivo_rtstr_fmt(buf, val);
+    return buf;
+}
+
+pub func rtstrint(s: int) -> int {
+    let p = s;
+    if (p == 0) { return 0; }
+    return salivo_rtstr_x_atoll(p);
+}
+
+pub func rtboolstr(val: int) -> string {
+    if (val != 0) { return rtptrtostr(salivo_rtstr_out(rtstrtoptr("true"), 4)); }
+    return rtptrtostr(salivo_rtstr_out(rtstrtoptr("false"), 5));
+}
+
+/// The UTF-8 bytes of a code point at buf + at (the C's rt_char_utf8: no range check); returns their count
+func salivo_rtstr_char_utf8(val: int, buf: int, at: int) -> int {
+    if (val < 128) {
+        rtmemwritebyte(buf, at, val);
+        return 1;
+    }
+    if (val < 2048) {
+        rtmemwritebyte(buf, at, 192 | (val >> 6));
+        rtmemwritebyte(buf, at + 1, 128 | (val & 63));
+        return 2;
+    }
+    if (val < 65536) {
+        rtmemwritebyte(buf, at, 224 | (val >> 12));
+        rtmemwritebyte(buf, at + 1, 128 | ((val >> 6) & 63));
+        rtmemwritebyte(buf, at + 2, 128 | (val & 63));
+        return 3;
+    }
+    rtmemwritebyte(buf, at, 240 | (val >> 18));
+    rtmemwritebyte(buf, at + 1, 128 | ((val >> 12) & 63));
+    rtmemwritebyte(buf, at + 2, 128 | ((val >> 6) & 63));
+    rtmemwritebyte(buf, at + 3, 128 | (val & 63));
+    return 4;
+}
+
+/// The byte count salivo_rtstr_char_utf8 writes for val
+func salivo_rtstr_cplen(val: int) -> int {
+    if (val < 128) { return 1; }
+    if (val < 2048) { return 2; }
+    if (val < 65536) { return 3; }
+    return 4;
+}
+
+pub func rtcharstr(val: int) -> string {
+    let n = salivo_rtstr_cplen(val);
+    let mut r = 0;
+    let fa8 = rtmemreadi64(salivo_rtstr_state, 0);
+    if (fa8 != 0) { r = rtcallptr1(fa8, n + 1); } else { r = salivo_rt_smalloc(n + 1); }
+    if (r == 0) { return rtptrtostr(salivo_rtstr_empty); }
+    salivo_rtstr_char_utf8(val, r, 0);
+    rtmemwritebyte(r, n, 0);
+    return rtptrtostr(r);
+}
+
+pub func rtdebugchar(val: int) -> int {
+    let n = salivo_rtstr_cplen(val);
+    let mut r = 0;
+    let fa9 = rtmemreadi64(salivo_rtstr_state, 0);
+    if (fa9 != 0) { r = rtcallptr1(fa9, n + 3); } else { r = salivo_rt_smalloc(n + 3); }
+    if (r == 0) { return salivo_rtstr_empty; }
+    rtmemwritebyte(r, 0, 39);
+    salivo_rtstr_char_utf8(val, r, 1);
+    rtmemwritebyte(r, n + 1, 39);
+    rtmemwritebyte(r, n + 2, 0);
+    return r;
+}
+
+/// UTF-8 encoding of one code point as a fresh program string (U+FFFD when invalid)
+pub func salivo_codepoint_str(cp: int) -> int {
+    let mut c = cp;
+    if (c < 0 || c > 1114111 || (c >= 55296 && c <= 57343)) { c = 65533; }
+    let n = salivo_rtstr_cplen(c);
+    let mut r = 0;
+    let fa10 = rtmemreadi64(salivo_rtstr_state, 0);
+    if (fa10 != 0) { r = rtcallptr1(fa10, n + 1); } else { r = salivo_rt_smalloc(n + 1); }
+    if (r == 0) { return salivo_rtstr_empty; }
+    salivo_rtstr_encode(c, r, 0);
+    rtmemwritebyte(r, n, 0);
+    return r;
+}
+
+/// n bytes at addr as a new program string (the bytes must not contain 0)
+pub func salivo_buf_str(addr: int, n: int) -> int {
+    if (addr == 0 || n <= 0) { return salivo_rtstr_out(salivo_rtstr_empty, 0); }
+    return salivo_rtstr_out(addr, n);
+}
+
+// -----------------------------------------------------------------------------
+// Environment and standard input
+// -----------------------------------------------------------------------------
+
+pub func rtgetenv(key: int) -> int {
+    let k = key;
+    let mut v = 0;
+    if (k != 0) { v = salivo_rtstr_x_getenv(k); }
+    return salivo_rtstr_out_cstr(v);
+}
+
+pub func rtflushstdout() {
+    salivo_rtstr_x_flush();
+}
+
+/// One stdin line without its line ending, any length, as a malloc'd string; the length goes to *out_len
+func salivo_rtstr_read_line(out_len: int) -> int {
+    salivo_rtstr_x_flush();
+    let mut cap = 256;
+    let mut n = 0;
+    let mut buf = salivo_rtstr_x_malloc(cap);
+    if (buf == 0) {
+        rtmemwritei64(out_len, 0, 0);
+        return 0;
+    }
+    while (true) {
+        let c: int = salivo_rtstr_x_getchar();
+        if (c < 0 || c == 10) { break; }
+        if (n + 1 >= cap) {
+            let bigger = salivo_rtstr_x_realloc(buf, cap * 2);
+            if (bigger == 0) { break; }
+            buf = bigger;
+            cap = cap * 2;
+        }
+        rtmemwritebyte(buf, n, c & 255);
+        n = n + 1;
+    }
+    while (n > 0 && rtmemreadbyte(buf, n - 1) == 13) { n = n - 1; }
+    rtmemwritebyte(buf, n, 0);
+    rtmemwritei64(out_len, 0, n);
+    return buf;
+}
+
+pub func rtreadline() -> int {
+    let cell = salivo_rtstr_x_malloc(8);
+    if (cell == 0) { return salivo_rtstr_out_cstr(0); }
+    let line = salivo_rtstr_read_line(cell);
+    let n = rtmemreadi64(cell, 0);
+    salivo_rtstr_x_free(cell);
+    if (line == 0) { return salivo_rtstr_out_cstr(0); }
+    let r = salivo_rtstr_out(line, n);
+    salivo_rtstr_x_free(line);
+    return r;
+}
+
+pub func rtreadint() -> int {
+    let cell = salivo_rtstr_x_malloc(8);
+    if (cell == 0) { return 0; }
+    let line = salivo_rtstr_read_line(cell);
+    salivo_rtstr_x_free(cell);
+    if (line == 0) { return 0; }
+    let v = salivo_rtstr_x_atoll(line);
+    salivo_rtstr_x_free(line);
+    return v;
+}
+
+/// One stdin line as a malloc'd C string (fmt.sal's rtreadfloat parses it)
+pub func salivo_c_read_line_malloc() -> int {
+    let cell = salivo_rtstr_x_malloc(8);
+    if (cell == 0) { return 0; }
+    let line = salivo_rtstr_read_line(cell);
+    salivo_rtstr_x_free(cell);
+    return line;
+}

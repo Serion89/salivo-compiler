@@ -1,0 +1,1309 @@
+module runtime.aiowin;
+// SPDX-License-Identifier: Apache-2.0
+
+// =============================================================================
+// Phase 8, unit U4 (group 2): the Windows half of the async runtime in Salivo: salivo_aio_sys_win32.inc (locks, condition
+// variables, threads, clocks, CPU and memory counters, Win32 fibers) and salivo_aio_io_win32.inc (the I/O completion port
+// reactor, overlapped TCP and UDP sockets, overlapped files, and the exported salivo_aio_tcp_*, salivo_aio_udp_*,
+// salivo_aio_file_*, salivo_aio_read / write / flush / close / local_port). The portable core is aio.sal, HTTP aiohttp.sal.
+// A lock is an SRWLOCK, a condition variable a CONDITION_VARIABLE (8 bytes each, zero = initialized; slots are 64 bytes).
+//
+// Layouts (8-byte words):
+//   socket   object (32 bytes), +32 SOCKET, +40 family, +48 local port, +56 closed, +64 iolock (64)           (128 bytes)
+//   file     object, +32 HANDLE, +40 append, +48 busy, +56 position, +64 closed, +128 iolock (64)             (192 bytes)
+//   I/O op   +0 OVERLAPPED (32), +32 waiter (64), +96 done, +104 bytes, +112 error                            (128 bytes)
+//   xfer frame  op (128), +128 cancel sent, +136 two WSABUFs (32), +168 peer address length, +176 flags      (192 bytes)
+//   address  +0 sockaddr_storage (128), +128 length                                                          (136 bytes)
+// Process words of the state block (aio.sal): +768 winmm handle, +776 timeBeginPeriod, +784 timeEndPeriod, +792 RtlNtStatusToDosError, +80 QPC frequency.
+// Reactor words of a runtime: +264 completion port, +296 entries buffer (128 x 32 bytes).
+// =============================================================================
+
+extern "kernel32" func salivo_aiowin_x_AcquireSRWLockExclusive(p: int) = "AcquireSRWLockExclusive";
+extern "kernel32" func salivo_aiowin_x_ReleaseSRWLockExclusive(p: int) = "ReleaseSRWLockExclusive";
+extern "kernel32" func salivo_aiowin_x_AcquireSRWLockShared(p: int) = "AcquireSRWLockShared";
+extern "kernel32" func salivo_aiowin_x_ReleaseSRWLockShared(p: int) = "ReleaseSRWLockShared";
+extern "kernel32" func salivo_aiowin_x_SleepConditionVariableSRW(cv: int, lk: int, ms: u32, flags: u32) -> i32 = "SleepConditionVariableSRW";
+extern "kernel32" func salivo_aiowin_x_WakeConditionVariable(cv: int) = "WakeConditionVariable";
+extern "kernel32" func salivo_aiowin_x_WakeAllConditionVariable(cv: int) = "WakeAllConditionVariable";
+extern "kernel32" func salivo_aiowin_x_CreateThread(attr: int, stack: int, start: int, param: int, flags: u32, tid: int) -> int = "CreateThread";
+extern "kernel32" func salivo_aiowin_x_WaitForSingleObject(h: int, ms: u32) -> u32 = "WaitForSingleObject";
+extern "kernel32" func salivo_aiowin_x_CloseHandle(h: int) -> i32 = "CloseHandle";
+extern "kernel32" func salivo_aiowin_x_SwitchToThread() -> i32 = "SwitchToThread";
+extern "kernel32" func salivo_aiowin_x_QueryPerformanceFrequency(p: int) -> i32 = "QueryPerformanceFrequency";
+extern "kernel32" func salivo_aiowin_x_QueryPerformanceCounter(p: int) -> i32 = "QueryPerformanceCounter";
+extern "kernel32" func salivo_aiowin_x_GetActiveProcessorCount(group: u32) -> u32 = "GetActiveProcessorCount";
+extern "kernel32" func salivo_aiowin_x_GetCurrentProcess() -> int = "GetCurrentProcess";
+extern "kernel32" func salivo_aiowin_x_GetProcessTimes(h: int, c: int, e: int, k: int, u: int) -> i32 = "GetProcessTimes";
+extern "kernel32" func salivo_aiowin_x_K32GetProcessMemoryInfo(h: int, p: int, cb: u32) -> i32 = "K32GetProcessMemoryInfo";
+extern "kernel32" func salivo_aiowin_x_ConvertThreadToFiberEx(param: int, flags: u32) -> int = "ConvertThreadToFiberEx";
+extern "kernel32" func salivo_aiowin_x_ConvertFiberToThread() -> i32 = "ConvertFiberToThread";
+extern "kernel32" func salivo_aiowin_x_CreateFiberEx(commit: int, reserve: int, flags: u32, start: int, param: int) -> int = "CreateFiberEx";
+extern "kernel32" func salivo_aiowin_x_DeleteFiber(f: int) = "DeleteFiber";
+extern "kernel32" func salivo_aiowin_x_SwitchToFiber(f: int) = "SwitchToFiber";
+extern "kernel32" func salivo_aiowin_x_GetStdHandle(n: i32) -> int = "GetStdHandle";
+extern "kernel32" func salivo_aiowin_x_WriteFile(h: int, buf: int, n: u32, written: int, ov: int) -> i32 = "WriteFile";
+extern "kernel32" func salivo_aiowin_x_ReadFile(h: int, buf: int, n: u32, nread: int, ov: int) -> i32 = "ReadFile";
+extern "kernel32" func salivo_aiowin_x_GetLastError() -> u32 = "GetLastError";
+extern "kernel32" func salivo_aiowin_x_LoadLibraryA(name: int) -> int = "LoadLibraryA";
+extern "kernel32" func salivo_aiowin_x_GetProcAddress(h: int, name: int) -> int = "GetProcAddress";
+extern "kernel32" func salivo_aiowin_x_CreateIoCompletionPort(h: int, port: int, key: int, threads: u32) -> int = "CreateIoCompletionPort";
+extern "kernel32" func salivo_aiowin_x_PostQueuedCompletionStatus(port: int, bytes: u32, key: int, ov: int) -> i32 = "PostQueuedCompletionStatus";
+extern "kernel32" func salivo_aiowin_x_GetQueuedCompletionStatusEx(port: int, ents: int, count: u32, removed: int, ms: u32, alertable: i32) -> i32 = "GetQueuedCompletionStatusEx";
+extern "kernel32" func salivo_aiowin_x_CancelIoEx(h: int, ov: int) -> i32 = "CancelIoEx";
+extern "kernel32" func salivo_aiowin_x_CreateFileW(path: int, access: u32, share: u32, sec: int, disp: u32, flags: u32, tmpl: int) -> int = "CreateFileW";
+extern "kernel32" func salivo_aiowin_x_FlushFileBuffers(h: int) -> i32 = "FlushFileBuffers";
+extern "kernel32" func salivo_aiowin_x_GetFileSizeEx(h: int, p: int) -> i32 = "GetFileSizeEx";
+extern "kernel32" func salivo_aiowin_x_MultiByteToWideChar(cp: u32, flags: u32, src: int, n: i32, dst: int, m: i32) -> i32 = "MultiByteToWideChar";
+extern "ws2_32" func salivo_aiowin_x_WSAStartup(version: u32, data: int) -> i32 = "WSAStartup";
+extern "ws2_32" func salivo_aiowin_x_WSACleanup() -> i32 = "WSACleanup";
+extern "ws2_32" func salivo_aiowin_x_WSAGetLastError() -> i32 = "WSAGetLastError";
+extern "ws2_32" func salivo_aiowin_x_WSASocketW(af: i32, kind: i32, proto: i32, info: int, group: u32, flags: u32) -> int = "WSASocketW";
+extern "ws2_32" func salivo_aiowin_x_closesocket(s: int) -> i32 = "closesocket";
+extern "ws2_32" func salivo_aiowin_x_setsockopt(s: int, level: i32, name: i32, val: int, len: i32) -> i32 = "setsockopt";
+extern "ws2_32" func salivo_aiowin_x_bind(s: int, addr: int, len: i32) -> i32 = "bind";
+extern "ws2_32" func salivo_aiowin_x_listen(s: int, backlog: i32) -> i32 = "listen";
+extern "ws2_32" func salivo_aiowin_x_getsockname(s: int, addr: int, lenp: int) -> i32 = "getsockname";
+extern "ws2_32" func salivo_aiowin_x_getpeername(s: int, addr: int, lenp: int) -> i32 = "getpeername";
+extern "ws2_32" func salivo_aiowin_x_shutdown(s: int, how: i32) -> i32 = "shutdown";
+extern "ws2_32" func salivo_aiowin_x_WSARecv(s: int, bufs: int, count: u32, nrecv: int, flags: int, ov: int, cb: int) -> i32 = "WSARecv";
+extern "ws2_32" func salivo_aiowin_x_WSASend(s: int, bufs: int, count: u32, nsent: int, flags: u32, ov: int, cb: int) -> i32 = "WSASend";
+extern "ws2_32" func salivo_aiowin_x_WSARecvFrom(s: int, bufs: int, count: u32, nrecv: int, flags: int, from: int, fromlen: int, ov: int, cb: int) -> i32 = "WSARecvFrom";
+extern "ws2_32" func salivo_aiowin_x_WSASendTo(s: int, bufs: int, count: u32, nsent: int, flags: u32, to: int, tolen: i32, ov: int, cb: int) -> i32 = "WSASendTo";
+extern "ws2_32" func salivo_aiowin_x_WSAIoctl(s: int, code: u32, inb: int, inlen: u32, outb: int, outlen: u32, ret: int, ov: int, cb: int) -> i32 = "WSAIoctl";
+extern "ws2_32" func salivo_aiowin_x_getaddrinfo(node: int, svc: int, hints: int, res: int) -> i32 = "getaddrinfo";
+extern "ws2_32" func salivo_aiowin_x_freeaddrinfo(res: int) = "freeaddrinfo";
+extern "ws2_32" func salivo_aiowin_x_inet_pton(af: i32, src: int, dst: int) -> i32 = "inet_pton";
+extern "ws2_32" func salivo_aiowin_x_inet_ntop(af: i32, src: int, dst: int, size: int) -> int = "inet_ntop";
+extern "c" func salivo_aiowin_x_acceptex(ls: int, acc: int, buf: int, got: int, ov: int) -> int = "salivo_c_aio_acceptex";
+extern "c" func salivo_aiowin_x_connectex(s: int, addr: int, len: int, ov: int) -> int = "salivo_c_aio_connectex";
+extern "c" func salivo_aiowin_x_malloc(n: int) -> int = "malloc";
+extern "c" func salivo_aiowin_x_free(p: int) = "free";
+extern "c" func salivo_aiowin_x_calloc(n: int, m: int) -> int = "calloc";
+
+// ---- locks, condition variables, rwlocks -----------------------------------------------------------------------------------
+
+func salivo_aio_os_mx_init(m: int) { }
+func salivo_aio_os_mx_lock(m: int) { salivo_aiowin_x_AcquireSRWLockExclusive(m); }
+func salivo_aio_os_mx_unlock(m: int) { salivo_aiowin_x_ReleaseSRWLockExclusive(m); }
+func salivo_aio_os_cv_init(c: int) { }
+func salivo_aio_os_cv_signal(c: int) { salivo_aiowin_x_WakeConditionVariable(c); }
+func salivo_aio_os_cv_broadcast(c: int) { salivo_aiowin_x_WakeAllConditionVariable(c); }
+func salivo_aio_os_cv_wait(c: int, m: int) { salivo_aiowin_x_SleepConditionVariableSRW(c, m, 4294967295, 0); }
+func salivo_aio_os_rw_init(m: int) { }
+func salivo_aio_os_rw_rdlock(m: int) { salivo_aiowin_x_AcquireSRWLockShared(m); }
+func salivo_aio_os_rw_rdunlock(m: int) { salivo_aiowin_x_ReleaseSRWLockShared(m); }
+func salivo_aio_os_rw_wrlock(m: int) { salivo_aiowin_x_AcquireSRWLockExclusive(m); }
+func salivo_aio_os_rw_wrunlock(m: int) { salivo_aiowin_x_ReleaseSRWLockExclusive(m); }
+
+/// Waits at most ms milliseconds (negative: for ever); 0 when the wait timed out
+func salivo_aio_os_cv_wait_ms(c: int, m: int, ms: int) -> int {
+    if (ms < 0) {
+        salivo_aiowin_x_SleepConditionVariableSRW(c, m, 4294967295, 0);
+        return 1;
+    }
+    let mut t = ms;
+    if (t > 2147483646) { t = 2147483646; }
+    if (salivo_aiowin_x_SleepConditionVariableSRW(c, m, t, 0) != 0) { return 1; }
+    return 0;
+}
+
+// ---- threads, clocks, counters -----------------------------------------------------------------------------------------------
+
+/// Starts fn(arg) on a new thread; its handle, or 0
+func salivo_aio_os_thread_start(fn: int, arg: int) -> int {
+    return salivo_aiowin_x_CreateThread(0, 0, fn, arg, 0, 0);
+}
+
+func salivo_aio_os_thread_join(h: int) {
+    salivo_aiowin_x_WaitForSingleObject(h, 4294967295);
+    salivo_aiowin_x_CloseHandle(h);
+}
+
+func salivo_aio_os_thread_yield() { salivo_aiowin_x_SwitchToThread(); }
+
+func salivo_aio_os_now_ns() -> int {
+    let g = salivo_aio_g();
+    let p = salivo_aio_tb() + 208;
+    let mut freq = rtmemreadi64(g, 80);
+    if (freq == 0) {
+        salivo_aiowin_x_QueryPerformanceFrequency(p);
+        freq = rtmemreadi64(p, 0);
+        rtmemwritei64(g, 80, freq);
+    }
+    salivo_aiowin_x_QueryPerformanceCounter(p);
+    let c = rtmemreadi64(p, 0);
+    // c * 1e9 / freq without overflow
+    return (c / freq) * 1000000000 + ((c % freq) * 1000000000) / freq;
+}
+
+func salivo_aio_os_cpu_count() -> int {
+    let n = salivo_aiowin_x_GetActiveProcessorCount(65535);
+    if (n == 0) { return 1; }
+    return n;
+}
+
+/// Process CPU time (user + kernel) in nanoseconds
+func salivo_aio_os_process_cpu_ns() -> int {
+    let f = salivo_aio_frame(32);
+    let mut r = 0;
+    if (salivo_aiowin_x_GetProcessTimes(salivo_aiowin_x_GetCurrentProcess(), f, f + 8, f + 16, f + 24) != 0) {
+        r = (rtmemreadi64(f, 16) + rtmemreadi64(f, 24)) * 100;
+    }
+    salivo_aio_frame_free(f, 32);
+    return r;
+}
+
+/// Process memory in bytes: which 0 peak working set, 1 current private commit
+func salivo_aio_os_process_mem(which: int) -> int {
+    let f = salivo_aio_frame(80);
+    rtmemwritei32(f, 0, 80);
+    let mut r = 0;
+    if (salivo_aiowin_x_K32GetProcessMemoryInfo(salivo_aiowin_x_GetCurrentProcess(), f, 80) != 0) {
+        if (which == 0) { r = rtmemreadi64(f, 8); } else { r = rtmemreadi64(f, 72); }
+    }
+    salivo_aio_frame_free(f, 80);
+    return r;
+}
+
+/// Diagnostics to standard error
+func salivo_aio_os_stderr(p: int, n: int) {
+    let w = salivo_aio_frame(8);
+    salivo_aiowin_x_WriteFile(salivo_aiowin_x_GetStdHandle(0 - 12), p, n, w, 0);
+    salivo_aio_frame_free(w, 8);
+}
+
+// ---- fibers: a fiber may be resumed on any thread that is itself a fiber, never on two at once -------------------------------
+
+func salivo_aio_os_fiber_thread_enter() -> int { return salivo_aiowin_x_ConvertThreadToFiberEx(0, 1); }
+func salivo_aio_os_fiber_thread_leave(f: int) { salivo_aiowin_x_ConvertFiberToThread(); }
+func salivo_aio_os_fiber_new(reserve: int) -> int {
+    return salivo_aiowin_x_CreateFiberEx(0, reserve, 1, fnaddr_salivo_aio_fiber_main(), 0);
+}
+func salivo_aio_os_fiber_free(f: int) { salivo_aiowin_x_DeleteFiber(f); }
+func salivo_aio_os_fiber_switch(f: int) { salivo_aiowin_x_SwitchToFiber(f); }
+
+// ---- network start-up, reactor ---------------------------------------------------------------------------------------------
+
+func salivo_aio_os_net_init() -> int {
+    let d = salivo_aio_frame(416);
+    let r = salivo_aiowin_x_WSAStartup(514, d);
+    salivo_aio_frame_free(d, 416);
+    if (r != 0) { return 0; }
+    let g = salivo_aio_g();
+    if (rtmemreadi64(g, 792) == 0) {
+        let m = salivo_aiowin_x_LoadLibraryA(rtstrtoptr("ntdll.dll"));
+        if (m != 0) { rtmemwritei64(g, 792, salivo_aiowin_x_GetProcAddress(m, rtstrtoptr("RtlNtStatusToDosError"))); }
+    }
+    if (rtmemreadi64(g, 792) == 0) {
+        salivo_aiowin_x_WSACleanup();
+        return 0;
+    }
+    return 1;
+}
+
+func salivo_aio_os_net_fini() { salivo_aiowin_x_WSACleanup(); }
+
+/// The wait timeout of the completion port is rounded to the system timer tick (15.6 ms), which would make every runtime timer up
+/// to a tick late: while a runtime runs, 1 ms resolution is requested through winmm, loaded on first use (no link library).
+func salivo_aiowin_timer_resolution(enable: int) {
+    let g = salivo_aio_g();
+    if (rtmemreadi64(g, 768) == 0) {
+        let m = salivo_aiowin_x_LoadLibraryA(rtstrtoptr("winmm.dll"));
+        if (m == 0) { return; }
+        rtmemwritei64(g, 776, salivo_aiowin_x_GetProcAddress(m, rtstrtoptr("timeBeginPeriod")));
+        rtmemwritei64(g, 784, salivo_aiowin_x_GetProcAddress(m, rtstrtoptr("timeEndPeriod")));
+        rtmemwritei64(g, 768, m);
+    }
+    if (enable != 0) {
+        if (rtmemreadi64(g, 776) != 0) { rtcallptr1(rtmemreadi64(g, 776), 1); }
+    } else {
+        if (rtmemreadi64(g, 784) != 0) { rtcallptr1(rtmemreadi64(g, 784), 1); }
+    }
+}
+
+func salivo_aio_os_reactor_init(rt: int) -> int {
+    let p = salivo_aiowin_x_CreateIoCompletionPort(0 - 1, 0, 0, 1);
+    if (p == 0) { return 0; }
+    let ents = salivo_aiowin_x_calloc(1, 4104);
+    if (ents == 0) {
+        salivo_aiowin_x_CloseHandle(p);
+        return 0;
+    }
+    rtmemwritei64(rt, 264, p);
+    rtmemwritei64(rt, 296, ents);
+    salivo_aiowin_timer_resolution(1);
+    return 1;
+}
+
+func salivo_aio_os_reactor_fini(rt: int) {
+    let p = rtmemreadi64(rt, 264);
+    if (p != 0) {
+        salivo_aiowin_x_CloseHandle(p);
+        salivo_aiowin_timer_resolution(0);
+        salivo_aiowin_x_free(rtmemreadi64(rt, 296));
+    }
+    rtmemwritei64(rt, 264, 0);
+    rtmemwritei64(rt, 296, 0);
+}
+
+func salivo_aio_os_reactor_notify(rt: int) {
+    salivo_aiowin_x_PostQueuedCompletionStatus(rtmemreadi64(rt, 264), 0, 2, 0);
+}
+
+// ---- operations ------------------------------------------------------------------------------------------------------------
+
+func salivo_aiowin_io_begin(rt: int, op: int) {
+    rtmemfill(op, 0, 128);
+    salivo_aio_waiter_init(op + 32);
+    // The reactor holds this reference until it has finished waking the task
+    let t = rtmemreadi64(op, 32);
+    if (t != 0) { salivo_aio_obj_ref(t); }
+    salivo_aio_inc(rt, 520);
+}
+
+/// The OS rejected the request synchronously: no completion packet will ever arrive
+func salivo_aiowin_io_abort(rt: int, op: int) {
+    let t = rtmemreadi64(op, 32);
+    if (t != 0) { salivo_aio_obj_unref(t); }
+    salivo_aio_dec(rt, 520);
+}
+
+/// One completion entry (OVERLAPPED_ENTRY: key +0, OVERLAPPED* +8, internal +16, bytes +24)
+func salivo_aiowin_io_complete(rt: int, e: int) {
+    let op = rtmemreadi64(e, 8);
+    let st = rtmemreadi32(op, 0);
+    rtmemwritei64(op, 104, rtmemreadu32(e, 24));
+    if (st == 0) { rtmemwritei64(op, 112, 0); } else { rtmemwritei64(op, 112, rtcallptr1(rtmemreadi64(salivo_aio_g(), 792), st)); }
+    salivo_aio_dec(rt, 520);
+    let t = rtmemreadi64(op, 32);
+    let p = rtmemreadi64(op, 40);
+    if (t != 0) {
+        atomicStore(op + 96, 1); // op may be gone after this store; only t is used below
+        salivo_aio_task_wake(t);
+        salivo_aio_obj_unref(t);
+    } else {
+        salivo_aio_lock(p);
+        atomicStore(op + 96, 1);
+        salivo_aio_os_cv_broadcast(p + 48);
+        salivo_aio_unlock(p);
+    }
+}
+
+/// Polls the port for at most timeout_ms (negative: for ever); 0 when the reactor was told to stop
+func salivo_aio_os_reactor_poll(rt: int, timeout_ms: int) -> int {
+    let ents = rtmemreadi64(rt, 296);
+    let nw = ents + 4096;
+    let mut to = 4294967295;
+    if (timeout_ms >= 0) { to = timeout_ms & 4294967295; }
+    if (salivo_aiowin_x_GetQueuedCompletionStatusEx(rtmemreadi64(rt, 264), ents, 128, nw, to, 0) != 0) {
+        let n = rtmemreadu32(nw, 0);
+        let mut i = 0;
+        while (i < n) {
+            let e = ents + i * 32;
+            if (rtmemreadi64(e, 0) == 1 && rtmemreadi64(e, 8) != 0) { salivo_aiowin_io_complete(rt, e); }
+            i = i + 1;
+        }
+    }
+    if (atomicLoad(rt + 288) == 0) { return 1; }
+    return 0;
+}
+
+/// Waits for the completion. lk (an rwlock slot) and closed (a word) guard the handle so CancelIoEx never targets a closed
+/// (possibly reused) handle value. Returns 1 when this call requested the cancellation.
+func salivo_aiowin_io_wait(op: int, h: int, lk: int, closed: int) -> int {
+    let t = rtmemreadi64(op, 32);
+    let mut cancel_sent = 0;
+    if (t != 0) {
+        while (atomicLoad(op + 96) == 0) {
+            if (cancel_sent == 0 && atomicLoad(t + 56) != 0) {
+                salivo_aio_os_rw_rdlock(lk);
+                if (atomicLoad(closed) == 0) { salivo_aiowin_x_CancelIoEx(h, op); }
+                salivo_aio_os_rw_rdunlock(lk);
+                cancel_sent = 1;
+                continue;
+            }
+            salivo_aio_park_task(t, 1);
+        }
+    } else {
+        let p = rtmemreadi64(op, 40);
+        salivo_aio_lock(p);
+        while (atomicLoad(op + 96) == 0) { salivo_aio_os_cv_wait(p + 48, p); }
+        salivo_aio_unlock(p);
+    }
+    return cancel_sent;
+}
+
+/// Win32 / Winsock error to a runtime error code
+func salivo_aiowin_map_err(e: int, cancel_sent: int) -> int {
+    salivo_aio_set_os_error(e);
+    if (e == 0) { return 0; }
+    if (e == 38 || e == 109) { return 0 - 2; }
+    if (e == 995) {
+        if (cancel_sent != 0) { return salivo_aio_cancelled_here(); }
+        return 0 - 6;
+    }
+    if (e == 64 || e == 1236 || e == 10054 || e == 10053 || e == 10052) { return 0 - 3; }
+    if (e == 1225 || e == 1234 || e == 10061) { return 0 - 14; }
+    if (e == 234 || e == 10040) { return 0 - 16; }
+    if (e == 10048) { return 0 - 15; }
+    if (e == 6 || e == 10038) { return 0 - 6; }
+    if (e == 87 || e == 10022 || e == 10047 || e == 10049) { return 0 - 7; }
+    if (e == 121 || e == 10060) { return 0 - 4; }
+    return 0 - 8;
+}
+
+/// The runtime of a handle-less I/O call (negative: an error code), and the caller's cancellation
+func salivo_aiowin_io_ctx() -> int {
+    let rt = salivo_aio_ctx_rt();
+    if (rt < 0) { return rt; }
+    if (atomicLoad(rt + 280) == 0) { return 0 - 9; }
+    let self = salivo_aio_cur_task();
+    if (self != 0) {
+        if (atomicLoad(self + 56) != 0) { return salivo_aio_cancelled_here(); }
+    }
+    return rt;
+}
+
+/// The object's runtime must be running and the caller not cancelled; 0 when fine
+func salivo_aiowin_io_check(o: int) -> int {
+    if (atomicLoad(rtmemreadi64(o, 16) + 280) == 0) { return 0 - 9; }
+    let self = salivo_aio_cur_task();
+    if (self != 0) {
+        if (atomicLoad(self + 56) != 0) { return salivo_aio_cancelled_here(); }
+    }
+    return 0;
+}
+
+// ---- addresses (sockaddr_in: family +0, port +2 big-endian, address +4; sockaddr_in6: family +0, port +2, address +8) ---------
+
+func salivo_aiowin_cstr_eq(p: int, lit: string) -> int {
+    let q = rtstrtoptr(lit);
+    let mut i = 0;
+    while (true) {
+        let a = rtmemreadbyte(p, i);
+        let b = rtmemreadbyte(q, i);
+        if (a != b) { return 0; }
+        if (a == 0) { return 1; }
+        i = i + 1;
+    }
+    return 0;
+}
+
+func salivo_aiowin_addr_set_port(a: int, port: int) {
+    rtmemwritebyte(a, 2, (port >> 8) & 255);
+    rtmemwritebyte(a, 3, port & 255);
+}
+
+func salivo_aiowin_sockaddr_port(ss: int) -> int {
+    return (rtmemreadbyte(ss, 2) << 8) | rtmemreadbyte(ss, 3);
+}
+
+func salivo_aiowin_resolve_job(j: int) -> int {
+    let hints = salivo_aio_frame(48);
+    let res = salivo_aio_frame(8);
+    let r = salivo_aiowin_x_getaddrinfo(rtmemreadi64(j, 40), 0, hints, res);
+    let ai = rtmemreadi64(res, 0);
+    salivo_aio_frame_free(res, 8);
+    salivo_aio_frame_free(hints, 48);
+    if (r != 0) {
+        rtmemwritei64(j, 56, r);
+        return 0 - 7;
+    }
+    if (ai == 0) {
+        rtmemwritei64(j, 56, r);
+        return 0 - 7;
+    }
+    let a = rtmemreadi64(j, 32);
+    let n = rtmemreadi64(ai, 16);
+    if (n > 128) { n = 128; }
+    rtmemcopy(rtmemreadi64(ai, 32), a, n);
+    rtmemwritei64(a, 128, n);
+    salivo_aiowin_x_freeaddrinfo(ai);
+    return 0;
+}
+
+/// Numeric IPv4/IPv6 and "localhost" resolve inline; other names use getaddrinfo on the blocking pool. "" / "0.0.0.0" is the IPv4
+/// wildcard, "::" the IPv6 wildcard. Brackets ("[::1]") are accepted. out is an address (136 bytes); 0 or an error code.
+func salivo_aio_resolve(rt: int, host: int, port: int, out: int) -> int {
+    if (host == 0 || port < 0 || port > 65535) { return 0 - 7; }
+    rtmemfill(out, 0, 136);
+    let n = salivo_aio_x_strlen(host);
+    if (n >= 256) { return 0 - 7; }
+    let buf = salivo_aio_frame(256);
+    if (n >= 2 && rtmemreadbyte(host, 0) == 91 && rtmemreadbyte(host, n - 1) == 93) {
+        rtmemcopy(host + 1, buf, n - 2);
+        rtmemwritebyte(buf, n - 2, 0);
+    } else {
+        rtmemcopy(host, buf, n + 1);
+    }
+    let mut r = 0;
+    if (rtmemreadbyte(buf, 0) == 0 || salivo_aiowin_cstr_eq(buf, "0.0.0.0") == 1) {
+        rtmemwritei16(out, 0, 2);
+        rtmemwritei64(out, 128, 16);
+    } else if (salivo_aiowin_cstr_eq(buf, "localhost") == 1) {
+        rtmemwritei16(out, 0, 2);
+        rtmemwritebyte(out, 4, 127);
+        rtmemwritebyte(out, 7, 1);
+        rtmemwritei64(out, 128, 16);
+    } else if (salivo_aiowin_x_inet_pton(2, buf, out + 4) == 1) {
+        rtmemwritei16(out, 0, 2);
+        rtmemwritei64(out, 128, 16);
+    } else if (salivo_aiowin_x_inet_pton(23, buf, out + 8) == 1) {
+        rtmemwritei16(out, 0, 23);
+        rtmemwritei64(out, 128, 28);
+    } else {
+        let j = salivo_aio_frame(144);
+        rtmemwritei64(j, 0, fnaddr_salivo_aiowin_resolve_job());
+        rtmemwritei64(j, 40, buf);
+        rtmemwritei64(j, 32, out);
+        r = salivo_aio_pool_run(rt, j);
+        salivo_aio_frame_free(j, 144);
+    }
+    salivo_aio_frame_free(buf, 256);
+    if (r != 0) { return r; }
+    salivo_aiowin_addr_set_port(out, port);
+    return 0;
+}
+
+func salivo_aiowin_addr_is_any(a: int) -> int {
+    if (rtmemreadu16(a, 0) == 23) {
+        let mut i = 0;
+        while (i < 16) {
+            if (rtmemreadbyte(a, 8 + i) != 0) { return 0; }
+            i = i + 1;
+        }
+        return 1;
+    }
+    if (rtmemreadu32(a, 4) == 0) { return 1; }
+    return 0;
+}
+
+/// Records a datagram sender: last value = ipv4 * 65536 + port (port alone for IPv6), last peer = the textual address
+func salivo_aiowin_record_peer(ss: int) {
+    let text = salivo_aio_frame(64);
+    let mut ep = 0;
+    if (rtmemreadu16(ss, 0) == 23) {
+        salivo_aiowin_x_inet_ntop(23, ss + 8, text, 64);
+        ep = salivo_aiowin_sockaddr_port(ss);
+    } else {
+        salivo_aiowin_x_inet_ntop(2, ss + 4, text, 64);
+        let ip = (rtmemreadbyte(ss, 4) << 24) | (rtmemreadbyte(ss, 5) << 16) | (rtmemreadbyte(ss, 6) << 8) | rtmemreadbyte(ss, 7);
+        ep = (ip << 16) | salivo_aiowin_sockaddr_port(ss);
+    }
+    salivo_aio_set_last(ep);
+    salivo_aio_set_last_peer(text);
+    salivo_aio_frame_free(text, 64);
+}
+
+/// Writes the textual peer address of socket object k (a stream) to the 64-byte buffer out; "" when unknown
+func salivo_aio_os_peer_text(k: int, out: int) {
+    rtmemwritebyte(out, 0, 0);
+    let f = salivo_aio_frame(136);
+    rtmemwritei32(f, 128, 128);
+    let mut got = 0;
+    if (rtmemreadi64(k, 56) == 0) {
+        if (salivo_aiowin_x_getpeername(rtmemreadi64(k, 32), f, f + 128) == 0) { got = 1; }
+    }
+    if (got != 0) {
+        let fam = rtmemreadu16(f, 0);
+        if (fam == 23) { salivo_aiowin_x_inet_ntop(23, f + 8, out, 64); }
+        else if (fam == 2) { salivo_aiowin_x_inet_ntop(2, f + 4, out, 64); }
+    }
+    salivo_aio_frame_free(f, 136);
+}
+
+// ---- sockets ---------------------------------------------------------------------------------------------------------------
+
+func salivo_aiowin_sock_destroy(o: int) {
+    if (rtmemreadi64(o, 56) == 0) { salivo_aiowin_x_closesocket(rtmemreadi64(o, 32)); }
+    salivo_aio_dec(rtmemreadi64(o, 16), 568);
+    salivo_aiowin_x_free(o);
+}
+
+/// Wraps an overlapped socket; associate = 0 when it is already bound to the completion port. The handle, or an error code.
+func salivo_aiowin_sock_wrap(rt: int, s: int, ty: int, family: int, associate: int) -> int {
+    if (associate != 0) {
+        if (salivo_aiowin_x_CreateIoCompletionPort(s, rtmemreadi64(rt, 264), 1, 0) == 0) {
+            let e = salivo_aiowin_x_GetLastError();
+            salivo_aiowin_x_closesocket(s);
+            return salivo_aiowin_map_err(e, 0);
+        }
+    }
+    let k = salivo_aiowin_x_calloc(1, 128);
+    if (k == 0) {
+        salivo_aiowin_x_closesocket(s);
+        return 0 - 8;
+    }
+    salivo_aio_obj_init(rt, k, ty, 1, fnaddr_salivo_aiowin_sock_destroy());
+    salivo_aio_inc(rt, 568);
+    rtmemwritei64(k, 32, s);
+    rtmemwritei64(k, 40, family);
+    let a = salivo_aio_frame(136);
+    rtmemwritei32(a, 128, 128);
+    if (salivo_aiowin_x_getsockname(s, a, a + 128) == 0) { rtmemwritei64(k, 48, salivo_aiowin_sockaddr_port(a)); }
+    salivo_aio_frame_free(a, 136);
+    let h = salivo_aio_tab_insert(rt, k);
+    if (h == 0) {
+        salivo_aio_obj_unref(k);
+        return 0 - 8;
+    }
+    return h;
+}
+
+/// A new overlapped socket (no-inherit); -1 on failure. IPv6 sockets are dual-stack.
+func salivo_aiowin_socket(family: int, ty: int, proto: int) -> int {
+    let s = salivo_aiowin_x_WSASocketW(family, ty, proto, 0, 0, 129);
+    if (s != 0 - 1 && family == 23) {
+        let v = salivo_aio_frame(8);
+        rtmemwritei64(v, 0, 0);
+        salivo_aiowin_x_setsockopt(s, 41, 27, v, 4);
+        salivo_aio_frame_free(v, 8);
+    }
+    return s;
+}
+
+func salivo_aiowin_sockopt_int(s: int, level: int, name: int, val: int) {
+    let v = salivo_aio_frame(8);
+    rtmemwritei64(v, 0, val);
+    salivo_aiowin_x_setsockopt(s, level, name, v, 4);
+    salivo_aio_frame_free(v, 8);
+}
+
+func salivo_aiowin_nodelay(s: int) { salivo_aiowin_sockopt_int(s, 6, 1, 1); }
+
+pub func salivo_aio_tcp_listen(host: int, port: int, backlog: int) -> int {
+    let rt = salivo_aiowin_io_ctx();
+    if (rt <= 0) { return rt; }
+    let addr = salivo_aio_frame(136);
+    let r = salivo_aio_resolve(rt, host, port, addr);
+    let mut res = r;
+    if (r == 0) {
+        let fam = rtmemreadu16(addr, 0);
+        let s = salivo_aiowin_socket(fam, 1, 6);
+        if (s == 0 - 1) {
+            res = salivo_aiowin_map_err(salivo_aiowin_x_WSAGetLastError(), 0);
+        } else {
+            salivo_aiowin_sockopt_int(s, 65535, 0 - 5, 1); // SO_EXCLUSIVEADDRUSE
+            let mut bl = 2147483647;
+            if (backlog > 0) { bl = backlog; if (bl > 32767) { bl = 32767; } }
+            if (salivo_aiowin_x_bind(s, addr, rtmemreadi64(addr, 128)) != 0 || salivo_aiowin_x_listen(s, bl) != 0) {
+                let e = salivo_aiowin_x_WSAGetLastError();
+                salivo_aiowin_x_closesocket(s);
+                res = salivo_aiowin_map_err(e, 0);
+            } else {
+                res = salivo_aiowin_sock_wrap(rt, s, 3, fam, 1);
+            }
+        }
+    }
+    salivo_aio_frame_free(addr, 136);
+    return res;
+}
+
+/// The accept of a listener ls (frame: the I/O op, then the address buffer +128 (96 bytes), the byte count +224)
+func salivo_aiowin_accept_body(ls: int, f: int) -> int {
+    let rt = rtmemreadi64(ls, 16);
+    let fam = rtmemreadi64(ls, 40);
+    let r0 = salivo_aiowin_io_check(ls);
+    if (r0 != 0) { return r0; }
+    let acc = salivo_aiowin_socket(fam, 1, 6);
+    if (acc == 0 - 1) { return salivo_aiowin_map_err(salivo_aiowin_x_WSAGetLastError(), 0); }
+    salivo_aio_os_rw_rdlock(ls + 64);
+    if (atomicLoad(ls + 56) != 0) {
+        salivo_aio_os_rw_rdunlock(ls + 64);
+        salivo_aiowin_x_closesocket(acc);
+        return 0 - 6;
+    }
+    salivo_aiowin_io_begin(rt, f);
+    let e = salivo_aiowin_x_acceptex(rtmemreadi64(ls, 32), acc, f + 128, f + 224, f);
+    salivo_aio_os_rw_rdunlock(ls + 64);
+    if (e != 0 && e != 997) {
+        salivo_aiowin_io_abort(rt, f);
+        salivo_aiowin_x_closesocket(acc);
+        return salivo_aiowin_map_err(e, 0);
+    }
+    let cs = salivo_aiowin_io_wait(f, rtmemreadi64(ls, 32), ls + 64, ls + 56);
+    if (rtmemreadi64(f, 112) != 0) {
+        salivo_aiowin_x_closesocket(acc);
+        return salivo_aiowin_map_err(rtmemreadi64(f, 112), cs);
+    }
+    salivo_aiowin_x_setsockopt(acc, 65535, 28683, ls + 32, 8); // SO_UPDATE_ACCEPT_CONTEXT
+    salivo_aiowin_nodelay(acc);
+    return salivo_aiowin_sock_wrap(rt, acc, 4, fam, 1);
+}
+
+pub func salivo_aio_tcp_accept(h: int) -> int {
+    let ls = salivo_aio_lookup(h, 3);
+    if (ls == 0) { return 0 - 10; }
+    let f = salivo_aio_frame(232);
+    let r = salivo_aiowin_accept_body(ls, f);
+    salivo_aio_frame_free(f, 232);
+    salivo_aio_obj_unref(ls);
+    return r;
+}
+
+/// The connect (frame: op +0, the bind address +128 (136), the rwlock +264 (64), the closed word +328)
+func salivo_aiowin_connect_body(rt: int, addr: int, fam: int, f: int) -> int {
+    let s = salivo_aiowin_socket(fam, 1, 6);
+    if (s == 0 - 1) { return salivo_aiowin_map_err(salivo_aiowin_x_WSAGetLastError(), 0); }
+    // ConnectEx needs a bound socket, and bind(port 0) would reserve an ephemeral port for every destination.
+    // SO_REUSE_UNICASTPORT defers the choice to connect time so ports are shared across destinations.
+    salivo_aiowin_sockopt_int(s, 65535, 12295, 1);
+    let any = f + 128;
+    rtmemwritei16(any, 0, fam);
+    let mut alen = 16;
+    if (fam == 23) { alen = 28; }
+    rtmemwritei64(any, 128, alen);
+    if (salivo_aiowin_x_bind(s, any, alen) != 0 || salivo_aiowin_x_CreateIoCompletionPort(s, rtmemreadi64(rt, 264), 1, 0) == 0) {
+        let e = salivo_aiowin_x_WSAGetLastError();
+        salivo_aiowin_x_closesocket(s);
+        return salivo_aiowin_map_err(e, 0);
+    }
+    salivo_aiowin_io_begin(rt, f);
+    let e = salivo_aiowin_x_connectex(s, addr, rtmemreadi64(addr, 128), f);
+    if (e != 0 && e != 997) {
+        salivo_aiowin_io_abort(rt, f);
+        salivo_aiowin_x_closesocket(s);
+        return salivo_aiowin_map_err(e, 0);
+    }
+    let cs = salivo_aiowin_io_wait(f, s, f + 264, f + 328);
+    if (rtmemreadi64(f, 112) != 0) {
+        salivo_aiowin_x_closesocket(s);
+        return salivo_aiowin_map_err(rtmemreadi64(f, 112), cs);
+    }
+    salivo_aiowin_x_setsockopt(s, 65535, 28688, 0, 0); // SO_UPDATE_CONNECT_CONTEXT
+    salivo_aiowin_nodelay(s);
+    return salivo_aiowin_sock_wrap(rt, s, 4, fam, 0);
+}
+
+pub func salivo_aio_tcp_connect(host: int, port: int) -> int {
+    let rt = salivo_aiowin_io_ctx();
+    if (rt <= 0) { return rt; }
+    let addr = salivo_aio_frame(136);
+    let mut r = salivo_aio_resolve(rt, host, port, addr);
+    if (r == 0) {
+        if (port == 0 || salivo_aiowin_addr_is_any(addr) == 1) {
+            r = 0 - 7;
+        } else {
+            let f = salivo_aio_frame(336);
+            r = salivo_aiowin_connect_body(rt, addr, rtmemreadu16(addr, 0), f);
+            salivo_aio_frame_free(f, 336);
+        }
+    }
+    salivo_aio_frame_free(addr, 136);
+    return r;
+}
+
+/// One overlapped socket transfer on k with the xfer frame f. kind: 0 recv, 1 send, 2 recvfrom, 3 sendto. 0, or an error code
+/// (the completion is then in f).
+func salivo_aiowin_sock_xfer(k: int, kind: int, p: int, n: int, peer: int, f: int) -> int {
+    rtmemwritei32(f, 136, n);
+    rtmemwritei64(f, 144, p);
+    rtmemwritei64(f, 168, 128);
+    rtmemwritei64(f, 176, 0);
+    let s = rtmemreadi64(k, 32);
+    salivo_aio_os_rw_rdlock(k + 64);
+    if (atomicLoad(k + 56) != 0) {
+        salivo_aio_os_rw_rdunlock(k + 64);
+        return 0 - 6;
+    }
+    salivo_aiowin_io_begin(rtmemreadi64(k, 16), f);
+    let mut rc = 0;
+    if (kind == 0) { rc = salivo_aiowin_x_WSARecv(s, f + 136, 1, 0, f + 176, f, 0); }
+    else if (kind == 1) { rc = salivo_aiowin_x_WSASend(s, f + 136, 1, 0, 0, f, 0); }
+    else if (kind == 2) { rc = salivo_aiowin_x_WSARecvFrom(s, f + 136, 1, 0, f + 176, peer, f + 168, f, 0); }
+    else { rc = salivo_aiowin_x_WSASendTo(s, f + 136, 1, 0, 0, peer, rtmemreadi64(peer, 128), f, 0); }
+    let mut e = 0;
+    if (rc == 0 - 1) { e = salivo_aiowin_x_WSAGetLastError(); }
+    salivo_aio_os_rw_rdunlock(k + 64);
+    if (rc == 0 - 1 && e != 997) {
+        salivo_aiowin_io_abort(rtmemreadi64(k, 16), f);
+        return salivo_aiowin_map_err(e, 0);
+    }
+    // the peer length lives in this frame and the kernel may write it until completion: wait here
+    rtmemwritei64(f, 128, salivo_aiowin_io_wait(f, s, k + 64, k + 56));
+    return 0;
+}
+
+func salivo_aiowin_sock_read(k: int, buf: int, cap: int) -> int {
+    let f = salivo_aio_frame(192);
+    let mut r = salivo_aiowin_sock_xfer(k, 0, buf, cap, 0, f);
+    if (r == 0) {
+        let err = rtmemreadi64(f, 112);
+        if (err != 0) {
+            r = salivo_aiowin_map_err(err, rtmemreadi64(f, 128));
+        } else if (rtmemreadi64(f, 104) == 0) {
+            r = 0 - 2;
+        } else {
+            r = rtmemreadi64(f, 104);
+        }
+    }
+    salivo_aio_frame_free(f, 192);
+    return r;
+}
+
+/// Writes every byte, looping over partial completions. On error the bytes already written are reported through the last value.
+func salivo_aiowin_sock_write(k: int, buf: int, len: int) -> int {
+    let f = salivo_aio_frame(192);
+    let mut total = 0;
+    let mut res = 0;
+    let mut done = 0;
+    while (total < len && done == 0) {
+        let self = salivo_aio_cur_task();
+        if (self != 0) {
+            if (atomicLoad(self + 56) != 0) {
+                salivo_aio_set_last(total);
+                res = salivo_aio_cancelled_here();
+                done = 1;
+                continue;
+            }
+        }
+        let mut chunk = len - total;
+        if (chunk > 1073741824) { chunk = 1073741824; }
+        let r = salivo_aiowin_sock_xfer(k, 1, buf + total, chunk, 0, f);
+        if (r != 0) {
+            salivo_aio_set_last(total);
+            res = r;
+            done = 1;
+            continue;
+        }
+        let err = rtmemreadi64(f, 112);
+        let bytes = rtmemreadi64(f, 104);
+        if (err != 0) {
+            res = salivo_aiowin_map_err(err, rtmemreadi64(f, 128));
+            salivo_aio_set_last(total + bytes);
+            done = 1;
+            continue;
+        }
+        if (bytes == 0) {
+            salivo_aio_set_last(total);
+            res = 0 - 8;
+            done = 1;
+            continue;
+        }
+        total = total + bytes;
+    }
+    salivo_aio_frame_free(f, 192);
+    if (done != 0) { return res; }
+    return total;
+}
+
+pub func salivo_aio_tcp_shutdown(h: int) -> int {
+    let k = salivo_aio_lookup(h, 4);
+    if (k == 0) { return 0 - 10; }
+    let mut r = salivo_aiowin_io_check(k);
+    if (r == 0) {
+        salivo_aio_os_rw_rdlock(k + 64);
+        if (atomicLoad(k + 56) != 0) {
+            r = 0 - 6;
+        } else if (salivo_aiowin_x_shutdown(rtmemreadi64(k, 32), 1) == 0) {
+            r = 0;
+        } else {
+            r = salivo_aiowin_map_err(salivo_aiowin_x_WSAGetLastError(), 0);
+        }
+        salivo_aio_os_rw_rdunlock(k + 64);
+    }
+    salivo_aio_obj_unref(k);
+    return r;
+}
+
+pub func salivo_aio_local_port(h: int) -> int {
+    let o = salivo_aio_lookup(h, 0);
+    if (o == 0) { return 0 - 10; }
+    let ty = rtmemreadi64(o, 0);
+    let mut r = 0 - 7;
+    if (ty == 3 || ty == 4 || ty == 5) { r = rtmemreadi64(o, 48); }
+    salivo_aio_obj_unref(o);
+    return r;
+}
+
+// ---- UDP -------------------------------------------------------------------------------------------------------------------
+
+pub func salivo_aio_udp_bind(host: int, port: int) -> int {
+    let rt = salivo_aiowin_io_ctx();
+    if (rt <= 0) { return rt; }
+    let addr = salivo_aio_frame(136);
+    let mut r = salivo_aio_resolve(rt, host, port, addr);
+    if (r == 0) {
+        let fam = rtmemreadu16(addr, 0);
+        let s = salivo_aiowin_socket(fam, 2, 17);
+        if (s == 0 - 1) {
+            r = salivo_aiowin_map_err(salivo_aiowin_x_WSAGetLastError(), 0);
+        } else {
+            // Without this, an ICMP port-unreachable from an earlier send fails later receives
+            let v = salivo_aio_frame(16);
+            rtmemwritei64(v, 0, 0);
+            salivo_aiowin_x_WSAIoctl(s, 2550136844, v, 4, 0, 0, v + 8, 0, 0);
+            salivo_aio_frame_free(v, 16);
+            if (salivo_aiowin_x_bind(s, addr, rtmemreadi64(addr, 128)) != 0) {
+                let e = salivo_aiowin_x_WSAGetLastError();
+                salivo_aiowin_x_closesocket(s);
+                r = salivo_aiowin_map_err(e, 0);
+            } else {
+                r = salivo_aiowin_sock_wrap(rt, s, 5, fam, 1);
+            }
+        }
+    }
+    salivo_aio_frame_free(addr, 136);
+    return r;
+}
+
+/// An IPv4 destination on an IPv6 (dual-stack) socket is sent as an IPv4-mapped address
+func salivo_aiowin_map_v4_to_v6(a: int) {
+    let port_hi = rtmemreadbyte(a, 2);
+    let port_lo = rtmemreadbyte(a, 3);
+    let b0 = rtmemreadbyte(a, 4);
+    let b1 = rtmemreadbyte(a, 5);
+    let b2 = rtmemreadbyte(a, 6);
+    let b3 = rtmemreadbyte(a, 7);
+    rtmemfill(a, 0, 128);
+    rtmemwritei16(a, 0, 23);
+    rtmemwritebyte(a, 2, port_hi);
+    rtmemwritebyte(a, 3, port_lo);
+    rtmemwritebyte(a, 18, 255);
+    rtmemwritebyte(a, 19, 255);
+    rtmemwritebyte(a, 20, b0);
+    rtmemwritebyte(a, 21, b1);
+    rtmemwritebyte(a, 22, b2);
+    rtmemwritebyte(a, 23, b3);
+    rtmemwritei64(a, 128, 28);
+}
+
+pub func salivo_aio_udp_send_to(h: int, buf: int, len: int, host: int, port: int) -> int {
+    if (len < 0 || len > 65507 || (len > 0 && buf == 0) || port <= 0 || port > 65535) { return 0 - 7; }
+    let k = salivo_aio_lookup(h, 5);
+    if (k == 0) { return 0 - 10; }
+    let mut r = salivo_aiowin_io_check(k);
+    let peer = salivo_aio_frame(136);
+    if (r == 0) { r = salivo_aio_resolve(rtmemreadi64(k, 16), host, port, peer); }
+    if (r == 0 && salivo_aiowin_addr_is_any(peer) == 1) { r = 0 - 7; }
+    if (r == 0 && rtmemreadu16(peer, 0) != rtmemreadi64(k, 40)) {
+        if (rtmemreadi64(k, 40) == 23) { salivo_aiowin_map_v4_to_v6(peer); } else { r = 0 - 7; } // IPv6 destination from an IPv4 socket
+    }
+    if (r == 0) {
+        let f = salivo_aio_frame(192);
+        r = salivo_aiowin_sock_xfer(k, 3, buf, len, peer, f);
+        if (r == 0) {
+            if (rtmemreadi64(f, 112) != 0) { r = salivo_aiowin_map_err(rtmemreadi64(f, 112), rtmemreadi64(f, 128)); } else { r = rtmemreadi64(f, 104); }
+        }
+        salivo_aio_frame_free(f, 192);
+    }
+    salivo_aio_frame_free(peer, 136);
+    salivo_aio_obj_unref(k);
+    return r;
+}
+
+pub func salivo_aio_udp_recv_from(h: int, buf: int, cap: int) -> int {
+    if (buf == 0 || cap <= 0 || cap > 2147483647) { return 0 - 7; }
+    let k = salivo_aio_lookup(h, 5);
+    if (k == 0) { return 0 - 10; }
+    let mut r = salivo_aiowin_io_check(k);
+    if (r == 0) {
+        let peer = salivo_aio_frame(136);
+        let f = salivo_aio_frame(192);
+        r = salivo_aiowin_sock_xfer(k, 2, buf, cap, peer, f);
+        if (r == 0) {
+            if (rtmemreadi64(f, 112) != 0) {
+                r = salivo_aiowin_map_err(rtmemreadi64(f, 112), rtmemreadi64(f, 128));
+                if (r == 0 - 16) { salivo_aiowin_record_peer(peer); }
+            } else {
+                salivo_aiowin_record_peer(peer);
+                r = rtmemreadi64(f, 104);
+            }
+        }
+        salivo_aio_frame_free(f, 192);
+        salivo_aio_frame_free(peer, 136);
+    }
+    salivo_aio_obj_unref(k);
+    return r;
+}
+
+// ---- files -----------------------------------------------------------------------------------------------------------------
+
+func salivo_aiowin_file_destroy(o: int) {
+    if (rtmemreadi64(o, 64) == 0) { salivo_aiowin_x_CloseHandle(rtmemreadi64(o, 32)); }
+    salivo_aio_dec(rtmemreadi64(o, 16), 576);
+    salivo_aiowin_x_free(o);
+}
+
+/// Job: open the file named j.q (UTF-8) with mode j.a; the handle goes to j.p
+func salivo_aiowin_open_job(j: int) -> int {
+    let path = rtmemreadi64(j, 40);
+    let n = salivo_aiowin_x_MultiByteToWideChar(65001, 0, path, 0 - 1, 0, 0);
+    if (n <= 0) { return 0 - 7; }
+    let wp = salivo_aiowin_x_malloc(2 * n);
+    if (wp == 0) { return 0 - 8; }
+    salivo_aiowin_x_MultiByteToWideChar(65001, 0, path, 0 - 1, wp, n);
+    let mode = rtmemreadi64(j, 8);
+    let mut acc = 3221225472; // GENERIC_READ | GENERIC_WRITE
+    let mut disp = 4;
+    if (mode == 0) { acc = 2147483648; disp = 3; }
+    else if (mode == 1) { acc = 1073741824; disp = 2; }
+    else if (mode == 2) { acc = 1048580; disp = 4; } // FILE_APPEND_DATA | SYNCHRONIZE
+    let h = salivo_aiowin_x_CreateFileW(wp, acc, 7, 0, disp, 1073741952, 0);
+    salivo_aiowin_x_free(wp);
+    if (h == 0 - 1) {
+        rtmemwritei64(j, 56, salivo_aiowin_x_GetLastError());
+        return 0 - 8;
+    }
+    rtmemwritei64(j, 32, h);
+    return 0;
+}
+
+func salivo_aiowin_flush_job(j: int) -> int {
+    let f = rtmemreadi64(j, 32);
+    salivo_aio_os_rw_rdlock(f + 128);
+    let mut r = 0 - 6;
+    if (atomicLoad(f + 64) == 0) {
+        if (salivo_aiowin_x_FlushFileBuffers(rtmemreadi64(f, 32)) != 0) { r = 0; } else { r = 0 - 8; }
+    }
+    if (r == 0 - 8) { rtmemwritei64(j, 56, salivo_aiowin_x_GetLastError()); }
+    salivo_aio_os_rw_rdunlock(f + 128);
+    return r;
+}
+
+func salivo_aiowin_file_close_job(j: int) -> int {
+    let f = rtmemreadi64(j, 32);
+    salivo_aio_os_rw_wrlock(f + 128); // waits for in-progress issues and flushes on this handle
+    atomicStore(f + 64, 1);
+    salivo_aiowin_x_CancelIoEx(rtmemreadi64(f, 32), 0);
+    salivo_aiowin_x_CloseHandle(rtmemreadi64(f, 32));
+    salivo_aio_os_rw_wrunlock(f + 128);
+    return 0;
+}
+
+pub func salivo_aio_file_open(path: int, mode: int) -> int {
+    let rt = salivo_aiowin_io_ctx();
+    if (rt <= 0) { return rt; }
+    if (path == 0 || mode < 0 || mode > 3) { return 0 - 7; }
+    if (rtmemreadbyte(path, 0) == 0) { return 0 - 7; }
+    let j = salivo_aio_frame(144);
+    rtmemwritei64(j, 0, fnaddr_salivo_aiowin_open_job());
+    rtmemwritei64(j, 40, path);
+    rtmemwritei64(j, 8, mode);
+    let r = salivo_aio_pool_run(rt, j);
+    let hnd = rtmemreadi64(j, 32);
+    let oserr = rtmemreadi64(j, 56);
+    salivo_aio_frame_free(j, 144);
+    if (r != 0) {
+        if (r == 0 - 8) { salivo_aio_set_os_error(oserr); }
+        return r;
+    }
+    if (salivo_aiowin_x_CreateIoCompletionPort(hnd, rtmemreadi64(rt, 264), 1, 0) == 0) {
+        let e = salivo_aiowin_x_GetLastError();
+        salivo_aiowin_x_CloseHandle(hnd);
+        return salivo_aiowin_map_err(e, 0);
+    }
+    let f = salivo_aiowin_x_calloc(1, 192);
+    if (f == 0) {
+        salivo_aiowin_x_CloseHandle(hnd);
+        return 0 - 8;
+    }
+    salivo_aio_obj_init(rt, f, 6, 1, fnaddr_salivo_aiowin_file_destroy());
+    salivo_aio_inc(rt, 576);
+    rtmemwritei64(f, 32, hnd);
+    if (mode == 2) { rtmemwritei64(f, 40, 1); }
+    let fh = salivo_aio_tab_insert(rt, f);
+    if (fh == 0) {
+        salivo_aio_obj_unref(f);
+        return 0 - 8;
+    }
+    return fh;
+}
+
+/// One overlapped file transfer on f with the frame fr (an I/O op, +128 the cancel flag): 0, or an error code
+func salivo_aiowin_file_xfer(f: int, write: int, buf: int, n: int, fr: int) -> int {
+    salivo_aio_os_rw_rdlock(f + 128);
+    if (atomicLoad(f + 64) != 0) {
+        salivo_aio_os_rw_rdunlock(f + 128);
+        return 0 - 6;
+    }
+    salivo_aiowin_io_begin(rtmemreadi64(f, 16), fr);
+    if (write != 0 && rtmemreadi64(f, 40) != 0) {
+        rtmemwritei32(fr, 16, 0 - 1);
+        rtmemwritei32(fr, 20, 0 - 1);
+    } else {
+        let pos = rtmemreadi64(f, 56);
+        rtmemwritei32(fr, 16, pos & 4294967295);
+        rtmemwritei32(fr, 20, pos >> 32);
+    }
+    let mut ok = 0;
+    if (write != 0) { ok = salivo_aiowin_x_WriteFile(rtmemreadi64(f, 32), buf, n, 0, fr); }
+    else { ok = salivo_aiowin_x_ReadFile(rtmemreadi64(f, 32), buf, n, 0, fr); }
+    let mut e = 0;
+    if (ok == 0) { e = salivo_aiowin_x_GetLastError(); }
+    salivo_aio_os_rw_rdunlock(f + 128);
+    if (ok == 0 && e != 997) {
+        salivo_aiowin_io_abort(rtmemreadi64(f, 16), fr);
+        if (e == 38) { return 0 - 2; }
+        return salivo_aiowin_map_err(e, 0);
+    }
+    rtmemwritei64(fr, 128, salivo_aiowin_io_wait(fr, rtmemreadi64(f, 32), f + 128, f + 64));
+    return 0;
+}
+
+func salivo_aiowin_file_read(f: int, buf: int, cap: int) -> int {
+    let fr = salivo_aio_frame(136);
+    let mut r = salivo_aiowin_file_xfer(f, 0, buf, cap, fr);
+    if (r == 0) {
+        let err = rtmemreadi64(fr, 112);
+        if (err != 0) {
+            if (err == 38) { r = 0 - 2; } else { r = salivo_aiowin_map_err(err, rtmemreadi64(fr, 128)); }
+        } else if (rtmemreadi64(fr, 104) == 0) {
+            r = 0 - 2;
+        } else {
+            r = rtmemreadi64(fr, 104);
+            rtmemwritei64(f, 56, rtmemreadi64(f, 56) + r);
+        }
+    }
+    salivo_aio_frame_free(fr, 136);
+    return r;
+}
+
+func salivo_aiowin_file_write(f: int, buf: int, len: int) -> int {
+    let fr = salivo_aio_frame(136);
+    let mut total = 0;
+    let mut res = 0;
+    let mut done = 0;
+    while (total < len && done == 0) {
+        let self = salivo_aio_cur_task();
+        if (self != 0) {
+            if (atomicLoad(self + 56) != 0) {
+                salivo_aio_set_last(total);
+                res = salivo_aio_cancelled_here();
+                done = 1;
+                continue;
+            }
+        }
+        let mut chunk = len - total;
+        if (chunk > 1073741824) { chunk = 1073741824; }
+        let r = salivo_aiowin_file_xfer(f, 1, buf + total, chunk, fr);
+        if (r != 0) {
+            salivo_aio_set_last(total);
+            res = r;
+            done = 1;
+            continue;
+        }
+        let err = rtmemreadi64(fr, 112);
+        let bytes = rtmemreadi64(fr, 104);
+        if (err != 0) {
+            res = salivo_aiowin_map_err(err, rtmemreadi64(fr, 128));
+            salivo_aio_set_last(total + bytes);
+            done = 1;
+            continue;
+        }
+        if (bytes == 0) {
+            salivo_aio_set_last(total);
+            res = 0 - 8;
+            done = 1;
+            continue;
+        }
+        if (rtmemreadi64(f, 40) == 0) { rtmemwritei64(f, 56, rtmemreadi64(f, 56) + bytes); }
+        total = total + bytes;
+    }
+    salivo_aio_frame_free(fr, 136);
+    if (done != 0) { return res; }
+    return total;
+}
+
+/// Claims the file position for one read, write or seek; a concurrent second positional user fails with Invalid
+func salivo_aiowin_file_claim(f: int) -> int { return salivo_aio_cas(f + 48, 0, 1); }
+
+pub func salivo_aio_file_seek(h: int, off: int, whence: int) -> int {
+    if (whence < 0 || whence > 2) { return 0 - 7; }
+    let f = salivo_aio_lookup(h, 6);
+    if (f == 0) { return 0 - 10; }
+    if (salivo_aiowin_file_claim(f) == 0) {
+        salivo_aio_obj_unref(f);
+        return 0 - 7;
+    }
+    let mut base = 0;
+    if (whence == 1) { base = rtmemreadi64(f, 56); }
+    if (whence == 2) {
+        let sz = salivo_aio_frame(8);
+        salivo_aio_os_rw_rdlock(f + 128);
+        let mut ok = 0;
+        if (atomicLoad(f + 64) == 0) {
+            if (salivo_aiowin_x_GetFileSizeEx(rtmemreadi64(f, 32), sz) != 0) { ok = 1; }
+        }
+        salivo_aio_os_rw_rdunlock(f + 128);
+        if (ok == 0) {
+            salivo_aio_frame_free(sz, 8);
+            atomicStore(f + 48, 0);
+            salivo_aio_obj_unref(f);
+            return salivo_aiowin_map_err(salivo_aiowin_x_GetLastError(), 0);
+        }
+        base = rtmemreadi64(sz, 0);
+        salivo_aio_frame_free(sz, 8);
+    }
+    let mut r = base + off;
+    if (r < 0) { r = 0 - 7; } else { rtmemwritei64(f, 56, r); }
+    atomicStore(f + 48, 0);
+    salivo_aio_obj_unref(f);
+    return r;
+}
+
+pub func salivo_aio_flush(h: int) -> int {
+    let f = salivo_aio_lookup(h, 6);
+    if (f == 0) { return 0 - 10; }
+    let mut r = salivo_aiowin_io_check(f);
+    if (r == 0) {
+        let j = salivo_aio_frame(144);
+        rtmemwritei64(j, 0, fnaddr_salivo_aiowin_flush_job());
+        rtmemwritei64(j, 32, f);
+        r = salivo_aio_pool_run(rtmemreadi64(f, 16), j);
+        if (r == 0 - 8) { salivo_aio_set_os_error(rtmemreadi64(j, 56)); }
+        salivo_aio_frame_free(j, 144);
+    }
+    salivo_aio_obj_unref(f);
+    return r;
+}
+
+// ---- generic read / write / close --------------------------------------------------------------------------------------------
+
+pub func salivo_aio_read(h: int, buf: int, cap: int) -> int {
+    if (buf == 0 || cap <= 0 || cap > 2147483647) { return 0 - 7; }
+    let o = salivo_aio_lookup(h, 0);
+    if (o == 0) { return 0 - 10; }
+    let mut r = salivo_aiowin_io_check(o);
+    if (r == 0) {
+        let ty = rtmemreadi64(o, 0);
+        if (ty == 4) {
+            r = salivo_aiowin_sock_read(o, buf, cap);
+        } else if (ty == 6) {
+            if (salivo_aiowin_file_claim(o) == 0) {
+                r = 0 - 7;
+            } else {
+                r = salivo_aiowin_file_read(o, buf, cap);
+                atomicStore(o + 48, 0);
+            }
+        } else {
+            r = 0 - 7;
+        }
+    }
+    salivo_aio_obj_unref(o);
+    return r;
+}
+
+/// Gathered write of two buffers in one WSASend (the HTTP layer sends a frame header and its payload in one system call without
+/// copying the payload). A partial completion finishes through salivo_aiowin_sock_write. Returns n1 + n2 or an error.
+func salivo_aiowin_sock_write2(k: int, p1: int, n1: int, p2: int, n2: int) -> int {
+    let self = salivo_aio_cur_task();
+    if (self != 0) {
+        if (atomicLoad(self + 56) != 0) { return salivo_aio_cancelled_here(); }
+    }
+    if (n1 + n2 > 1073741824) {
+        let r = salivo_aiowin_sock_write(k, p1, n1);
+        if (r < 0) { return r; }
+        if (salivo_aiowin_sock_write(k, p2, n2) < 0) { return 0 - 8; }
+        return n1 + n2;
+    }
+    let f = salivo_aio_frame(192);
+    rtmemwritei32(f, 136, n1);
+    rtmemwritei64(f, 144, p1);
+    rtmemwritei32(f, 152, n2);
+    rtmemwritei64(f, 160, p2);
+    salivo_aio_os_rw_rdlock(k + 64);
+    if (atomicLoad(k + 56) != 0) {
+        salivo_aio_os_rw_rdunlock(k + 64);
+        salivo_aio_frame_free(f, 192);
+        return 0 - 6;
+    }
+    salivo_aiowin_io_begin(rtmemreadi64(k, 16), f);
+    let rc = salivo_aiowin_x_WSASend(rtmemreadi64(k, 32), f + 136, 2, 0, 0, f, 0);
+    let mut e = 0;
+    if (rc == 0 - 1) { e = salivo_aiowin_x_WSAGetLastError(); }
+    salivo_aio_os_rw_rdunlock(k + 64);
+    if (rc == 0 - 1 && e != 997) {
+        salivo_aiowin_io_abort(rtmemreadi64(k, 16), f);
+        salivo_aio_frame_free(f, 192);
+        return salivo_aiowin_map_err(e, 0);
+    }
+    let cs = salivo_aiowin_io_wait(f, rtmemreadi64(k, 32), k + 64, k + 56);
+    let err = rtmemreadi64(f, 112);
+    let bytes = rtmemreadi64(f, 104);
+    salivo_aio_frame_free(f, 192);
+    if (err != 0) { return salivo_aiowin_map_err(err, cs); }
+    let mut done = bytes;
+    if (done < n1) {
+        let r = salivo_aiowin_sock_write(k, p1 + done, n1 - done);
+        if (r < 0) { return r; }
+        done = n1;
+    }
+    if (done - n1 < n2) {
+        let r = salivo_aiowin_sock_write(k, p2 + (done - n1), n2 - (done - n1));
+        if (r < 0) { return r; }
+    }
+    return n1 + n2;
+}
+
+func salivo_aio_os_write2(h: int, p1: int, n1: int, p2: int, n2: int) -> int {
+    let o = salivo_aio_lookup(h, 4);
+    if (o == 0) { return 0 - 10; }
+    let mut r = salivo_aiowin_io_check(o);
+    if (r == 0) { r = salivo_aiowin_sock_write2(o, p1, n1, p2, n2); }
+    salivo_aio_obj_unref(o);
+    return r;
+}
+
+pub func salivo_aio_write(h: int, buf: int, len: int) -> int {
+    if (len < 0 || (len > 0 && buf == 0)) { return 0 - 7; }
+    let o = salivo_aio_lookup(h, 0);
+    if (o == 0) { return 0 - 10; }
+    let mut r = salivo_aiowin_io_check(o);
+    if (r == 0) {
+        let ty = rtmemreadi64(o, 0);
+        if (ty == 4) {
+            r = salivo_aiowin_sock_write(o, buf, len);
+        } else if (ty == 6) {
+            if (salivo_aiowin_file_claim(o) == 0) {
+                r = 0 - 7;
+            } else {
+                r = salivo_aiowin_file_write(o, buf, len);
+                atomicStore(o + 48, 0);
+            }
+        } else {
+            r = 0 - 7;
+        }
+    }
+    salivo_aio_obj_unref(o);
+    return r;
+}
+
+pub func salivo_aio_write_text(h: int, text: int) -> int {
+    if (text == 0) { return 0 - 7; }
+    return salivo_aio_write(h, text, salivo_aio_x_strlen(text));
+}
+
+pub func salivo_aio_close(h: int) -> int {
+    let o = salivo_aio_lookup(h, 0);
+    if (o == 0) { return 0 - 10; }
+    let ty = rtmemreadi64(o, 0);
+    let rt = rtmemreadi64(o, 16);
+    salivo_aio_obj_unref(o);
+    if (ty == 1 || ty == 7 || ty == 8) { return 0 - 7; } // released / closed through their own calls
+    let o2 = salivo_aio_tab_remove(h, ty);
+    if (o2 == 0) { return 0 - 10; } // lost a race with another close
+    if (ty == 2) {
+        salivo_aio_lock(o2 + 128);
+        salivo_aio_chan_close_locked_fire(o2);
+        salivo_aio_unlock(o2 + 128);
+    } else if (ty == 6) {
+        let j = salivo_aio_frame(144);
+        rtmemwritei64(j, 0, fnaddr_salivo_aiowin_file_close_job());
+        rtmemwritei64(j, 32, o2);
+        // Uncancellable: a cancelled closer must still release the OS handle
+        if (atomicLoad(rt + 280) == 0) {
+            salivo_aiowin_file_close_job(j);
+        } else if (salivo_aio_pool_run_ex(rt, j, 0) != 0) {
+            salivo_aiowin_file_close_job(j);
+        }
+        salivo_aio_frame_free(j, 144);
+    } else {
+        salivo_aio_os_rw_wrlock(o2 + 64);
+        atomicStore(o2 + 56, 1);
+        salivo_aiowin_x_closesocket(rtmemreadi64(o2, 32)); // aborts pending operations; they complete with Closed
+        salivo_aio_os_rw_wrunlock(o2 + 64);
+    }
+    salivo_aio_obj_unref(o2);
+    return 0;
+}

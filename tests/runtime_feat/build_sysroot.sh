@@ -15,7 +15,8 @@ for n in rtpanic salivo_alloc salivo_alloc_zeroed salivo_deallocate salivo_get_a
 F="-O2 -w -fno-strict-aliasing -ffunction-sections -fdata-sections -DSALIVO_RT_MODULES \$D"
 S=/w/crates/salivo_backend/src
 cd /w/target/$A
-for n in task net sys; do clang \$F -c \$S/salivo_\${n}_runtime.c -o stage3_\${n}_runtime.o; cp stage3_\${n}_runtime.o sysroot/; done
-ls -la sysroot/stage3_task_runtime.o sysroot/stage3_net_runtime.o sysroot/stage3_sys_runtime.o
+for n in task net sys db sqlite aio; do clang \$F -c \$S/salivo_\${n}_runtime.c -o stage3_\${n}_runtime.o; cp stage3_\${n}_runtime.o sysroot/; done
+clang \$F -c /w/compiler/stage3/runtime_shims.c -o stage3_runtime_shims.o; cp stage3_runtime_shims.o sysroot/
+ls -la sysroot/stage3_task_runtime.o sysroot/stage3_net_runtime.o sysroot/stage3_sys_runtime.o sysroot/stage3_db_runtime.o sysroot/stage3_sqlite_runtime.o
 EOS
 MSYS_NO_PATHCONV=1 docker run --rm --platform $P -v "$(cygpath -w "$T"):/w" -v "$(cygpath -w /tmp/p8_build_rt.sh):/b.sh" $I sh /b.sh

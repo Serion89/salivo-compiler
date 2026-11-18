@@ -6,6 +6,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+/// Workspace Cargo.toml of the source tree this spm was built from. Used only by the developer
+/// fallback that runs sf through cargo when no sf binary sits next to spm.
+const WORKSPACE_MANIFEST: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../Cargo.toml");
+
 pub fn new_package(
     path_str: &str,
     is_lib: bool,
@@ -506,7 +510,7 @@ pub fn build_package_in_dir(dir: &Path, opts: &BuildOptions) -> Result<(), Compi
                         cmd.args([
                             "run",
                             "--manifest-path",
-                            "C:\\salivo\\Cargo.toml",
+                            WORKSPACE_MANIFEST,
                             "--bin",
                             "sf",
                             "--",
@@ -517,7 +521,7 @@ pub fn build_package_in_dir(dir: &Path, opts: &BuildOptions) -> Result<(), Compi
                         cmd.args([
                             "run",
                             "--manifest-path",
-                            "C:\\salivo\\Cargo.toml",
+                            WORKSPACE_MANIFEST,
                             "--bin",
                             "sf",
                             "--",
@@ -709,7 +713,7 @@ pub fn run_package_with_options(opts: &BuildOptions, args: &[String]) -> Result<
                 c.args([
                     "run",
                     "--manifest-path",
-                    "C:\\salivo\\Cargo.toml",
+                    WORKSPACE_MANIFEST,
                     "--bin",
                     "sf",
                     "--",
@@ -928,7 +932,7 @@ pub fn check_package_with_options(opts: &BuildOptions) -> Result<(), CompilerErr
                         .args([
                             "run",
                             "--manifest-path",
-                            "C:\\salivo\\Cargo.toml",
+                            WORKSPACE_MANIFEST,
                             "--bin",
                             "sf",
                             "--",

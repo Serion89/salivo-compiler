@@ -2631,7 +2631,9 @@ pub func getRuntimeHeader(is_windows: bool, target_triple: string) -> string {
     // thread-local state (no data race, no shared cache line, no extra load). Threads register the slot's
     // address at start and fold it in at exit (runtime_shims.c), so a read sums every live thread exactly.
     ir = ir + "@salivo_ac_local = internal thread_local global i64 0\n\n";
-    ir = ir + "declare void @salivo_ac_register(ptr)\ndeclare void @salivo_ac_unregister(ptr)\ndeclare i64 @salivo_ac_sum()\ndeclare void @salivo_thread_hooks(ptr, ptr)\n";
+    ir = ir + "declare void @salivo_ac_register(ptr)\ndeclare void @salivo_ac_unregister(ptr)\ndeclare i64 @salivo_ac_sum()\n";
+    // std/runtime/thread.sal defines salivo_thread_hooks (integer parameters) on Windows and Linux; wasm32 and macOS keep the C one
+    if (!runtimeHooksInModule()) { ir = ir + "declare void @salivo_thread_hooks(ptr, ptr)\n"; }
     ir = ir + "define void @salivo_ac_thread_enter() {\nentry:\n  call void @salivo_ac_register(ptr @salivo_ac_local)\n  ret void\n}\n";
     ir = ir + "define void @salivo_ac_thread_exit() {\nentry:\n";
     // The thread's cached page regions go back to the OS
@@ -4232,7 +4234,10 @@ pub func getCoreAndIoRuntime(is_windows: bool) -> string {
     if (!wasm) { ir = ir + getRuntimeModuleGlobalsIr(); }
     // Stage 36.3 request heaps: the async runtime swaps this allocator state per task (words: 0 bump_cur,
     // 1 bump_end, 2 chunk list, 3 spare list, 4..35 free lists) and releases a finished request's chunks.
-    ir = ir + "declare void @salivo_heap_hooks(ptr, ptr, ptr, ptr)\ndeclare void @salivo_set_str_alloc(ptr)\ndefine void @salivo_heap_swap(ptr %save, ptr %load) noinline {\nentry:\n  %b0 = load ptr, ptr @salivo_heap_base\n  %bn = icmp eq ptr %b0, null\n  %sv0 = icmp ne ptr %save, null\n  %setb = and i1 %bn, %sv0\n  %nb = select i1 %setb, ptr %save, ptr %b0\n  store ptr %nb, ptr @salivo_heap_base\n  %sn = icmp eq ptr %save, null\n  br i1 %sn, label %ld, label %sv\n";
+    ir = ir + "declare void @salivo_set_str_alloc(ptr)\n";
+    // std/runtime/aio.sal defines salivo_heap_hooks (integer parameters) on Windows and Linux; wasm32 and macOS keep the C one
+    if (!runtimeHeapHooksInModule()) { ir = ir + "declare void @salivo_heap_hooks(ptr, ptr, ptr, ptr)\n"; }
+    ir = ir + "define void @salivo_heap_swap(ptr %save, ptr %load) noinline {\nentry:\n  %b0 = load ptr, ptr @salivo_heap_base\n  %bn = icmp eq ptr %b0, null\n  %sv0 = icmp ne ptr %save, null\n  %setb = and i1 %bn, %sv0\n  %nb = select i1 %setb, ptr %save, ptr %b0\n  store ptr %nb, ptr @salivo_heap_base\n  %sn = icmp eq ptr %save, null\n  br i1 %sn, label %ld, label %sv\n";
     ir = ir + "sv:\n  %c0 = load ptr, ptr @salivo_bump_cur\n  store ptr %c0, ptr %save\n  %s1 = getelementptr ptr, ptr %save, i64 1\n  %c1 = load ptr, ptr @salivo_bump_end\n  store ptr %c1, ptr %s1\n";
     ir = ir + "  %s2 = getelementptr ptr, ptr %save, i64 2\n  %c2 = load ptr, ptr @salivo_chunk\n  store ptr %c2, ptr %s2\n  %s3 = getelementptr ptr, ptr %save, i64 3\n  %c3 = load ptr, ptr @salivo_spare\n  store ptr %c3, ptr %s3\n";
     ir = ir + "  %s4 = getelementptr ptr, ptr %save, i64 4\n  call void @llvm.memcpy.p0.p0.i64(ptr %s4, ptr @salivo_fl, i64 256, i1 false)\n  br label %ld\nld:\n  %ln = icmp eq ptr %load, null\n  br i1 %ln, label %done, label %lo\n";
@@ -4871,6 +4876,19 @@ pub func emitRuntimeIntrinsicDeclares(ssa: SsaProgram) -> string {
         declared = put<string, int>(declared, fn_name, 1);
         dfi = dfi + 1;
     }
+    // The header declares these libc and runtime C functions with ptr types; a runtime module's `extern` for one of them
+    // (std/runtime) would declare it again, which LLVM rejects. Its call names its own signature, so the header's
+    // declaration serves (the registers are the same).
+    let header_names = "getenv puts system fflush strlen fopen fclose fseek ftell fread fwrite remove _Exit salivo_out_str salivo_flush_stdout salivo_run_parallel salivo_panic_trace strcmp printf ";
+    let mut hn_start = 0;
+    let mut hn_i = 0;
+    while (hn_i < len(header_names)) {
+        if (rtcharat(header_names, hn_i) == 32) {
+            declared = put<string, int>(declared, slice(header_names, hn_start, hn_i), 1);
+            hn_start = hn_i + 1;
+        }
+        hn_i = hn_i + 1;
+    }
     while (fi < num_decl_fns) {
         let insts = get<SsaFunction>(ssa.functions, fi).instructions;
         let n = veclen<SsaInstruction>(insts);
@@ -5223,7 +5241,18 @@ pub func emitLlvmIrToFile(ssa_in: SsaProgram, struct_defs: Vec<StructDef>, drop_
     // Authentic main function emission directly from SSA instructions
     let main_arena = arenaMark();
     scratchCacheClear();
-    let mut main_ir = "define i32 @main() {\nentry:\n  call void @salivo_ac_thread_enter()\n  call void @salivo_thread_hooks(ptr @salivo_ac_thread_enter, ptr @salivo_ac_thread_exit)\n  call void @salivo_heap_hooks(ptr @salivo_heap_swap, ptr @salivo_heap_release, ptr @salivo_str_alloc, ptr @salivo_free_str)\n  call void @salivo_set_str_alloc(ptr @salivo_str_alloc)\n";
+    let mut main_ir = "define i32 @main() {\nentry:\n  call void @salivo_ac_thread_enter()\n";
+    if (!runtimeHooksInModule()) {
+        main_ir = main_ir + "  call void @salivo_thread_hooks(ptr @salivo_ac_thread_enter, ptr @salivo_ac_thread_exit)\n";
+    } else {
+        main_ir = main_ir + "  %th_enter = ptrtoint ptr @salivo_ac_thread_enter to i64\n  %th_exit = ptrtoint ptr @salivo_ac_thread_exit to i64\n  call void @salivo_thread_hooks(i64 %th_enter, i64 %th_exit)\n";
+    }
+    if (!runtimeHeapHooksInModule()) {
+        main_ir = main_ir + "  call void @salivo_heap_hooks(ptr @salivo_heap_swap, ptr @salivo_heap_release, ptr @salivo_str_alloc, ptr @salivo_free_str)\n";
+    } else {
+        main_ir = main_ir + "  %hh_swap = ptrtoint ptr @salivo_heap_swap to i64\n  %hh_release = ptrtoint ptr @salivo_heap_release to i64\n  %hh_alloc = ptrtoint ptr @salivo_str_alloc to i64\n  %hh_free = ptrtoint ptr @salivo_free_str to i64\n  call void @salivo_heap_hooks(i64 %hh_swap, i64 %hh_release, i64 %hh_alloc, i64 %hh_free)\n";
+    }
+    main_ir = main_ir + "  call void @salivo_set_str_alloc(ptr @salivo_str_alloc)\n";
     let empty_main_params = vecNew<string>();
     let empty_main_param_types = vecNew<string>();
     main_insts = normalizeFieldAccessTypes(main_insts, ssa_prog.functions, empty_main_params, empty_main_param_types, struct_defs, plain_facts.fn_index);
@@ -5546,6 +5575,17 @@ pub func stage3SourceDir() -> string {
         stage3_dir = slice(stage3_dir, 4, len(stage3_dir));
     }
     return stage3_dir;
+}
+
+/// True when the runtime module std/runtime/thread.sal provides salivo_thread_hooks (every target but wasm32 and macOS)
+pub func runtimeHooksInModule() -> bool {
+    return !targetIsWasm32() && !targetIsMacos();
+}
+
+/// True when std/runtime/aio.sal provides salivo_heap_hooks: false until the aio and http ports are enabled (D8.17-U4: the
+/// modules exist, but are not listed in std/runtime/modules.sal, because HTTP is not ported yet)
+pub func runtimeHeapHooksInModule() -> bool {
+    return false;
 }
 
 /// True when linking for macOS: SALIVO_TARGET_OS=macos, an Apple/Darwin triple, or (with neither set)
