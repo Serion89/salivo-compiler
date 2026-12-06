@@ -1,0 +1,133 @@
+module runtime.dblinux;
+// SPDX-License-Identifier: Apache-2.0
+
+// Phase 8, unit U5: the Linux OS calls of the database runtime (dbconn.sal, db.sal, dbmongo.sal): pthread locks and condition
+// variables (CLOCK_REALTIME timed waits, as the C did), clocks, BSD sockets with poll, threads, stderr. Names salivo_dbos_*.
+// The scratch block sc is the 64-byte psc area of a Conn: the pollfd at +0, the socket option value at +0 and its length at +8.
+
+extern "c" func salivo_dblinux_x_errno_location() -> int = "__errno_location";
+extern "c" func salivo_dblinux_x_pthread_mutex_init(m: int, attr: int) -> i32 = "pthread_mutex_init";
+extern "c" func salivo_dblinux_x_pthread_mutex_lock(m: int) -> i32 = "pthread_mutex_lock";
+extern "c" func salivo_dblinux_x_pthread_mutex_unlock(m: int) -> i32 = "pthread_mutex_unlock";
+extern "c" func salivo_dblinux_x_pthread_cond_init(c: int, attr: int) -> i32 = "pthread_cond_init";
+extern "c" func salivo_dblinux_x_pthread_cond_timedwait(c: int, m: int, ts: int) -> i32 = "pthread_cond_timedwait";
+extern "c" func salivo_dblinux_x_pthread_cond_broadcast(c: int) -> i32 = "pthread_cond_broadcast";
+extern "c" func salivo_dblinux_x_pthread_create(t: int, attr: int, start: int, arg: int) -> i32 = "pthread_create";
+extern "c" func salivo_dblinux_x_pthread_detach(t: int) -> i32 = "pthread_detach";
+extern "c" func salivo_dblinux_x_clock_gettime(clock: i32, ts: int) -> i32 = "clock_gettime";
+extern "c" func salivo_dblinux_x_nanosleep(req: int, rem: int) -> i32 = "nanosleep";
+extern "c" func salivo_dblinux_x_poll(fds: int, n: int, ms: i32) -> i32 = "poll";
+extern "c" func salivo_dblinux_x_fcntl(fd: i32, cmd: i32, arg: int) -> i32 = "fcntl";
+extern "c" func salivo_dblinux_x_socket(af: i32, ty: i32, proto: i32) -> i32 = "socket";
+extern "c" func salivo_dblinux_x_close(fd: i32) -> i32 = "close";
+extern "c" func salivo_dblinux_x_send(fd: i32, buf: int, n: int, flags: i32) -> int = "send";
+extern "c" func salivo_dblinux_x_recv(fd: i32, buf: int, n: int, flags: i32) -> int = "recv";
+extern "c" func salivo_dblinux_x_connect(fd: i32, addr: int, len: i32) -> i32 = "connect";
+extern "c" func salivo_dblinux_x_setsockopt(fd: i32, level: i32, name: i32, val: int, len: i32) -> i32 = "setsockopt";
+extern "c" func salivo_dblinux_x_getsockopt(fd: i32, level: i32, name: i32, val: int, lenp: int) -> i32 = "getsockopt";
+extern "c" func salivo_dblinux_x_getaddrinfo(node: int, svc: int, hints: int, res: int) -> i32 = "getaddrinfo";
+extern "c" func salivo_dblinux_x_freeaddrinfo(res: int) = "freeaddrinfo";
+extern "c" func salivo_dblinux_x_write(fd: i32, p: int, n: int) -> int = "write";
+
+/// A timespec for the clock calls (a fiber never runs between taking this address and its last use here)
+threadlocal let mut salivo_dblinux_ts: [int; 2];
+
+func salivo_dbos_mx_init(m: int) { salivo_dblinux_x_pthread_mutex_init(m, 0); }
+func salivo_dbos_mx_lock(m: int) { salivo_dblinux_x_pthread_mutex_lock(m); }
+func salivo_dbos_mx_unlock(m: int) { salivo_dblinux_x_pthread_mutex_unlock(m); }
+func salivo_dbos_cv_init(c: int) { salivo_dblinux_x_pthread_cond_init(c, 0); }
+func salivo_dbos_cv_broadcast(c: int) { salivo_dblinux_x_pthread_cond_broadcast(c); }
+
+/// Waits for the condition variable at most ms milliseconds (the mutex m is held on entry and on return); 0 signalled, -1 timed out
+func salivo_dbos_cv_wait_ms(c: int, m: int, ms: int) -> int {
+    let ts = salivo_dblinux_ts;
+    salivo_dblinux_x_clock_gettime(0, ts);
+    let mut sec = rtmemreadi64(ts, 0) + ms / 1000;
+    let mut nsec = rtmemreadi64(ts, 8) + (ms % 1000) * 1000000;
+    if (nsec >= 1000000000) { sec = sec + 1; nsec = nsec - 1000000000; }
+    rtmemwritei64(ts, 0, sec);
+    rtmemwritei64(ts, 8, nsec);
+    let r = salivo_dblinux_x_pthread_cond_timedwait(c, m, ts);
+    if (r == 0) { return 0; }
+    return 0 - 1;
+}
+
+func salivo_dbos_now_ms() -> int {
+    let ts = salivo_dblinux_ts;
+    salivo_dblinux_x_clock_gettime(1, ts);
+    return rtmemreadi64(ts, 0) * 1000 + rtmemreadi64(ts, 8) / 1000000;
+}
+
+func salivo_dbos_sleep_ms(ms: int) {
+    let ts = salivo_dblinux_ts;
+    rtmemwritei64(ts, 0, ms / 1000);
+    rtmemwritei64(ts, 8, (ms % 1000) * 1000000);
+    salivo_dblinux_x_nanosleep(ts, 0);
+}
+
+func salivo_dbos_net_init() { }
+
+func salivo_dbos_errno() -> int { return rtmemreadi32(salivo_dblinux_x_errno_location(), 0); }
+
+/// > 0 when the socket s is ready (for writing when wr is 1) or has an error, 0 after ms milliseconds, negative on failure
+func salivo_dbos_poll(sc: int, s: int, wr: int, ms: int) -> int {
+    let mut ev = 1;
+    if (wr != 0) { ev = 4; }
+    rtmemwritei32(sc, 0, s);
+    rtmemwritei32(sc, 4, ev);
+    let r = salivo_dblinux_x_poll(sc, 1, ms);
+    if (r < 0 && salivo_dbos_errno() == 4) { return 0; }
+    return r;
+}
+
+func salivo_dbos_blocking(sc: int, s: int, on: int) {
+    let fl = salivo_dblinux_x_fcntl(s, 3, 0);
+    if (on != 0) { salivo_dblinux_x_fcntl(s, 4, fl & (0 - 2049)); } else { salivo_dblinux_x_fcntl(s, 4, fl | 2048); }
+}
+
+func salivo_dbos_pending() -> int {
+    if (salivo_dbos_errno() == 115) { return 1; }
+    return 0;
+}
+
+/// 1 when SO_ERROR of the socket is not 0
+func salivo_dbos_sockerr(sc: int, s: int) -> int {
+    rtmemwritei32(sc, 0, 0);
+    rtmemwritei32(sc, 8, 4);
+    salivo_dblinux_x_getsockopt(s, 1, 4, sc, sc + 8);
+    if (rtmemreadi32(sc, 0) != 0) { return 1; }
+    return 0;
+}
+
+func salivo_dbos_close(s: int) { salivo_dblinux_x_close(s); }
+func salivo_dbos_send(s: int, p: int, n: int) -> int { return salivo_dblinux_x_send(s, p, n, 0); }
+func salivo_dbos_recv(s: int, p: int, n: int) -> int { return salivo_dblinux_x_recv(s, p, n, 0); }
+func salivo_dbos_socket(af: int, ty: int, proto: int) -> int { return salivo_dblinux_x_socket(af, ty, proto); }
+func salivo_dbos_connect(s: int, addr: int, len: int) -> int { return salivo_dblinux_x_connect(s, addr, len); }
+
+func salivo_dbos_nodelay(sc: int, s: int) {
+    rtmemwritei32(sc, 0, 1);
+    salivo_dblinux_x_setsockopt(s, 6, 1, sc, 4);
+}
+
+func salivo_dbos_getaddrinfo(host: int, port: int, hints: int, res: int) -> int { return salivo_dblinux_x_getaddrinfo(host, port, hints, res); }
+func salivo_dbos_freeaddrinfo(a: int) { salivo_dblinux_x_freeaddrinfo(a); }
+func salivo_dbos_ai_family(a: int) -> int { return rtmemreadi32(a, 4); }
+func salivo_dbos_ai_socktype(a: int) -> int { return rtmemreadi32(a, 8); }
+func salivo_dbos_ai_protocol(a: int) -> int { return rtmemreadi32(a, 12); }
+func salivo_dbos_ai_addrlen(a: int) -> int { return rtmemreadi32(a, 16); }
+func salivo_dbos_ai_addr(a: int) -> int { return rtmemreadi64(a, 24); }
+func salivo_dbos_ai_next(a: int) -> int { return rtmemreadi64(a, 40); }
+
+/// Starts a detached thread running fn(0); 1 when it started
+func salivo_dbos_thread_start(fn: int) -> int {
+    let t = salivo_db_x_malloc(16);
+    if (t == 0) { return 0; }
+    let r = salivo_dblinux_x_pthread_create(t, 0, fn, 0);
+    if (r == 0) { salivo_dblinux_x_pthread_detach(rtmemreadi64(t, 0)); }
+    salivo_db_x_free(t);
+    if (r == 0) { return 1; }
+    return 0;
+}
+
+func salivo_dbos_stderr(p: int, n: int) { salivo_dblinux_x_write(2, p, n); }

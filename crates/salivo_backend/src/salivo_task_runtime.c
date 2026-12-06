@@ -495,17 +495,17 @@ char* rtsubstr(const char* s, long long start, long long len) {
 
 char* rtdebugstr(const char* s) {
     if (!s) {
-        char* empty = (char*)(uintptr_t)salivo_alloc(3, 1);
+        char* empty = (char*)rt_smalloc(3);
         if (empty) {
             empty[0] = '"';
             empty[1] = '"';
             empty[2] = '\0';
         }
-        return empty ? empty : "\"\"";
+        return empty ? empty : salivo_empty_str;
     }
     size_t len = strlen(s);
-    char* res = (char*)(uintptr_t)salivo_alloc(len * 2 + 3, 1);
-    if (!res) return "\"\"";
+    char* res = (char*)rt_smalloc(len * 2 + 3);
+    if (!res) return salivo_empty_str;
     size_t out = 0;
     res[out++] = '"';
     for (size_t i = 0; i < len; i++) {

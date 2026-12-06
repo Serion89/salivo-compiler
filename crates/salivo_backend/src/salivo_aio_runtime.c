@@ -295,6 +295,19 @@ static char* sa_str_new(size_t n) {
     return g_str_alloc ? (char*)g_str_alloc((int64_t)n) : (char*)malloc(n);
 }
 
+/* A new program string with the bytes of src ("" when src is NULL); frees src when own is set. The compiler frees
+ * the strings rtaiolasttext, rtaiolastpeer and rtaioargstr return, so they must come from the program's allocator. */
+static char* sa_str_fresh(char* src, int own) {
+    size_t n = src ? strlen(src) : 0;
+    char* r = sa_str_new(n + 1);
+    if (r) {
+        if (n) memcpy(r, src, n);
+        r[n] = 0;
+    }
+    if (own && src) free(src);
+    return r;
+}
+
 typedef struct SaWorker {
     struct SaRuntime* rt;
     int32_t id;
@@ -1822,11 +1835,7 @@ char* salivo_aio_last_text_str(void) {
     char** slot = t ? &t->last_text : sa_tls_last_text();
     char* s = *slot;
     *slot = NULL;
-    if (!s) {
-        s = (char*)malloc(1);
-        if (s) s[0] = 0;
-    }
-    return s;
+    return sa_str_fresh(s, 1);
 }
 
 int64_t salivo_aio_chan_close(int64_t h) {
@@ -2324,10 +2333,7 @@ int64_t salivo_aio_last_os_error(void) {
 char* salivo_aio_last_peer_str(void) {
     SaTask* t = sa_current_task();
     const char* src = t ? t->last_peer : sa_tls_last_peer();
-    size_t n = strlen(src);
-    char* s = (char*)malloc(n + 1);
-    if (s) memcpy(s, src, n + 1);
-    return s;
+    return sa_str_fresh(src, 0);
 }
 
 int64_t salivo_aio_worker_id(void) {
@@ -2464,12 +2470,10 @@ char* salivo_aio_arg_get_str(int64_t b, int64_t i) {
     if (a && sa_arg_kinds(a)[i] == 1) {
         char* s = (char*)(intptr_t)a->vals[i];
         a->vals[i] = 0;
-        sa_arg_kinds(a)[i] = 0; /* ownership moves to the task */
-        return s;
+        sa_arg_kinds(a)[i] = 0; /* the block no longer owns it; the caller gets a program string */
+        return sa_str_fresh(s, 1);
     }
-    char* e = (char*)malloc(1);
-    if (e) e[0] = 0;
-    return e;
+    return sa_str_fresh(NULL, 0);
 }
 
 int64_t salivo_aio_arg_free(int64_t b) {

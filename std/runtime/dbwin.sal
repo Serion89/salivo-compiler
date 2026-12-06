@@ -1,0 +1,121 @@
+module runtime.dbwin;
+// SPDX-License-Identifier: Apache-2.0
+
+// Phase 8, unit U5: the Windows OS calls of the database runtime (dbconn.sal, db.sal, dbmongo.sal): SRW locks and condition
+// variables, the tick clock, Winsock (select with an exception set, as the C did), threads, stderr. Names salivo_dbos_*.
+// The scratch block sc is the 64-byte psc area of a Conn: fd_sets at +0 and +16 (a u32 count and one socket), the timeval at +32.
+
+extern "kernel32" func salivo_dbwin_x_AcquireSRWLockExclusive(l: int) = "AcquireSRWLockExclusive";
+extern "kernel32" func salivo_dbwin_x_ReleaseSRWLockExclusive(l: int) = "ReleaseSRWLockExclusive";
+extern "kernel32" func salivo_dbwin_x_SleepConditionVariableSRW(cv: int, l: int, ms: u32, flags: u32) -> i32 = "SleepConditionVariableSRW";
+extern "kernel32" func salivo_dbwin_x_WakeAllConditionVariable(cv: int) = "WakeAllConditionVariable";
+extern "kernel32" func salivo_dbwin_x_GetTickCount64() -> int = "GetTickCount64";
+extern "kernel32" func salivo_dbwin_x_Sleep(ms: u32) = "Sleep";
+extern "kernel32" func salivo_dbwin_x_CreateThread(attr: int, stack: int, start: int, param: int, flags: u32, tid: int) -> int = "CreateThread";
+extern "kernel32" func salivo_dbwin_x_CloseHandle(h: int) -> i32 = "CloseHandle";
+extern "ws2_32" func salivo_dbwin_x_WSAStartup(version: i32, data: int) -> i32 = "WSAStartup";
+extern "ws2_32" func salivo_dbwin_x_WSAGetLastError() -> i32 = "WSAGetLastError";
+extern "ws2_32" func salivo_dbwin_x_socket(af: i32, kind: i32, proto: i32) -> int = "socket";
+extern "ws2_32" func salivo_dbwin_x_closesocket(s: int) -> i32 = "closesocket";
+extern "ws2_32" func salivo_dbwin_x_ioctlsocket(s: int, cmd: u32, argp: int) -> i32 = "ioctlsocket";
+extern "ws2_32" func salivo_dbwin_x_select(nfds: i32, r: int, w: int, e: int, tv: int) -> i32 = "select";
+extern "ws2_32" func salivo_dbwin_x_send(s: int, buf: int, len: i32, flags: i32) -> i32 = "send";
+extern "ws2_32" func salivo_dbwin_x_recv(s: int, buf: int, len: i32, flags: i32) -> i32 = "recv";
+extern "ws2_32" func salivo_dbwin_x_connect(s: int, addr: int, namelen: i32) -> i32 = "connect";
+extern "ws2_32" func salivo_dbwin_x_setsockopt(s: int, level: i32, optname: i32, optval: int, optlen: i32) -> i32 = "setsockopt";
+extern "ws2_32" func salivo_dbwin_x_getsockopt(s: int, level: i32, optname: i32, optval: int, optlen: int) -> i32 = "getsockopt";
+extern "ws2_32" func salivo_dbwin_x_getaddrinfo(name: int, service: int, hints: int, res: int) -> i32 = "getaddrinfo";
+extern "ws2_32" func salivo_dbwin_x_freeaddrinfo(res: int) = "freeaddrinfo";
+extern "c" func salivo_dbwin_x_write(fd: i32, p: int, n: u32) -> i32 = "_write";
+
+shared let mut salivo_dbwin_wsa: [int; 1];
+
+func salivo_dbos_mx_init(m: int) { }
+func salivo_dbos_mx_lock(m: int) { salivo_dbwin_x_AcquireSRWLockExclusive(m); }
+func salivo_dbos_mx_unlock(m: int) { salivo_dbwin_x_ReleaseSRWLockExclusive(m); }
+func salivo_dbos_cv_init(c: int) { }
+func salivo_dbos_cv_broadcast(c: int) { salivo_dbwin_x_WakeAllConditionVariable(c); }
+
+/// Waits for the condition variable at most ms milliseconds (the mutex m is held on entry and on return); 0 signalled, -1 timed out
+func salivo_dbos_cv_wait_ms(c: int, m: int, ms: int) -> int {
+    let mut w = ms;
+    if (w < 0) { w = 0; }
+    if (salivo_dbwin_x_SleepConditionVariableSRW(c, m, w, 0) != 0) { return 0; }
+    return 0 - 1;
+}
+
+func salivo_dbos_now_ms() -> int { return salivo_dbwin_x_GetTickCount64(); }
+func salivo_dbos_sleep_ms(ms: int) { salivo_dbwin_x_Sleep(ms); }
+
+func salivo_dbos_net_init() {
+    if (atomicCas(salivo_dbwin_wsa, 0, 1) == 0) {
+        let w = salivo_db_x_malloc(512);
+        if (w != 0) {
+            salivo_dbwin_x_WSAStartup(514, w);
+            salivo_db_x_free(w);
+        }
+    }
+}
+
+/// 1 when the socket s is ready (for writing when wr is 1) or has an error, 0 after ms milliseconds, negative on failure
+func salivo_dbos_poll(sc: int, s: int, wr: int, ms: int) -> int {
+    rtmemwritei32(sc, 0, 1);
+    rtmemwritei64(sc, 8, s);
+    rtmemwritei32(sc, 16, 1);
+    rtmemwritei64(sc, 24, s);
+    rtmemwritei32(sc, 32, ms / 1000);
+    rtmemwritei32(sc, 36, (ms % 1000) * 1000);
+    if (wr == 0) { return salivo_dbwin_x_select(0, sc, 0, sc + 16, sc + 32); }
+    return salivo_dbwin_x_select(0, 0, sc, sc + 16, sc + 32);
+}
+
+func salivo_dbos_blocking(sc: int, s: int, on: int) {
+    let mut nb = 1;
+    if (on != 0) { nb = 0; }
+    rtmemwritei32(sc, 0, nb);
+    salivo_dbwin_x_ioctlsocket(s, 2147772030, sc); // FIONBIO
+}
+
+func salivo_dbos_pending() -> int {
+    if (salivo_dbwin_x_WSAGetLastError() == 10035) { return 1; }
+    return 0;
+}
+
+/// 1 when SO_ERROR of the socket is not 0
+func salivo_dbos_sockerr(sc: int, s: int) -> int {
+    rtmemwritei32(sc, 0, 0);
+    rtmemwritei32(sc, 8, 4);
+    salivo_dbwin_x_getsockopt(s, 65535, 4103, sc, sc + 8);
+    if (rtmemreadi32(sc, 0) != 0) { return 1; }
+    return 0;
+}
+
+func salivo_dbos_close(s: int) { salivo_dbwin_x_closesocket(s); }
+func salivo_dbos_send(s: int, p: int, n: int) -> int { return salivo_dbwin_x_send(s, p, n, 0); }
+func salivo_dbos_recv(s: int, p: int, n: int) -> int { return salivo_dbwin_x_recv(s, p, n, 0); }
+func salivo_dbos_socket(af: int, ty: int, proto: int) -> int { return salivo_dbwin_x_socket(af, ty, proto); }
+func salivo_dbos_connect(s: int, addr: int, len: int) -> int { return salivo_dbwin_x_connect(s, addr, len); }
+
+func salivo_dbos_nodelay(sc: int, s: int) {
+    rtmemwritei32(sc, 0, 1);
+    salivo_dbwin_x_setsockopt(s, 6, 1, sc, 4);
+}
+
+func salivo_dbos_getaddrinfo(host: int, port: int, hints: int, res: int) -> int { return salivo_dbwin_x_getaddrinfo(host, port, hints, res); }
+func salivo_dbos_freeaddrinfo(a: int) { salivo_dbwin_x_freeaddrinfo(a); }
+func salivo_dbos_ai_family(a: int) -> int { return rtmemreadi32(a, 4); }
+func salivo_dbos_ai_socktype(a: int) -> int { return rtmemreadi32(a, 8); }
+func salivo_dbos_ai_protocol(a: int) -> int { return rtmemreadi32(a, 12); }
+func salivo_dbos_ai_addrlen(a: int) -> int { return rtmemreadi64(a, 16); }
+func salivo_dbos_ai_addr(a: int) -> int { return rtmemreadi64(a, 32); }
+func salivo_dbos_ai_next(a: int) -> int { return rtmemreadi64(a, 40); }
+
+/// Starts a detached thread running fn(0); 1 when it started
+func salivo_dbos_thread_start(fn: int) -> int {
+    let h = salivo_dbwin_x_CreateThread(0, 0, fn, 0, 0, 0);
+    if (h == 0) { return 0; }
+    salivo_dbwin_x_CloseHandle(h);
+    return 1;
+}
+
+func salivo_dbos_stderr(p: int, n: int) { salivo_dbwin_x_write(2, p, n); }

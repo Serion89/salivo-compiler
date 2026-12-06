@@ -22,6 +22,9 @@
 #include <string.h>
 #include <ctype.h>
 
+/* D8.17-U5: with runtime modules the whole database runtime is Salivo on Windows and Linux (std/runtime/dbcore, dbconn, db, dbmongo, dbwin, dblinux .sal); macOS keeps this C */
+#if !defined(SALIVO_RT_MODULES) || (!defined(_WIN32) && !defined(__linux__))
+
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #include <winsock2.h>
@@ -2679,3 +2682,4 @@ char* salivo_mongo_bson_roundtrip(const char* json) {
     buf_free(&b); buf_free(&o);
     return r;
 }
+#endif /* !SALIVO_RT_MODULES || (!_WIN32 && !__linux__) */
