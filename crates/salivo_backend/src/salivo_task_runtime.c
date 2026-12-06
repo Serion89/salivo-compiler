@@ -66,6 +66,7 @@ long long salivo_channel_send_i64(long long channel_handle, long long val);
 long long salivo_channel_recv_i64(long long channel_handle);
 
 
+#if !defined(SALIVO_RT_MODULES) || (!defined(_WIN32) && !defined(__linux__)) /* the Windows and Linux async runtime is Salivo (std/runtime/aio*.sal, D8.17-U4) */
 /* Set by the Stage 36.1 async runtime while it runs: legacy blocking primitives report themselves
  * so a blocking call made from an async worker is detected (see salivo_aio_runtime.c). */
 void (*salivo_aio_blocking_hook)(const char* what) = 0;
@@ -73,14 +74,15 @@ void (*salivo_aio_blocking_hook)(const char* what) = 0;
  * (they register the thread's allocation counter). Null in the Rust pipeline. */
 void (*salivo_thread_enter_hook)(void) = 0;
 void (*salivo_thread_exit_hook)(void) = 0;
-/* The three hook variables above stay C data while the C async runtime (salivo_aio_runtime.c) is live: it reads and
- * writes them. std/runtime/thread.sal (D8.17-U4) owns salivo_thread_hooks and salivo_rt_blocking and reaches the
- * variables through these entry points. */
+/* The three hook variables above stay C data while the C async runtime (salivo_aio_runtime.c) is live (macOS): it reads and
+ * writes them. std/runtime/thread.sal (D8.17-U4) owns salivo_thread_hooks and salivo_rt_blocking
+ * and reaches the variables through these entry points. */
 void salivo_c_set_thread_hooks(long long enter, long long exit_fn) {
     salivo_thread_enter_hook = (void (*)(void))(intptr_t)enter;
     salivo_thread_exit_hook = (void (*)(void))(intptr_t)exit_fn;
 }
 long long salivo_c_get_blocking_hook(void) { return (long long)(intptr_t)salivo_aio_blocking_hook; }
+#endif
 #if !defined(SALIVO_RT_MODULES) || (!defined(_WIN32) && !defined(__linux__)) /* ported to std/runtime/thread.sal (D8.17-U4) */
 void salivo_thread_hooks(void* enter, void* exit_fn) {
     salivo_thread_enter_hook = (void (*)(void))enter;

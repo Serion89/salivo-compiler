@@ -222,3 +222,16 @@ SA_NOINLINE static void sa_fiber_switch(void* to) {
     swapcontext(&from->uc, &((SaFiberCtx*)to)->uc);
     /* May now run on a different thread: nothing thread-local is used after the swap here. */
 }
+
+#if defined(SALIVO_RT_MODULES) && defined(__linux__)
+/* The Linux async runtime is Salivo (std/runtime/aiolinux.sal, D8.17-U4); the fibers stay C (makecontext is variadic, and no
+ * Salivo context-switch intrinsic exists yet). The Salivo side calls these entry points; the entry argument of a new fiber is a
+ * Salivo function address (integer-class, called with NULL by the trampoline). */
+long long salivo_c_aio_fiber_thread_enter(void) { return (long long)(intptr_t)sa_fiber_thread_enter(); }
+void salivo_c_aio_fiber_thread_leave(long long f) { sa_fiber_thread_leave((void*)(intptr_t)f); }
+long long salivo_c_aio_fiber_new(long long reserve, long long entry) {
+    return (long long)(intptr_t)sa_fiber_new((size_t)reserve, (sa_fiber_entry)(intptr_t)entry);
+}
+void salivo_c_aio_fiber_free(long long f) { sa_fiber_free((void*)(intptr_t)f); }
+void salivo_c_aio_fiber_switch(long long f) { sa_fiber_switch((void*)(intptr_t)f); }
+#endif

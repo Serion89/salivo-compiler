@@ -86,13 +86,19 @@ func salivo_aio_ginit() -> int {
 func salivo_aio_tb_impl() -> int { return salivo_aio_tls; }
 
 func salivo_aio_tb() -> int {
-    return rtcallptr0(atomicLoad(salivo_aio_g()));
+    let mut g = atomicLoad(salivo_aio_cell);
+    if (g == 0) { g = salivo_aio_ginit(); }
+    return rtcallptr0(atomicLoad(g));
 }
 
 func salivo_aio_cur_worker() -> int { return rtmemreadi64(salivo_aio_tb(), 0); }
 
+/// The hot path of every channel operation: written flat (the block pointer is not fetched through salivo_aio_tb and
+/// salivo_aio_g), because Kiln does not inline a callee that contains calls, so each helper would cost a real call
 func salivo_aio_cur_task() -> int {
-    let w = rtmemreadi64(salivo_aio_tb(), 0);
+    let mut g = atomicLoad(salivo_aio_cell);
+    if (g == 0) { g = salivo_aio_ginit(); }
+    let w = rtmemreadi64(rtcallptr0(atomicLoad(g)), 0);
     if (w == 0) { return 0; }
     return rtmemreadi64(w, 32);
 }
@@ -161,8 +167,10 @@ func salivo_aio_env_int(name: string, dflt: int) -> int {
 }
 
 // ---- last value, last error, last text, last peer of the calling task, else of the calling thread ------------------------
-func salivo_aio_set_last(v: int) {
-    let t = salivo_aio_cur_task();
+func salivo_aio_set_last(v: int) { salivo_aio_set_last_t(salivo_aio_cur_task(), v); }
+
+/// set_last for a caller that already holds the current task t (0 on an OS thread)
+func salivo_aio_set_last_t(t: int, v: int) {
     if (t != 0) { rtmemwritei64(t, 160, v); return; }
     rtmemwritei64(salivo_aio_tb(), 8, v);
 }
@@ -174,8 +182,9 @@ func salivo_aio_set_os_error(e: int) {
 }
 
 /// Takes ownership of the malloc'd text s (may be 0)
-func salivo_aio_set_last_text(s: int) {
-    let t = salivo_aio_cur_task();
+func salivo_aio_set_last_text(s: int) { salivo_aio_set_last_text_t(salivo_aio_cur_task(), s); }
+
+func salivo_aio_set_last_text_t(t: int, s: int) {
     let mut slot = 0;
     if (t != 0) { slot = t + 176; } else { slot = salivo_aio_tb() + 24; }
     salivo_aio_x_free(rtmemreadi64(slot, 0));
@@ -212,7 +221,10 @@ func salivo_aio_rt_from(h: int) -> int {
 
 func salivo_aio_rt_of_handle(h: int) -> int {
     if (h <= 0) { return 0; }
-    let rt = atomicLoad(salivo_aio_g() + 256 + ((h >> 44) & 31) * 8);
+    // no state block yet = no runtime was ever made, so no handle is live (salivo_aio_g would allocate the block)
+    let g = atomicLoad(salivo_aio_cell);
+    if (g == 0) { return 0; }
+    let rt = atomicLoad(g + 256 + ((h >> 44) & 31) * 8);
     if (rt == 0) { return 0; }
     if (rtmemreadi64(rt, 16) == ((h >> 49) & 8191)) { return rt; }
     return 0;
@@ -262,11 +274,14 @@ func salivo_aio_obj_init(rt: int, o: int, ty: int, refs: int, destroy: int) {
 func salivo_aio_obj_ref(o: int) { atomicAdd(o + 8, 1); }
 
 func salivo_aio_obj_unref(o: int) {
-    if (atomicAdd(o + 8, 0 - 1) == 1) {
-        let rt = rtmemreadi64(o, 16);
-        rtcallptr1(rtmemreadi64(o, 24), o);
-        salivo_aio_dec(rt, 464);
-    }
+    if (atomicAdd(o + 8, 0 - 1) == 1) { salivo_aio_obj_last(o); }
+}
+
+/// The last reference of o is gone: destroy it (callers on a hot path test the count themselves, so the common case costs no call)
+func salivo_aio_obj_last(o: int) {
+    let rt = rtmemreadi64(o, 16);
+    rtcallptr1(rtmemreadi64(o, 24), o);
+    salivo_aio_dec(rt, 464);
 }
 
 /// Inserts the object into the handle table; its handle, or 0 when the table is full
@@ -323,16 +338,29 @@ func salivo_aio_tab_decode(rt: int, h: int) -> int {
 
 /// A new reference to the object of handle h, or 0 for a stale, unknown or wrong-typed handle; type 0 = any
 func salivo_aio_lookup(h: int, ty: int) -> int {
-    let rt = salivo_aio_rt_of_handle(h);
+    // salivo_aio_rt_of_handle and salivo_aio_tab_decode, written out: every channel and buffer operation comes through here and
+    // Kiln does not inline a callee that has calls (rt_of_handle used to call salivo_aio_g)
+    if (h <= 0) { return 0; }
+    let g = atomicLoad(salivo_aio_cell);
+    if (g == 0) { return 0; }
+    let rt = atomicLoad(g + 256 + ((h >> 44) & 31) * 8);
     if (rt == 0) { return 0; }
+    if (rtmemreadi64(rt, 16) != ((h >> 49) & 8191)) { return 0; }
     let mut o = 0;
     salivo_aio_os_rw_rdlock(rt + 1344);
-    let idx = salivo_aio_tab_decode(rt, h);
-    if (idx >= 0) {
-        let c = rtmemreadi64(rtmemreadi64(rt, 184) + idx * 16, 0);
-        if (ty == 0 || rtmemreadi64(c, 0) == ty) {
-            salivo_aio_obj_ref(c);
-            o = c;
+    let i = (h & 1048575) - 1;
+    if (i >= 0) {
+        if (i < rtmemreadi64(rt, 200)) {
+            let sl = rtmemreadi64(rt, 184) + i * 16;
+            let c = rtmemreadi64(sl, 0);
+            if (c != 0) {
+                if (rtmemreadu32(sl, 8) == ((h >> 20) & 16777215)) {
+                    if (ty == 0 || rtmemreadi64(c, 0) == ty) {
+                        atomicAdd(c + 8, 1);
+                        o = c;
+                    }
+                }
+            }
         }
     }
     salivo_aio_os_rw_rdunlock(rt + 1344);
@@ -423,7 +451,7 @@ func salivo_aio_task_wake(t: int) {
         }
         if (s == 0) {
             if (salivo_aio_cas(t + 48, 0, 1) == 1) {
-                atomicStore(t + 40, 1);
+                atomicStoreRelaxed(t + 40, 1);
                 salivo_aio_enqueue(rt, t, 0);
                 return;
             }
@@ -511,7 +539,14 @@ func salivo_aio_next_task(rt: int, w: int) -> int {
     if ((tick & 4294967295) % 31 == 0) { t = salivo_aio_pop_global(rt); }
     if (t == 0) { t = salivo_aio_pop_local(w); }
     if (t == 0) { t = salivo_aio_pop_global(rt); }
-    if (t == 0) { t = salivo_aio_steal(rt, w); }
+    if (t != 0) { atomicAdd(rt + 112, 0 - 1); }
+    return t;
+}
+
+/// The slow part of picking a task, apart from salivo_aio_next_task: Kiln inlines a function called from one place, and the
+/// steal loop made every pick push eight registers
+func salivo_aio_next_task_steal(rt: int, w: int) -> int {
+    let t = salivo_aio_steal(rt, w);
     if (t != 0) { atomicAdd(rt + 112, 0 - 1); }
     return t;
 }
@@ -585,7 +620,7 @@ func salivo_aio_run_task(rt: int, w: int, t: int) {
     rtmemwritei64(t, 88, 1);
     rtmemwritei64(t, 72, 0);
     rtmemwritei64(t, 112, 128);
-    atomicStore(t + 40, 2);
+    atomicStoreRelaxed(t + 40, 2);
     let running = atomicAdd(rt + 504, 1) + 1;
     let mut mx = atomicLoad(rt + 512);
     while (running > mx) {
@@ -595,30 +630,32 @@ func salivo_aio_run_task(rt: int, w: int, t: int) {
     }
     salivo_aio_mon_kick(rt);
     rtmemwritei64(w, 32, t);
-    atomicStore(w + 384, 0);
-    let t0 = salivo_aio_os_now_ns();
-    atomicStore(w + 376, t0);
-    let g = salivo_aio_g();
+    atomicStoreRelaxed(w + 384, 0); // flags and statistics of this worker: no ordering needed, and a plain store costs a lock-prefixed xchg less per switch
+    let g = atomicLoad(salivo_aio_cell); // exists: this worker belongs to a runtime
+    let clk = salivo_aio_tb() + 208;
+    let t0 = salivo_aio_os_now_ns_gp(g, clk);
+    atomicStoreRelaxed(w + 376, t0);
     if (rtmemreadi64(t, 192) != 0) { rtcallptr2(rtmemreadi64(g, 8), w + 40, rtmemreadi64(t, 192)); }
     salivo_aio_os_fiber_switch(rtmemreadi64(t, 184));
     if (rtmemreadi64(t, 192) != 0) { rtcallptr2(rtmemreadi64(g, 8), rtmemreadi64(t, 192), w + 40); }
     // Back on the scheduler fiber: the task has fully switched out, so another worker may resume it
-    atomicStore(w + 376, 0);
-    atomicAdd(w + 416, salivo_aio_os_now_ns() - t0);
-    atomicAdd(w + 408, 1);
+    atomicStoreRelaxed(w + 376, 0);
+    // busy time and run count are written by this worker only: a load and a store are enough
+    atomicStoreRelaxed(w + 416, atomicLoadRelaxed(w + 416) + (salivo_aio_os_now_ns_gp(g, clk) - t0));
+    atomicStoreRelaxed(w + 408, atomicLoadRelaxed(w + 408) + 1);
     rtmemwritei64(w, 32, 0);
     atomicAdd(rt + 504, 0 - 1);
     atomicAdd(rt + 472, 1);
     atomicStore(t + 104, 0 - 1);
     let why = rtmemreadi64(t, 72);
     if (why == 1) {
-        atomicStore(t + 40, 1);
+        atomicStoreRelaxed(t + 40, 1);
         atomicStore(t + 48, 1);
         salivo_aio_enqueue(rt, t, 1);
     } else if (why == 2) {
         if (salivo_aio_cas(t + 48, 2, 0) == 0) {
             // A wake arrived while the task was switching out (notified): run it again
-            atomicStore(t + 40, 1);
+            atomicStoreRelaxed(t + 40, 1);
             atomicStore(t + 48, 1);
             salivo_aio_enqueue(rt, t, 0);
         }
@@ -637,7 +674,7 @@ func salivo_aio_run_task(rt: int, w: int, t: int) {
 func salivo_aio_park_task(t: int, kind: int) {
     let rt = rtmemreadi64(t, 16);
     rtmemwritei64(t, 80, kind);
-    atomicStore(t + 40, 3);
+    atomicStoreRelaxed(t + 40, 3);
     salivo_aio_inc(rt, 552);
     rtmemwritei64(t, 72, 2);
     salivo_aio_switch_to_scheduler();
@@ -730,8 +767,10 @@ func salivo_aio_cancelled_here() -> int {
 }
 
 /// Cooperative budget: a task that keeps completing ready operations yields periodically
-func salivo_aio_coop() {
-    let t = salivo_aio_cur_task();
+func salivo_aio_coop() { salivo_aio_coop_t(salivo_aio_cur_task()); }
+
+/// coop for a caller that already holds the current task t (0 on an OS thread)
+func salivo_aio_coop_t(t: int) {
     if (t != 0) {
         let b = rtmemreadi64(t, 112) - 1;
         rtmemwritei64(t, 112, b);

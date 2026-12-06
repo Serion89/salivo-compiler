@@ -1,0 +1,331 @@
+module main;
+
+// Phase 8, U4 leak gate: loops of every allocating call of the async runtime and the HTTP layer (tasks, channels, buffers,
+// argument blocks, sockets, files, HTTP/1.1 and HTTP/2 exchanges including rejected requests and resets) must leave the process
+// heap flat (under 64 KB per case). Each case runs once to warm up, then again while measured. 100000 iterations, except
+// the cases that open a TCP connection (3000: the ephemeral port range). Run from the repository root, built with
+// SALIVO_RUNTIME_TEST=1. Prints one line per case and "OK aio" when none leaked.
+
+><salivo.std.core::{outln};
+><salivo.std.sys::{heapBytes};
+
+global let mut lkHeap0 = 0;
+global let mut lkFails = 0;
+func heap() -> int { return heapBytes(0, 1099511627776); }
+func start() { lkHeap0 = heap(); }
+func finish(tag: string, n: int) {
+    let dh = heap() - lkHeap0;
+    if (dh < 65536) { outln($"leak ok {tag} {n}"); } else { lkFails = lkFails + 1; outln($"LEAK {tag}: {dh} bytes over {n} calls"); }
+}
+
+func twice(x: int) -> int { return x * 2; }
+
+func spawnLoop(n: int) {
+    for (let mut i = 0; i < n; i = i + 1) {
+        let h = rtaiospawn(twice, i);
+        rtaioawait(h);
+        rtaiorelease(h);
+    }
+}
+
+func spawnCase(x: int) -> int {
+    spawnLoop(100000);
+    start();
+    spawnLoop(100000);
+    finish("task spawn await release", 100000);
+    return 0;
+}
+
+func cancelLoop(n: int) {
+    for (let mut i = 0; i < n; i = i + 1) {
+        let h = rtaiospawn(twice, i);
+        rtaiocancel(h);
+        rtaioawait(h);
+        rtaiorelease(h);
+    }
+}
+
+func cancelCase(x: int) -> int {
+    cancelLoop(100000);
+    start();
+    cancelLoop(100000);
+    finish("task spawn cancel await release", 100000);
+    return 0;
+}
+
+func chanLoop(n: int) {
+    for (let mut i = 0; i < n; i = i + 1) {
+        let c = rtaiochannew(4);
+        rtaiochantrysend(c, i);
+        rtaiochantryrecv(c);
+        rtaiochanclose(c);
+        rtaioclose(c);
+    }
+}
+
+func textChanLoop(n: int) {
+    for (let mut i = 0; i < n; i = i + 1) {
+        let c = rtaiochannewtext(4);
+        rtaiochantrysendtext(c, "some text");
+        rtaiochantryrecvtext(c);
+        rtaiochantrysendtext(c, "left in the queue");
+        rtaioclose(c);
+    }
+}
+
+func bufLoop(n: int) {
+    for (let mut i = 0; i < n; i = i + 1) {
+        let b = rtaiobufnew(256);
+        rtaiobufputtext(b, 16, "buffer text");
+        rtaiobufstr(b, 11);
+        rtaiobuffree(b);
+    }
+}
+
+func argLoop(n: int) {
+    for (let mut i = 0; i < n; i = i + 1) {
+        let a = rtaioargnew(3);
+        rtaioargsetint(a, 0, i);
+        rtaioargsettext(a, 1, "argument text");
+        rtaioargsettext(a, 1, "replaced");
+        rtaioargfree(a);
+    }
+}
+
+global let mut lkSink = 0;
+
+func miscLoop(n: int) {
+    // results are used: a string the program discards as a statement is never freed by the compiler (the same in the C runtime)
+    for (let mut i = 0; i < n; i = i + 1) {
+        lkSink = lkSink + len(rtaioerrorname(0 - 3)) + len(rtaiolastpeer()) + len(rtaiolasttext());
+    }
+}
+
+func udpLoop(n: int) {
+    for (let mut i = 0; i < n; i = i + 1) {
+        let u = rtaioudpbind("127.0.0.1", 0);
+        rtaioclose(u);
+    }
+}
+
+func fileLoop(n: int) {
+    for (let mut i = 0; i < n; i = i + 1) {
+        let f = rtaiofileopen("build/aio_leak.tmp", 1);
+        rtaiowritetext(f, "leak check");
+        rtaioclose(f);
+        rtaiofileopen("build/aio_leak_missing.tmp", 0);
+    }
+}
+
+func badLoop(n: int) {
+    for (let mut i = 0; i < n; i = i + 1) {
+        rtaioread(31337, 1, 1);
+        rtaioclose(31337);
+        rtaiotcplisten("bad.host.invalid", 0, 1);
+    }
+}
+
+func echoServer(lh: int) -> int {
+    let mut total = 0;
+    while (true) {
+        let s = rtaiotcpaccept(lh);
+        if (s < 0) { break; }
+        rtaioclose(s);
+        total = total + 1;
+    }
+    return total;
+}
+
+func tcpLoop(lh: int, port: int, n: int) {
+    for (let mut i = 0; i < n; i = i + 1) {
+        let c = rtaiotcpconnect("127.0.0.1", port);
+        rtaioclose(c);
+    }
+}
+
+func tcpCase(x: int) -> int {
+    let lh = rtaiotcplisten("127.0.0.1", 0, 64);
+    let port = rtaiolocalport(lh);
+    let srv = rtaiospawn(echoServer, lh);
+    tcpLoop(lh, port, 3000);
+    start();
+    tcpLoop(lh, port, 3000);
+    finish("tcp connect accept close", 3000);
+    rtaioclose(lh);
+    rtaioawait(srv);
+    rtaiorelease(srv);
+    return 0;
+}
+
+func caseRun(f: int, x: int) -> int {
+    let h = rtaiospawn(f, x);
+    rtaioawait(h);
+    rtaiorelease(h);
+    return 0;
+}
+
+// ---- HTTP -------------------------------------------------------------------------------------------------------------------
+func httpServer(arg: int) -> int {
+    let s = rtaiotcpaccept(arg);
+    let conn = rtaiohttpserver(s, 0);
+    let mut n = 0;
+    while (true) {
+        let ex = rtaiohttpnext(conn);
+        if (ex < 0) { break; }
+        rtaiohttpaddheader(ex, "x-method", rtaiohttptext(ex, 0));
+        if (rtaiohttptext(ex, 2) == "/reset") {
+            rtaiohttpreset(ex, 8);
+        } else {
+            rtaiohttpsend(ex, 200, 2);
+            rtaiohttpwritetext(ex, "ok");
+            rtaiohttpfinish(ex);
+        }
+        rtaiohttpfree(ex);
+        n = n + 1;
+    }
+    rtaiohttpclose(conn);
+    return n;
+}
+
+func httpLoop(c: int, n: int, path: string) {
+    let rb = rtaiobufnew(16);
+    for (let mut i = 0; i < n; i = i + 1) {
+        let ex = rtaiohttprequest(c, "GET", path);
+        rtaiohttpaddheader(ex, "x-leak", "value");
+        rtaiohttpsend(ex, 0, 0);
+        rtaiohttpfinish(ex);
+        rtaiohttpresponse(ex);
+        rtaiohttpheader(ex, "x-method", 0);
+        rtaiohttptext(ex, 2);
+        while (rtaiohttpread(ex, rb, 16) > 0) { }
+        rtaiohttpfree(ex);
+    }
+    rtaiobuffree(rb);
+}
+
+func httpCase(proto: int, path: string, tag: string) {
+    let lh = rtaiotcplisten("127.0.0.1", 0, 8);
+    let port = rtaiolocalport(lh);
+    let srv = rtaiospawn(httpServer, lh);
+    let s = rtaiotcpconnect("127.0.0.1", port);
+    let c = rtaiohttpclient(s, proto);
+    rtaiohttpauthority(c, "leak.test");
+    httpLoop(c, 100000, path);
+    start();
+    httpLoop(c, 100000, path);
+    finish(tag, 100000);
+    rtaiohttpclose(c);
+    rtaioawait(srv);
+    rtaiorelease(srv);
+    rtaioclose(lh);
+}
+
+func http1Case(x: int) -> int {
+    httpCase(1, "/ok", "http1 exchange");
+    return 0;
+}
+
+func http2Case(x: int) -> int {
+    httpCase(2, "/ok", "http2 exchange");
+    // the peer-reset budget (rapid-reset protection, 1000 by default) would end the connection: raise it for this case
+    rtaiohttpset(0, 19, 100000000);
+    httpCase(2, "/reset", "http2 stream reset by server");
+    rtaiohttpset(0, 19, 1000);
+    return 0;
+}
+
+/// A server that rejects every connection's malformed request
+func rejectServer(arg: int) -> int {
+    let mut n = 0;
+    while (true) {
+        let s = rtaiotcpaccept(arg);
+        if (s < 0) { break; }
+        let conn = rtaiohttpserver(s, 1);
+        rtaiohttpnext(conn);
+        rtaiohttpclose(conn);
+        n = n + 1;
+    }
+    return n;
+}
+
+func rejectLoop(port: int, n: int) {
+    let rb = rtaiobufnew(256);
+    for (let mut i = 0; i < n; i = i + 1) {
+        let s = rtaiotcpconnect("127.0.0.1", port);
+        rtaiowritetext(s, "GET / HTTP/1.1\r\nHost: a\r\nContent-Length: 3\r\nContent-Length: 3\r\n\r\n");
+        rtaioread(s, rb, 256);
+        rtaioclose(s);
+    }
+    rtaiobuffree(rb);
+}
+
+func rejectCase(x: int) -> int {
+    let lh = rtaiotcplisten("127.0.0.1", 0, 64);
+    let port = rtaiolocalport(lh);
+    let srv = rtaiospawn(rejectServer, lh);
+    rejectLoop(port, 3000);
+    start();
+    rejectLoop(port, 3000);
+    finish("http rejected requests", 3000);
+    rtaioclose(lh);
+    rtaioawait(srv);
+    rtaiorelease(srv);
+    return 0;
+}
+
+func plain() {
+    bufLoop(100000);
+    start();
+    bufLoop(100000);
+    finish("buffers", 100000);
+    argLoop(100000);
+    start();
+    argLoop(100000);
+    finish("argument blocks", 100000);
+    miscLoop(100000);
+    start();
+    miscLoop(100000);
+    finish("error names and last values", 100000);
+    badLoop(100000);
+    start();
+    badLoop(100000);
+    finish("bad handles", 100000);
+    udpLoop(100000);
+    start();
+    udpLoop(100000);
+    finish("udp bind close", 100000);
+    fileLoop(100000);
+    start();
+    fileLoop(100000);
+    finish("file open write close", 100000);
+}
+
+func chans(x: int) -> int {
+    chanLoop(100000);
+    start();
+    chanLoop(100000);
+    finish("channels", 100000);
+    textChanLoop(100000);
+    start();
+    textChanLoop(100000);
+    finish("text channels", 100000);
+    return 0;
+}
+
+func main() {
+    let rt = rtaiocreate(2);
+    rtaiostart(rt);
+    rtaiorun(rt, spawnCase, 0);
+    rtaiorun(rt, cancelCase, 0);
+    rtaiorun(rt, chans, 0);
+    rtaiorun(rt, tcpCase, 0);
+    rtaiorun(rt, http1Case, 0);
+    rtaiorun(rt, http2Case, 0);
+    rtaiorun(rt, rejectCase, 0);
+    plain();
+    rtaioshutdown(rt);
+    rtaiojoin(rt, 0 - 1);
+    rtaiodestroy(rt);
+    outln($"leaks {rtaiostat(0, 23)}");
+    if (lkFails == 0) { outln("OK aio"); } else { outln($"FAILED {lkFails}"); }
+}

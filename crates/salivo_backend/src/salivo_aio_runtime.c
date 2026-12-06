@@ -40,6 +40,12 @@ extern int (*salivo_aio_offload_hook)(long long (*fn)(long long), long long arg,
 extern void (*salivo_thread_enter_hook)(void);
 extern void (*salivo_thread_exit_hook)(void);
 
+#if defined(SALIVO_RT_MODULES) && defined(_WIN32)
+#include "salivo_aio_sys_win32_ext.inc" /* the async runtime is Salivo (std/runtime/aio*.sal, D8.17-U4): two entry points stay C */
+#elif defined(SALIVO_RT_MODULES) && defined(__linux__)
+#include "salivo_aio_sys_posix.inc" /* Linux: only the fiber entry points stay C (ucontext) */
+#endif
+#if !defined(SALIVO_RT_MODULES) || (!defined(_WIN32) && !defined(__linux__))
 #if defined(_WIN32)
 #include "salivo_aio_sys_win32.inc"
 #define SA_HAVE_BACKEND 1
@@ -2603,3 +2609,4 @@ static int sa_sockaddr_port(const struct sockaddr_storage* ss) {
 #include "salivo_aio_unsupported.inc"
 void salivo_heap_hooks(void* swap, void* release, void* str_alloc, void* block_free) { (void)swap; (void)release; (void)str_alloc; (void)block_free; }
 #endif
+#endif /* !SALIVO_RT_MODULES || (!_WIN32 && !__linux__) */

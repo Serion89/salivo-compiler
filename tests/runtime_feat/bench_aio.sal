@@ -1,0 +1,262 @@
+module main;
+
+// Phase 8, U4 speed benchmark: microseconds per loop of the hot paths of the async runtime and the HTTP layer that a Stage 3
+// program reaches ("name: microseconds" lines, parsed by scratch/p8/speed/spd.py: the same source is built against the C
+// runtime and the Salivo runtime and the minimum of several runs is compared). One worker thread: every row is deterministic work
+// of cooperating tasks on one core. Run from the repository root.
+
+><salivo.std.core::{outln};
+
+func lap(name: string, t0: int) {
+    outln($"{name}: {(rtclocknanos() - t0) / 1000}");
+}
+
+func twice(x: int) -> int { return x * 2; }
+
+func spawnAwait(x: int) -> int {
+    let t0 = rtclocknanos();
+    let mut i = 0;
+    while (i < 20000) {
+        let h = rtaiospawn(twice, i);
+        rtaioawait(h);
+        rtaiorelease(h);
+        i = i + 1;
+    }
+    lap("spawn_await", t0);
+    return 0;
+}
+
+func yielder(x: int) -> int {
+    let mut i = 0;
+    while (i < x) {
+        rtaioyield();
+        i = i + 1;
+    }
+    return i;
+}
+
+func yieldPingPong(x: int) -> int {
+    let t0 = rtclocknanos();
+    let a = rtaiospawn(yielder, 100000);
+    let b = rtaiospawn(yielder, 100000);
+    rtaioawait(a);
+    rtaioawait(b);
+    rtaiorelease(a);
+    rtaiorelease(b);
+    lap("yield_pingpong", t0);
+    return 0;
+}
+
+func chanProducer(ch: int) -> int {
+    let mut i = 0;
+    while (i < 200000) {
+        rtaiochansend(ch, i);
+        i = i + 1;
+    }
+    rtaiochanclose(ch);
+    return 0;
+}
+
+func chanConsumer(ch: int) -> int {
+    let mut s = 0;
+    while (rtaiochanrecv(ch) == 0) { s = s + rtaiolastvalue(); }
+    return s;
+}
+
+func chanInt(x: int) -> int {
+    let ch = rtaiochannew(64);
+    let t0 = rtclocknanos();
+    let p = rtaiospawn(chanProducer, ch);
+    let c = rtaiospawn(chanConsumer, ch);
+    rtaioawait(p);
+    rtaioawait(c);
+    lap("chan_int", t0);
+    rtaiorelease(p);
+    rtaiorelease(c);
+    rtaioclose(ch);
+    return 0;
+}
+
+func textProducer(ch: int) -> int {
+    let mut i = 0;
+    while (i < 100000) {
+        rtaiochansendtext(ch, "some text of moderate length");
+        i = i + 1;
+    }
+    rtaiochanclose(ch);
+    return 0;
+}
+
+func textConsumer(ch: int) -> int {
+    let mut n = 0;
+    while (rtaiochanrecvtext(ch) == 0) { n = n + len(rtaiolasttext()); }
+    return n;
+}
+
+func chanText(x: int) -> int {
+    let ch = rtaiochannewtext(64);
+    let t0 = rtclocknanos();
+    let p = rtaiospawn(textProducer, ch);
+    let c = rtaiospawn(textConsumer, ch);
+    rtaioawait(p);
+    rtaioawait(c);
+    lap("chan_text", t0);
+    rtaiorelease(p);
+    rtaiorelease(c);
+    rtaioclose(ch);
+    return 0;
+}
+
+func timers(x: int) -> int {
+    let mut t0 = rtclocknanos();
+    let mut i = 0;
+    while (i < 100000) {
+        rtaiosleep(0);
+        i = i + 1;
+    }
+    lap("sleep_zero", t0);
+    t0 = rtclocknanos();
+    i = 0;
+    while (i < 200) {
+        rtaiosleep(1);
+        i = i + 1;
+    }
+    lap("sleep_1ms_x200", t0);
+    return 0;
+}
+
+func bufs(x: int) -> int {
+    let b = rtaiobufnew(4096);
+    let t0 = rtclocknanos();
+    let mut s = 0;
+    let mut i = 0;
+    while (i < 2000000) {
+        rtaiobufset(b, i & 4095, i & 255);
+        s = s + rtaiobufget(b, (i * 7) & 4095);
+        i = i + 1;
+    }
+    lap("buf_get_set", t0);
+    rtaiobuffree(b);
+    if (s == 12345) { outln("x"); }
+    return 0;
+}
+
+// ---- TCP loopback round trip ----------------------------------------------------------------------------------------------
+func echoServer(lh: int) -> int {
+    let s = rtaiotcpaccept(lh);
+    let buf = rtaiobufnew(64);
+    let mut total = 0;
+    while (true) {
+        let n = rtaioread(s, buf, 64);
+        if (n <= 0) { break; }
+        rtaiowrite(s, buf, n);
+        total = total + n;
+    }
+    rtaioclose(s);
+    rtaiobuffree(buf);
+    return total;
+}
+
+func tcpRoundTrip(x: int) -> int {
+    let lh = rtaiotcplisten("127.0.0.1", 0, 8);
+    let port = rtaiolocalport(lh);
+    let srv = rtaiospawn(echoServer, lh);
+    let c = rtaiotcpconnect("127.0.0.1", port);
+    let buf = rtaiobufnew(64);
+    rtaiobufputtext(buf, 16, "0123456789abcde");
+    let t0 = rtclocknanos();
+    let mut i = 0;
+    while (i < 20000) {
+        rtaiowrite(c, buf, 16);
+        rtaioread(c, buf, 64);
+        i = i + 1;
+    }
+    lap("tcp_roundtrip", t0);
+    rtaioclose(c);
+    rtaioawait(srv);
+    rtaiorelease(srv);
+    rtaioclose(lh);
+    rtaiobuffree(buf);
+    return 0;
+}
+
+// ---- HTTP -------------------------------------------------------------------------------------------------------------------
+func httpServer(arg: int) -> int {
+    let lh = arg;
+    let s = rtaiotcpaccept(lh);
+    let conn = rtaiohttpserver(s, 0);
+    let mut n = 0;
+    while (true) {
+        let ex = rtaiohttpnext(conn);
+        if (ex < 0) { break; }
+        rtaiohttpaddheader(ex, "content-type", "text/plain");
+        rtaiohttpaddheader(ex, "x-method", rtaiohttptext(ex, 0));
+        rtaiohttpsend(ex, 200, 5);
+        rtaiohttpwritetext(ex, "hello");
+        rtaiohttpfinish(ex);
+        rtaiohttpfree(ex);
+        n = n + 1;
+    }
+    rtaiohttpclose(conn);
+    return n;
+}
+
+func httpClientLoop(proto: int, count: int, extra: int, tag: string) {
+    let lh = rtaiotcplisten("127.0.0.1", 0, 8);
+    let port = rtaiolocalport(lh);
+    let srv = rtaiospawn(httpServer, lh);
+    let s = rtaiotcpconnect("127.0.0.1", port);
+    let c = rtaiohttpclient(s, proto);
+    rtaiohttpauthority(c, "bench.test");
+    let rb = rtaiobufnew(64);
+    let t0 = rtclocknanos();
+    let mut i = 0;
+    while (i < count) {
+        let ex = rtaiohttprequest(c, "GET", "/bench?i=1");
+        let mut k = 0;
+        while (k < extra) {
+            rtaiohttpaddheader(ex, "x-custom-header-" + rtintstr(k), "value number " + rtintstr(k) + " of the request");
+            k = k + 1;
+        }
+        rtaiohttpsend(ex, 0, 0);
+        rtaiohttpfinish(ex);
+        rtaiohttpresponse(ex);
+        while (rtaiohttpread(ex, rb, 64) > 0) { }
+        rtaiohttpfree(ex);
+        i = i + 1;
+    }
+    lap(tag, t0);
+    rtaiohttpclose(c);
+    rtaioawait(srv);
+    rtaiorelease(srv);
+    rtaioclose(lh);
+    rtaiobuffree(rb);
+}
+
+func http1(x: int) -> int {
+    httpClientLoop(1, 5000, 0, "http1_roundtrip");
+    return 0;
+}
+
+func http2(x: int) -> int {
+    httpClientLoop(2, 3000, 0, "http2_request");
+    httpClientLoop(2, 1500, 10, "hpack_10_headers");
+    return 0;
+}
+
+func main() {
+    let rt = rtaiocreate(1);
+    rtaiostart(rt);
+    rtaiorun(rt, spawnAwait, 0);
+    rtaiorun(rt, yieldPingPong, 0);
+    rtaiorun(rt, chanInt, 0);
+    rtaiorun(rt, chanText, 0);
+    rtaiorun(rt, timers, 0);
+    rtaiorun(rt, bufs, 0);
+    rtaiorun(rt, tcpRoundTrip, 0);
+    rtaiorun(rt, http1, 0);
+    rtaiorun(rt, http2, 0);
+    rtaioshutdown(rt);
+    rtaiojoin(rt, 0 - 1);
+    rtaiodestroy(rt);
+}

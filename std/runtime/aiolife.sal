@@ -43,7 +43,10 @@ func salivo_aio_chan_push(c: int, v: int) -> int {
         rtmemwritei64(c, 48, ncap);
         rtmemwritei64(c, 56, 0);
     }
-    rtmemwritei64(rtmemreadi64(c, 40), ((rtmemreadi64(c, 56) + count) % rtmemreadi64(c, 48)) * 8, v);
+    let mut at = rtmemreadi64(c, 56) + count;
+    let wrap = rtmemreadi64(c, 48);
+    if (at >= wrap) { at = at - wrap; }
+    rtmemwritei64(rtmemreadi64(c, 40), at * 8, v);
     rtmemwritei64(c, 64, count + 1);
     return 1;
 }
@@ -52,7 +55,9 @@ func salivo_aio_chan_pop(c: int) -> int {
     let buf = rtmemreadi64(c, 40);
     let head = rtmemreadi64(c, 56);
     let v = rtmemreadi64(buf, head * 8);
-    rtmemwritei64(c, 56, (head + 1) % rtmemreadi64(c, 48));
+    let mut next = head + 1;
+    if (next == rtmemreadi64(c, 48)) { next = 0; }
+    rtmemwritei64(c, 56, next);
     rtmemwritei64(c, 64, rtmemreadi64(c, 64) - 1);
     return v;
 }
@@ -114,35 +119,55 @@ func salivo_aio_chan_send_wait(c: int, v: int, rt: int) -> int {
 
 func salivo_aio_chan_send_c(c: int, v: int, wait: int) -> int {
     let rt = rtmemreadi64(c, 16);
+    let self = salivo_aio_cur_task();
     salivo_aio_lock(c + 128);
     if (rtmemreadi64(c, 72) != 0) {
         salivo_aio_unlock(c + 128);
         return 0 - 6;
     }
-    let r = salivo_aio_list_pop(c + 88, c + 96);
-    if (r != 0) {
+    // (a call per helper is what costs on Kiln: the waiter list is only popped when it is not empty, and a push that does not
+    // have to grow the buffer is written here)
+    if (rtmemreadi64(c, 88) != 0) {
+        let r = salivo_aio_list_pop(c + 88, c + 96);
         // hand the value straight to a waiting receiver
         salivo_aio_dec(rt, 528);
         rtmemwritei64(r, 24, v);
         rtmemwritei64(r, 32, 0);
         salivo_aio_waiter_fire(r);
         salivo_aio_unlock(c + 128);
-        salivo_aio_coop();
+        if (self != 0) {
+            let b = rtmemreadi64(self, 112) - 1;
+            rtmemwritei64(self, 112, b);
+            if (b <= 0) { salivo_aio_yield(); }
+        }
         return 0;
     }
     let cap = rtmemreadi64(c, 32);
-    if (cap == 0 || rtmemreadi64(c, 64) < cap) {
-        let ok = salivo_aio_chan_push(c, v);
+    let count = rtmemreadi64(c, 64);
+    if (cap == 0 || count < cap) {
+        let bufcap = rtmemreadi64(c, 48);
+        let mut ok = 1;
+        if (count < bufcap) {
+            let mut at = rtmemreadi64(c, 56) + count;
+            if (at >= bufcap) { at = at - bufcap; }
+            rtmemwritei64(rtmemreadi64(c, 40), at * 8, v);
+            rtmemwritei64(c, 64, count + 1);
+        } else {
+            ok = salivo_aio_chan_push(c, v);
+        }
         salivo_aio_unlock(c + 128);
         if (ok == 0) { return 0 - 8; }
-        salivo_aio_coop();
+        if (self != 0) {
+            let b = rtmemreadi64(self, 112) - 1;
+            rtmemwritei64(self, 112, b);
+            if (b <= 0) { salivo_aio_yield(); }
+        }
         return 0;
     }
     if (wait == 0) {
         salivo_aio_unlock(c + 128);
         return 0 - 11;
     }
-    let self = salivo_aio_cur_task();
     if (self != 0) {
         if (atomicLoad(self + 56) != 0) {
             salivo_aio_unlock(c + 128);
@@ -152,8 +177,8 @@ func salivo_aio_chan_send_c(c: int, v: int, wait: int) -> int {
     return salivo_aio_chan_send_wait(c, v, rt);
 }
 
-/// A blocked receive; the value is written to the word at outp
-func salivo_aio_chan_recv_wait(c: int, rt: int, outp: int) -> int {
+/// A blocked receive; the value goes to the caller's last-value (text: last-text) slot
+func salivo_aio_chan_recv_wait(c: int, rt: int, text: int, self: int) -> int {
     let w = salivo_aio_frame(64);
     salivo_aio_waiter_init(w);
     salivo_aio_list_push(c + 88, c + 96, w);
@@ -170,18 +195,22 @@ func salivo_aio_chan_recv_wait(c: int, rt: int, outp: int) -> int {
     }
     salivo_aio_unlock(c + 128);
     let st = rtmemreadi64(w, 32);
-    if (st == 0) { rtmemwritei64(outp, 0, rtmemreadi64(w, 24)); }
+    if (st == 0) {
+        if (text == 0) { salivo_aio_set_last_t(self, rtmemreadi64(w, 24)); } else { salivo_aio_set_last_text_t(self, rtmemreadi64(w, 24)); }
+    }
     salivo_aio_frame_free(w, 64);
     return st;
 }
 
-func salivo_aio_chan_recv_c(c: int, wait: int, outp: int) -> int {
+/// text 0: the value becomes the caller's last value; text 1: the caller's last text (set on every success)
+func salivo_aio_chan_recv_c(c: int, wait: int, text: int) -> int {
     let rt = rtmemreadi64(c, 16);
+    let self = salivo_aio_cur_task();
     salivo_aio_lock(c + 128);
     if (rtmemreadi64(c, 64) > 0) {
         let v = salivo_aio_chan_pop(c);
-        let s = salivo_aio_list_pop(c + 104, c + 112);
-        if (s != 0) {
+        if (rtmemreadi64(c, 104) != 0) {
+            let s = salivo_aio_list_pop(c + 104, c + 112);
             // room appeared: move the oldest blocked sender's value in and release it
             salivo_aio_dec(rt, 528);
             salivo_aio_chan_push(c, rtmemreadi64(s, 24));
@@ -189,8 +218,12 @@ func salivo_aio_chan_recv_c(c: int, wait: int, outp: int) -> int {
             salivo_aio_waiter_fire(s);
         }
         salivo_aio_unlock(c + 128);
-        rtmemwritei64(outp, 0, v);
-        salivo_aio_coop();
+        if (text == 0 && self != 0) { rtmemwritei64(self, 160, v); } else if (text == 0) { salivo_aio_set_last_t(self, v); } else { salivo_aio_set_last_text_t(self, v); }
+        if (self != 0) {
+            let b = rtmemreadi64(self, 112) - 1;
+            rtmemwritei64(self, 112, b);
+            if (b <= 0) { salivo_aio_yield(); }
+        }
         return 0;
     }
     if (rtmemreadi64(c, 72) != 0) {
@@ -201,14 +234,13 @@ func salivo_aio_chan_recv_c(c: int, wait: int, outp: int) -> int {
         salivo_aio_unlock(c + 128);
         return 0 - 1;
     }
-    let self = salivo_aio_cur_task();
     if (self != 0) {
         if (atomicLoad(self + 56) != 0) {
             salivo_aio_unlock(c + 128);
             return salivo_aio_cancelled_here();
         }
     }
-    return salivo_aio_chan_recv_wait(c, rt, outp);
+    return salivo_aio_chan_recv_wait(c, rt, text, self);
 }
 
 /// Closes the channel and fires every waiter with Closed (the channel lock is held)
@@ -233,55 +265,37 @@ func salivo_aio_chan_close_locked_fire(c: int) -> int {
     return 0;
 }
 
-/// The channel of handle h with a new reference; 0 when it is not one, then errp's word holds the error
-func salivo_aio_chan_get(h: int, text: int, errp: int) -> int {
+/// The channel of handle h with a new reference; a negative error code when it is not one (text 0: an int channel, 1: a text channel)
+func salivo_aio_chan_get(h: int, text: int) -> int {
     let c = salivo_aio_lookup(h, 2);
-    if (c == 0) {
-        rtmemwritei64(errp, 0, 0 - 10);
-        return 0;
-    }
+    if (c == 0) { return 0 - 10; }
     if (rtmemreadi64(c, 80) != text) {
         salivo_aio_obj_unref(c);
-        rtmemwritei64(errp, 0, 0 - 7);
-        return 0;
+        return 0 - 7;
     }
     return c;
 }
 
 func salivo_aio_chan_sendi(h: int, v: int, wait: int) -> int {
-    let ep = salivo_aio_frame(8);
-    let c = salivo_aio_chan_get(h, 0, ep);
-    let err = rtmemreadi64(ep, 0);
-    salivo_aio_frame_free(ep, 8);
-    if (c == 0) { return err; }
+    let c = salivo_aio_chan_get(h, 0);
+    if (c < 0) { return c; }
     let r = salivo_aio_chan_send_c(c, v, wait);
-    salivo_aio_obj_unref(c);
+    if (atomicAdd(c + 8, 0 - 1) == 1) { salivo_aio_obj_last(c); }
     return r;
 }
 
 func salivo_aio_chan_recvi(h: int, wait: int) -> int {
-    let f = salivo_aio_frame(16);
-    let c = salivo_aio_chan_get(h, 0, f);
-    if (c == 0) {
-        let err = rtmemreadi64(f, 0);
-        salivo_aio_frame_free(f, 16);
-        return err;
-    }
-    let r = salivo_aio_chan_recv_c(c, wait, f + 8);
-    let v = rtmemreadi64(f, 8);
-    salivo_aio_frame_free(f, 16);
-    salivo_aio_obj_unref(c);
-    if (r == 0) { salivo_aio_set_last(v); }
+    let c = salivo_aio_chan_get(h, 0);
+    if (c < 0) { return c; }
+    let r = salivo_aio_chan_recv_c(c, wait, 0);
+    if (atomicAdd(c + 8, 0 - 1) == 1) { salivo_aio_obj_last(c); }
     return r;
 }
 
 func salivo_aio_chan_sendt(h: int, s: int, wait: int) -> int {
     if (s == 0) { return 0 - 7; }
-    let ep = salivo_aio_frame(8);
-    let c = salivo_aio_chan_get(h, 1, ep);
-    let err = rtmemreadi64(ep, 0);
-    salivo_aio_frame_free(ep, 8);
-    if (c == 0) { return err; }
+    let c = salivo_aio_chan_get(h, 1);
+    if (c < 0) { return c; }
     let n = salivo_aio_x_strlen(s);
     let copy = salivo_aio_x_malloc(n + 1);
     if (copy == 0) {
@@ -291,23 +305,15 @@ func salivo_aio_chan_sendt(h: int, s: int, wait: int) -> int {
     rtmemcopy(s, copy, n + 1);
     let r = salivo_aio_chan_send_c(c, copy, wait);
     if (r != 0) { salivo_aio_x_free(copy); } // not delivered: the sender still owns its copy
-    salivo_aio_obj_unref(c);
+    if (atomicAdd(c + 8, 0 - 1) == 1) { salivo_aio_obj_last(c); }
     return r;
 }
 
 func salivo_aio_chan_recvt(h: int, wait: int) -> int {
-    let f = salivo_aio_frame(16);
-    let c = salivo_aio_chan_get(h, 1, f);
-    if (c == 0) {
-        let err = rtmemreadi64(f, 0);
-        salivo_aio_frame_free(f, 16);
-        return err;
-    }
-    let r = salivo_aio_chan_recv_c(c, wait, f + 8);
-    let v = rtmemreadi64(f, 8);
-    salivo_aio_frame_free(f, 16);
-    salivo_aio_obj_unref(c);
-    if (r == 0) { salivo_aio_set_last_text(v); }
+    let c = salivo_aio_chan_get(h, 1);
+    if (c < 0) { return c; }
+    let r = salivo_aio_chan_recv_c(c, wait, 1);
+    if (atomicAdd(c + 8, 0 - 1) == 1) { salivo_aio_obj_last(c); }
     return r;
 }
 
@@ -446,7 +452,8 @@ func salivo_aio_worker_main(w: int) -> int {
     rtmemwritei64(salivo_aio_tb(), 0, w);
     rtmemwritei64(w, 24, salivo_aio_os_fiber_thread_enter());
     while (true) {
-        let t = salivo_aio_next_task(rt, w);
+        let mut t = salivo_aio_next_task(rt, w);
+        if (t == 0) { t = salivo_aio_next_task_steal(rt, w); }
         if (t != 0) {
             salivo_aio_run_task(rt, w, t);
             continue;
@@ -932,17 +939,35 @@ pub func salivo_aio_buf_free(buf: int) -> int {
     return 0;
 }
 
+// get and set are the hot loop of a byte-buffer program: nested tests, no cap local and no `||` chain (Kiln turns each `||`
+// operand into a materialised flag), the same checks as salivo_aio_buf_cap
 pub func salivo_aio_buf_get(buf: int, i: int) -> int {
-    let cap = salivo_aio_buf_cap(buf);
-    if (cap < 0 || i < 0 || i >= cap) { return 0 - 7; }
-    return rtmemreadbyte(buf, i);
+    if (buf > 16) {
+        if (rtmemreadi64(buf - 16, 0) == 5999160056496538182) {
+            if (i >= 0) {
+                if (i < rtmemreadi64(buf - 16, 8)) { return rtmemreadbyte(buf, i); }
+            }
+        }
+    }
+    return 0 - 7;
 }
 
 pub func salivo_aio_buf_set(buf: int, i: int, v: int) -> int {
-    let cap = salivo_aio_buf_cap(buf);
-    if (cap < 0 || i < 0 || i >= cap || v < 0 || v > 255) { return 0 - 7; }
-    rtmemwritebyte(buf, i, v);
-    return 0;
+    if (buf > 16) {
+        if (rtmemreadi64(buf - 16, 0) == 5999160056496538182) {
+            if (i >= 0) {
+                if (i < rtmemreadi64(buf - 16, 8)) {
+                    if (v >= 0) {
+                        if (v <= 255) {
+                            rtmemwritebyte(buf, i, v);
+                            return 0;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return 0 - 7;
 }
 
 pub func salivo_aio_buf_put_text(buf: int, cap: int, text: int) -> int {
