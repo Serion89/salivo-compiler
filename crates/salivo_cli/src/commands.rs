@@ -158,7 +158,18 @@ fn extract_header_imports(source: &str) -> Vec<String> {
     let mut code_remainder = cleaned.as_str();
     while let Some(start_pos) = code_remainder.find("><") {
         let after_prefix = &code_remainder[start_pos + 2..];
-        if let Some(semi_pos) = after_prefix.find(';') {
+        // a declaration ends at its `;`, or, when it opens no `{ }` group, at the end of its line
+        // (the parser takes the `;` as optional)
+        let semi = after_prefix.find(';');
+        let line_end = after_prefix
+            .find('\n')
+            .filter(|&n| after_prefix.find('{').map_or(true, |b| n < b));
+        let decl_end = match (semi, line_end) {
+            (Some(s), Some(n)) if n < s => Some(n),
+            (None, Some(n)) => Some(n),
+            (s, _) => s,
+        };
+        if let Some(semi_pos) = decl_end {
             let decl = after_prefix[..semi_pos].trim();
             if let Some(idx) = decl.find("::{") {
                 let prefix = decl[..idx].trim();

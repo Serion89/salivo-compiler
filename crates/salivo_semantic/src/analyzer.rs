@@ -4230,6 +4230,7 @@ impl<'a> SemanticAnalyzer<'a> {
             }
             dependency_graph.insert(mod_name, imports);
         }
+        self.check_import_targets(program);
 
         // Cycle Detection (DFS)
         fn detect_cycle(
@@ -4686,6 +4687,7 @@ impl<'a> SemanticAnalyzer<'a> {
                             ty: declared_ty.clone(),
                             is_const: !v.is_let,
                             is_pub: v.pub_span.is_some(),
+                            immut_let_line: None,
                         };
                         self.symbol_table
                             .declare_global(name.clone(), symbol.clone());
@@ -4707,6 +4709,7 @@ impl<'a> SemanticAnalyzer<'a> {
                             ty: declared_ty.clone(),
                             is_const: true,
                             is_pub: c.pub_span.is_some(),
+                            immut_let_line: None,
                         };
                         self.symbol_table
                             .declare_global(name.clone(), symbol.clone());
@@ -5710,6 +5713,7 @@ impl<'a> SemanticAnalyzer<'a> {
                     ty,
                     is_const: false,
                     is_pub: false,
+                    immut_let_line: None,
                 },
             );
         }
@@ -5717,7 +5721,12 @@ impl<'a> SemanticAnalyzer<'a> {
         self.visit_block(&f.body);
         self.check_iterator_invalidation_in_block(&f.body);
 
-        // TODO: check if function actually returns a value on all paths if return_type != Void
+        if return_type != SemanticType::Void
+            && return_type != SemanticType::Unknown
+            && !function_body_returns(&f.body)
+        {
+            self.report_error(SemanticErrorKind::MissingReturn, f.span);
+        }
 
         self.borrow_origins = previous_origins;
         self.current_function_params = previous_params;
@@ -5824,6 +5833,11 @@ impl<'a> SemanticAnalyzer<'a> {
             ty: final_ty.clone(),
             is_const: false,
             is_pub: v.pub_span.is_some(),
+            immut_let_line: if !v.is_global && v.is_let && !v.is_mut {
+                Some(v.span.line)
+            } else {
+                None
+            },
         };
 
         if let Some(init) = &v.initializer {
@@ -5879,6 +5893,7 @@ impl<'a> SemanticAnalyzer<'a> {
             ty: final_ty.clone(),
             is_const: true,
             is_pub: c.pub_span.is_some(),
+            immut_let_line: None,
         };
         if self.symbol_table.depth() <= 1 {
             self.symbol_table
@@ -6311,6 +6326,7 @@ impl<'a> SemanticAnalyzer<'a> {
                         ty: target_ty.clone(),
                         is_const: true,
                         is_pub: false,
+                        immut_let_line: None,
                     },
                 );
             }
@@ -6324,6 +6340,7 @@ impl<'a> SemanticAnalyzer<'a> {
                         ty,
                         is_const: false,
                         is_pub: false,
+                        immut_let_line: None,
                     },
                 );
             }
@@ -6346,6 +6363,14 @@ impl<'a> SemanticAnalyzer<'a> {
             );
             self.visit_block(&method.body);
             self.current_context = String::new();
+            if let Some(rt) = &self.current_return_type {
+                if *rt != SemanticType::Void
+                    && *rt != SemanticType::Unknown
+                    && !function_body_returns(&method.body)
+                {
+                    self.report_error(SemanticErrorKind::MissingReturn, method.span);
+                }
+            }
 
             self.current_return_type = prev_return;
             self.is_async_context = prev_is_async;
@@ -6391,6 +6416,7 @@ impl<'a> SemanticAnalyzer<'a> {
                                         ty: target_ty.clone(),
                                         is_const: true,
                                         is_pub: false,
+                                        immut_let_line: None,
                                     },
                                 );
                             }
@@ -6404,6 +6430,7 @@ impl<'a> SemanticAnalyzer<'a> {
                                         ty: param_ty,
                                         is_const: false,
                                         is_pub: false,
+                                        immut_let_line: None,
                                     },
                                 );
                             }
@@ -6500,6 +6527,78 @@ impl<'a> SemanticAnalyzer<'a> {
         self.symbol_table.exit_scope();
     }
 
+    /// Every `><a.b` / `><a.b::{sym}` must name a module of the program, and `sym` a `pub` item of it
+    fn check_import_targets(&mut self, program: &Program) {
+        let module_name = |block: &ModuleBlock| {
+            block
+                .decl
+                .as_ref()
+                .map(|d| d.name.join("."))
+                .unwrap_or_else(|| "main".to_string())
+        };
+        // module -> top-level item -> is pub (a name declared twice is pub when any declaration is)
+        let mut items: HashMap<String, HashMap<String, bool>> = HashMap::new();
+        for block in &program.modules {
+            let entry = items.entry(module_name(block)).or_default();
+            for stmt in &block.statements {
+                let (name, is_pub) = match stmt {
+                    Statement::Function(f) => (f.name, f.pub_span.is_some()),
+                    Statement::VariableDeclaration(v) => (v.name, v.pub_span.is_some()),
+                    Statement::ConstantDeclaration(c) => (c.name, c.pub_span.is_some()),
+                    Statement::StructDeclaration(d) => (d.name, d.pub_span.is_some()),
+                    Statement::EnumDeclaration(d) => (d.name, d.pub_span.is_some()),
+                    Statement::TypeAliasDeclaration(d) => (d.name, d.pub_span.is_some()),
+                    Statement::TraitDeclaration(d) => (d.name, d.pub_span.is_some()),
+                    _ => continue,
+                };
+                *entry.entry(name.to_string()).or_insert(false) |= is_pub;
+            }
+        }
+        for block in &program.modules {
+            let importer = module_name(block);
+            for import in &block.imports {
+                let full = import.path.join(".");
+                if items.contains_key(&full) {
+                    continue;
+                }
+                let n = import.path.len();
+                let parent = import.path[..n.saturating_sub(1)].join(".");
+                let message = match (n >= 2).then(|| items.get(&parent)).flatten() {
+                    Some(module_items) => match module_items.get(import.path[n - 1]) {
+                        // compiler built-ins (`outln`, `len`, ...) are imported by name from the std module
+                        // that documents them, and `drop` from `core` (its trait method), without a declaration
+                        // there: any declaration of the name elsewhere, or a built-in, is enough
+                        None if self.symbol_table.lookup_global(import.path[n - 1]).is_some()
+                            || items.values().any(|m| m.contains_key(import.path[n - 1])) =>
+                        {
+                            continue
+                        }
+                        None => format!(
+                            "Module '{}' has no symbol '{}'",
+                            parent,
+                            import.path[n - 1]
+                        ),
+                        Some(false) if parent != importer => format!(
+                            "Cannot import private symbol '{}' from module '{}'",
+                            import.path[n - 1],
+                            parent
+                        ),
+                        Some(_) => continue,
+                    },
+                    None if n >= 2 => format!(
+                        "Unresolved import '{}': no module '{}' or '{}'",
+                        full, full, parent
+                    ),
+                    None => format!("Unresolved import '{}': no module '{}'", full, full),
+                };
+                self.errors.push(SemanticError::new(
+                    SemanticErrorKind::Custom(message),
+                    import.span,
+                ));
+            }
+        }
+    }
+
     fn visit_return(&mut self, r: &ReturnStatement) {
         let value_ty = if let Some(expr) = &r.value {
             self.visit_expression_ctx(expr, self.current_return_type.clone().as_ref())
@@ -6543,6 +6642,7 @@ impl<'a> SemanticAnalyzer<'a> {
             if value_ty != *expected_rt
                 && value_ty != SemanticType::Unknown
                 && *expected_rt != SemanticType::Unknown
+                && !same_type_up_to_std_module(&value_ty, expected_rt)
             {
                 // Allow implicit numeric promotion (float -> int coercion, int -> float promotion)
                 let is_numeric_coercion = expected_rt.is_numeric() && value_ty.is_numeric();
@@ -6824,6 +6924,7 @@ impl<'a> SemanticAnalyzer<'a> {
                             ty: SemanticType::Enum(enum_name),
                             is_const: true,
                             is_pub: true,
+                            immut_let_line: None,
                         });
                     }
                 }
@@ -7792,7 +7893,32 @@ impl<'a> SemanticAnalyzer<'a> {
                             .insert(c.span, "rtfloatstr".to_string());
                         return SemanticType::String;
                     }
+                    if arg_ty == SemanticType::Bool {
+                        self.model
+                            .mangled_names
+                            .insert(c.span, "rtboolstr".to_string());
+                        return SemanticType::String;
+                    }
                     // the ordinary call check below visits the argument again and reports its errors
+                    self.errors.truncate(errors_before);
+                }
+                // `f:int` on a float truncates it, `n:float` on an int converts it
+                // (on a string they parse it, through the ordinary call below)
+                if (id.name == "strint" || id.name == "strfloat") && c.arguments.len() == 1 {
+                    let errors_before = self.errors.len();
+                    let arg_ty = self.visit_expression(&c.arguments[0]);
+                    if id.name == "strint" && arg_ty == SemanticType::Float {
+                        self.model
+                            .mangled_names
+                            .insert(c.span, "rtfloattoint".to_string());
+                        return SemanticType::Int;
+                    }
+                    if id.name == "strfloat" && arg_ty == SemanticType::Int {
+                        self.model
+                            .mangled_names
+                            .insert(c.span, "rtinttofloat".to_string());
+                        return SemanticType::Float;
+                    }
                     self.errors.truncate(errors_before);
                 }
                 if id.name == "debug" && c.arguments.len() == 1 {
@@ -8189,8 +8315,11 @@ impl<'a> SemanticAnalyzer<'a> {
                     current = &*idx.left;
                 }
                 Expression::Identifier(id) => {
-                    if let Some(crate::symbol_table::Symbol::Variable { is_const, .. }) =
-                        self.symbol_table.lookup(id.name)
+                    if let Some(crate::symbol_table::Symbol::Variable {
+                        is_const,
+                        immut_let_line,
+                        ..
+                    }) = self.symbol_table.lookup(id.name)
                     {
                         if *is_const {
                             if is_member_or_index && !last_member.is_empty() {
@@ -8203,6 +8332,16 @@ impl<'a> SemanticAnalyzer<'a> {
                             } else {
                                 self.report_error(
                                     SemanticErrorKind::ConstantReassignment(id.name.to_string()),
+                                    a.target.span(),
+                                );
+                            }
+                        } else if !is_member_or_index {
+                            if let Some(decl_line) = *immut_let_line {
+                                self.report_error(
+                                    SemanticErrorKind::ImmutableLetReassignment {
+                                        name: id.name.to_string(),
+                                        decl_line,
+                                    },
                                     a.target.span(),
                                 );
                             }
@@ -9466,6 +9605,7 @@ impl<'a> SemanticAnalyzer<'a> {
                     ty: expected.clone(),
                     is_const: false,
                     is_pub: false,
+                    immut_let_line: None,
                 };
                 if !self
                     .symbol_table
@@ -9630,6 +9770,7 @@ impl<'a> SemanticAnalyzer<'a> {
                                 ty: field_ty,
                                 is_const: false,
                                 is_pub: false,
+                                immut_let_line: None,
                             };
                             if self
                                 .symbol_table
@@ -9707,6 +9848,7 @@ impl<'a> SemanticAnalyzer<'a> {
                                     ty: payload_ty.clone(),
                                     is_const: false,
                                     is_pub: false,
+                                    immut_let_line: None,
                                 };
                                 self.model.resolved_symbols.insert(
                                     (enum_pat.span, self.current_context.clone()),
@@ -9733,6 +9875,7 @@ impl<'a> SemanticAnalyzer<'a> {
                                     ty: payload_ty,
                                     is_const: false,
                                     is_pub: false,
+                                    immut_let_line: None,
                                 };
                                 self.model.resolved_symbols.insert(
                                     (enum_pat.span, self.current_context.clone()),
@@ -9756,6 +9899,7 @@ impl<'a> SemanticAnalyzer<'a> {
                                                 ty: field_ty,
                                                 is_const: false,
                                                 is_pub: false,
+                                                immut_let_line: None,
                                             };
                                             if self.symbol_table.declare(
                                                 field.field_name.to_string(),
@@ -9801,6 +9945,7 @@ impl<'a> SemanticAnalyzer<'a> {
                         ty: payload_ty.clone(),
                         is_const: false,
                         is_pub: false,
+                        immut_let_line: None,
                     };
                     self.model
                         .resolved_symbols
@@ -10513,6 +10658,61 @@ impl<'a> SemanticAnalyzer<'a> {
 }
 
 // ── Tests ──────────────────────────────────────────────────────────────────
+
+/// True when control cannot fall off the end of the block: a `return`, an `if`/`else` or `match` whose
+/// every branch exits, an endless loop (`while (true)`, `for (;;)`) or a call that never returns
+fn block_always_exits(block: &Block) -> bool {
+    block.statements.iter().any(statement_always_exits)
+}
+
+/// A function body that ends in a `match` expression returns its value (no `return` needed)
+fn function_body_returns(body: &Block) -> bool {
+    block_always_exits(body)
+        || matches!(
+            body.statements.last(),
+            Some(Statement::Expression(Expression::Match(_)))
+        )
+}
+
+fn statement_always_exits(stmt: &Statement) -> bool {
+    match stmt {
+        Statement::Return(_) => true,
+        Statement::Block(b) => block_always_exits(b),
+        Statement::If(i) => {
+            block_always_exits(&i.then_branch)
+                && i.else_branch
+                    .as_ref()
+                    .is_some_and(|e| statement_always_exits(e))
+        }
+        Statement::While(w) => {
+            matches!(&w.condition, Expression::Literal(Literal::Boolean(true, _)))
+        }
+        Statement::For(f) => {
+            f.condition.is_none()
+                || matches!(&f.condition, Some(Expression::Literal(Literal::Boolean(true, _))))
+        }
+        Statement::Expression(e) => expression_always_exits(e),
+        _ => false,
+    }
+}
+
+fn expression_always_exits(expr: &Expression) -> bool {
+    match expr {
+        Expression::FunctionCall(c) => match &*c.callee {
+            Expression::Identifier(id) => matches!(
+                id.name,
+                "panic" | "unreachable" | "abort" | "exit" | "todo" | "unimplemented"
+            ),
+            Expression::MemberAccess(m) => matches!(m.member, "panic" | "exit" | "abort"),
+            _ => false,
+        },
+        Expression::Block(b) => block_always_exits(&b.block),
+        Expression::Match(m) => {
+            !m.arms.is_empty() && m.arms.iter().all(|a| expression_always_exits(&a.expression))
+        }
+        _ => false,
+    }
+}
 
 /// Type equality where a bare std type name (`Result`, `Vec`) equals the same name qualified by a
 /// `salivo.std.*` module (`salivo.std.core.Result`): user code that does not import a std type by name

@@ -1796,10 +1796,17 @@ pub func functionCoercesStringArguments(instructions: Vec<SsaInstruction>, all_f
 }
 
 /// Lowers an individual SSA instruction into an LLVM IR instruction string with type awareness
-/// Float literals keep their exact decimal text; the i64 register carries the IEEE-754 bits
+/// Float literals are parsed here by the same exactly rounded parser the runtime uses (rtstrfloat =
+/// salivo_fmt_parse_f64d), so the constant has the bits a run-time parse of the decimal text would give, without
+/// a call per evaluation (32_fft: 12 copies of 1e6, each a call, kept in slots across the loop). The i64 register
+/// carries the IEEE-754 bits.
 pub func emitFloatConstant(inst: SsaInstruction) -> string {
     let fl_id = intToStr(inst.id);
-    return "  %fl_" + fl_id + " = call double @salivo_fmt_parse_f64d(i64 ptrtoint (ptr @.str_" + fl_id + " to i64))\n  %v_" + fl_id + " = bitcast double %fl_" + fl_id + " to i64\n";
+    let buf = rtalloczeroed(8, 8);
+    rtmemwriteval<float>(buf, 0, rtstrfloat(inst.str_val));
+    let bits = rtmemreadi64(buf, 0);
+    rtdeallocate(buf, 8, 8);
+    return "  %v_" + fl_id + " = add i64 " + intToStr(bits) + ", 0\n  %fl_" + fl_id + " = bitcast i64 %v_" + fl_id + " to double\n";
 }
 
 /// Checks if an instruction ID points to an integer or float comparison producing %cmp_<id> as i1
@@ -2810,15 +2817,32 @@ pub func getRuntimeHeader(is_windows: bool, target_triple: string) -> string {
         ir = ir + "  %sz_ok = icmp ule i64 %size, 4611686018427387904\n";
         ir = ir + "  br i1 %sz_ok, label %go, label %fail\n";
         ir = ir + "go:\n";
+        // Regions are 64 KB aligned, so without a shift every big block would start at the same offset in a
+        // 4 KB page and two buffers walked together alias in the store buffer and the L1 sets (94_lcs: 3.85 ->
+        // 8.56 ms on Kiln, 4.68 -> 7.91 on LLVM). A 64-aligned block moves by a multiple of 64 below 4 KB, picked
+        // by hashing the region address; the header keeps the region start for the free.
         ir = ir + "  %extra = add i64 48, %act_align\n";
-        ir = ir + "  %tot = add i64 %extra, %size\n";
+        ir = ir + "  %tot0 = add i64 %extra, %size\n";
+        ir = ir + "  %col_on = icmp eq i64 %act_align, 64\n";
+        ir = ir + "  %col_room = select i1 %col_on, i64 4032, i64 0\n";
+        ir = ir + "  %tot = add i64 %tot0, %col_room\n";
         ir = ir + "  %mapped = call i64 @salivo_os_round(i64 %tot)\n";
         ir = ir + "  %raw_i = call i64 @salivo_os_take(i64 %mapped)\n";
         ir = ir + "  %raw = inttoptr i64 %raw_i to ptr\n";
         ir = ir + "  %raw_null = icmp eq ptr %raw, null\n";
         ir = ir + "  br i1 %raw_null, label %fail, label %ok\n";
         ir = ir + "ok:\n";
-        ir = ir + "  %usr = call ptr @salivo_hdr_init(ptr %raw, i64 %size, i64 %act_align, i64 %mapped)\n";
+        ir = ir + "  %col_r = lshr i64 %raw_i, 16\n";
+        ir = ir + "  %col_h = mul i64 %col_r, -7046029254386353131\n";
+        ir = ir + "  %col_k = lshr i64 %col_h, 58\n";
+        ir = ir + "  %col_b = shl i64 %col_k, 6\n";
+        ir = ir + "  %col_off = select i1 %col_on, i64 %col_b, i64 0\n";
+        ir = ir + "  %raw_c = getelementptr i8, ptr %raw, i64 %col_off\n";
+        ir = ir + "  %usr = call ptr @salivo_hdr_init(ptr %raw_c, i64 %size, i64 %act_align, i64 %mapped)\n";
+        ir = ir + "  %usr_hi = ptrtoint ptr %usr to i64\n";
+        ir = ir + "  %hdr_ri = sub i64 %usr_hi, 48\n";
+        ir = ir + "  %hdr_rp = inttoptr i64 %hdr_ri to ptr\n";
+        ir = ir + "  store ptr %raw, ptr %hdr_rp\n";
         ir = ir + "  %cur = load atomic i64, ptr @salivo_ac_local monotonic, align 8\n";
         ir = ir + "  %nxt = add i64 %cur, 1\n";
         ir = ir + "  store atomic i64 %nxt, ptr @salivo_ac_local monotonic, align 8\n";
@@ -4212,7 +4236,9 @@ pub func getCoreAndIoRuntime(is_windows: bool) -> string {
     ir = ir + "define i64 @intstr(i64 %v) {" + "\n" + "entry:" + "\n" + "  %r = call i64 @salivo_fmt_int(i64 %v)" + "\n" + "  ret i64 %r" + "\n" + "}" + "\n" + "\n";
     ir = ir + "define i64 @sha256hex(i64 %s_int) {\nentry:\n  %r = call i64 @sha256Hex(i64 %s_int)\n  ret i64 %r\n}\n\n";
 
-    ir = ir + "define i64 @slice(i64 %s_int, i64 %start, i64 %end) {\nentry:\n  %p = inttoptr i64 %s_int to ptr\n  %is_null = icmp eq ptr %p, null\n  br i1 %is_null, label %ret_empty, label %do_slice\nret_empty:\n  %r_empty = ptrtoint ptr @.str_empty to i64\n  ret i64 %r_empty\ndo_slice:\n  %p_sub = getelementptr inbounds i8, ptr %p, i64 %start\n  %sub_len = sub i64 %end, %start\n  %cmp_neg = icmp sle i64 %sub_len, 0\n  br i1 %cmp_neg, label %ret_empty, label %alloc_sub\nalloc_sub:\n  %alloc_sz = add i64 %sub_len, 1\n  %buf = call ptr @salivo_str_alloc(i64 %alloc_sz)\n  call void @llvm.memcpy.p0.p0.i64(ptr %buf, ptr %p_sub, i64 %sub_len, i1 false)\n  %null_slot = getelementptr inbounds i8, ptr %buf, i64 %sub_len\n  store i8 0, ptr %null_slot\n  %res = ptrtoint ptr %buf to i64\n  ret i64 %res\n}\n\n";
+    // slice clamps like std/prelude.sal: a negative start counts from 0 and the copy stops at the terminator, so an end past
+    // the string reads nothing beyond it (one pass over the slice). A start past the terminator stays unchecked: no length is stored.
+    ir = ir + "define i64 @slice(i64 %s_int, i64 %start0, i64 %end) {\nentry:\n  %p = inttoptr i64 %s_int to ptr\n  %is_null = icmp eq ptr %p, null\n  br i1 %is_null, label %ret_empty, label %do_slice\nret_empty:\n  %r_empty = ptrtoint ptr @.str_empty to i64\n  ret i64 %r_empty\ndo_slice:\n  %neg = icmp slt i64 %start0, 0\n  %start = select i1 %neg, i64 0, i64 %start0\n  %p_sub = getelementptr inbounds i8, ptr %p, i64 %start\n  %want = sub i64 %end, %start\n  %cmp_neg = icmp sle i64 %want, 0\n  br i1 %cmp_neg, label %ret_empty, label %scan\nscan:\n  %si = phi i64 [ 0, %do_slice ], [ %si1, %scan_next ]\n  %sat = getelementptr inbounds i8, ptr %p_sub, i64 %si\n  %sc = load i8, ptr %sat\n  %sz = icmp eq i8 %sc, 0\n  br i1 %sz, label %scanned, label %scan_next\nscan_next:\n  %si1 = add i64 %si, 1\n  %smore = icmp ult i64 %si1, %want\n  br i1 %smore, label %scan, label %scanned\nscanned:\n  %sub_len = phi i64 [ %si, %scan ], [ %si1, %scan_next ]\n  %none = icmp eq i64 %sub_len, 0\n  br i1 %none, label %ret_empty, label %alloc_sub\nalloc_sub:\n  %alloc_sz = add i64 %sub_len, 1\n  %buf = call ptr @salivo_str_alloc(i64 %alloc_sz)\n  call void @llvm.memcpy.p0.p0.i64(ptr %buf, ptr %p_sub, i64 %sub_len, i1 false)\n  %null_slot = getelementptr inbounds i8, ptr %buf, i64 %sub_len\n  store i8 0, ptr %null_slot\n  %res = ptrtoint ptr %buf to i64\n  ret i64 %res\n}\n\n";
 
     // Not @open and @close: on a static link those would capture the C runtime's libc calls
     ir = ir + "define i64 @salivo_file_open(i64 %path_int, i64 %mode_int) {\nentry:\n  %p = inttoptr i64 %path_int to ptr\n  %m = inttoptr i64 %mode_int to ptr\n  %is_p_null = icmp eq ptr %p, null\n  %is_m_null = icmp eq ptr %m, null\n  %any_null = or i1 %is_p_null, %is_m_null\n  br i1 %any_null, label %ret_zero, label %do_open\ndo_open:\n  %f = call ptr @fopen(ptr %p, ptr %m)\n  %r = ptrtoint ptr %f to i64\n  ret i64 %r\nret_zero:\n  ret i64 0\n}\n\n";
@@ -4268,6 +4294,14 @@ pub func getCoreAndIoRuntime(is_windows: bool) -> string {
         ir = ir + "  %lp = call ptr @salivo_alloc_hdr(i64 %size, i64 1)\n";
     } else {
         ir = ir + "  %lp = call ptr @salivo_alloc_big(i64 %size, i64 1)\n";
+        // a string is never null: running out of memory stops the program with a message instead of a write through null
+        ir = ir + "  %lp_null = icmp eq ptr %lp, null\n";
+        ir = ir + "  br i1 %lp_null, label %large_oom, label %large_ok\n";
+        ir = ir + "large_oom:\n";
+        ir = ir + "  %lp_msg = ptrtoint ptr @.str_salivo_oom to i64\n";
+        ir = ir + "  %lp_r = call i64 @panic(i64 %lp_msg)\n";
+        ir = ir + "  unreachable\n";
+        ir = ir + "large_ok:\n";
     }
     ir = ir + "  ret ptr %lp\n";
     ir = ir + "small:\n";
@@ -4948,6 +4982,9 @@ pub func emitRuntimeIntrinsicDeclares(ssa: SsaProgram) -> string {
     if (!has<string, int>(declared, "salivo_map_index_add")) {
         ir = ir + "declare void @salivo_map_index_add(i64, i64)\n";
     }
+    if (!has<string, int>(declared, "salivo_map_index_remove")) {
+        ir = ir + "declare void @salivo_map_index_remove(i64, i64)\n";
+    }
     return ir;
 }
 
@@ -5143,7 +5180,7 @@ pub func emitLlvmIrToFile(ssa_in: SsaProgram, struct_defs: Vec<StructDef>, drop_
             let fn_use_counts = buildValueUseCounts(fn_insts);
             let fn_temp_drops = collectTempArgDrops(fn_insts, ssa_prog.functions, drop_types, plain_facts.fn_index);
             let fn_plain = planPlainFrees(ssa_fn, fn_insts, plain_facts, ssa_prog.functions, struct_defs, drop_types);
-            let fn_owned = planOwnedStringBindings(fn_insts, borrow_params, plainFreedNames(fn_plain, fn_insts));
+            let fn_owned = planOwnedStringBindings(fn_insts, borrow_params, plainFreedNames(fn_plain, fn_insts), fn_plain.ret_clones);
             fn_ir = strConcat(fn_ir, dbgTag(dst, emitOwnedFlags(fn_insts, fn_owned)));
             let f_inst_len = veclen<SsaInstruction>(fn_insts);
             let mut fn_base_id = 0;
@@ -5273,7 +5310,7 @@ pub func emitLlvmIrToFile(ssa_in: SsaProgram, struct_defs: Vec<StructDef>, drop_
     let mut mdst = dbgStart(dbg_on, "main", main_insts, dbg_next);
     main_ir = dbgHeader(mdst, main_ir);
     main_ir = strConcat(main_ir, dbgTag(mdst, main_slots));
-    let main_owned = planOwnedStringBindings(main_insts, borrow_params, plainFreedNames(main_plain, main_insts));
+    let main_owned = planOwnedStringBindings(main_insts, borrow_params, plainFreedNames(main_plain, main_insts), main_plain.ret_clones);
     main_ir = strConcat(main_ir, dbgTag(mdst, emitOwnedFlags(main_insts, main_owned)));
     main_ir = strConcat(main_ir, dbgTag(mdst, emitHoistedFloatConstants(main_insts)));
     let inst_len = veclen<SsaInstruction>(main_insts);
@@ -7363,7 +7400,8 @@ pub func isFreshRuntimeString(sym: string) -> bool {
         sym == "rtboolstr" || sym == "rtcharstr" || sym == "rtdebugchar" || sym == "rtdebugstr" || sym == "rtgetenv" || sym == "rtreadline" ||
         sym == "salivo_process_cwd" || sym == "salivo_codepoint_str" || sym == "salivo_gui_get_clipboard" ||
         sym == "salivo_channel_recv" || sym == "salivo_channel_try_recv" || sym == "salivo_channel_peek" ||
-        sym == "salivo_c_dir_list_string" || sym == "salivo_crypto_sha256_str" || sym == "salivo_crypto_hmac_sha256_str" ||
+        sym == "salivo_c_dir_list_string" || sym == "salivo_c_file_read_string" || sym == "salivo_crypto_sha256_str" || sym == "salivo_crypto_hmac_sha256_str" ||
+        sym == "salivo_sys_gfx_info" || sym == "salivo_sys_shader_log" ||
         sym == "salivo_net_recv" || sym == "salivo_net_resolve" || sym == "salivo_net_reverse_lookup" || sym == "salivo_net_get_peer_ip" ||
         sym == "salivo_sqlite_column_name" || sym == "salivo_sqlite_column_text" || sym == "salivo_sqlite_query_json" ||
         sym == "salivo_sys_proc_text" || sym == "salivo_sys_proc_path" || sym == "salivo_sys_reg_names" || sym == "salivo_sys_reg_keys" ||
@@ -7413,7 +7451,20 @@ pub func isStringReadingBuiltin(callee: string) -> bool {
         callee == "salivo_map_find_str" || callee == "salivo_set_add_str" || callee == "salivo_set_member_str" ||
         callee == "salivo_set_find_str" || callee == "salivo_vec_eq_str" || callee == "salivo_map_lookup_ref_str" || callee == "salivo_set_remove_str" ||
         // a global string slot keeps its own copy (rtglobalsetstr)
-        callee == "rtglobalsetstr";
+        callee == "rtglobalsetstr" ||
+        // runtime intrinsics that read their string arguments during the call and return a fresh string or a number
+        // (std/runtime/rtstr.sal, crypto.sal, the C file and env helpers); never one that keeps the pointer
+        // (rtchannelsend, rttaskfail, rtstrtoptr, rtmemwritevalstr)
+        callee == "rtcryptosha256str" || callee == "rtcryptohmacsha256str" || callee == "rtcryptoctequal" ||
+        callee == "rtstrint" || callee == "rtstrfloat" || callee == "rtstrlen" || callee == "rtsubstr" || callee == "rttrim" ||
+        callee == "rtupper" || callee == "rtlower" || callee == "rtgetenv" || callee == "rtenvset" || callee == "rtenvunset" ||
+        callee == "rtcfileexists" || callee == "rtcdirexists" || callee == "rtcfileopen" || callee == "rtcfilewrite" ||
+        callee == "rtcfilecopy" || callee == "rtcfileremove" || callee == "rtcdircreate" || callee == "rtcdirremove" ||
+        callee == "rtfsrename" || callee == "rtfsissymlink" ||
+        // IR-defined builtins of the same kind (getCoreAndIoRuntime)
+        callee == "sha256Hex" || callee == "sha256hex" || callee == "pathExists" || callee == "pathexists" ||
+        callee == "pathJoin" || callee == "pathjoin" || callee == "readStr" || callee == "readstr" || callee == "removeFile" ||
+        callee == "removefile" || callee == "appendStr" || callee == "appendstr";
 }
 
 /// Every %v_<id> value named in a text, in order
@@ -9380,7 +9431,7 @@ pub func getExtendedCollectionsRuntime() -> string {
     ir = ir + "define void @salivo_map_remove_at(i64 %m, i64 %idx) {\n";
     ir = ir + "entry:\n";
     ir = ir + "  %p = inttoptr i64 %m to ptr\n";
-    ir = ir + "  call void @salivo_map_index_free(ptr %p)\n";
+    ir = ir + "  call void @salivo_map_index_remove(i64 %m, i64 %idx)\n";
     ir = ir + "  %p_len = getelementptr inbounds i64, ptr %p, i64 0\n";
     ir = ir + "  %len = load i64, ptr %p_len\n";
     ir = ir + "  %last = sub i64 %len, 1\n";
@@ -10523,7 +10574,14 @@ func borrowsOnly(inst: SsaInstruction, id: int, bmap: HashMap<string, int>) -> b
     while (i < veclen<int>(args)) {
         if (get<int>(args, i) == id) {
             any = true;
-            if (lookupOr<string, int>(bmap, inst.callee + "#" + intToStr(i), 0) != 1) { return false; }
+            let key = inst.callee + "#" + intToStr(i);
+            // a std function's string parameter is decided by the bmap fixed point; anything else (a runtime
+            // intrinsic) must be a builtin that only reads its string arguments during the call
+            if (has<string, int>(bmap, key)) {
+                if (lookupOr<string, int>(bmap, key, 0) != 1) { return false; }
+            } else if (!isStringReadingBuiltin(inst.callee)) {
+                return false;
+            }
         }
         i = i + 1;
     }
@@ -10559,7 +10617,7 @@ pub func plainFreedNames(plan: PlainFreePlan, insts: Vec<SsaInstruction>) -> Has
 
 /// Names of the owned string bindings of one function (empty when it resets arenas). A binding the plain
 /// plan already frees (`plain`) is left to it: freeing it here as well would free it twice.
-pub func planOwnedStringBindings(insts: Vec<SsaInstruction>, bmap: HashMap<string, int>, plain: HashMap<string, int>) -> HashMap<string, int> {
+pub func planOwnedStringBindings(insts: Vec<SsaInstruction>, bmap: HashMap<string, int>, plain: HashMap<string, int>, rclones: HashMap<int, int>) -> HashMap<string, int> {
     let mut owned = mapNew<string, int>();
     let n = veclen<SsaInstruction>(insts);
     if (n == 0) { return owned; }
@@ -10613,7 +10671,8 @@ pub func planOwnedStringBindings(insts: Vec<SsaInstruction>, bmap: HashMap<strin
             if (inst.str_val != "" && has<string, int>(state, inst.str_val)) { state = put<string, int>(state, inst.str_val, 0); }
             if (!is_load && inst.callee != "" && has<string, int>(state, inst.callee)) { state = put<string, int>(state, inst.callee, 0); }
         }
-        if (!ownReadsOnly(inst)) {
+        // a return in ret_clones hands back a copy made before the owned frees, so it only reads the binding
+        if (!ownReadsOnly(inst) && !(inst.opcode == "ret" && has<int, int>(rclones, inst.id))) {
             let refs = ownValueRefs(inst, base);
             let mut r = 0;
             while (r < veclen<int>(refs)) {

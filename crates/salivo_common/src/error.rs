@@ -113,6 +113,10 @@ pub enum SemanticErrorKind {
     },
     InvalidAssignmentTarget,
     ConstantReassignment(String),
+    ImmutableLetReassignment {
+        name: String,
+        decl_line: usize,
+    },
     IllegalGlobalInitialization(String),
     ImmutableFieldAssignment(String),
     InvalidBinaryOperation {
@@ -273,6 +277,11 @@ impl fmt::Display for SemanticErrorKind {
             SemanticErrorKind::TypeMismatch { expected, found } => write!(f, "Type mismatch: expected '{}', found '{}'", expected, found),
             SemanticErrorKind::InvalidAssignmentTarget => write!(f, "Invalid assignment target"),
             SemanticErrorKind::ConstantReassignment(name) => write!(f, "Cannot reassign to constant '{}'", name),
+            SemanticErrorKind::ImmutableLetReassignment { name, decl_line } => write!(
+                f,
+                "'{}' is reassigned here but declared immutable: declare it 'let mut {}' (declared on line {})",
+                name, name, decl_line
+            ),
             SemanticErrorKind::IllegalGlobalInitialization(msg) => write!(f, "Illegal global initialization: {}", msg),
             SemanticErrorKind::ImmutableFieldAssignment(field) => write!(f, "Cannot reassign to field '{}' of immutable object", field),
             SemanticErrorKind::InvalidBinaryOperation { op, left, right } => write!(f, "Invalid binary operation '{}' between '{}' and '{}'", op, left, right),

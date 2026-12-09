@@ -26,11 +26,12 @@ OUT = os.path.join(ROOT, "build", "runtime_feat")
 os.makedirs(OUT, exist_ok=True)
 windows = os.name == "nt"
 
-POSITIVE = ["u3_misc", "rtstr_diff", "rtstr_dead", "alloc_diff", "cfile_diff", "task_diff", "thread_diff", "aio_diff", "http_diff", "fnvalue_scope", "str_leak", "db_diff", "db_leak", "db_stress", "wrap", "atomic", "tls", "os_layer", "net", "mem", "fmt", "fs", "env", "process", "sysinfo", "time", "sync", "compress", "crypto", "rsa", "shims"] + (["extern_win", "callback", "gfx", "gfx_diff", "gfx_f32"] if windows else ["extern_posix"])
+POSITIVE = ["u3_misc", "rtstr_diff", "rtstr_dead", "alloc_diff", "cfile_diff", "task_diff", "thread_diff", "aio_diff", "http_diff", "fnvalue_scope", "str_leak", "db_diff", "db_leak", "db_stress", "wrap", "atomic", "tls", "os_layer", "net", "mem", "fmt", "fs", "env", "process", "sysinfo", "time", "sync", "compress", "crypto", "rsa", "shims", "immut_ok"] + (["extern_win", "callback", "gfx", "gfx_diff", "gfx_f32"] if windows else ["extern_posix"])
 NEGATIVE = {
     "neg_extern_user": "only allowed in runtime and std modules",
     "neg_threadlocal_user": "only allowed in runtime and std modules",
     "neg_import_runtime": "runtime modules cannot be imported",
+    "neg_immutable_let": "'x' is reassigned here but declared immutable: declare it 'let mut x'",
 }
 
 

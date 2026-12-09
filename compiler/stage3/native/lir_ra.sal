@@ -160,7 +160,20 @@ func raWants(defB: int, konst: int, uoff: int, want: int, v: int) -> bool {
 
 /// Drops the intervals of register list o whose hull ended before v starts, and sets cw[r] to the
 /// total weight of those that meet v (0: v fits) and ch[r] to the latest end among them.
-func raConflicts(o: int, r: int, v: int, lo: int, hi: int, wt: int, rS: int, rE: int, roff: int, cw: int, ch: int) {
+/// Root of v's value class: vregs joined by integer bitcasts (isel moves them, so they always hold the same bits).
+func raVcFind(vc: int, v: int) -> int {
+    let mut x = v;
+    while (rvGet(vc, x) != x) { x = rvGet(vc, x); }
+    return x;
+}
+
+/// Whether a and b may not share a register: their live ranges meet and they are not the same value.
+func raMeetV(vc: int, rS: int, rE: int, roff: int, a: int, b: int) -> bool {
+    if (rvGet(vc, a) == rvGet(vc, b)) { return false; }
+    return raMeet(rS, rE, roff, a, b);
+}
+
+func raConflicts(o: int, r: int, v: int, lo: int, hi: int, wt: int, rS: int, rE: int, roff: int, cw: int, ch: int, vc: int) {
     let mut w = 0;
     let mut e = 0;
     let mut q = 0;
@@ -170,7 +183,7 @@ func raConflicts(o: int, r: int, v: int, lo: int, hi: int, wt: int, rS: int, rE:
             rvSet(o, q, rvGet(o, rvLen(o) - 1));
             rvPop(o);
         } else {
-            if (raMeet(rS, rE, roff, a, v)) {
+            if (raMeetV(vc, rS, rE, roff, a, v)) {
                 w = w + rvGet(wt, a);
                 if (rvGet(hi, a) > e) { e = rvGet(hi, a); }
             }
@@ -526,6 +539,31 @@ pub func raAllocX(f: LirFunc, nregs: int, ncaller: int, nsafe: int, want: int, p
     // ended); v fits a register when it meets none of them. When no register fits, the register
     // whose conflicting intervals weigh least (ties: they end latest) gives them up if they weigh
     // less than v, else v is spilled.
+    // value classes (SALIVO_KILN_RAVC=0 off): `d = bitcast a` between integer types is a move in isel, so d and a
+    // hold the same bits for as long as both live; they may share a register even where their ranges overlap
+    // (the i64 result of allocate kept for deallocate, and its ptr copy used by the loops)
+    let vc = rvFilled(nv, 0);
+    for (let mut v = 0; v < nv; v = v + 1) { rvSet(vc, v, v); }
+    if (env("SALIVO_KILN_RAVC", "1") != "0") {
+        for (let mut k = 0; k < lirNumLaid(f); k = k + 1) {
+            let mut i = lirFirst(f, lirLaid(f, k));
+            while (i >= 0) {
+                let d = lirDst(f, i);
+                if (lirOp(f, i) == OP_BITCAST && d >= 0) {
+                    let a = lirArg(f, i, 0);
+                    let td = lirVregType(f, d);
+                    let ta = lirVregType(f, a);
+                    if (!lirIsFloat(td) && !lirIsFloat(ta) && !lirIsVec(td) && !lirIsVec(ta) && lirBits(td) == 64 && lirBits(ta) == 64) {
+                        let ra = raVcFind(vc, a);
+                        let rd = raVcFind(vc, d);
+                        if (ra != rd) { rvSet(vc, rd, ra); }
+                    }
+                }
+                i = lirNext(f, i);
+            }
+        }
+        for (let mut v = 0; v < nv; v = v + 1) { rvSet(vc, v, raVcFind(vc, v)); }
+    }
     let res = rvFilled(nv, -1);
     let total = nregs + ncaller;
     let csUsed = rvFilled(total, 0);
@@ -545,7 +583,7 @@ pub func raAllocX(f: LirFunc, nregs: int, ncaller: int, nsafe: int, want: int, p
         for (let mut r = 0; r < total; r = r + 1) {
             rvSet(cw, r, -1);
             if (r < nregs || (r >= total - nsafe && !cross) || (r < total - nsafe && (!touch || r == pv))) {
-                raConflicts(rvGet(occ, r), r, v, lo, hi, wt, rS, rE, roff, cw, ch);
+                raConflicts(rvGet(occ, r), r, v, lo, hi, wt, rS, rE, roff, cw, ch, vc);
                 if (rvGet(cw, r) == 0) {
                     if (free < 0 || (free < nregs && r >= nregs)) { free = r; }
                 } else if (low < 0 || rvGet(cw, r) < rvGet(cw, low) || (rvGet(cw, r) == rvGet(cw, low) && rvGet(ch, r) > rvGet(ch, low))) {
@@ -589,7 +627,7 @@ pub func raAllocX(f: LirFunc, nregs: int, ncaller: int, nsafe: int, want: int, p
             let mut q = 0;
             while (q < rvLen(o)) {
                 let a = rvGet(o, q);
-                if (raMeet(rS, rE, roff, a, v)) {
+                if (raMeetV(vc, rS, rE, roff, a, v)) {
                     rvSet(res, a, -1);
                     rvSet(o, q, rvGet(o, rvLen(o) - 1));
                     rvPop(o);
@@ -601,6 +639,55 @@ pub func raAllocX(f: LirFunc, nregs: int, ncaller: int, nsafe: int, want: int, p
             rvSet(res, v, low);
             if (low < nregs) { rvSet(csUsed, low, 1); }
         }
+    }
+    // second chance (SALIVO_KILN_RARETRY=0 off): a wanted vreg the scan left in a slot, because it was evicted or
+    // rejected while its interval was crowded, takes a register that is free over its whole interval now. In start
+    // order, the scan's register rules, no eviction; checked against every interval placed, also the later ones.
+    // A callee-saved register not used yet needs the weight the scan asks for (a push and a pop). The work is capped.
+    if (env("SALIVO_KILN_RARETRY", "1") != "0") {
+        let asg = rvFilled(total, 0);
+        for (let mut r = 0; r < total; r = r + 1) { rvSet(asg, r, rvNew()); }
+        let mut any = false;
+        for (let mut k = 0; k < rvLen(order); k = k + 1) {
+            let v = rvGet(order, k);
+            if (rvGet(res, v) >= 0) { rvPush(rvGet(asg, rvGet(res, v)), v); } else { any = true; }
+        }
+        let mut budget = 20000000;
+        let mut minCs = RA_CSCOST;
+        if (csCost > 0) { minCs = csCost; }
+        for (let mut k = 0; k < rvLen(order) && any && budget > 0; k = k + 1) {
+            let v = rvGet(order, k);
+            if (rvGet(res, v) < 0) {
+                let touch = raHits(ct, rS, rE, roff, v, true);
+                let mut pv = -1;
+                if (pref >= 0 && !raHits(ct2, rS, rE, roff, v, true)) { pv = rvGet(pref, v); }
+                let cross = raHits(cl, rS, rE, roff, v, false);
+                let mut pick = -1;
+                for (let mut r = 0; r < total && pick < 0; r = r + 1) {
+                    if (r < nregs || (r >= total - nsafe && !cross) || (r < total - nsafe && (!touch || r == pv))) {
+                        if (r >= nregs || rvGet(csUsed, r) != 0 || rvGet(rw, v) >= minCs) {
+                            let o = rvGet(asg, r);
+                            let mut fits = true;
+                            for (let mut q = 0; q < rvLen(o) && fits; q = q + 1) {
+                                let a = rvGet(o, q);
+                                if (rvGet(hi, a) >= rvGet(lo, v) && rvGet(lo, a) <= rvGet(hi, v) && raMeetV(vc, rS, rE, roff, a, v)) {
+                                    fits = false;
+                                }
+                            }
+                            budget = budget - rvLen(o) - 1;
+                            if (fits) { pick = r; }
+                        }
+                    }
+                }
+                if (pick >= 0) {
+                    rvSet(res, v, pick);
+                    rvPush(rvGet(asg, pick), v);
+                    if (pick < nregs) { rvSet(csUsed, pick, 1); }
+                }
+            }
+        }
+        for (let mut r = 0; r < total; r = r + 1) { rvFree(rvGet(asg, r)); }
+        rvFree(asg);
     }
     if (cold >= 0) {
         for (let mut i = 0; i < ni; i = i + 1) { rvPush(res, 0); }
@@ -643,6 +730,7 @@ pub func raAllocX(f: LirFunc, nregs: int, ncaller: int, nsafe: int, want: int, p
     rvFree(tS);
     rvFree(tE);
     rvFree(rS);
+    rvFree(vc);
     rvFree(rE);
     rvFree(roff);
     rvFree(hA);

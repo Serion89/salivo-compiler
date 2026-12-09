@@ -31,8 +31,9 @@ long long rtstrtoptr(long long s) {
    Map object: { len, cap, entries, index, index_cap }; entries = cap x { key, value }.
    Lookups build an open-addressing index (slot = entry + 1, load <= 1/2) once a map holds 8+ keys.
    The low bit of index_cap records the key kind (0 = string contents, 1 = 64-bit identity), so a map
-   probed both ways just rebuilds. salivo_map_index_add extends the index after an insert; removals
-   discard it and the next lookup rebuilds it. Slots are verified against the entry key. */
+   probed both ways just rebuilds. salivo_map_index_add extends the index after an insert;
+   salivo_map_index_remove fixes it for a removal (backward-shift delete, no rebuild).
+   Slots are verified against the entry key. */
 typedef struct { long long len, cap, entries, index, index_cap; } SalivoMapObj;
 
 static unsigned long long shim_str_hash(const char* s) {
@@ -81,6 +82,45 @@ void salivo_c_map_index_free(long long m) { salivo_map_index_free((SalivoMapObj*
 /* Phase 8 (U2): the lookup index below is std/runtime/shims.sal on Windows and Linux (salivo_map_index_free stays here: the IR
    drop code calls it with a pointer, and wasm32 builds this file as is). */
 #if !defined(SALIVO_RT_MODULES) || (!defined(_WIN32) && !defined(__linux__))
+/* Slot of the index that holds entry i, or -1 */
+static long long shim_slot_of(SalivoMapObj* m, long long i) {
+    long long* ix = (long long*)m->index;
+    int kind = (int)(m->index_cap & 1);
+    unsigned long long mask = (unsigned long long)(m->index_cap & ~1LL) - 1;
+    for (unsigned long long h = shim_entry_hash(m, i, kind) & mask; ix[h]; h = (h + 1) & mask) {
+        if (ix[h] == i + 1) return (long long)h;
+    }
+    return -1;
+}
+
+/* Called by salivo_map_remove_at before it moves the last entry into slot idx: drops idx from the index and renames
+   the last entry's slot, so a removal costs O(1) instead of a rebuild of the whole index on the next lookup. */
+void salivo_map_index_remove(long long handle, long long idx) {
+    SalivoMapObj* m = (SalivoMapObj*)handle;
+    if (!m || !m->index) return;
+    long long* ix = (long long*)m->index;
+    int kind = (int)(m->index_cap & 1);
+    unsigned long long mask = (unsigned long long)(m->index_cap & ~1LL) - 1;
+    long long last = m->len - 1;
+    long long s = shim_slot_of(m, idx);
+    if (s < 0) { salivo_map_index_free(m); return; }
+    unsigned long long i = (unsigned long long)s, j = i;
+    for (;;) {
+        j = (j + 1) & mask;
+        long long e = ix[j];
+        if (!e) break;
+        unsigned long long k = shim_entry_hash(m, e - 1, kind) & mask;
+        int stay = i <= j ? (i < k && k <= j) : (i < k || k <= j);
+        if (!stay) { ix[i] = e; i = j; }
+    }
+    ix[i] = 0;
+    if (idx != last) {
+        long long s2 = shim_slot_of(m, last);
+        if (s2 < 0) { salivo_map_index_free(m); return; }
+        ix[s2] = idx + 1;
+    }
+}
+
 void salivo_map_index_add(long long handle, long long i) {
     SalivoMapObj* m = (SalivoMapObj*)handle;
     if (!m || !m->index) return;

@@ -2831,9 +2831,7 @@ long long salivo_run_parallel(const char* cmds) {
 char* salivo_c_file_read_string(long long handle) {
     salivo_file_settle(handle);
     if (handle < 1 || handle > MAX_FILES || !g_file_table[handle].is_active || !g_file_table[handle].fp) {
-        char* empty = (char*)malloc(1);
-        empty[0] = '\0';
-        return empty;
+        return rt_out_cstr("");
     }
     FILE* fp = g_file_table[handle].fp;
     long current_pos = ftell(fp);
@@ -2846,9 +2844,7 @@ char* salivo_c_file_read_string(long long handle) {
     size_t cap = size > 0 ? (size_t)size + 1 : 4096;
     char* buf = (char*)malloc(cap + 1);
     if (!buf) {
-        char* empty = (char*)malloc(1);
-        empty[0] = '\0';
-        return empty;
+        return rt_out_cstr("");
     }
     size_t read_bytes = 0;
     for (;;) {
@@ -3798,6 +3794,8 @@ double rtstrfloat(const char* s) {
 
 char* rtfloatstr(double val) {
     char buf[64];
+    /* every NaN prints "nan": its sign depends on who computed it (std/runtime/fmt.sal salivo_fmt_nan) */
+    if (val != val) return rt_out_str("nan", 3);
     int n = snprintf(buf, sizeof buf, "%f", val);
     return rt_out_str(buf, n < 0 ? 0 : (size_t)n < sizeof buf ? (size_t)n : sizeof buf - 1);
 }

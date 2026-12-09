@@ -20,11 +20,33 @@ extern "c" func salivo_chan_x_atoll(s: int) -> int = "atoll";
 extern "c" func salivo_chan_x_fatal() = "salivo_c_task_oom";
 
 shared let mut salivo_chan_cell: [int; 1];
+shared let mut salivo_chan_hook: [int; 1];
 
-func salivo_chan_st() -> int {
-    let t = atomicLoad(salivo_chan_cell);
-    if (t != 0) { return t; }
-    return salivo_chan_init();
+pub func salivo_chan_set_hook(f: int) {
+    atomicStore(salivo_chan_hook, f);
+}
+
+func salivo_chan_notify_recv(f: int) {
+    rtcallptr1(f, rtstrtoptr("channel_recv"));
+}
+
+func salivo_chan_take_str_as_i64(c: int, head: int) -> int {
+    let p = rtmemreadi64(c, head * 8);
+    if (p == 0) { return 0; }
+    let val = salivo_chan_x_atoll(p);
+    salivo_chan_x_free(p);
+    rtmemwritei64(c, head * 8, 0);
+    return val;
+}
+
+func salivo_chan_pop_fmt_int(val: int) -> int {
+    let tmp = salivo_chan_x_malloc(32);
+    if (tmp == 0) { return 0; }
+    let n = salivo_rtstr_fmt(tmp, val);
+    let msg = salivo_chan_x_malloc(n + 1);
+    if (msg != 0) { salivo_rtstr_copy(tmp, msg, n + 1); }
+    salivo_chan_x_free(tmp);
+    return msg;
 }
 
 func salivo_chan_init() -> int {
@@ -42,49 +64,13 @@ func salivo_chan_init() -> int {
     return fresh;
 }
 
-func salivo_chan_lock(st: int) { salivo_sync_os_mutex_lock(st); }
-func salivo_chan_unlock(st: int) { salivo_sync_os_mutex_unlock(st); }
 /// Called with the lock held: sleeps until a channel changes
 func salivo_chan_wait(st: int) { salivo_sync_os_cv_wait(st + 64, st); }
-func salivo_chan_wake(st: int) { salivo_sync_os_cv_notify_all(st + 64); }
 
-/// The slot of channel h (a handle in 1..256); the caller checked the range
-func salivo_chan_slot(st: int, h: int) -> int { return st + 128 + h * 5136; }
-
-pub func salivo_channel_create() -> int {
-    let st = salivo_chan_st();
-    salivo_chan_lock(st);
-    let mut i = 1;
-    while (i <= 256) {
-        let c = salivo_chan_slot(st, i);
-        if (rtmemreadi32(c, 5132) == 0) {
-            rtmemwritei32(c, 5120, 0);
-            rtmemwritei32(c, 5124, 0);
-            rtmemwritei32(c, 5128, 0);
-            rtmemwritei32(c, 5132, 1);
-            salivo_chan_unlock(st);
-            return i;
-        }
-        i = i + 1;
-    }
-    salivo_chan_unlock(st);
-    return 0 - 1;
-}
-
-/// Appends a message (a malloc'd copy of text, or an int) when there is room; waits while the channel is full.
-/// kind 0 string (text is the C string), 1 int (val); 0 on success, -1 on a bad or closed channel or no memory
-func salivo_chan_put(h: int, text: int, val: int, kind: int) -> int {
-    let st = salivo_chan_st();
-    salivo_chan_lock(st);
-    if (h < 1 || h > 256 || rtmemreadi32(salivo_chan_slot(st, h), 5132) == 0) {
-        salivo_chan_unlock(st);
-        return 0 - 1;
-    }
-    let c = salivo_chan_slot(st, h);
-    // a full channel blocks the sender until a receiver makes room (or the channel closes)
+func salivo_chan_put_locked_slow(st: int, c: int, text: int, val: int, kind: int) -> int {
     while (rtmemreadi32(c, 5132) != 0 && rtmemreadi32(c, 5128) >= 256) { salivo_chan_wait(st); }
     if (rtmemreadi32(c, 5132) == 0) {
-        salivo_chan_unlock(st);
+        salivo_sync_os_mutex_unlock(st);
         return 0 - 1;
     }
     let tail = rtmemreadi32(c, 5124);
@@ -94,7 +80,7 @@ func salivo_chan_put(h: int, text: int, val: int, kind: int) -> int {
         let n = salivo_rtstr_len(p);
         let copy = salivo_chan_x_malloc(n + 1);
         if (copy == 0) {
-            salivo_chan_unlock(st);
+            salivo_sync_os_mutex_unlock(st);
             return 0 - 1;
         }
         salivo_rtstr_copy(p, copy, n + 1);
@@ -106,19 +92,149 @@ func salivo_chan_put(h: int, text: int, val: int, kind: int) -> int {
         rtmemwritei64(c, 2048 + tail * 8, val);
         rtmemwritei32(c, 4096 + tail * 4, 1);
     }
-    rtmemwritei32(c, 5124, (tail + 1) % 256);
+    rtmemwritei32(c, 5124, (tail + 1) & 255);
     rtmemwritei32(c, 5128, rtmemreadi32(c, 5128) + 1);
-    salivo_chan_wake(st);
-    salivo_chan_unlock(st);
+    salivo_sync_os_cv_notify_all(st + 64);
+    salivo_sync_os_mutex_unlock(st);
     return 0;
 }
 
-pub func salivo_channel_send(h: int, msg: int) -> int {
-    return salivo_chan_put(h, msg, 0, 0);
+func salivo_chan_put_slow(st_in: int, h: int, text: int, val: int, kind: int) -> int {
+    let mut st = st_in;
+    if (st == 0) { st = salivo_chan_init(); }
+    salivo_sync_os_mutex_lock(st);
+    if (((h - 1) & (0 - 256)) != 0) {
+        salivo_sync_os_mutex_unlock(st);
+        return 0 - 1;
+    }
+    let c = st + 128 + h * 5136;
+    return salivo_chan_put_locked_slow(st, c, text, val, kind);
 }
 
+func salivo_chan_recv_locked_slow(st: int, c: int, is_i64: int) -> int {
+    while (rtmemreadi32(c, 5132) != 0 && rtmemreadi32(c, 5128) <= 0) { salivo_chan_wait(st); }
+    if (rtmemreadi32(c, 5132) == 0) {
+        salivo_sync_os_mutex_unlock(st);
+        if (is_i64 != 0) { return 0; }
+        return salivo_rtstr_out_cstr(0);
+    }
+    let head = rtmemreadi32(c, 5120);
+    let k = rtmemreadi32(c, 4096 + head * 4);
+    if (is_i64 != 0) {
+        let mut val = 0;
+        if (k == 1) {
+            val = rtmemreadi64(c, 2048 + head * 8);
+        } else {
+            val = salivo_chan_take_str_as_i64(c, head);
+        }
+        rtmemwritei32(c, 5120, (head + 1) & 255);
+        rtmemwritei32(c, 5128, rtmemreadi32(c, 5128) - 1);
+        salivo_sync_os_cv_notify_all(st + 64);
+        salivo_sync_os_mutex_unlock(st);
+        return val;
+    }
+    let mut msg = 0;
+    if (k == 1) {
+        msg = salivo_chan_pop_fmt_int(rtmemreadi64(c, 2048 + head * 8));
+    } else {
+        msg = rtmemreadi64(c, head * 8);
+        rtmemwritei64(c, head * 8, 0);
+    }
+    rtmemwritei32(c, 5120, (head + 1) & 255);
+    rtmemwritei32(c, 5128, rtmemreadi32(c, 5128) - 1);
+    salivo_sync_os_cv_notify_all(st + 64);
+    salivo_sync_os_mutex_unlock(st);
+    if (msg == 0) { return salivo_rtstr_out_cstr(0); }
+    let r = salivo_rtstr_out(msg, salivo_rtstr_len(msg));
+    salivo_chan_x_free(msg);
+    return r;
+}
+
+func salivo_chan_recv_slow(st_in: int, h: int, is_i64: int) -> int {
+    let mut st = st_in;
+    if (st == 0) { st = salivo_chan_init(); }
+    salivo_sync_os_mutex_lock(st);
+    if (((h - 1) & (0 - 256)) != 0) {
+        salivo_sync_os_mutex_unlock(st);
+        if (is_i64 != 0) { return 0; }
+        return salivo_rtstr_out_cstr(0);
+    }
+    let c = st + 128 + h * 5136;
+    return salivo_chan_recv_locked_slow(st, c, is_i64);
+}
+
+pub func salivo_channel_create() -> int {
+    let mut st = atomicLoad(salivo_chan_cell);
+    if (st == 0) { st = salivo_chan_init(); }
+    salivo_sync_os_mutex_lock(st);
+    let mut i = 1;
+    while (i <= 256) {
+        let c = st + 128 + i * 5136;
+        if (rtmemreadi32(c, 5132) == 0) {
+            rtmemwritei32(c, 5120, 0);
+            rtmemwritei32(c, 5124, 0);
+            rtmemwritei32(c, 5128, 0);
+            rtmemwritei32(c, 5132, 1);
+            salivo_sync_os_mutex_unlock(st);
+            return i;
+        }
+        i = i + 1;
+    }
+    salivo_sync_os_mutex_unlock(st);
+    return 0 - 1;
+}
+
+/// Appends a malloc'd copy of text when there is room; waits while the channel is full.
+/// Returns 0 on success, -1 on a bad or closed channel or no memory
+pub func salivo_channel_send(h: int, msg: int) -> int {
+    let st = atomicLoad(salivo_chan_cell);
+    if (st == 0) { return salivo_chan_put_slow(0, h, msg, 0, 0); }
+    if (((h - 1) & (0 - 256)) != 0) { return salivo_chan_put_slow(st, h, msg, 0, 0); }
+    salivo_sync_os_mutex_lock(st);
+    let c = st + 128 + h * 5136;
+    let count = rtmemreadi32(c, 5128);
+    if (rtmemreadi32(c, 5132) == 0) { return salivo_chan_put_locked_slow(st, c, msg, 0, 0); }
+    if (count >= 256) { return salivo_chan_put_locked_slow(st, c, msg, 0, 0); }
+    let tail = rtmemreadi32(c, 5124);
+    let mut p = msg;
+    if (p == 0) { p = rtstrtoptr(""); }
+    let n = salivo_rtstr_len(p);
+    let copy = salivo_chan_x_malloc(n + 1);
+    if (copy == 0) {
+        salivo_sync_os_mutex_unlock(st);
+        return 0 - 1;
+    }
+    salivo_rtstr_copy(p, copy, n + 1);
+    rtmemwritei64(c, tail * 8, copy);
+    rtmemwritei64(c, 2048 + tail * 8, 0);
+    rtmemwritei32(c, 4096 + tail * 4, 0);
+    rtmemwritei32(c, 5124, (tail + 1) & 255);
+    rtmemwritei32(c, 5128, count + 1);
+    salivo_sync_os_cv_notify_all(st + 64);
+    salivo_sync_os_mutex_unlock(st);
+    return 0;
+}
+
+/// Appends an int64 message when there is room; waits while the channel is full.
+/// Returns 0 on success, -1 on a bad or closed channel
 pub func salivo_channel_send_i64(h: int, val: int) -> int {
-    return salivo_chan_put(h, 0, val, 1);
+    let st = atomicLoad(salivo_chan_cell);
+    if (st == 0) { return salivo_chan_put_slow(0, h, 0, val, 1); }
+    if (((h - 1) & (0 - 256)) != 0) { return salivo_chan_put_slow(st, h, 0, val, 1); }
+    salivo_sync_os_mutex_lock(st);
+    let c = st + 128 + h * 5136;
+    let count = rtmemreadi32(c, 5128);
+    if (rtmemreadi32(c, 5132) == 0) { return salivo_chan_put_locked_slow(st, c, 0, val, 1); }
+    if (count >= 256) { return salivo_chan_put_locked_slow(st, c, 0, val, 1); }
+    let tail = rtmemreadi32(c, 5124);
+    rtmemwritei64(c, tail * 8, 0);
+    rtmemwritei64(c, 2048 + tail * 8, val);
+    rtmemwritei32(c, 4096 + tail * 4, 1);
+    rtmemwritei32(c, 5124, (tail + 1) & 255);
+    rtmemwritei32(c, 5128, count + 1);
+    salivo_sync_os_cv_notify_all(st + 64);
+    salivo_sync_os_mutex_unlock(st);
+    return 0;
 }
 
 /// Takes the head message as a malloc'd string (an int message is formatted); 0 when out of memory. Called with the lock held
@@ -127,20 +243,14 @@ func salivo_chan_pop_str(st: int, c: int) -> int {
     let head = rtmemreadi32(c, 5120);
     let mut msg = 0;
     if (rtmemreadi32(c, 4096 + head * 4) == 1) {
-        let tmp = salivo_chan_x_malloc(32);
-        if (tmp != 0) {
-            let n = salivo_rtstr_fmt(tmp, rtmemreadi64(c, 2048 + head * 8));
-            msg = salivo_chan_x_malloc(n + 1);
-            if (msg != 0) { salivo_rtstr_copy(tmp, msg, n + 1); }
-            salivo_chan_x_free(tmp);
-        }
+        msg = salivo_chan_pop_fmt_int(rtmemreadi64(c, 2048 + head * 8));
     } else {
         msg = rtmemreadi64(c, head * 8);
         rtmemwritei64(c, head * 8, 0);
     }
-    rtmemwritei32(c, 5120, (head + 1) % 256);
+    rtmemwritei32(c, 5120, (head + 1) & 255);
     rtmemwritei32(c, 5128, rtmemreadi32(c, 5128) - 1);
-    salivo_chan_wake(st);
+    salivo_sync_os_cv_notify_all(st + 64);
     return msg;
 }
 
@@ -154,67 +264,67 @@ func salivo_chan_out(msg: int) -> int {
 
 /// Blocks until a message arrives; "" once the channel is closed (or the handle is invalid)
 pub func salivo_channel_recv(h: int) -> int {
-    salivo_rt_blocking(rtstrtoptr("channel_recv"));
-    let st = salivo_chan_st();
-    salivo_chan_lock(st);
-    if (h < 1 || h > 256) {
-        salivo_chan_unlock(st);
-        return salivo_rtstr_out_cstr(0);
+    let hk = atomicLoad(salivo_chan_hook);
+    if (hk != 0) { salivo_chan_notify_recv(hk); }
+    let st = atomicLoad(salivo_chan_cell);
+    if (st == 0) { return salivo_chan_recv_slow(0, h, 0); }
+    if (((h - 1) & (0 - 256)) != 0) { return salivo_chan_recv_slow(st, h, 0); }
+    salivo_sync_os_mutex_lock(st);
+    let c = st + 128 + h * 5136;
+    let count = rtmemreadi32(c, 5128);
+    if (count <= 0) { return salivo_chan_recv_locked_slow(st, c, 0); }
+    let head = rtmemreadi32(c, 5120);
+    if (rtmemreadi32(c, 4096 + head * 4) != 0) {
+        return salivo_chan_recv_locked_slow(st, c, 0);
     }
-    let c = salivo_chan_slot(st, h);
-    while (rtmemreadi32(c, 5132) != 0 && rtmemreadi32(c, 5128) <= 0) { salivo_chan_wait(st); }
-    if (rtmemreadi32(c, 5132) == 0) {
-        salivo_chan_unlock(st);
-        return salivo_rtstr_out_cstr(0);
-    }
-    let msg = salivo_chan_pop_str(st, c);
-    salivo_chan_unlock(st);
-    return salivo_chan_out(msg);
+    let msg = rtmemreadi64(c, head * 8);
+    rtmemwritei64(c, head * 8, 0);
+    rtmemwritei32(c, 5120, (head + 1) & 255);
+    rtmemwritei32(c, 5128, count - 1);
+    salivo_sync_os_cv_notify_all(st + 64);
+    salivo_sync_os_mutex_unlock(st);
+    if (msg == 0) { return salivo_rtstr_out_cstr(0); }
+    let r = salivo_rtstr_out(msg, salivo_rtstr_len(msg));
+    salivo_chan_x_free(msg);
+    return r;
 }
 
 /// Blocks until a message arrives; 0 once the channel is closed (or the handle is invalid)
 pub func salivo_channel_recv_i64(h: int) -> int {
-    salivo_rt_blocking(rtstrtoptr("channel_recv"));
-    let st = salivo_chan_st();
-    salivo_chan_lock(st);
-    if (h < 1 || h > 256) {
-        salivo_chan_unlock(st);
-        return 0;
-    }
-    let c = salivo_chan_slot(st, h);
-    while (rtmemreadi32(c, 5132) != 0 && rtmemreadi32(c, 5128) <= 0) { salivo_chan_wait(st); }
-    if (rtmemreadi32(c, 5132) == 0) {
-        salivo_chan_unlock(st);
-        return 0;
-    }
+    let hk = atomicLoad(salivo_chan_hook);
+    if (hk != 0) { salivo_chan_notify_recv(hk); }
+    let st = atomicLoad(salivo_chan_cell);
+    if (st == 0) { return salivo_chan_recv_slow(0, h, 1); }
+    if (((h - 1) & (0 - 256)) != 0) { return salivo_chan_recv_slow(st, h, 1); }
+    salivo_sync_os_mutex_lock(st);
+    let c = st + 128 + h * 5136;
+    let count = rtmemreadi32(c, 5128);
+    if (count <= 0) { return salivo_chan_recv_locked_slow(st, c, 1); }
     let head = rtmemreadi32(c, 5120);
-    let mut val = 0;
-    if (rtmemreadi32(c, 4096 + head * 4) == 1) {
-        val = rtmemreadi64(c, 2048 + head * 8);
-    } else if (rtmemreadi64(c, head * 8) != 0) {
-        val = salivo_chan_x_atoll(rtmemreadi64(c, head * 8));
-        salivo_chan_x_free(rtmemreadi64(c, head * 8));
-        rtmemwritei64(c, head * 8, 0);
+    if (rtmemreadi32(c, 4096 + head * 4) != 1) {
+        return salivo_chan_recv_locked_slow(st, c, 1);
     }
-    rtmemwritei32(c, 5120, (head + 1) % 256);
-    rtmemwritei32(c, 5128, rtmemreadi32(c, 5128) - 1);
-    salivo_chan_wake(st);
-    salivo_chan_unlock(st);
+    let val = rtmemreadi64(c, 2048 + head * 8);
+    rtmemwritei32(c, 5120, (head + 1) & 255);
+    rtmemwritei32(c, 5128, count - 1);
+    salivo_sync_os_cv_notify_all(st + 64);
+    salivo_sync_os_mutex_unlock(st);
     return val;
 }
 
 /// The head message without taking it; "" when the channel is empty, closed or invalid. The copy is made under the lock:
 /// a concurrent recv may free the message right after unlock
 pub func salivo_channel_peek(h: int) -> string {
-    let st = salivo_chan_st();
-    salivo_chan_lock(st);
+    let mut st = atomicLoad(salivo_chan_cell);
+    if (st == 0) { st = salivo_chan_init(); }
+    salivo_sync_os_mutex_lock(st);
     if (h < 1 || h > 256) {
-        salivo_chan_unlock(st);
+        salivo_sync_os_mutex_unlock(st);
         return rtptrtostr(salivo_rtstr_out_cstr(0));
     }
-    let c = salivo_chan_slot(st, h);
+    let c = st + 128 + h * 5136;
     if (rtmemreadi32(c, 5132) == 0 || rtmemreadi32(c, 5128) <= 0) {
-        salivo_chan_unlock(st);
+        salivo_sync_os_mutex_unlock(st);
         return rtptrtostr(salivo_rtstr_out_cstr(0));
     }
     let head = rtmemreadi32(c, 5120);
@@ -222,7 +332,7 @@ pub func salivo_channel_peek(h: int) -> string {
     if (rtmemreadi32(c, 4096 + head * 4) == 1) {
         let tmp = salivo_chan_x_malloc(32);
         if (tmp == 0) {
-            salivo_chan_unlock(st);
+            salivo_sync_os_mutex_unlock(st);
             return rtptrtostr(salivo_rtstr_out_cstr(0));
         }
         let n = salivo_rtstr_fmt(tmp, rtmemreadi64(c, 2048 + head * 8));
@@ -231,42 +341,53 @@ pub func salivo_channel_peek(h: int) -> string {
     } else {
         copy = salivo_rtstr_out_cstr(rtmemreadi64(c, head * 8));
     }
-    salivo_chan_unlock(st);
+    salivo_sync_os_mutex_unlock(st);
     return rtptrtostr(copy);
 }
 
 pub func salivo_channel_size(h: int) -> int {
-    let st = salivo_chan_st();
-    salivo_chan_lock(st);
-    if (h < 1 || h > 256 || rtmemreadi32(salivo_chan_slot(st, h), 5132) == 0) {
-        salivo_chan_unlock(st);
+    let mut st = atomicLoad(salivo_chan_cell);
+    if (st == 0) { st = salivo_chan_init(); }
+    salivo_sync_os_mutex_lock(st);
+    if (((h - 1) & (0 - 256)) != 0) {
+        salivo_sync_os_mutex_unlock(st);
         return 0;
     }
-    let r = rtmemreadi32(salivo_chan_slot(st, h), 5128);
-    salivo_chan_unlock(st);
+    let c = st + 128 + h * 5136;
+    if (rtmemreadi32(c, 5132) == 0) {
+        salivo_sync_os_mutex_unlock(st);
+        return 0;
+    }
+    let r = rtmemreadi32(c, 5128);
+    salivo_sync_os_mutex_unlock(st);
     return r;
 }
 
 pub func salivo_channel_close(h: int) -> int {
-    let st = salivo_chan_st();
-    salivo_chan_lock(st);
-    if (h < 1 || h > 256 || rtmemreadi32(salivo_chan_slot(st, h), 5132) == 0) {
-        salivo_chan_unlock(st);
+    let mut st = atomicLoad(salivo_chan_cell);
+    if (st == 0) { st = salivo_chan_init(); }
+    salivo_sync_os_mutex_lock(st);
+    if (h < 1 || h > 256) {
+        salivo_sync_os_mutex_unlock(st);
         return 0 - 1;
     }
-    let c = salivo_chan_slot(st, h);
+    let c = st + 128 + h * 5136;
+    if (rtmemreadi32(c, 5132) == 0) {
+        salivo_sync_os_mutex_unlock(st);
+        return 0 - 1;
+    }
     while (rtmemreadi32(c, 5128) > 0) {
         let head = rtmemreadi32(c, 5120);
         if (rtmemreadi32(c, 4096 + head * 4) == 0 && rtmemreadi64(c, head * 8) != 0) {
             salivo_chan_x_free(rtmemreadi64(c, head * 8));
             rtmemwritei64(c, head * 8, 0);
         }
-        rtmemwritei32(c, 5120, (head + 1) % 256);
+        rtmemwritei32(c, 5120, (head + 1) & 255);
         rtmemwritei32(c, 5128, rtmemreadi32(c, 5128) - 1);
     }
     rtmemwritei32(c, 5132, 0);
-    salivo_chan_wake(st);
-    salivo_chan_unlock(st);
+    salivo_sync_os_cv_notify_all(st + 64);
+    salivo_sync_os_mutex_unlock(st);
     return 0;
 }
 
@@ -275,24 +396,25 @@ pub func salivo_channel_is_closed(h: int) -> int {
     if (h < 1 || h > 256) { return 1; }
     let t = atomicLoad(salivo_chan_cell);
     if (t == 0) { return 1; }
-    if (rtmemreadi32(salivo_chan_slot(t, h), 5132) == 0) { return 1; }
+    if (rtmemreadi32(t + 128 + h * 5136, 5132) == 0) { return 1; }
     return 0;
 }
 
 /// Takes the head message without waiting; "" when the channel is empty, closed or invalid
 pub func salivo_channel_try_recv(h: int) -> string {
-    let st = salivo_chan_st();
-    salivo_chan_lock(st);
+    let mut st = atomicLoad(salivo_chan_cell);
+    if (st == 0) { st = salivo_chan_init(); }
+    salivo_sync_os_mutex_lock(st);
     if (h < 1 || h > 256) {
-        salivo_chan_unlock(st);
+        salivo_sync_os_mutex_unlock(st);
         return rtptrtostr(salivo_rtstr_out_cstr(0));
     }
-    let c = salivo_chan_slot(st, h);
+    let c = st + 128 + h * 5136;
     if (rtmemreadi32(c, 5132) == 0 || rtmemreadi32(c, 5128) <= 0) {
-        salivo_chan_unlock(st);
+        salivo_sync_os_mutex_unlock(st);
         return rtptrtostr(salivo_rtstr_out_cstr(0));
     }
     let msg = salivo_chan_pop_str(st, c);
-    salivo_chan_unlock(st);
+    salivo_sync_os_mutex_unlock(st);
     return rtptrtostr(salivo_chan_out(msg));
 }

@@ -1206,3 +1206,446 @@ func main() -> int {
 "#;
     run_test("real_net_dns", source, "dns_ok\n", 128);
 }
+
+// ---- release bug-hunt regressions (bug02, 03, 08, 09, 10, 12, 14, 15, 18, 20) ----
+
+#[test]
+fn test_40_exponent_literals_slice_and_converters() {
+    let source = r#"
+module main;
+><salivo.std.core::{outln};
+
+func main() -> int {
+    let f = 3.99;
+    let k = 7;
+    let b = true;
+    let s = "42";
+    let i = f:int;
+    let kf = k:float;
+    outln($"{i} {kf} {b:str} {s:int} {f:int} {k:float}");
+    outln(b:str);
+    let big = 1.5e3;
+    let small = 25E-2;
+    let plain = 1.0e3;
+    outln($"{big} {small} {plain}");
+    let w = "hello world";
+    outln($"[{w:slice(0, 5)}] [{w:slice(6, 11):upper}]");
+    return 0;
+}
+"#;
+    run_test(
+        "exponent_slice_converters",
+        source,
+        "3 7.000000 true 42 3 7.000000
+true
+1500.000000 0.250000 1000.000000
+[hello] [WORLD]
+",
+        0,
+    );
+}
+
+#[test]
+fn test_41_camel_case_collection_wrappers_and_string_btree() {
+    let source = r#"
+module main;
+><salivo.std.core::{outln};
+><salivo.std.collections::{stackNew, stackPush, stackPop, heapNew, heapPush, heapPop, btreeNew, btreeput, btreelen, btreelookup};
+
+func main() -> int {
+    let mut s = stackNew<int>();
+    s = stackPush<int>(s, 4);
+    let top = stackPop<int>(s);
+    outln(top.value);
+    let mut h = heapNew<int>();
+    h = heapPush<int>(h, 5);
+    h = heapPush<int>(h, 9);
+    let best = heapPop<int>(h);
+    outln(best.value);
+    let mut bt = btreeNew<string, int>();
+    bt = btreeput<string, int>(bt, "b", 2);
+    bt = btreeput<string, int>(bt, "a", 1);
+    let mut k = "x";
+    k = k + "y";
+    bt = btreeput<string, int>(bt, k, 9);
+    bt = btreeput<string, int>(bt, "a", 10);
+    outln(btreelen<string, int>(bt));
+    outln(btreelookup<string, int>(bt, "a").value);
+    outln(btreelookup<string, int>(bt, "xy").value);
+    outln(btreelookup<string, int>(bt, "zz").is_some);
+    return 0;
+}
+"#;
+    run_test("camel_wrappers_btree", source, "4
+9
+3
+10
+9
+false
+", 0);
+}
+
+#[test]
+fn test_42_map_remove_keeps_lookups_correct_and_fast() {
+    // 20000 removes from a 80000-entry map took 26 s when each remove dropped the lookup index
+    let source = r#"
+module main;
+><salivo.std.core::{outln};
+><salivo.std.collections::{put, lookup, mapNew, mapRemove, maplen};
+
+func main() -> int {
+    let mut m = mapNew<int, int>();
+    for (let mut i = 0; i < 80000; i = i + 1) { m = put<int, int>(m, i * 7, i); }
+    for (let mut i = 0; i < 80000; i = i + 4) { m = mapRemove<int, int>(m, ((i * 37) % 80000) * 7); }
+    let mut present = 0;
+    let mut bad = 0;
+    for (let mut i = 0; i < 80000; i = i + 1) {
+        let r = lookup<int, int>(m, i * 7);
+        if (r.is_some) {
+            present = present + 1;
+            if (r.value != i) { bad = bad + 1; }
+        }
+    }
+    outln(present);
+    outln(bad);
+    outln(maplen<int, int>(m));
+    let mut s = mapNew<string, int>();
+    for (let mut i = 0; i < 200; i = i + 1) { s = put<string, int>(s, "key" + intstr(i), i); }
+    for (let mut i = 0; i < 200; i = i + 2) { s = mapRemove<string, int>(s, "key" + intstr(i)); }
+    let mut sp = 0;
+    for (let mut i = 0; i < 200; i = i + 1) {
+        if (lookup<string, int>(s, "key" + intstr(i)).is_some) { sp = sp + 1; }
+    }
+    outln(sp);
+    return 0;
+}
+"#;
+    run_test("map_remove_index", source, "60000
+0
+60000
+100
+", 0);
+}
+
+#[test]
+fn test_43_function_end_paths() {
+    let source = r#"
+module main;
+><salivo.std.core::{outln};
+
+func early(a: int) -> int {
+    if (a > 100) { return 1; } else { return 2; }
+}
+
+func forever(a: int) -> int {
+    while (true) {
+        if (a > 3) { return a; }
+        a = a + 1;
+    }
+}
+
+func tail(a: int) -> int {
+    match a {
+        1 => 10,
+        _ => 20,
+    }
+}
+
+func main() -> int {
+    outln($"{early(5)} {forever(0)} {tail(1)}");
+    return 0;
+}
+"#;
+    run_test("function_end_paths", source, "2 4 10
+", 0);
+}
+
+#[test]
+fn test_44_missing_return_is_an_error() {
+    let src = r#"
+module main;
+func f(a: int) -> int {
+    if (a > 100) { return 1; }
+}
+func main() -> int { return f(5); }
+"#;
+    run_test_with_error("missing_return", src, "Missing return statement");
+}
+
+#[test]
+fn test_45_import_of_unknown_module_is_an_error() {
+    let src = r#"
+module main;
+><salivo.std.nothere::{foo};
+func main() -> int { return 0; }
+"#;
+    run_test_with_error(
+        "import_unknown_module",
+        src,
+        "Unresolved import 'salivo.std.nothere.foo'",
+    );
+}
+
+#[test]
+fn test_46_import_of_unknown_symbol_is_an_error() {
+    let src = r#"
+module main;
+><salivo.std.core::{doesNotExist};
+func main() -> int { return 0; }
+"#;
+    run_test_with_error(
+        "import_unknown_symbol",
+        src,
+        "Module 'salivo.std.core' has no symbol 'doesNotExist'",
+    );
+}
+
+#[test]
+fn test_47_import_of_private_symbol_is_an_error() {
+    let src = r#"
+module secret;
+func hidden() -> int { return 42; }
+pub func shown() -> int { return 1; }
+
+module main;
+><secret::{hidden, shown};
+func main() -> int { return hidden() + shown(); }
+"#;
+    run_test_with_error(
+        "import_private_symbol",
+        src,
+        "Cannot import private symbol 'hidden' from module 'secret'",
+    );
+}
+
+#[test]
+fn test_48_bug04_slice_negative_start_and_bounds() {
+    let src = r#"
+module main;
+><salivo.std.core::{outln};
+
+func main() -> int {
+    let s = "hello world";
+    let norm = s:slice(0, 5);
+    let neg_start = s:slice(-3, 4);
+    let past_end = s:slice(6, 99);
+    let empty_rev = s:slice(4, 2);
+    let both_neg = s:slice(-5, -1);
+    outln($"[{norm}] [{neg_start}] [{past_end}] [{empty_rev}] [{both_neg}] {neg_start:len}");
+    return 0;
+}
+"#;
+    run_test(
+        "bug04_slice_bounds",
+        src,
+        "[hello] [hell] [world] [] [] 4\n",
+        0,
+    );
+}
+
+#[test]
+fn test_49_bug16_bug17_big_loop_strings_and_sha256() {
+    let src = r#"
+module main;
+><salivo.std.core::{outln};
+><salivo.std.strings::{len};
+><salivo.std.crypto::{sha256Hex};
+
+func build(n: int) -> string {
+    let mut out = "";
+    let mut i = 0;
+    while (i < n) {
+        out = out + "ab";
+        i = i + 1;
+    }
+    return out;
+}
+
+func main() -> int {
+    let h = build(200000);
+    outln($"{len(h)} {sha256Hex(h)}");
+    return 0;
+}
+"#;
+    run_test(
+        "bug16_17_big_loop_string",
+        src,
+        "400000 32d0c2b3bab60063363f453931e409677c44379a0a4d9908cf7f6679c8d48985\n",
+        0,
+    );
+}
+
+#[test]
+fn test_50_oom_panic_str_alloc() {
+    let ok_src = r#"
+module main;
+><salivo.std.core::{outln};
+><salivo.std.mem::{allocate, deallocate, writebyte};
+><salivo.std.strings::{StrSlice};
+
+func main() -> int {
+    let p = allocate(8, 8);
+    writebyte(p, 0, 111);
+    writebyte(p, 1, 107);
+    let v = StrSlice { ptr: p, len: 2 };
+    outln($"{v}");
+    deallocate(p, 8, 8);
+    return 0;
+}
+"#;
+    run_test("oom_str_alloc_ok", ok_src, "ok\n", 0);
+
+    let oom_src = r#"
+module main;
+><salivo.std.core::{outln};
+><salivo.std.mem::{allocate};
+><salivo.std.strings::{StrSlice};
+
+func main() -> int {
+    let p = allocate(16, 8);
+    let v = StrSlice { ptr: p, len: 4611686018427387905 };
+    outln($"{v}");
+    return 0;
+}
+"#;
+    run_test("oom_str_alloc_panic", oom_src, "panic: out of memory", 1);
+}
+
+#[test]
+fn test_51_bug09_10_14_valid_module_and_pub_imports() {
+    let src = r#"
+module helper;
+pub struct Acc { total: int }
+pub func add(a: int, b: int) -> int { return a + b; }
+func hidden() -> int { return 99; }
+
+module main;
+><salivo.std.core::{outln};
+><salivo.std.collections::{vecNew, push, veclen};
+><helper::{Acc, add};
+
+func main() -> int {
+    let a = Acc { total: add(4, 5) };
+    let mut v = vecNew<int>();
+    v = push<int>(v, a.total);
+    outln($"{a.total} {veclen<int>(v)}");
+    return 0;
+}
+"#;
+    run_test("bug09_10_14_valid_imports", src, "9 1\n", 0);
+}
+
+#[test]
+fn test_52_bug15_invalid_converter_is_an_error() {
+    let src = r#"
+module main;
+><salivo.std.core::{outln};
+func main() -> int {
+    let b = true;
+    outln($"{b:float}");
+    return 0;
+}
+"#;
+    assert_compile_error("bug15_invalid_converter", src);
+}
+
+#[test]
+fn test_53_bug02_bug03_invalid_exponent_and_slice_is_an_error() {
+    let bad_exp = r#"
+module main;
+func main() -> int {
+    let x = 1.0e;
+    return 0;
+}
+"#;
+    assert_compile_error("bug02_invalid_exponent", bad_exp);
+
+    let bad_slice = r#"
+module main;
+><salivo.std.core::{outln};
+func main() -> int {
+    let s = "hello";
+    outln($"{s:slice(0)}");
+    return 0;
+}
+"#;
+    assert_compile_error("bug03_invalid_slice_arity", bad_slice);
+}
+
+#[test]
+fn test_54_dr1_immutable_let_is_an_error() {
+    let assign_plain = r#"
+module main;
+><salivo.std.core::{outln};
+func main() -> int {
+    let x = 5;
+    x = 6;
+    outln($"{x}");
+    return 0;
+}
+"#;
+    run_test_with_error(
+        "dr1_assign_plain_let",
+        assign_plain,
+        "'x' is reassigned here but declared immutable: declare it 'let mut x' (declared on line 5)",
+    );
+
+    let compound_plain = r#"
+module main;
+func main() -> int {
+    let x = 5;
+    x += 2;
+    return x;
+}
+"#;
+    run_test_with_error(
+        "dr1_compound_plain_let",
+        compound_plain,
+        "'x' is reassigned here but declared immutable: declare it 'let mut x' (declared on line 4)",
+    );
+
+    let push_plain = r#"
+module main;
+><salivo.std.collections::{vecNew, push};
+func main() -> int {
+    let v = vecNew<int>();
+    v = push<int>(v, 1);
+    return 0;
+}
+"#;
+    run_test_with_error(
+        "dr1_push_plain_let",
+        push_plain,
+        "'v' is reassigned here but declared immutable: declare it 'let mut v' (declared on line 5)",
+    );
+}
+
+#[test]
+fn test_55_dr1_mut_fields_push_shadowing_allowed() {
+    let src = r#"
+module main;
+><salivo.std.core::{outln};
+><salivo.std.collections::{vecNew, push, get, veclen};
+
+struct BoxVal { val: int }
+
+func main() -> int {
+    let mut a = 1;
+    a = 2;
+    a += 3;
+    let p = BoxVal { val: 10 };
+    p.val = 20;
+    let mut v = vecNew<int>();
+    v = push<int>(v, 42);
+    let mut shadow_outer = 7;
+    if (true) {
+        let shadow_outer = 9;
+        outln($"{shadow_outer}");
+    }
+    shadow_outer = 8;
+    outln($"{a} {p.val} {veclen<int>(v)} {get<int>(v, 0)} {shadow_outer}");
+    return 0;
+}
+"#;
+    run_test("dr1_mut_fields_push_shadowing", src, "9\n5 20 1 42 8\n", 0);
+}

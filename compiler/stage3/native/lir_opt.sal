@@ -3538,6 +3538,21 @@ func loPure(op: int) -> bool {
     return op == OP_ADDRSYM || op == OP_ADDRSLOT || op == OP_GEP || op == OP_TLSADDR || op == OP_LOAD;
 }
 
+/// Whether instruction i is a division or remainder by a constant that cannot trap (not 0, and for the
+/// signed forms not -1): then LICM and CSE may treat it as pure. divArg is the divisor vreg (through
+/// the walk's representatives); defI maps a vreg to its defining instruction. SALIVO_KILN_DIVPURE=0 off.
+func loPureDivK(f: LirFunc, defI: int, i: int, divArg: int) -> bool {
+    let op = lirOp(f, i);
+    if (op != OP_SDIV && op != OP_UDIV && op != OP_SREM && op != OP_UREM) { return false; }
+    if (divArg < 0 || divArg >= rvLen(defI) || env("SALIVO_KILN_DIVPURE", "1") == "0") { return false; }
+    let j = rvGet(defI, divArg);
+    if (j < 0 || lirOp(f, j) != OP_ICONST) { return false; }
+    let c = lirImm(f, j);
+    if (c == 0) { return false; }
+    if ((op == OP_SDIV || op == OP_SREM) && c == -1) { return false; }
+    return true;
+}
+
 /// Whether an instruction may write memory (ends the current memory generation).
 func loClobbers(op: int) -> bool {
     if (op == OP_LOAD || op == OP_BR || op == OP_CBR || op == OP_SWITCH || op == OP_RET) { return false; }
@@ -3967,7 +3982,7 @@ pub func loMagic(a: int, l: int) -> int {
 }
 
 /// Whether isel may use BMI2 `mulx`: SALIVO_KILN_BMI2=1, or unset under `sf --native` on a CPU with it.
-func loBmi2() -> bool {
+pub func loBmi2() -> bool {
     let b = env("SALIVO_KILN_BMI2", "");
     return b == "1" || (b == "" && env("SALIVO_NATIVE", "0") == "1" && env("SALIVO_CPU_BMI2", "0") == "1");
 }
@@ -3976,7 +3991,8 @@ func loBmi2() -> bool {
 /// needs rax and rdx) gets the multiplier as a third operand: loGepSplit hoists that constant out of
 /// the loop and lir_ra may keep it in a register, where isel's `mulx` reads it (no movabs per
 /// iteration). One constant per value and block.
-func loMagicK(f: LirFunc) {
+func loMagicK(f: LirFunc, wide: bool) -> bool {
+    let mut did = false;
     let dep = loLoopDepths(f);
     let nv = lirNumVregs(f);
     let defI = rvFilled(nv, -1);
@@ -3995,10 +4011,15 @@ func loMagicK(f: LirFunc) {
         let mut i = lirFirst(f, b);
         while (i >= 0) {
             let nx = lirNext(f, i);
-            if ((lirOp(f, i) == OP_UDIV || lirOp(f, i) == OP_UREM) && lirTy(f, i) == T_I64 && lirImm(f, i) == 2 && lirNArgs(f, i) == 2 && rvGet(dep, b) > 0) {
+            // wide (SALIVO_KILN_MAGICREG): also the signed forms (imm 0), whose isel multiplies by the same constant
+            let un = (lirOp(f, i) == OP_UDIV || lirOp(f, i) == OP_UREM) && lirImm(f, i) == 2;
+            let sg = wide && (lirOp(f, i) == OP_SDIV || lirOp(f, i) == OP_SREM) && lirImm(f, i) == 0;
+            if ((un || sg) && lirTy(f, i) == T_I64 && lirNArgs(f, i) == 2 && rvGet(dep, b) > 0) {
                 let ci = rvGet(defI, lirArg(f, i, 1));
-                if (ci >= 0 && lirOp(f, ci) == OP_ICONST && lirImm(f, ci) >= 3 && lirImm(f, ci) <= 2147483648) {
-                    let c = lirImm(f, ci);
+                let mut c = 0;
+                if (ci >= 0 && lirOp(f, ci) == OP_ICONST) { c = lirImm(f, ci); }
+                if (sg && c < 0) { c = 0 - c; }
+                if (c >= 3 && c <= 2147483647 && (!wide || (c & (c - 1)) != 0)) {
                     let mut l = 0;
                     while ((1 << l) < c) { l = l + 1; }
                     let m = loMagic(c, l);
@@ -4017,6 +4038,7 @@ func loMagicK(f: LirFunc) {
                     rvPush(ops, lirArg(f, i, 1));
                     rvPush(ops, kv);
                     loSetArgs(f, i, ops);
+                    did = true;
                 }
             }
             i = nx;
@@ -4026,6 +4048,7 @@ func loMagicK(f: LirFunc) {
     rvFree(seen);
     rvFree(dep);
     rvFree(defI);
+    return did;
 }
 
 /// One pass over the dominator tree: folding, CSE, range facts, constant branches. Returns
@@ -4117,9 +4140,9 @@ func loWalk(m: LirModule, f: LirFunc) -> bool {
                 } else if (op == OP_CALL && strlenSym >= 0 && lirSymOf(f, i) == strlenSym && lirNArgs(f, i) == 1 && d >= 0) {
                     let n = loConstStrlen(f, x, lirArg(f, i, 0));
                     if (n >= 0) { loMakeConst(f, i, lirVregType(f, d), n); }
-                } else if (op == OP_SDIV || op == OP_SREM || op == OP_UDIV || op == OP_UREM) {
+                } else if ((op == OP_SDIV || op == OP_SREM || op == OP_UDIV || op == OP_UREM) && !loPureDivK(f, x.defI, i, loFind(x.rep, lirArg(f, i, 1)))) {
                     loFold(f, x, i, factI, factT);
-                } else if (d >= 0 && loPure(op)) {
+                } else if (d >= 0 && (loPure(op) || (lirNArgs(f, i) >= 2 && loPureDivK(f, x.defI, i, loFind(x.rep, lirArg(f, i, 1)))))) {
                     let r = loFold(f, x, i, factI, factT);
                     if (r >= 0 && r != d) {
                         rvSet(x.rep, d, r);
@@ -4243,11 +4266,12 @@ func loDefs(f: LirFunc) -> LoDefs {
 /// or computed inside by pure instructions from such values. A load qualifies only for the length
 /// read of a Vec header (`load (select (icmp eq p, 0), @sym, p)`), which never faults: the loop has
 /// no stores or calls, and a non-null Vec handle always points at a live header.
-func loInvariant(f: LirFunc, d: LoDefs, inLoop: int, v: int, depth: int) -> bool { return loInv(f, d, inLoop, v, depth, true, 0); }
+func loInvariant(f: LirFunc, d: LoDefs, inLoop: int, v: int, depth: int) -> bool { return loInv(f, d, inLoop, v, depth, true, 0, false); }
 
 /// loInvariant; loads count only when loads is true (the loop writes no memory but Vec elements):
 /// Vec header lengths, and the loads marked in okl (instruction flags, 0 none: Vec data pointers).
-func loInv(f: LirFunc, d: LoDefs, inLoop: int, v: int, depth: int, loads: bool, okl: int) -> bool {
+/// dk: a division by a non-trapping constant counts as pure (loPureDivK).
+func loInv(f: LirFunc, d: LoDefs, inLoop: int, v: int, depth: int, loads: bool, okl: int, dk: bool) -> bool {
     // vregs newer than d were built in the preheader (loViaEmpty)
     if (v >= rvLen(d.blk)) { return true; }
     let b = rvGet(d.blk, v);
@@ -4255,10 +4279,10 @@ func loInv(f: LirFunc, d: LoDefs, inLoop: int, v: int, depth: int, loads: bool, 
     let i = rvGet(d.ins, v);
     if (i < 0 || depth > 12) { return false; }
     let op = lirOp(f, i);
-    if (!loPure(op) || op == OP_ADDRSLOT) { return false; }
+    if ((!loPure(op) && !(dk && lirNArgs(f, i) >= 2 && loPureDivK(f, d.ins, i, lirArg(f, i, 1)))) || op == OP_ADDRSLOT) { return false; }
     if (op == OP_LOAD && !(loads && (loSafeHeader(f, d, lirArg(f, i, 0)) || (okl != 0 && i < rvLen(okl) && rvGet(okl, i) == 1)))) { return false; }
     for (let mut k = 0; k < lirNArgs(f, i); k = k + 1) {
-        if (!loInv(f, d, inLoop, lirArg(f, i, k), depth + 1, loads, okl)) { return false; }
+        if (!loInv(f, d, inLoop, lirArg(f, i, k), depth + 1, loads, okl, dk)) { return false; }
     }
     return true;
 }
@@ -6561,7 +6585,7 @@ func loDce(f: LirFunc) {
                 loEdges(f, eOff, eK, eP, fill, fget(f, F_POOL, base + 3 + nt), base + 5 + nt, fget(f, F_POOL, base + 4 + nt));
             } else if (op == OP_SWITCH) {
                 loMarkLive(liveV, work, fget(f, F_POOL, base));
-            } else if (!(loPure(op) && lirDst(f, i) >= 0)) {
+            } else if (!((loPure(op) || (lirNArgs(f, i) >= 2 && loPureDivK(f, defI, i, lirArg(f, i, 1)))) && lirDst(f, i) >= 0)) {
                 loVregPos(f, i, pos);
                 for (let mut q = 0; q < rvLen(pos); q = q + 1) { loMarkLive(liveV, work, fget(f, F_POOL, rvGet(pos, q))); }
             }
@@ -6603,7 +6627,7 @@ func loDce(f: LirFunc) {
                     drop = d1 || d2;
                 }
                 if (drop) { loSetArgs(f, i, ops); }
-            } else if (loPure(op) && lirDst(f, i) >= 0 && rvGet(liveV, lirDst(f, i)) == 0) {
+            } else if ((loPure(op) || (lirNArgs(f, i) >= 2 && loPureDivK(f, defI, i, lirArg(f, i, 1)))) && lirDst(f, i) >= 0 && rvGet(liveV, lirDst(f, i)) == 0) {
                 loUnlink(f, i);
             }
             i = next;
@@ -6740,7 +6764,20 @@ func loRenumber(f: LirFunc) {
 /// Addresses wrap, so the split is exact. Only when geps are the add's only readers, so it dies (loDce).
 /// Constants that fit no imm32 move to the preheader too (loLicm leaves constants, isel
 /// rematerializes them: a movabs per iteration, as for intarith's `i / 3` multiplier).
-func loGepSplit(f: LirFunc) -> bool {
+/// Insertion point in preheader `pre` for hoisted pure ops (keeps `icmp + cbr` adjacent).
+func loGsPrePoint(f: LirFunc, pre: int) -> int {
+    let pt = lirLast(f, pre);
+    if (pt >= 0 && lirOp(f, pt) == OP_CBR) {
+        let pv = fget(f, F_IPREV, pt);
+        if (pv >= 0 && lirOp(f, pv) == OP_ICMP && lirDst(f, pv) == lirArg(f, pt, 0)) { return pv; }
+    }
+    return pt;
+}
+
+func loGepSplit(f: LirFunc) -> bool { return loGepSplitX(f, false); }
+
+/// loGepSplit; kOnly: only the constants move (and equal ones of a preheader merge): what loMagicK needs.
+func loGepSplitX(f: LirFunc, kOnly: bool) -> bool {
     let g = loCfg(f);
     let nb = lirNumBlocks(f);
     let nv = lirNumVregs(f);
@@ -6776,27 +6813,49 @@ func loGepSplit(f: LirFunc) -> bool {
     let inLoop = rvFilled(nb, 0);
     let work = rvNew();
     let made = rvNew();
+    let kmade = rvNew();
+    let krep = rvFilled(nv, -1);
     let mut did = false;
     for (let mut q = rvLen(g.rpo) - 1; q >= 0; q = q - 1) {
         let pre = loLoopBody(f, g, rvGet(g.rpo, q), inLoop, work);
         if (pre >= 0) {
             rvTruncate(made, 0);
+            rvTruncate(kmade, 0);
             for (let mut k = 0; k < lirNumLaid(f); k = k + 1) {
                 let b = lirLaid(f, k);
                 if (rvGet(inLoop, b) == 1) {
                     let mut i = lirFirst(f, b);
                     while (i >= 0) {
                         let nx = lirNext(f, i);
-                        if (lirOp(f, i) == OP_ICONST && (lirTy(f, i) == T_I64 || lirTy(f, i) == T_PTR) && (lirImm(f, i) < 0 - 2147483648 || lirImm(f, i) > 2147483647)) {
+                        // a constant an inner loop already replaced (krep set) stays in the body until
+                        // the rewrite: never pick it as an outer loop's kept copy, or the kept inner
+                        // copy becomes its duplicate and krep holds a cycle (loFind never returns)
+                        if (lirOp(f, i) == OP_ICONST && (lirTy(f, i) == T_I64 || lirTy(f, i) == T_PTR) && (lirImm(f, i) < 0 - 2147483648 || lirImm(f, i) > 2147483647) && rvGet(krep, lirDst(f, i)) < 0) {
                             // a constant no instruction takes as an imm32 (loDivMagic's multiplier):
                             // one movabs in the preheader, which lir_ra may keep in a register
-                            loMoveBefore(f, i, lirLast(f, pre));
-                            rvSet(defB, lirDst(f, i), pre);
+                            let mut dup = -1;
+                            if (kOnly) {
+                                for (let mut e = 0; e < rvLen(kmade) && dup < 0; e = e + 3) {
+                                    if (rvGet(kmade, e) == lirImm(f, i) && rvGet(kmade, e + 1) == lirTy(f, i)) { dup = rvGet(kmade, e + 2); }
+                                }
+                            }
+                            if (dup >= 0) {
+                                rvSet(krep, lirDst(f, i), dup);
+                            } else {
+                                loMoveBefore(f, i, loGsPrePoint(f, pre));
+                                rvSet(defB, lirDst(f, i), pre);
+                                if (kOnly) {
+                                    rvPush(kmade, lirImm(f, i));
+                                    rvPush(kmade, lirTy(f, i));
+                                    rvPush(kmade, lirDst(f, i));
+                                }
+                            }
                             did = true;
-                        } else if (lirOp(f, i) == OP_GEP && lirNArgs(f, i) == 2) {
+                        } else if (!kOnly && lirOp(f, i) == OP_GEP && lirNArgs(f, i) == 2) {
                             let base = lirArg(f, i, 0);
-                            let ai = rvGet(defI, lirArg(f, i, 1));
                             let iv = lirArg(f, i, 1);
+                            let mut ai = -1;
+                            if (iv >= 0 && iv < rvLen(defI)) { ai = rvGet(defI, iv); }
                             if (ai >= 0 && lirOp(f, ai) == OP_ADD && lirTy(f, ai) == T_I64 && rvGet(uses, iv) == rvGet(gepIdx, iv) && loGsInv(defB, inLoop, base)) {
                                 let x0 = lirArg(f, ai, 0);
                                 let x1 = lirArg(f, ai, 1);
@@ -6818,9 +6877,13 @@ func loGepSplit(f: LirFunc) -> bool {
                                     }
                                     if (nd < 0) {
                                         nd = lirNewVreg(f, T_PTR);
-                                        let pt = lirLast(f, pre);
+                                        let pt = loGsPrePoint(f, pre);
                                         let gi = lirAppend(f, pre, OP_GEP, T_PTR, nd, push<int>(push<int>(vecNew<int>(), base), xv), 0, lirImm2(f, i), -1);
                                         loMoveBefore(f, gi, pt);
+                                        rvPush(defB, pre);
+                                        rvPush(defI, gi);
+                                        rvPush(uses, 1);
+                                        rvPush(gepIdx, 0);
                                         rvPush(made, base);
                                         rvPush(made, xv);
                                         rvPush(made, lirImm2(f, i));
@@ -6828,6 +6891,41 @@ func loGepSplit(f: LirFunc) -> bool {
                                     }
                                     fset(f, F_POOL, fget(f, F_IA, i), nd);
                                     fset(f, F_POOL, fget(f, F_IA, i) + 1, yv);
+                                    did = true;
+                                }
+                            } else if (ai >= 0 && lirOp(f, ai) == OP_SUB && lirTy(f, ai) == T_I64 && rvGet(uses, iv) == rvGet(gepIdx, iv) && loGsInv(defB, inLoop, base) && env("SALIVO_KILN_GSSUB", "1") != "0") {
+                                let x0 = lirArg(f, ai, 0);
+                                let x1 = lirArg(f, ai, 1);
+                                if (!loGsInv(defB, inLoop, x0) && loGsInv(defB, inLoop, x1)) {
+                                    // gep(base, v - inv, scale) -> gep(gep(base, -inv, scale), v, scale)
+                                    let sc = lirImm2(f, i);
+                                    let mut nd = -1;
+                                    for (let mut e = 0; e < rvLen(made) && nd < 0; e = e + 4) {
+                                        if (rvGet(made, e) == base && rvGet(made, e + 1) == x1 && rvGet(made, e + 2) == 0 - sc) { nd = rvGet(made, e + 3); }
+                                    }
+                                    if (nd < 0) {
+                                        let pt = loGsPrePoint(f, pre);
+                                        let neg = lirNewVreg(f, T_I64);
+                                        let ni = lirAppend(f, pre, OP_NEG, T_I64, neg, push<int>(vecNew<int>(), x1), 0, 0, -1);
+                                        loMoveBefore(f, ni, pt);
+                                        rvPush(defB, pre);
+                                        rvPush(defI, ni);
+                                        rvPush(uses, 1);
+                                        rvPush(gepIdx, 1);
+                                        nd = lirNewVreg(f, T_PTR);
+                                        let gi = lirAppend(f, pre, OP_GEP, T_PTR, nd, push<int>(push<int>(vecNew<int>(), base), neg), 0, sc, -1);
+                                        loMoveBefore(f, gi, pt);
+                                        rvPush(defB, pre);
+                                        rvPush(defI, gi);
+                                        rvPush(uses, 1);
+                                        rvPush(gepIdx, 0);
+                                        rvPush(made, base);
+                                        rvPush(made, x1);
+                                        rvPush(made, 0 - sc);
+                                        rvPush(made, nd);
+                                    }
+                                    fset(f, F_POOL, fget(f, F_IA, i), nd);
+                                    fset(f, F_POOL, fget(f, F_IA, i) + 1, x0);
                                     did = true;
                                 }
                             }
@@ -6838,11 +6936,14 @@ func loGepSplit(f: LirFunc) -> bool {
             }
         }
     }
+    if (kOnly && did) { loRewrite(f, krep); }
     rvFree(defB);
     rvFree(defI);
     rvFree(inLoop);
     rvFree(work);
     rvFree(made);
+    rvFree(kmade);
+    rvFree(krep);
     rvFree(uses);
     rvFree(gepIdx);
     loCfgFree(g);
@@ -6865,7 +6966,9 @@ func loLoopBody(f: LirFunc, g: LoCfg, h: int, inLoop: int, work: int) -> int {
             npre = npre + 1;
         }
     }
-    if (!back || npre != 1 || lirOp(f, lirLast(f, pre)) != OP_BR) { return -1; }
+    if (!back || npre != 1) { return -1; }
+    let lt = lirOp(f, lirLast(f, pre));
+    if (lt != OP_BR && (lt != OP_CBR || env("SALIVO_KILN_GSSUB", "1") == "0")) { return -1; }
     for (let mut b = 0; b < rvLen(inLoop); b = b + 1) { rvSet(inLoop, b, 0); }
     rvSet(inLoop, h, 1);
     for (let mut e = rvGet(g.pOff, h); e < rvGet(g.pOff, h + 1); e = e + 1) {
@@ -6960,7 +7063,7 @@ func loLicm(m: LirModule, f: LirFunc) -> bool {
                     while (i >= 0) {
                         let v = lirDst(f, i);
                         let op = lirOp(f, i);
-                        if (v >= 0 && v < nv && loPure(op) && op != OP_ICONST && op != OP_FCONST && op != OP_ADDRSLOT && loInv(f, d, inLoop, v, 0, !mem, okl)) {
+                        if (v >= 0 && v < nv && (loPure(op) || (lirNArgs(f, i) >= 2 && loPureDivK(f, d.ins, i, lirArg(f, i, 1)))) && op != OP_ICONST && op != OP_FCONST && op != OP_ADDRSLOT && loInv(f, d, inLoop, v, 0, !mem, okl, true)) {
                             rvSet(rep, v, loHoist(f, d, inLoop, memo, pre, v));
                             did = true;
                         }
@@ -7766,6 +7869,68 @@ func loIfConvert(f: LirFunc) -> bool {
     return did;
 }
 
+/// Whether two pointer vregs address the same element (identical vreg or matching GEP(base, idx, imm, scale)).
+func loIfSameAddr(f: LirFunc, d: LoDefs, pa: int, pb: int) -> bool {
+    if (pa == pb) { return true; }
+    if (pa < 0 || pb < 0 || pa >= rvLen(d.ins) || pb >= rvLen(d.ins)) { return false; }
+    let ga = rvGet(d.ins, pa);
+    let gb = rvGet(d.ins, pb);
+    if (ga < 0 || gb < 0 || lirOp(f, ga) != OP_GEP || lirOp(f, gb) != OP_GEP || lirNArgs(f, ga) != 2 || lirNArgs(f, gb) != 2) { return false; }
+    if (lirArg(f, ga, 0) != lirArg(f, gb, 0) || lirImm(f, ga) != lirImm(f, gb) || lirImm2(f, ga) != lirImm2(f, gb)) { return false; }
+    let ia = lirArg(f, ga, 1);
+    let ib = lirArg(f, gb, 1);
+    if (ia == ib) { return true; }
+    if (ia < 0 || ib < 0 || ia >= rvLen(d.ins) || ib >= rvLen(d.ins)) { return false; }
+    let dia = rvGet(d.ins, ia);
+    let dib = rvGet(d.ins, ib);
+    if (dia >= 0 && dib >= 0 && lirOp(f, dia) == OP_ADD && lirOp(f, dib) == OP_ADD && lirNArgs(f, dia) == 2 && lirNArgs(f, dib) == 2) {
+        let a0 = lirArg(f, dia, 0);
+        let a1 = lirArg(f, dia, 1);
+        let b0 = lirArg(f, dib, 0);
+        let b1 = lirArg(f, dib, 1);
+        return (a0 == b0 && a1 == b1) || (a0 == b1 && a1 == b0);
+    }
+    return false;
+}
+
+/// The single OP_STORE of arm x when x has one predecessor, no parameters, only speculable ops plus
+/// that one non-float store (cost <= LO_IFCVT_COST), and ends in br to another block; else -1.
+func loIfStoreArm(f: LirFunc, d: LoDefs, npred: int, x: int) -> int {
+    if (rvGet(npred, x) != 1 || lirBlockParamCount(f, x) != 0) { return -1; }
+    let mut st = -1;
+    let mut cost = 0;
+    let mut i = lirFirst(f, x);
+    while (i >= 0 && lirOp(f, i) != OP_BR) {
+        if (lirOp(f, i) == OP_STORE) {
+            if (st >= 0 || lirNArgs(f, i) != 2 || lirIsFloat(lirTy(f, i))) { return -1; }
+            st = i;
+            cost = cost + 1;
+        } else if (!loSpeculable(f, d, i)) {
+            return -1;
+        } else if (lirOp(f, i) != OP_ICONST) {
+            cost = cost + 1;
+        }
+        i = lirNext(f, i);
+    }
+    if (i < 0 || lirArg(f, i, 0) == x || st < 0 || cost > LO_IFCVT_COST) { return -1; }
+    return st;
+}
+
+/// Dominating OP_LOAD in block b matching st's address and type, with no store/call/atomic between it and cbr_i; else -1.
+func loIfDomLoad(f: LirFunc, d: LoDefs, b: int, cbr_i: int, st: int) -> int {
+    let sty = lirTy(f, st);
+    let simm = lirImm(f, st);
+    let sp = lirArg(f, st, 1);
+    let mut cur = fget(f, F_IPREV, cbr_i);
+    while (cur >= 0) {
+        let op = lirOp(f, cur);
+        if (op == OP_LOAD && lirTy(f, cur) == sty && lirImm(f, cur) == simm && loIfSameAddr(f, d, lirArg(f, cur, 0), sp)) { return cur; }
+        if (op == OP_STORE || op == OP_VSTORE || op == OP_CALL || op == OP_CALLIND || op == OP_ATOMIC || op == OP_FENCE || op == OP_MEMCPY || op == OP_MEMSET || op == OP_MEMMOVE) { return -1; }
+        cur = fget(f, F_IPREV, cur);
+    }
+    return -1;
+}
+
 func loIfOne(f: LirFunc, d: LoDefs, npred: int, b: int, i: int, ops: int) -> bool {
     let off = fget(f, F_IA, i);
     let c = lirArg(f, i, 0);
@@ -7773,7 +7938,8 @@ func loIfOne(f: LirFunc, d: LoDefs, npred: int, b: int, i: int, ops: int) -> boo
     let nt = lirArg(f, i, 2);
     let fb = lirArg(f, i, 3 + nt);
     let nf = lirArg(f, i, 4 + nt);
-    if (t == fb) { return false; }
+    let same = t == fb && t != b && nt > 0 && nt == nf && env("SALIVO_KILN_ARGMIN", "1") != "0";
+    if (t == fb && !same) { return false; }
     // each side: an arm block (its br's target and args) or the edge itself
     let mut jT = t;
     let mut aT = off + 3;
@@ -7797,7 +7963,41 @@ func loIfOne(f: LirFunc, d: LoDefs, npred: int, b: int, i: int, ops: int) -> boo
         cF = loArmCost(f, d, npred, fb);
         armF = true;
     }
-    if (jT != jF || jT == b || (!armT && !armF) || cT + cF > LO_IFCVT_COST) { return false; }
+    // a guarded store whose address is already loaded in b becomes select(c, new, old) + unconditional store
+    let mut stT = -1;
+    let mut stF = -1;
+    let mut ld = -1;
+    if (!armT && nt == 0 && env("SALIVO_KILN_IFST", "1") != "0") {
+        stT = loIfStoreArm(f, d, npred, t);
+        if (stT >= 0) {
+            ld = loIfDomLoad(f, d, b, i, stT);
+            if (ld >= 0) {
+                let bi = lirLast(f, t);
+                jT = lirArg(f, bi, 0);
+                aT = fget(f, F_IA, bi) + 2;
+                cT = 1;
+                armT = true;
+            } else {
+                stT = -1;
+            }
+        }
+    }
+    if (stT < 0 && !armF && nf == 0 && env("SALIVO_KILN_IFST", "1") != "0") {
+        stF = loIfStoreArm(f, d, npred, fb);
+        if (stF >= 0) {
+            ld = loIfDomLoad(f, d, b, i, stF);
+            if (ld >= 0) {
+                let bi = lirLast(f, fb);
+                jF = lirArg(f, bi, 0);
+                aF = fget(f, F_IA, bi) + 2;
+                cF = 1;
+                armF = true;
+            } else {
+                stF = -1;
+            }
+        }
+    }
+    if (jT != jF || jT == b || (!armT && !armF && !same) || cT + cF > LO_IFCVT_COST) { return false; }
     let n = lirBlockParamCount(f, jT);
     let mut sel = 0;
     for (let mut q = 0; q < n; q = q + 1) {
@@ -7806,15 +8006,31 @@ func loIfOne(f: LirFunc, d: LoDefs, npred: int, b: int, i: int, ops: int) -> boo
             sel = sel + 1;
         }
     }
-    if (sel > LO_IFCVT_SELECTS) { return false; }
+    let mut extra = 0;
+    if (stT >= 0 || stF >= 0) { extra = 1; }
+    if (sel + extra > LO_IFCVT_SELECTS) { return false; }
     // the arms go above the compare that feeds the cbr (and an x % 2^k it tests), so isel still
     // fuses them: rem + icmp into test, icmp + select into cmp + cmov
     let mut at = i;
-    let ci = rvGet(d.ins, c);
+    let mut ci = -1;
+    if (c >= 0 && c < rvLen(d.ins)) { ci = rvGet(d.ins, c); }
     if (ci >= 0 && fget(f, F_IBLK, ci) == b && lirOp(f, ci) == OP_ICMP && loArmsFree(f, armT, t, armF, fb, ci, i)) {
         at = ci;
         let pi = fget(f, F_IPREV, ci);
         if (pi >= 0 && (lirOp(f, pi) == OP_SREM || lirOp(f, pi) == OP_UREM) && lirDst(f, pi) == lirArg(f, ci, 0) && !loArmsUse(f, armT, t, armF, fb, lirDst(f, pi))) { at = pi; }
+    }
+    let mut st = stT;
+    if (st < 0) { st = stF; }
+    let mut st_val = -1;
+    let mut st_ptr = -1;
+    let mut st_ty = 0;
+    let mut st_imm = 0;
+    if (st >= 0) {
+        st_val = lirArg(f, st, 0);
+        st_ptr = lirArg(f, st, 1);
+        st_ty = lirTy(f, st);
+        st_imm = lirImm(f, st);
+        loUnlink(f, st);
     }
     if (armT) { loHoistArm(f, t, at); }
     if (armF) { loHoistArm(f, fb, at); }
@@ -7838,6 +8054,24 @@ func loIfOne(f: LirFunc, d: LoDefs, npred: int, b: int, i: int, ops: int) -> boo
             loLinkBefore(f, si, i);
             rvPush(ops, v);
         }
+    }
+    if (st >= 0) {
+        let old_v = lirDst(f, ld);
+        let mut vt = st_val;
+        let mut vf = old_v;
+        if (stF >= 0) {
+            vt = old_v;
+            vf = st_val;
+        }
+        let sv = lirNewVreg(f, st_ty);
+        let sa = push<int>(push<int>(push<int>(vecNew<int>(), c), vt), vf);
+        let si = lirAppend(f, b, OP_SELECT, st_ty, sv, sa, 0, 0, -1);
+        loUnlink(f, si);
+        loLinkBefore(f, si, i);
+        let nsa = push<int>(push<int>(vecNew<int>(), sv), st_ptr);
+        let nst = lirAppend(f, b, OP_STORE, st_ty, -1, nsa, st_imm, 0, -1);
+        loUnlink(f, nst);
+        loLinkBefore(f, nst, i);
     }
     fset(f, F_IOP, i, OP_BR);
     loSetArgs(f, i, ops);
@@ -7878,7 +8112,9 @@ func loEqConstTests(f: LirFunc) -> int {
     let bit = rvFilled(nv, 0);
     let eqk = rvFilled(nv, 0);
     let layb = env("SALIVO_KILN_LAYB", "1") != "0";
-    for (let mut pass = 0; pass < 2; pass = pass + 1) {
+    // three passes: constants, then masks, then compares, so the result does not depend on block order (an
+    // inlined callee's continuation block laid after the loop held the shared `iconst 1`: 02_collatz, 66_binary_gcd)
+    for (let mut pass = 0; pass < 3; pass = pass + 1) {
         for (let mut k = 0; k < lirNumLaid(f); k = k + 1) {
             let mut i = lirFirst(f, lirLaid(f, k));
             while (i >= 0) {
@@ -7888,13 +8124,13 @@ func loEqConstTests(f: LirFunc) -> int {
                     rvSet(kv, d, lirImm(f, i));
                 }
                 // `x & 2^k`: a bit test (parity) is not a skewed one: bit[d] = the single-bit mask
-                if (pass == 0 && d >= 0 && lirOp(f, i) == OP_AND && lirNArgs(f, i) == 2) {
+                if (pass == 1 && d >= 0 && lirOp(f, i) == OP_AND && lirNArgs(f, i) == 2) {
                     for (let mut q = 0; q < 2; q = q + 1) {
                         let m = lirArg(f, i, q);
                         if (rvGet(kon, m) == 1 && rvGet(kv, m) > 0 && (rvGet(kv, m) & (rvGet(kv, m) - 1)) == 0) { rvSet(bit, d, rvGet(kv, m)); }
                     }
                 }
-                if (pass == 1 && d >= 0 && lirOp(f, i) == OP_ICMP && (lirImm(f, i) == P_EQ || lirImm(f, i) == P_NE)) {
+                if (pass == 2 && d >= 0 && lirOp(f, i) == OP_ICMP && (lirImm(f, i) == P_EQ || lirImm(f, i) == P_NE)) {
                     let a0 = lirArg(f, i, 0);
                     let a1 = lirArg(f, i, 1);
                     let mut isbit = false;
@@ -8391,6 +8627,13 @@ const LO_VC_MM: int = 6;           // B mode x * m (aux = m) read only by loDivM
 const LO_VC_SKIP: int = 7;         // the exit test, stores
 const LO_VC_ACC: int = 8;          // I64 mode: a loop-carried accumulator (a vector in V)
 const LO_VC_ACCOP: int = 9;        // I64 mode: its update acc' = acc op y (op add, xor, and, or)
+const LO_VC_MASK: int = 10;        // I64 mode: an icmp of lane values, a lane vector of all ones or zero (AVX-512)
+const LO_VC_ACCIN: int = 11;       // I64 mode: `acc op y` read only by the select of its accumulator (LO_VC_ACCSEL)
+const LO_VC_ACCSEL: int = 12;      // I64 mode: acc' = select(c, acc op y, acc) or select(c, acc, acc op y)
+const LO_VEC_SIVS: int = 2;        // most secondary induction parameters (p' = p + invariant, p read in the loop) of one loop
+const LO_RD_SIV: int = -1;         // a loVecRd entry's operation for a secondary induction parameter p' = p + step
+const LO_RD_SIVN: int = -2;        // and for p' = p - step (any operation below zero is a secondary induction parameter)
+const LO_VH: int = 1152921504606846976;   // 2^60: the largest value bound the I64 mode tracks (no sum or product of two can wrap)
 
 /// Vectorizes one counting self-loop x (counter iv from i0 by 1 while iv + 1 < n, n invariant, no
 /// other block parameter) whose memory accesses are `gep B, idx, s, d` with B invariant, idx iv or
@@ -8423,7 +8666,7 @@ func loVec(m: LirModule, f: LirFunc, al: int, vd: int) -> bool {
     for (let mut k = 0; k < nl && !done; k = k + 1) {
         let x = lirLaid(f, k);
         let t = lirLast(f, x);
-        if (x != lirEntry(f) && t >= 0 && lirOp(f, t) == OP_CBR && loNumPreds(g, x) == 2 && lirBlockParamCount(f, x) >= 1 && lirBlockParamCount(f, x) <= 1 + LO_VEC_ACCS) {
+        if (x != lirEntry(f) && t >= 0 && lirOp(f, t) == OP_CBR && loNumPreds(g, x) == 2 && lirBlockParamCount(f, x) >= 1 && lirBlockParamCount(f, x) <= 1 + LO_VEC_ACCS + LO_VEC_SIVS) {
             done = loVecLoop(m, f, g, x, t, defB, defI, al, vd);
         }
     }
@@ -8460,6 +8703,90 @@ func loVecMagic16(d: int, hi: int) -> int {
         if (m < 65536 && (m * d - p) * hi < p) { return t * 65536 + m; }
     }
     return -1;
+}
+
+/// I64 mode, division by the constant k (1 <= k < 2^31) of x in [0, hi], hi < 2^32: p * 2^32 + m for the
+/// smallest p in [0, 62] with m = ceil(2^p / k) < 2^32 and (m k - 2^p) hi < 2^p, so that
+/// floor(x / k) = (x m) >> p, the product of two values below 2^32 (loVecMagic16's proof: x m / 2^p =
+/// x / k + x e / (k 2^p) with e = m k - 2^p < k, and x e < 2^p keeps the fraction under 1 / k). -1 when
+/// none (m k < 2^62 + 2^31 and e hi < 2^63, so nothing here wraps).
+func loVecMagic64(k: int, hi: int) -> int {
+    for (let mut p = 0; p <= 62; p = p + 1) {
+        let pw = 1 << p;
+        let m = (pw - 1) / k + 1;
+        if (m < 4294967296 && (m * k - pw) * hi < pw) { return p * 4294967296 + m; }
+    }
+    return -1;
+}
+
+/// l = ceil(log2 k) for the 33-bit multiplier scheme of x < 2^32 (loVecDiv64) when k is no power of two and
+/// 3 <= k < 2^31, else -1.
+func loVecMagicL(k: int) -> int {
+    if (k < 3 || k > 2147483647 || (k & (k - 1)) == 0) { return -1; }
+    if (k > 1073741824) { return 31; }
+    let mut l = 2;
+    while ((1 << l) < k) { l = l + 1; }
+    return l;
+}
+
+/// Whether the lanes of x in [0, hi] divide by the constant k exactly (loVecDiv64): a power of two (a shift
+/// or a mask), or hi < 2^32 and one of the two magic multiplier schemes applies.
+func loVecDivOk(k: int, hi: int) -> bool {
+    if (k < 1 || k >= 2147483648 || hi < 0) { return false; }
+    if ((k & (k - 1)) == 0) { return true; }
+    return hi < 4294967296 && (loVecMagic64(k, hi) >= 0 || loVecMagicL(k) >= 0);
+}
+
+/// The splat of constant c in G (cached in sp as value, vreg pairs), i64 lanes.
+func loVecSplat64(f: LirFunc, gw: int, c: int, sp: int, vt: int) -> int {
+    for (let mut q = 0; q < rvLen(sp); q = q + 2) {
+        if (rvGet(sp, q) == c) { return rvGet(sp, q + 1); }
+    }
+    let d = loVecNew(f, gw, OP_VSPLAT, vt, T_I64, 0, loBcK(f, gw, c), -1);
+    rvPush(sp, c);
+    rvPush(sp, d);
+    return d;
+}
+
+/// x / k (rem: x % k) on i64 lanes xv of values in [0, hi] (loVecDivOk). A power of two is a shift or a
+/// mask. Else floor(x / k) is the high part of a multiply of the low 32 bits (vpmuludq): (x m) >> p
+/// (loVecMagic64), or, when no such m below 2^32 is exact up to hi, the 33-bit multiplier
+/// m = ceil(2^(32 + l) / k) = 2^32 + m' of the unsigned divide by constants (l = ceil(log2 k)):
+/// t = (x m') >> 32, floor(x / k) = (t + ((x - t) >> 1)) >> (l - 1). The remainder is x - floor(x / k) k.
+func loVecDiv64(f: LirFunc, vb: int, gw: int, vt: int, xv: int, k: int, hi: int, rem: bool, sp: int) -> int {
+    if ((k & (k - 1)) == 0) {
+        if (rem) { return loVecNew(f, vb, OP_VOP, vt, T_I64, OP_AND, xv, loVecSplat64(f, gw, k - 1, sp, vt)); }
+        let mut s = 0;
+        while ((1 << s) < k) { s = s + 1; }
+        if (s == 0) { return xv; }
+        return loVecNew(f, vb, OP_VOP, vt, T_I64, OP_LSHR, xv, loBcK(f, gw, s));
+    }
+    let mg = loVecMagic64(k, hi);
+    let mut q = xv;
+    if (mg >= 0) {
+        q = loVecNew(f, vb, OP_VOP, vt, T_I64, LV_MULU32, xv, loVecSplat64(f, gw, mg % 4294967296, sp, vt));
+        if (mg / 4294967296 > 0) { q = loVecNew(f, vb, OP_VOP, vt, T_I64, OP_LSHR, q, loBcK(f, gw, mg / 4294967296)); }
+    } else {
+        let l = loVecMagicL(k);
+        let mut mp = 0;
+        if (l == 31) {
+            // ceil(2^63 / k) - 2^32 without forming 1 << 63 (signed i64 min)
+            let p62 = 4611686018427387904;
+            let q0 = p62 / k;
+            let r0 = p62 % k;
+            let mut cr = 0;
+            if (r0 > 0) { cr = (2 * r0 - 1) / k + 1; }
+            mp = 2 * q0 + cr - 4294967296;
+        } else {
+            mp = ((1 << (32 + l)) - 1) / k + 1 - 4294967296;
+        }
+        let t = loVecNew(f, vb, OP_VOP, vt, T_I64, OP_LSHR, loVecNew(f, vb, OP_VOP, vt, T_I64, LV_MULU32, xv, loVecSplat64(f, gw, mp, sp, vt)), loBcK(f, gw, 32));
+        let u = loVecNew(f, vb, OP_VOP, vt, T_I64, OP_LSHR, loVecNew(f, vb, OP_VOP, vt, T_I64, OP_SUB, xv, t), loBcK(f, gw, 1));
+        q = loVecNew(f, vb, OP_VOP, vt, T_I64, OP_ADD, t, u);
+        if (l > 1) { q = loVecNew(f, vb, OP_VOP, vt, T_I64, OP_LSHR, q, loBcK(f, gw, l - 1)); }
+    }
+    if (!rem) { return q; }
+    return loVecNew(f, vb, OP_VOP, vt, T_I64, OP_SUB, xv, loVecNew(f, vb, OP_VOP, vt, T_I64, LV_MULU32, q, loVecSplat64(f, gw, k, sp, vt)));
 }
 
 /// B mode: the class of integer instruction i (its range into rlo/rhi), or 0 when it has no lane form.
@@ -8553,21 +8880,106 @@ func loVecI64Kind(f: LirFunc, x: int, v: int, defB: int, cls: int) -> int {
     return 0;
 }
 
+/// I64 mode: an upper bound of the value of lane operand v, which is nonnegative: v itself when a
+/// constant, else the bound loVecClassify recorded in rhi. -1 when v may be negative or no bound is known.
+func loVecHi(f: LirFunc, defI: int, rhi: int, v: int) -> int {
+    if (loCfIsK(f, defI, v)) {
+        let k = lirImm(f, rvGet(defI, v));
+        if (k >= 0 && k <= LO_VH) { return k; }
+        return -1;
+    }
+    return rvGet(rhi, v);
+}
+
+/// The smallest 2^k - 1 at least h (h at most 2^60).
+func loVecBitMax(h: int) -> int {
+    let mut m = 1;
+    while (m <= h) { m = m * 2; }
+    return m - 1;
+}
+
+/// I64 mode: a bound of `a op b` (nonnegative, at most 2^60) from the operands' bounds ha and hb (-1:
+/// unknown or maybe negative), or -1. cb is b's value when it is a constant, else -1. A bound is only
+/// given where the exact result cannot wrap, so the bound holds for the wrapping lane result too.
+func loVecHiBin(op: int, ha: int, hb: int, cb: int) -> int {
+    if (op == OP_ADD) {
+        if (ha >= 0 && hb >= 0 && ha + hb <= LO_VH) { return ha + hb; }
+        return -1;
+    }
+    if (op == OP_MUL) {
+        if (ha >= 0 && hb >= 0 && (ha == 0 || hb <= LO_VH / ha)) { return ha * hb; }
+        return -1;
+    }
+    if (op == OP_AND) {
+        // a nonnegative operand bounds the result, whatever the other is
+        if (ha >= 0 && hb >= 0) {
+            if (ha < hb) { return ha; }
+            return hb;
+        }
+        if (ha >= 0) { return ha; }
+        return hb;
+    }
+    if (op == OP_OR || op == OP_XOR) {
+        if (ha < 0 || hb < 0) { return -1; }
+        if (ha > hb) { return loVecBitMax(ha); }
+        return loVecBitMax(hb);
+    }
+    if (cb < 0 || cb > 63) { return -1; }
+    if (op == OP_SHL) {
+        if (ha >= 0 && cb <= 60 && ha <= (LO_VH >> cb)) { return ha << cb; }
+        return -1;
+    }
+    if (op == OP_LSHR) {
+        if (ha >= 0) { return ha >> cb; }
+        // a negative operand shifts in zeros: below 2^(64 - cb)
+        if (cb >= 4) { return (1 << (64 - cb)) - 1; }
+        return -1;
+    }
+    if (op == OP_ASHR) {
+        if (ha >= 0) { return ha >> cb; }
+        return -1;
+    }
+    return -1;
+}
+
 /// I64 mode: the class of integer instruction i: LO_VC_L for a lane operation (add, sub, mul, and, or,
-/// xor of lane values, counter values and invariants), LO_VC_ACCOP for an accumulator's update
+/// xor of lane values, counter values and invariants; shifts by a constant), LO_VC_ACCOP for an accumulator's update
 /// `acc op y` (op add, xor, and, or: associative and commutative under wrapping, so the vector
 /// accumulator may add the elements in any order), 0 when it has no lane form. A counter value used
-/// as data is flagged in rlo (loVecChunks then builds its lanes). A multiply needs AVX-512DQ.
-func loVecI64Op(f: LirFunc, x: int, i: int, defB: int, defI: int, cls: int, rlo: int) -> int {
+/// as data is flagged in rlo (loVecChunks then builds its lanes). A multiply needs AVX-512DQ. A lane
+/// result's bound (nonnegative, see loVecHi) goes to rhi.
+func loVecI64Op(f: LirFunc, x: int, i: int, defB: int, defI: int, cls: int, rlo: int, rhi: int) -> int {
     let op = lirOp(f, i);
-    if (lirDst(f, i) < 0 || lirTy(f, i) != T_I64 || lirNArgs(f, i) != 2) { return 0; }
+    let d = lirDst(f, i);
+    if (op == OP_SELECT || op == OP_ICMP) { return loVecI64Sel(f, x, i, defB, defI, cls, rlo, rhi); }
+    if (d < 0 || lirTy(f, i) != T_I64 || lirNArgs(f, i) != 2) { return 0; }
     let a = lirArg(f, i, 0);
     let b = lirArg(f, i, 1);
-    if (op == OP_SHL) {
-        // x << c with c a constant in [0, 64) is x * 2^c modulo 2^64: a multiply (loVecOp)
+    if (op == OP_SHL || op == OP_LSHR || op == OP_ASHR) {
+        // x << c is x * 2^c modulo 2^64: a multiply (loVecOp). x >> c with c a constant in [0, 64) is a lane
+        // shift; an arithmetic one of a value that is not known to be nonnegative needs vpsraq (loVecRd)
         let ka = loVecI64Kind(f, x, a, defB, cls);
         if (!loCfIsK(f, defI, b) || lirImm(f, rvGet(defI, b)) < 0 || lirImm(f, rvGet(defI, b)) > 63 || (ka != 1 && ka != 2)) { return 0; }
+        if (op != OP_SHL && env("SALIVO_KILN_VSHR", "1") == "0") { return 0; }
         if (ka == 2) { rvSet(rlo, a, 1); }
+        rvSet(rhi, d, loVecHiBin(op, loVecHi(f, defI, rhi, a), -1, lirImm(f, rvGet(defI, b))));
+        return LO_VC_L;
+    }
+    if (op == OP_UDIV || op == OP_SDIV || op == OP_UREM || op == OP_SREM) {
+        // x / k, x % k for a constant k > 0 and x proved in [0, hi] (loVecDivOk): the sign does not matter
+        let ka = loVecI64Kind(f, x, a, defB, cls);
+        if (env("SALIVO_KILN_VDIV", "1") == "0" || !loCfIsK(f, defI, b) || (ka != 1 && ka != 2)) { return 0; }
+        let k = lirImm(f, rvGet(defI, b));
+        let h = loVecHi(f, defI, rhi, a);
+        if (!loVecDivOk(k, h)) { return 0; }
+        if (ka == 2) { rvSet(rlo, a, 1); }
+        if (op == OP_UDIV || op == OP_SDIV) {
+            rvSet(rhi, d, h / k);
+        } else if (h < k - 1) {
+            rvSet(rhi, d, h);
+        } else {
+            rvSet(rhi, d, k - 1);
+        }
         return LO_VC_L;
     }
     if (op != OP_ADD && op != OP_SUB && op != OP_MUL && op != OP_AND && op != OP_OR && op != OP_XOR) { return 0; }
@@ -8581,6 +8993,55 @@ func loVecI64Op(f: LirFunc, x: int, i: int, defB: int, defI: int, cls: int, rlo:
         return LO_VC_ACCOP;
     }
     if (ka == 3 && kb == 3) { return 0; }
+    rvSet(rhi, d, loVecHiBin(op, loVecHi(f, defI, rhi, a), loVecHi(f, defI, rhi, b), -1));
+    return LO_VC_L;
+}
+
+/// I64 mode: the class of an icmp or select (AVX-512 only, SALIVO_KILN_VSEL=0 off). `icmp pred a, b` of i64 lane
+/// values (counter values and invariants too, not two invariants) is LO_VC_MASK, a lane vector of all ones or
+/// zero. `select c, a, b` with c a mask is a lane value, or, when one arm is an accumulator p and the other
+/// `p op y` (op add, xor, or: identity 0), the accumulator's update LO_VC_ACCSEL: p' = p op (c ? y : 0).
+func loVecI64Sel(f: LirFunc, x: int, i: int, defB: int, defI: int, cls: int, rlo: int, rhi: int) -> int {
+    let op = lirOp(f, i);
+    let d = lirDst(f, i);
+    if (d < 0 || env("SALIVO_KILN_VSEL", "1") == "0") { return 0; }
+    if (op == OP_ICMP) {
+        if (lirTy(f, i) != T_I64 || lirNArgs(f, i) != 2) { return 0; }
+        let ka = loVecI64Kind(f, x, lirArg(f, i, 0), defB, cls);
+        let kb = loVecI64Kind(f, x, lirArg(f, i, 1), defB, cls);
+        if (ka == 0 || kb == 0 || ka == 4 || kb == 4 || (ka == 3 && kb == 3)) { return 0; }
+        if (ka == 2) { rvSet(rlo, lirArg(f, i, 0), 1); }
+        if (kb == 2) { rvSet(rlo, lirArg(f, i, 1), 1); }
+        return LO_VC_MASK;
+    }
+    if (lirTy(f, i) != T_I64 || lirNArgs(f, i) != 3 || rvGet(cls, lirArg(f, i, 0)) != LO_VC_MASK) { return 0; }
+    let a = lirArg(f, i, 1);
+    let b = lirArg(f, i, 2);
+    let ka = loVecI64Kind(f, x, a, defB, cls);
+    let kb = loVecI64Kind(f, x, b, defB, cls);
+    if ((ka == 4) != (kb == 4)) {
+        // the accumulator select: the other arm is the one instruction `p op y`
+        let mut s = b;
+        let mut p = a;
+        if (kb == 4) {
+            s = a;
+            p = b;
+        }
+        let si = rvGet(defI, s);
+        if (rvGet(cls, s) != LO_VC_ACCOP || si < 0) { return 0; }
+        let so = lirOp(f, si);
+        if ((so != OP_ADD && so != OP_XOR && so != OP_OR) || ((lirArg(f, si, 0) == p) == (lirArg(f, si, 1) == p))) { return 0; }
+        rvSet(cls, s, LO_VC_ACCIN);
+        return LO_VC_ACCSEL;
+    }
+    if (ka == 0 || kb == 0 || ka == 4 || kb == 4) { return 0; }
+    if (ka == 2) { rvSet(rlo, a, 1); }
+    if (kb == 2) { rvSet(rlo, b, 1); }
+    let ha = loVecHi(f, defI, rhi, a);
+    let hb = loVecHi(f, defI, rhi, b);
+    if (ha >= 0 && hb >= 0) {
+        if (ha > hb) { rvSet(rhi, d, ha); } else { rvSet(rhi, d, hb); }
+    }
     return LO_VC_L;
 }
 
@@ -8600,40 +9061,118 @@ func loVecAvail512() -> bool {
     return !nat && a5 == "" && a2 == "";
 }
 
-/// I64 mode: the reduction record [K, ivq, hasMul, (parameter index, op, identity) per accumulator] of
-/// loop x (counter parameter ivq, back edge arguments from position co), or -1 when a parameter is no
-/// accumulator: its update `an = p op y` must be the one instruction of class LO_VC_ACCOP naming it.
-func loVecRd(f: LirFunc, x: int, t: int, co: int, ivq: int, defB: int, defI: int, cls: int) -> int {
+/// I64 mode: the vreg that parameter q of loop pre-header edge `pre` passes to x, or -1 when x has several entry edges.
+func loVecStart(f: LirFunc, pre: int, x: int, q: int) -> int {
+    let inc = rvNew();
+    loIncoming(f, pre, x, q, inc);
+    let mut r = -1;
+    if (rvLen(inc) == 1) { r = rvGet(inc, 0); }
+    rvFree(inc);
+    return r;
+}
+
+/// I64 mode: whether parameter q (p, passed on as an at position co + q of the back edge) is a secondary
+/// induction variable of loop x (terminator t): an = p + c with c a constant or defined outside x, an read
+/// nowhere else, and p read by another instruction of the loop (else it is a plain accumulator, loVecRd).
+/// Its lanes are then start + c * (counter - counter start): strength reduction had turned i * c into it.
+func loVecSiv(f: LirFunc, x: int, t: int, co: int, q: int, p: int, defB: int, defI: int) -> bool {
+    if (env("SALIVO_KILN_VSIV", "1") == "0" || lirVregType(f, p) != T_I64) { return false; }
+    let an = lirArg(f, t, co + q);
+    let di = rvGet(defI, an);
+    if (an == p || di < 0 || rvGet(defB, an) != x || (lirOp(f, di) != OP_ADD && lirOp(f, di) != OP_SUB) || lirTy(f, di) != T_I64) { return false; }
+    let a0 = lirArg(f, di, 0);
+    let a1 = lirArg(f, di, 1);
+    if ((a0 == p) == (a1 == p) || (lirOp(f, di) == OP_SUB && a0 != p)) { return false; }
+    let mut c = a0;
+    if (c == p) { c = a1; }
+    if (!loCfIsK(f, defI, c) && rvGet(defB, c) == x) { return false; }
+    let mut other = false;
+    let mut i = lirFirst(f, x);
+    while (i != t) {
+        for (let mut k = 0; k < lirNArgs(f, i); k = k + 1) {
+            if (lirArg(f, i, k) == an) { return false; }
+            if (lirArg(f, i, k) == p && i != di) { other = true; }
+        }
+        i = lirNext(f, i);
+    }
+    // (the exit edge may pass an on: x runs the last iteration, so it passes the right value)
+    if (lirArg(f, t, 0) == an) { return false; }
+    let np = lirBlockParamCount(f, x);
+    for (let mut k = 0; k < np; k = k + 1) {
+        if (lirArg(f, t, co + k) == an && k != q) { return false; }
+    }
+    return other;
+}
+
+/// I64 mode: the reduction record [K, ivq, needs512, (parameter index, op, identity) per parameter other
+/// than the counter] of loop x (counter parameter ivq, back edge arguments from position co), or -1.
+/// A parameter is an accumulator when its update `an = p op y` is the one instruction of class
+/// LO_VC_ACCOP naming it (identity: the vector accumulator's start), or a secondary induction variable
+/// (rlo 2, op LO_RD_SIV, identity: its step vreg). needs512 (1) when a lane op exists at 512 bits only:
+/// a multiply, a shift left, an arithmetic shift right of a value not known to be nonnegative (vpsraq).
+func loVecRd(f: LirFunc, x: int, t: int, co: int, ivq: int, defB: int, defI: int, cls: int, rlo: int, rhi: int) -> int {
     let np = lirBlockParamCount(f, x);
     let rd = rvNew();
     rvPush(rd, np - 1);
     rvPush(rd, ivq);
     rvPush(rd, 0);
     let mut ok = true;
+    let mut nsiv = 0;
     for (let mut q = 0; q < np && ok; q = q + 1) {
         if (q != ivq) {
             let p = lirBlockParam(f, x, q);
             let an = lirArg(f, t, co + q);
             let di = rvGet(defI, an);
-            ok = lirVregType(f, p) == T_I64 && an != p && di >= 0 && rvGet(defB, an) == x && rvGet(cls, an) == LO_VC_ACCOP;
-            if (ok) { ok = (lirArg(f, di, 0) == p) != (lirArg(f, di, 1) == p); }
-            if (ok) {
-                let op = lirOp(f, di);
-                rvPush(rd, q);
-                rvPush(rd, op);
-                if (op == OP_AND) { rvPush(rd, -1); } else { rvPush(rd, 0); }
+            if (rvGet(rlo, p) == 2) {
+                ok = di >= 0 && rvGet(defB, an) == x && rvGet(cls, an) == LO_VC_L;
+                if (ok) {
+                    let mut c = lirArg(f, di, 0);
+                    if (c == p) { c = lirArg(f, di, 1); }
+                    rvPush(rd, q);
+                    if (lirOp(f, di) == OP_SUB) { rvPush(rd, LO_RD_SIVN); } else { rvPush(rd, LO_RD_SIV); }
+                    rvPush(rd, c);
+                    // (the update is not computed in V: the lanes come from the counter)
+                    rvSet(rlo, an, 3);
+                    nsiv = nsiv + 1;
+                }
+            } else {
+                ok = lirVregType(f, p) == T_I64 && an != p && di >= 0 && rvGet(defB, an) == x && (rvGet(cls, an) == LO_VC_ACCOP || rvGet(cls, an) == LO_VC_ACCSEL);
+                let mut op = 0;
+                if (ok && rvGet(cls, an) == LO_VC_ACCSEL) {
+                    // select(c, p, p op y) or select(c, p op y, p): the operation of the arm that is not p
+                    ok = (lirArg(f, di, 1) == p) != (lirArg(f, di, 2) == p);
+                    if (ok) {
+                        let mut s = lirArg(f, di, 1);
+                        if (s == p) { s = lirArg(f, di, 2); }
+                        op = lirOp(f, rvGet(defI, s));
+                    }
+                } else if (ok) {
+                    ok = (lirArg(f, di, 0) == p) != (lirArg(f, di, 1) == p);
+                    op = lirOp(f, di);
+                }
+                if (ok) {
+                    rvPush(rd, q);
+                    rvPush(rd, op);
+                    if (op == OP_AND) { rvPush(rd, -1); } else { rvPush(rd, 0); }
+                }
             }
         }
     }
-    // as many updates as accumulators, and one use of each accumulator
+    // as many updates as accumulators
     let mut nacc = 0;
     let mut i = lirFirst(f, x);
     while (i != t) {
-        if (lirDst(f, i) >= 0 && rvGet(cls, lirDst(f, i)) == LO_VC_ACCOP) { nacc = nacc + 1; }
-        if (lirOp(f, i) == OP_MUL || lirOp(f, i) == OP_SHL) { rvSet(rd, 2, 1); }
+        let op = lirOp(f, i);
+        let d = lirDst(f, i);
+        if (d >= 0 && (rvGet(cls, d) == LO_VC_ACCOP || rvGet(cls, d) == LO_VC_ACCSEL)) { nacc = nacc + 1; }
+        if (op == OP_MUL || op == OP_SHL) { rvSet(rd, 2, 1); }
+        if (d >= 0 && rvGet(cls, d) == LO_VC_MASK) { rvSet(rd, 2, 1); }
+        if (op == OP_ASHR && d >= 0 && rvGet(cls, d) == LO_VC_L && loVecHi(f, defI, rhi, lirArg(f, i, 0)) < 0) { rvSet(rd, 2, 1); }
         i = lirNext(f, i);
     }
-    if (nacc != np - 1) { ok = false; }
+    // (the lanes of a secondary induction variable need a multiply by the step)
+    if (nsiv > 0) { rvSet(rd, 2, 1); }
+    if (nacc != np - 1 - nsiv || nacc > LO_VEC_ACCS || nsiv > LO_VEC_SIVS) { ok = false; }
     if (!ok) {
         rvFree(rd);
         return -1;
@@ -8664,6 +9203,12 @@ func loVecClassify(f: LirFunc, x: int, t: int, c: int, mode: int, defB: int, def
             if (loVecInv(x, o, defB, cls)) {
                 k = LO_VC_IDX;
                 rvSet(aux, d, o);
+                // (I64 mode) the bound of iv + an invariant
+                if (mode == LO_VM_I64) {
+                    let mut iq = a;
+                    if (o == a) { iq = b; }
+                    rvSet(rhi, d, loVecHiBin(OP_ADD, rvGet(rhi, iq), loVecHi(f, defI, rhi, o), -1));
+                }
             }
         } else if (op == OP_GEP && loVecInv(x, a, defB, cls) && rvGet(cls, b) == LO_VC_IDX) {
             k = LO_VC_ADDR;
@@ -8689,7 +9234,7 @@ func loVecClassify(f: LirFunc, x: int, t: int, c: int, mode: int, defB: int, def
         } else if (mode == LO_VM_B) {
             k = loVecIntOp(f, x, i, defB, defI, cls, aux, rlo, rhi);
         }
-        if (k == 0 && mode == LO_VM_I64) { k = loVecI64Op(f, x, i, defB, defI, cls, rlo); }
+        if (k == 0 && mode == LO_VM_I64) { k = loVecI64Op(f, x, i, defB, defI, cls, rlo, rhi); }
         if (k == 0) { return false; }
         if (d >= 0) { rvSet(cls, d, k); }
         i = lirNext(f, i);
@@ -8815,17 +9360,53 @@ func loVecLoop(m: LirModule, f: LirFunc, g: LoCfg, x: int, t: int, defB: int, de
     let cls = rvFilled(nv, 0);
     let aux = rvFilled(nv, -1);
     let rlo = rvFilled(nv, 0);
-    let rhi = rvFilled(nv, 0);
+    // (I64 mode: rhi holds value bounds, -1 for unknown or maybe negative; B mode: the lane ranges' upper ends)
+    let mut rfill = 0;
+    if (mode == LO_VM_I64) { rfill = -1; }
+    let rhi = rvFilled(nv, rfill);
     rvSet(cls, iv, LO_VC_IDX);
     if (mode == LO_VM_I64) {
+        // the counter's bound when its start and n are constants (the lanes of V run elements below n), and
+        // the secondary induction parameters (lanes start + c * (counter - counter start)) with theirs
+        let k0v = loVecStart(f, pre, x, ivq);
+        let mut k0 = -1;
+        let mut kn = -1;
+        if (loCfIsK(f, defI, k0v) && loCfIsK(f, defI, n)) {
+            k0 = lirImm(f, rvGet(defI, k0v));
+            kn = lirImm(f, rvGet(defI, n));
+            if (k0 >= 0 && k0 <= LO_VH && kn >= 1 && kn <= LO_VH) { rvSet(rhi, iv, kn - 1); } else { k0 = -1; }
+        }
         for (let mut q = 0; q < np; q = q + 1) {
-            if (q != ivq) { rvSet(cls, lirBlockParam(f, x, q), LO_VC_ACC); }
+            let p = lirBlockParam(f, x, q);
+            if (q != ivq && loVecSiv(f, x, t, co, q, p, defB, defI)) {
+                rvSet(cls, p, LO_VC_L);
+                rvSet(rlo, p, 2);
+                // p = p0 + c * (iv - k0) for iv in [k0, kn - 1]
+                let p0v = loVecStart(f, pre, x, q);
+                let di = rvGet(defI, lirArg(f, t, co + q));
+                let mut cv = lirArg(f, di, 0);
+                if (cv == p) { cv = lirArg(f, di, 1); }
+                if (k0 >= 0 && lirOp(f, di) == OP_ADD && loCfIsK(f, defI, p0v) && loCfIsK(f, defI, cv)) {
+                    let p0 = lirImm(f, rvGet(defI, p0v));
+                    let c = lirImm(f, rvGet(defI, cv));
+                    let m = kn - 1 - k0;
+                    if (p0 >= 0 && p0 <= LO_VH && c >= 0 && c <= LO_VH) {
+                        if (m <= 0) {
+                            rvSet(rhi, p, p0);
+                        } else if (c <= LO_VH / m && p0 + c * m <= LO_VH) {
+                            rvSet(rhi, p, p0 + c * m);
+                        }
+                    }
+                }
+            } else if (q != ivq) {
+                rvSet(cls, p, LO_VC_ACC);
+            }
         }
     }
     let mut ok = loVecClassify(f, x, t, c, mode, defB, defI, cls, aux, rlo, rhi) && loVecPairs(f, x, t, cls, aux, defI, al) >= 0;
     let mut rd = -1;
     if (ok && mode == LO_VM_I64) {
-        rd = loVecRd(f, x, t, co, ivq, defB, defI, cls);
+        rd = loVecRd(f, x, t, co, ivq, defB, defI, cls, rlo, rhi);
         ok = rd >= 0 && (rvGet(rd, 2) == 0 || loVecAvail512());
     } else if (ok) {
         rd = rvNew();
@@ -9098,7 +9679,7 @@ func loVecBuild(m: LirModule, f: LirFunc, x: int, t: int, pre: int, n: int, mode
     if (mode == LO_VM_I64) {
         let mut need = false;
         for (let mut v = 0; v < nv; v = v + 1) {
-            if (rvGet(rlo, v) == 1) { need = true; }
+            if (rvGet(rlo, v) == 1 || rvGet(rlo, v) == 2) { need = true; }
         }
         if (need) { iota = loVecIotaSym(m); }
     }
@@ -9107,6 +9688,8 @@ func loVecBuild(m: LirModule, f: LirFunc, x: int, t: int, pre: int, n: int, mode
     rvPush(vx, rd);
     rvPush(vx, rvNew());
     rvPush(vx, iota);
+    // (the lanes of the secondary induction parameters: per entry, the entry index, base, step, step * lanes)
+    rvPush(vx, rvNew());
     let bc = rvNew();
     let gws = rvNew();
     for (let mut vi = 0; vi < rvLen(vts); vi = vi + 1) {
@@ -9137,6 +9720,7 @@ func loVecBuild(m: LirModule, f: LirFunc, x: int, t: int, pre: int, n: int, mode
     if (fb >= 0) { rvFree(fb); }
     if (env("SALIVO_KILN_REPORT", "") == "1") { outln(loVecLabel(mode, vf * kmax)); }
     rvFree(rvGet(vx, 2));
+    rvFree(rvGet(vx, 4));
     rvFree(vx);
     rvFree(gps);
     if (ea >= 0) { rvFree(ea); }
@@ -9292,7 +9876,9 @@ func loVecFold(f: LirFunc, b: int, vt: int, wide: int, v: int, op: int, g: int) 
 /// reduction as a parameter, starting at the operator's identity in every lane. When V is done, H
 /// folds each to a scalar and combines it with the reduction's start value (add, xor, and, or: any
 /// order of the elements gives the same wrapping result), and x runs the rest from the counter V
-/// reached: there are no narrower tail chunks, so x runs up to U * VF iterations.
+/// reached: there are no narrower tail chunks, so x runs up to U * VF iterations. A secondary
+/// induction parameter has no vector parameter: V rebuilds its lanes from the counter (vx[4], see
+/// loVecChunks) and H passes x its start + step * (counter V reached - counter start).
 func loVecVariantRd(f: LirFunc, gb: int, gw: int, x: int, t: int, gps: int, nn: int, ok: int, ex: int, vt: int, vf: int, wide: int, mode: int, lane: int, defB: int, defI: int, kmap: int, cls: int, aux: int, rhi: int, bc: int, vx: int) {
     let nv = rvLen(defB);
     let rd = rvGet(vx, 1);
@@ -9305,11 +9891,26 @@ func loVecVariantRd(f: LirFunc, gb: int, gw: int, x: int, t: int, gps: int, nn: 
     let j = lirNewVreg(f, T_I64);
     let va = rvGet(vx, 2);
     rvTruncate(va, 0);
+    let siv = rvGet(vx, 4);
+    rvTruncate(siv, 0);
     let mut vps = push<int>(vecNew<int>(), j);
+    let mut io = -1;
     for (let mut k = 0; k < kk; k = k + 1) {
-        let v = lirNewVreg(f, vt);
-        rvPush(va, v);
-        vps = push<int>(vps, v);
+        if (rvGet(rd, 4 + 3 * k) < 0) {
+            // lanes of the step times 0, 1, 2, ... once, and the base start - step * counter start
+            let mut st = loVecInG(f, gb, x, rvGet(rd, 5 + 3 * k), defB, defI, kmap);
+            if (rvGet(rd, 4 + 3 * k) == LO_RD_SIVN) { st = loBcOp(f, gw, OP_SUB, loBcK(f, gw, 0), st); }
+            if (io < 0) { io = loVecIota(f, gw, vt, wide, rvGet(vx, 3)); }
+            rvPush(va, -1);
+            rvPush(siv, k);
+            rvPush(siv, loBcOp(f, gw, OP_SUB, rvGet(gps, rvGet(rd, 3 + 3 * k)), loBcOp(f, gw, OP_MUL, st, gi0)));
+            rvPush(siv, st);
+            rvPush(siv, loVecNew(f, gw, OP_VOP, vt, T_I64, OP_MUL, io, loVecNew(f, gw, OP_VSPLAT, vt, T_I64, 0, st, -1)));
+        } else {
+            let v = lirNewVreg(f, vt);
+            rvPush(va, v);
+            vps = push<int>(vps, v);
+        }
     }
     lirSetBlockParams(f, vb, vps);
     let vfk = loBcK(f, gw, LO_VEC_U * vf);
@@ -9323,7 +9924,9 @@ func loVecVariantRd(f: LirFunc, gb: int, gw: int, x: int, t: int, gps: int, nn: 
     let jn = loBcOp(f, vb, OP_ADD, j, vfk);
     let cn = loVecCmp(f, vb, P_SLT, jn, lim);
     let mut ba = push<int>(vecNew<int>(), jn);
-    for (let mut k = 0; k < kk; k = k + 1) { ba = push<int>(ba, rvGet(va, k)); }
+    for (let mut k = 0; k < kk; k = k + 1) {
+        if (rvGet(va, k) >= 0) { ba = push<int>(ba, rvGet(va, k)); }
+    }
     // H: the lanes of each accumulator, folded; T: on to x with the counter and the folded values
     let hb = lirNewBlock(f);
     lirLayoutBlock(f, hb);
@@ -9331,9 +9934,13 @@ func loVecVariantRd(f: LirFunc, gb: int, gw: int, x: int, t: int, gps: int, nn: 
     let mut hps = push<int>(vecNew<int>(), hj);
     let hvs = rvNew();
     for (let mut k = 0; k < kk; k = k + 1) {
-        let v = lirNewVreg(f, vt);
-        rvPush(hvs, v);
-        hps = push<int>(hps, v);
+        if (rvGet(va, k) >= 0) {
+            let v = lirNewVreg(f, vt);
+            rvPush(hvs, v);
+            hps = push<int>(hps, v);
+        } else {
+            rvPush(hvs, -1);
+        }
     }
     lirSetBlockParams(f, hb, hps);
     let tb = lirNewBlock(f);
@@ -9349,7 +9956,13 @@ func loVecVariantRd(f: LirFunc, gb: int, gw: int, x: int, t: int, gps: int, nn: 
     lirSetBlockParams(f, tb, tps);
     let mut ha = push<int>(vecNew<int>(), hj);
     for (let mut k = 0; k < kk; k = k + 1) {
-        ha = push<int>(ha, loVecFold(f, hb, vt, wide, rvGet(hvs, k), rvGet(rd, 4 + 3 * k), rvGet(gps, rvGet(rd, 3 + 3 * k))));
+        if (rvGet(rd, 4 + 3 * k) < 0) {
+            let mut st = loVecInG(f, gb, x, rvGet(rd, 5 + 3 * k), defB, defI, kmap);
+            if (rvGet(rd, 4 + 3 * k) == LO_RD_SIVN) { st = loBcOp(f, hb, OP_SUB, loBcK(f, hb, 0), st); }
+            ha = push<int>(ha, loBcOp(f, hb, OP_ADD, rvGet(gps, rvGet(rd, 3 + 3 * k)), loBcOp(f, hb, OP_MUL, st, loBcOp(f, hb, OP_SUB, hj, gi0))));
+        } else {
+            ha = push<int>(ha, loVecFold(f, hb, vt, wide, rvGet(hvs, k), rvGet(rd, 4 + 3 * k), rvGet(gps, rvGet(rd, 3 + 3 * k))));
+        }
     }
     lirAppend(f, hb, OP_BR, T_VOID, -1, loBcEdge(vecNew<int>(), tb, ha), 0, 0, -1);
     let mut xa = vecNew<int>();
@@ -9366,7 +9979,7 @@ func loVecVariantRd(f: LirFunc, gb: int, gw: int, x: int, t: int, gps: int, nn: 
     let mut ga = push<int>(vecNew<int>(), gi0);
     let mut sa = push<int>(vecNew<int>(), gi0);
     for (let mut k = 0; k < kk; k = k + 1) {
-        ga = push<int>(ga, loVecNew(f, gw, OP_VSPLAT, vt, T_I64, 0, loBcK(f, gw, rvGet(rd, 5 + 3 * k)), -1));
+        if (rvGet(va, k) >= 0) { ga = push<int>(ga, loVecNew(f, gw, OP_VSPLAT, vt, T_I64, 0, loBcK(f, gw, rvGet(rd, 5 + 3 * k)), -1)); }
         sa = push<int>(sa, rvGet(gps, rvGet(rd, 3 + 3 * k)));
     }
     let gc = loVecAnd(f, gw, ok, loVecCmp(f, gw, P_SLT, gi0, lim));
@@ -9494,6 +10107,12 @@ func loVecChunks(f: LirFunc, gb: int, gw: int, vb: int, x: int, t: int, j: int, 
             if (io < 0) { io = loVecIota(f, vb, vt, wide, iota); }
             rvSet(vv, ivr, loVecIdxVec(f, vb, vt, loBcOp(f, vb, OP_ADD, j, loBcK(f, vb, u * vf)), io));
         }
+        // the secondary induction parameters: splat(base + step * first element) + step * lanes
+        let siv = rvGet(vx, 4);
+        for (let mut e = 0; e < rvLen(siv); e = e + 4) {
+            let sc = loBcOp(f, vb, OP_ADD, rvGet(siv, e + 1), loBcOp(f, vb, OP_MUL, rvGet(siv, e + 2), loBcOp(f, vb, OP_ADD, j, loBcK(f, vb, u * vf))));
+            rvSet(vv, lirBlockParam(f, x, rvGet(rd, 3 + 3 * rvGet(siv, e))), loVecNew(f, vb, OP_VOP, vt, T_I64, OP_ADD, loVecNew(f, vb, OP_VSPLAT, vt, T_I64, 0, sc, -1), rvGet(siv, e + 3)));
+        }
         let mut i = lirFirst(f, x);
         while (i != t) {
             let op = lirOp(f, i);
@@ -9536,7 +10155,7 @@ func loVecChunks(f: LirFunc, gb: int, gw: int, vb: int, x: int, t: int, j: int, 
                 let mut r = -1;
                 for (let mut q = 0; q < rvGet(rd, 0); q = q + 1) {
                     let pv = lirBlockParam(f, x, rvGet(rd, 3 + 3 * q));
-                    if (a == pv || b == pv) { r = q; }
+                    if ((a == pv || b == pv) && rvGet(rd, 4 + 3 * q) > 0) { r = q; }
                 }
                 let mut y = b;
                 if (b == lirBlockParam(f, x, rvGet(rd, 3 + 3 * r))) { y = a; }
@@ -9545,7 +10164,32 @@ func loVecChunks(f: LirFunc, gb: int, gw: int, vb: int, x: int, t: int, j: int, 
                 let na = loVecNew(f, vb, OP_VOP, vt, T_I64, op, rvGet(va, r), vy);
                 rvSet(va, r, na);
                 rvSet(vv, d, na);
-            } else if (k == LO_VC_L || k == LO_VC_BYTE) {
+            } else if (k == LO_VC_ACCSEL) {
+                // an = select(c, p op y, p) or select(c, p, p op y): p' = p op (c ? y : 0), the identity of add, xor and or being 0
+                let sa = lirArg(f, i, 1);
+                let sb = lirArg(f, i, 2);
+                let mut r = -1;
+                for (let mut q = 0; q < rvGet(rd, 0); q = q + 1) {
+                    let pv = lirBlockParam(f, x, rvGet(rd, 3 + 3 * q));
+                    if ((sa == pv || sb == pv) && rvGet(rd, 4 + 3 * q) > 0) { r = q; }
+                }
+                let pv = lirBlockParam(f, x, rvGet(rd, 3 + 3 * r));
+                let mut inner = sa;
+                if (sa == pv) { inner = sb; }
+                let ii = rvGet(defI, inner);
+                let mut y = lirArg(f, ii, 0);
+                if (y == pv) { y = lirArg(f, ii, 1); }
+                let mut vy = rvGet(vv, y);
+                if (vy < 0) { vy = loVecSplatF(f, gb, gw, x, y, defB, defI, kmap, spF, vt, lane); }
+                // (c ? y : 0) = c & y; (c ? 0 : y) = y ^ (c & y)
+                let mm = loVecNew(f, vb, OP_VOP, vt, T_I64, OP_AND, rvGet(vv, a), vy);
+                let mut sel = mm;
+                if (sa == pv) { sel = loVecNew(f, vb, OP_VOP, vt, T_I64, OP_XOR, vy, mm); }
+                let na = loVecNew(f, vb, OP_VOP, vt, T_I64, lirOp(f, ii), rvGet(va, r), sel);
+                rvSet(va, r, na);
+                rvSet(vv, d, na);
+            } else if ((k == LO_VC_L || k == LO_VC_BYTE || k == LO_VC_MASK) && !(i64m && rvGet(rlo, d) == 3)) {
+                // (a secondary induction parameter's update is not computed: rlo 3)
                 rvSet(vv, d, loVecOp(f, gb, gw, vb, x, i, lane, vt, defB, defI, kmap, vv, spF, sp, cls, aux, rhi));
             }
             i = lirNext(f, i);
@@ -9634,6 +10278,37 @@ func loVecOp(f: LirFunc, gb: int, gw: int, vb: int, x: int, i: int, lane: int, v
         // x << c is x * 2^c: a multiply by a splat of the power
         let sk = loVecNew(f, gw, OP_VSPLAT, vt, T_I64, 0, loBcK(f, gw, 1 << lirImm(f, rvGet(defI, lirArg(f, i, 1)))), -1);
         return loVecNew(f, vb, OP_VOP, vt, T_I64, OP_MUL, rvGet(vv, a), sk);
+    }
+    if (lane == T_I64 && op == OP_ICMP) {
+        // a mask vector: all ones in the lanes where `a pred b` holds
+        let mut ma = rvGet(vv, a);
+        if (ma < 0) { ma = loVecSplatF(f, gb, gw, x, a, defB, defI, kmap, spF, vt, lane); }
+        let mut mb = rvGet(vv, lirArg(f, i, 1));
+        if (mb < 0) { mb = loVecSplatF(f, gb, gw, x, lirArg(f, i, 1), defB, defI, kmap, spF, vt, lane); }
+        return loVecNew(f, vb, OP_VOP, vt, T_I64, LV_CMP + lirImm(f, i), ma, mb);
+    }
+    if (lane == T_I64 && op == OP_SELECT) {
+        // c ? a : b = ((a ^ b) & c) ^ b; with a zero arm, c & a or a ^ (c & a)
+        let sa = lirArg(f, i, 1);
+        let sb = lirArg(f, i, 2);
+        let mc = rvGet(vv, a);
+        let mut va = rvGet(vv, sa);
+        if (va < 0) { va = loVecSplatF(f, gb, gw, x, sa, defB, defI, kmap, spF, vt, lane); }
+        let mut vb2 = rvGet(vv, sb);
+        if (vb2 < 0) { vb2 = loVecSplatF(f, gb, gw, x, sb, defB, defI, kmap, spF, vt, lane); }
+        if (loCfIsK(f, defI, sb) && lirImm(f, rvGet(defI, sb)) == 0) { return loVecNew(f, vb, OP_VOP, vt, T_I64, OP_AND, mc, va); }
+        if (loCfIsK(f, defI, sa) && lirImm(f, rvGet(defI, sa)) == 0) { return loVecNew(f, vb, OP_VOP, vt, T_I64, OP_XOR, vb2, loVecNew(f, vb, OP_VOP, vt, T_I64, OP_AND, mc, vb2)); }
+        let t = loVecNew(f, vb, OP_VOP, vt, T_I64, OP_AND, loVecNew(f, vb, OP_VOP, vt, T_I64, OP_XOR, va, vb2), mc);
+        return loVecNew(f, vb, OP_VOP, vt, T_I64, OP_XOR, t, vb2);
+    }
+    if (lane == T_I64 && (op == OP_UDIV || op == OP_SDIV || op == OP_UREM || op == OP_SREM)) {
+        return loVecDiv64(f, vb, gw, vt, rvGet(vv, a), lirImm(f, rvGet(defI, lirArg(f, i, 1))), loVecHi(f, defI, rhi, a), op == OP_UREM || op == OP_SREM, sp);
+    }
+    if (lane == T_I64 && (op == OP_LSHR || op == OP_ASHR)) {
+        // a shift by a constant count (a scalar operand of the vop); an arithmetic shift of a nonnegative value is a logical one
+        let mut sop = op;
+        if (op == OP_ASHR && loVecHi(f, defI, rhi, a) >= 0) { sop = OP_LSHR; }
+        return loVecNew(f, vb, OP_VOP, vt, T_I64, sop, rvGet(vv, a), loBcK(f, gw, lirImm(f, rvGet(defI, lirArg(f, i, 1)))));
     }
     if (lane == T_F64 || lane == T_I64) {
         let b = lirArg(f, i, 1);
@@ -11125,7 +11800,7 @@ func loCmpSink(f: LirFunc) {
                 }
                 if (ok && !(adjacent && rvGet(uses, c) == 1)) {
                     let nd = lirNewVreg(f, lirVregType(f, c));
-                    let ops = vecNew<int>();
+                    let mut ops = vecNew<int>();
                     for (let mut q = 0; q < lirNArgs(f, ci); q = q + 1) { ops = push<int>(ops, lirArg(f, ci, q)); }
                     lirSetLine(f, lirLine(f, ci));
                     let ni = lirAppend(f, b, lirOp(f, ci), lirTy(f, ci), nd, ops, lirImm(f, ci), lirImm2(f, ci), lirSymOf(f, ci));
@@ -12034,7 +12709,6 @@ pub func loOptimize(m: LirModule, simd: bool) {
             loPrune(f);
         }
 
-        if (big && simd && loBmi2()) { loMagicK(f); }
         // (after the walks that turn `(x + y) * s` byte offsets into scaled geps)
         if (env("SALIVO_KILN_GS", "1") != "0" && loGepSplit(f)) { loDce(f); }
         loStoreMerge(f);
@@ -12051,15 +12725,47 @@ pub func loOptimize(m: LirModule, simd: bool) {
             tr = tr + 1;
         }
         // loops whose test was a `&&` join (threaded just now) rotate here
+        let mut didWalk = false;
         if (tr > 0 && lirNumDebugFiles(m) == 0 && env("SALIVO_KILN_ROTATE", "1") != "0" && env("SALIVO_KILN_ROT2", "1") != "0" && loRotate(f)) {
             loWalk(m, f);
+            didWalk = true;
             loTrivialParams(f);
             loPrune(f);
             loMerge(f);
         }
+        if (tr > 0 && env("SALIVO_KILN_ARGMIN", "1") != "0") {
+            if (!didWalk) {
+                loWalk(m, f);
+                loPrune(f);
+                loMerge(f);
+            }
+            loDce(f);
+        }
         if (loIfConvert(f)) {
             loPrune(f);
             loMerge(f);
+            // loops that held a diamond until now (a select in an accumulator update, a min or a max) are one block
+            // and can be vectorized (SALIVO_KILN_VSEL=0: not again here)
+            if (big && simd && env("SALIVO_KILN_VEC", "1") != "0" && env("SALIVO_KILN_VSEL", "1") != "0") {
+                loDce(f);
+                let mut vr2 = 0;
+                while (vr2 < 8 && loVec(m, f, al, vd)) { vr2 = vr2 + 1; }
+                if (vr2 > 0) {
+                    loWalk(m, f);
+                    loPrune(f);
+                }
+            }
+        }
+        if (big && simd) {
+            // the division multiplier as an operand a register can hold (SALIVO_KILN_MAGICREG=0: only BMI2 `mulx`, in the loop)
+            if (env("SALIVO_KILN_MAGICREG", "1") != "0") {
+                if (loMagicK(f, true)) {
+                    loGepSplitX(f, true);
+                    loDce(f);
+                }
+            } else if (loBmi2()) {
+                loMagicK(f, false);
+            }
         }
         // after the if-conversion: a one-block loop body
         if (env("SALIVO_KILN_SLF", "1") != "0" && lirNumDebugFiles(m) == 0 && loStoreFwd(f)) {

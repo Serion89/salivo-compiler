@@ -108,11 +108,25 @@ pub fn format_semantic_error(source: &str, err: &SemanticError, line_offset: usi
         raw_line
     };
     let line_snippet = source.lines().nth(raw_line.saturating_sub(1)).unwrap_or("");
+    let msg = match &err.kind {
+        salivo_common::error::SemanticErrorKind::ImmutableLetReassignment { name, decl_line } => {
+            let actual_decl = if *decl_line > line_offset {
+                *decl_line - line_offset
+            } else {
+                *decl_line
+            };
+            format!(
+                "'{}' is reassigned here but declared immutable: declare it 'let mut {}' (declared on line {})",
+                name, name, actual_decl
+            )
+        }
+        _ => err.kind.to_string(),
+    };
     format!(
         "Line {}, Col {}: {}\n    --> {}\n",
         actual_line,
         err.span.column,
-        err.kind,
+        msg,
         line_snippet.trim()
     )
 }

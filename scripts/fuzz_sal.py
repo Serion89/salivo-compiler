@@ -221,7 +221,7 @@ class Gen:
             s["flt"].append(f)
         elif c < 0.92:
             v = self.fresh("m")
-            self.emit(ind, "let %s = match (%s & 3) {" % (v, self.iexpr(s, d)))
+            self.emit(ind, "let mut %s = match (%s & 3) {" % (v, self.iexpr(s, d)))
             for k in range(3):
                 self.emit(ind + 1, "%d => %s," % (k, self.iexpr(s, 1)))
             self.emit(ind + 1, "_ => %s," % self.iexpr(s, 1))

@@ -530,6 +530,8 @@ double rtstrfloat(long long h) {
 long long salivo_fmt_f64_into(long long buf, long long cap, long long bits) {
     double d;
     __builtin_memcpy(&d, &bits, 8);
+    /* every NaN prints "nan": its sign depends on who computed it (std/runtime/fmt.sal salivo_fmt_nan) */
+    if (d != d) return snprintf((char*)(uptr)buf, cap, "nan");
     return snprintf((char*)(uptr)buf, cap, "%f", d);
 }
 

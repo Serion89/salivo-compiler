@@ -113,6 +113,7 @@ pub enum Symbol {
         ty: SemanticType,
         is_const: bool,
         is_pub: bool,
+        immut_let_line: Option<usize>,
     },
     Function {
         name: String,

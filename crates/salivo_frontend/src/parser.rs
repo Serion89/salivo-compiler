@@ -2914,7 +2914,7 @@ impl<'a> Parser<'a> {
                                     let end_expr =
                                         Expression::Literal(Literal::Integer(end_val, mod_span));
                                     let callee = Expression::Identifier(Identifier {
-                                        name: "slicestr",
+                                        name: "slice",
                                         span: mod_span,
                                     });
                                     inner_expr = Expression::FunctionCall(FunctionCall {
