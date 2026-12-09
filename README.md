@@ -163,6 +163,13 @@ docs/                        design notes and stage specifications
 - Standard library specifications: [runtime](docs/STAGE_36_1_RUNTIME.md), [HTTP](docs/STAGE_36_2_HTTP.md), [web](docs/STAGE_36_3_WEB.md), [databases](docs/STAGE_36_4_DB.md), [wasm32](docs/STAGE_37_1_WASM.md), [browser](docs/STAGE_37_2_BROWSER.md), [UI](docs/STAGE_37_3_UI.md), [desktop](docs/STAGE_38_1_DESKTOP.md), [game](docs/STAGE_38_2_GAME.md), [engine](docs/STAGE_38_3_ENGINE.md).
 - The language manual ships with the SDK (`docs/SALIVO_BOOK.html` in the install).
 
+## Maintainers
+
+- [Sahil Bhatt (@Serion89)](https://github.com/Serion89): creator and lead maintainer.
+- [@Ciel-441](https://github.com/Ciel-441): core maintainer of Salivo and Kiln (edge cases, bug finding and triage).
+
+See [MAINTAINERS.md](MAINTAINERS.md).
+
 ## Contributing
 
 Read [CONTRIBUTING.md](CONTRIBUTING.md). Contributions need a signed Contributor License Agreement (a bot asks on your first pull request), so that the project can keep offering a commercial license next to the public one.
