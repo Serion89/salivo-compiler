@@ -6568,16 +6568,17 @@ impl<'a> SemanticAnalyzer<'a> {
                         // compiler built-ins (`outln`, `len`, ...) are imported by name from the std module
                         // that documents them, and `drop` from `core` (its trait method), without a declaration
                         // there: any declaration of the name elsewhere, or a built-in, is enough
-                        None if self.symbol_table.lookup_global(import.path[n - 1]).is_some()
+                        None if self
+                            .symbol_table
+                            .lookup_global(import.path[n - 1])
+                            .is_some()
                             || items.values().any(|m| m.contains_key(import.path[n - 1])) =>
                         {
                             continue
                         }
-                        None => format!(
-                            "Module '{}' has no symbol '{}'",
-                            parent,
-                            import.path[n - 1]
-                        ),
+                        None => {
+                            format!("Module '{}' has no symbol '{}'", parent, import.path[n - 1])
+                        }
                         Some(false) if parent != importer => format!(
                             "Cannot import private symbol '{}' from module '{}'",
                             import.path[n - 1],
@@ -10689,7 +10690,10 @@ fn statement_always_exits(stmt: &Statement) -> bool {
         }
         Statement::For(f) => {
             f.condition.is_none()
-                || matches!(&f.condition, Some(Expression::Literal(Literal::Boolean(true, _))))
+                || matches!(
+                    &f.condition,
+                    Some(Expression::Literal(Literal::Boolean(true, _)))
+                )
         }
         Statement::Expression(e) => expression_always_exits(e),
         _ => false,
@@ -10708,7 +10712,10 @@ fn expression_always_exits(expr: &Expression) -> bool {
         },
         Expression::Block(b) => block_always_exits(&b.block),
         Expression::Match(m) => {
-            !m.arms.is_empty() && m.arms.iter().all(|a| expression_always_exits(&a.expression))
+            !m.arms.is_empty()
+                && m.arms
+                    .iter()
+                    .all(|a| expression_always_exits(&a.expression))
         }
         _ => false,
     }

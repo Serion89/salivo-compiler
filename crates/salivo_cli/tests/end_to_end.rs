@@ -1276,13 +1276,18 @@ func main() -> int {
     return 0;
 }
 "#;
-    run_test("camel_wrappers_btree", source, "4
+    run_test(
+        "camel_wrappers_btree",
+        source,
+        "4
 9
 3
 10
 9
 false
-", 0);
+",
+        0,
+    );
 }
 
 #[test]
@@ -1320,11 +1325,16 @@ func main() -> int {
     return 0;
 }
 "#;
-    run_test("map_remove_index", source, "60000
+    run_test(
+        "map_remove_index",
+        source,
+        "60000
 0
 60000
 100
-", 0);
+",
+        0,
+    );
 }
 
 #[test]
@@ -1356,8 +1366,13 @@ func main() -> int {
     return 0;
 }
 "#;
-    run_test("function_end_paths", source, "2 4 10
-", 0);
+    run_test(
+        "function_end_paths",
+        source,
+        "2 4 10
+",
+        0,
+    );
 }
 
 #[test]
