@@ -1765,7 +1765,13 @@ pub func main() -> int {{
     // Portable symbols plus the ones this platform spells differently (e.g. `_access` on Windows,
     // `access` elsewhere). Only the current platform's entry is required, so the audit stays exact
     // on each platform instead of accepting both spellings everywhere.
-    let platform_key = if cfg!(windows) { "windows" } else { "unix" };
+    let platform_key = if cfg!(windows) {
+        "windows"
+    } else if cfg!(target_os = "macos") {
+        "macos"
+    } else {
+        "linux"
+    };
     let platform_symbols: Option<Vec<String>> = {
         let from_json: Option<Vec<String>> = manifest_json.as_ref().and_then(|j| {
             j["stage3_host_boundary"]["platform_symbols"][platform_key]
