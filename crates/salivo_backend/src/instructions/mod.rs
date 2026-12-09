@@ -161,7 +161,7 @@ impl<'a, 'ctx> InstructionLowerer<'a, 'ctx> {
             }
         }
 
-        // Step 2: Resolve delayed Phi node incoming edges (completes Phase 9.4 framework)
+        // Step 2: Resolve delayed Phi node incoming edges (completes the framework)
         self.resolve_phi_nodes(blocks)?;
 
         Ok(())

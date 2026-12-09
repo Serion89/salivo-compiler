@@ -23,7 +23,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-/* D8.17-U3: the program string allocator of salivo_task_runtime.c (the Salivo salivo_rt_smalloc is IR when ported) */
+/* The program string allocator of salivo_task_runtime.c (the Salivo salivo_rt_smalloc is IR when ported) */
 void* salivo_c_rt_smalloc(long long n);
 #define salivo_rt_smalloc salivo_c_rt_smalloc
 
@@ -177,7 +177,7 @@ typedef struct {
     int n, cap;
 } WinList;
 
-#if !defined(SALIVO_RT_MODULES) || !defined(_WIN32) /* Windows: salivo_sys_x_collect_windows and salivo_sys_x_nt_qsi are std/runtime/guiwin.sal (D8.17-U1) */
+#if !defined(SALIVO_RT_MODULES) || !defined(_WIN32) /* Windows: salivo_sys_x_collect_windows and salivo_sys_x_nt_qsi are std/runtime/guiwin.sal */
 /* Main window per process, chosen like .NET's Process.MainWindowHandle: the first visible,
  * unowned top-level window. */
 static BOOL CALLBACK collect_windows(HWND hwnd, LPARAM lp) {
@@ -222,7 +222,7 @@ long long salivo_sys_x_nt_qsi(unsigned long c, void* buf, unsigned long len, uns
 
 #endif
 
-#if !defined(SALIVO_RT_MODULES) /* ported to std/runtime/sysinfo.sal (D8.16) */
+#if !defined(SALIVO_RT_MODULES) /* ported to std/runtime/sysinfo.sal */
 static long long sys_unlocked_proc_snap(void) {
     static NtQsiFn qsi = 0;
     if (!qsi) qsi = (NtQsiFn)(void*)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQuerySystemInformation");
@@ -374,7 +374,7 @@ char* salivo_sys_proc_path(long long pid) {
     return r;
 }
 
-#if !defined(SALIVO_RT_MODULES) /* ported to std/runtime/process.sal (D8.16) */
+#if !defined(SALIVO_RT_MODULES) /* ported to std/runtime/process.sal */
 long long salivo_sys_terminate(long long pid) {
     if (pid <= 4) return SYS_INVALID_ARG;
     HANDLE ph = OpenProcess(PROCESS_TERMINATE, FALSE, (DWORD)pid);
@@ -678,7 +678,7 @@ typedef struct {
     char* key;
     char* value;
 } InfoEntry;
-#if !defined(SALIVO_RT_MODULES) /* ported to std/runtime/fs.sal (D8.16) */
+#if !defined(SALIVO_RT_MODULES) /* ported to std/runtime/fs.sal */
 static InfoEntry* g_info;
 static size_t g_info_n, g_info_cap;
 
@@ -849,7 +849,7 @@ static int render_icon(HICON icon, BYTE* out, int size, UINT flags) {
     return 1;
 }
 
-#if !defined(SALIVO_RT_MODULES) /* ported to std/runtime/sysinfo.sal (D8.16) */
+#if !defined(SALIVO_RT_MODULES) /* ported to std/runtime/sysinfo.sal */
 /* Writes the 32x32 icon of an executable (or any file) as a PNG. 0 on success. */
 static long long sys_unlocked_icon_png(const char* exe, const char* out_path) {
     wchar_t* we = widen(exe);
@@ -1283,7 +1283,7 @@ long long salivo_sys_heap_blocks(long long min_size, long long max_size, long lo
 }
 #endif
 
-#if !defined(SALIVO_RT_MODULES) /* ported to std/runtime/process.sal (D8.16) */
+#if !defined(SALIVO_RT_MODULES) /* ported to std/runtime/process.sal */
 /* 1 while the process exists. */
 long long salivo_sys_alive(long long pid) {
     HANDLE ph = OpenProcess(SYNCHRONIZE, FALSE, (DWORD)pid);
@@ -1294,7 +1294,7 @@ long long salivo_sys_alive(long long pid) {
 }
 #endif
 
-#if !defined(SALIVO_RT_MODULES) /* ported to std/runtime/fs.sal (D8.16) */
+#if !defined(SALIVO_RT_MODULES) /* ported to std/runtime/fs.sal */
 /* Opens a URL or file with its default handler (ShellExecute "open"). */
 long long salivo_sys_open(const char* target) {
     wchar_t* w = widen(target);
@@ -1328,7 +1328,7 @@ long long salivo_sys_reveal(const char* path) {
 #include <dirent.h>
 #include <time.h>
 #include <unistd.h>
-#if !defined(SALIVO_RT_MODULES) /* ported to std/runtime/sysinfolinux.sal (D8.16) */
+#if !defined(SALIVO_RT_MODULES) /* ported to std/runtime/sysinfolinux.sal */
 /* ---------- Linux: processes, memory, CPU time from /proc (no strings for the caller to keep) ---------- */
 
 typedef struct {
@@ -1523,7 +1523,7 @@ long long salivo_sys_cpu(long long which) { (void)which; return SYS_UNSUPPORTED;
 #endif
 #if defined(__linux__)
 #include <signal.h>
-#if !defined(SALIVO_RT_MODULES) /* ported to std/runtime/processlinux.sal (D8.16) */
+#if !defined(SALIVO_RT_MODULES) /* ported to std/runtime/processlinux.sal */
 /* 1 while the process exists and has not exited (a zombie waiting for its parent counts as ended) */
 static int lx_running(long long pid) {
     char path[64], buf[256];
@@ -1551,7 +1551,7 @@ long long salivo_sys_alive(long long pid) { return pid > 0 && (kill((pid_t)pid, 
 long long salivo_sys_terminate(long long pid) { (void)pid; return SYS_UNSUPPORTED; }
 long long salivo_sys_alive(long long pid) { (void)pid; return SYS_UNSUPPORTED; }
 #endif
-#if !defined(SALIVO_RT_MODULES) || !defined(__linux__) /* Linux: std/runtime/sysinfolinux.sal (D8.16) */
+#if !defined(SALIVO_RT_MODULES) || !defined(__linux__) /* Linux: std/runtime/sysinfolinux.sal */
 static long long sys_unlocked_pdh_open(void) { return SYS_UNSUPPORTED; }
 static long long sys_unlocked_pdh_add(long long q, const char* p) { (void)q; (void)p; return SYS_UNSUPPORTED; }
 static long long sys_unlocked_pdh_collect(long long q) { (void)q; return SYS_UNSUPPORTED; }
@@ -1563,7 +1563,7 @@ char* salivo_sys_reg_names(long long r, const char* p) { (void)r; (void)p; retur
 char* salivo_sys_reg_keys(long long r, const char* p) { (void)r; (void)p; return out_cstr(""); }
 char* salivo_sys_reg_str(long long r, const char* p, const char* n) { (void)r; (void)p; (void)n; return out_cstr(""); }
 long long salivo_sys_reg_byte(long long r, const char* p, const char* n, long long i) { (void)r; (void)p; (void)n; (void)i; return -1; }
-#if !defined(SALIVO_RT_MODULES) || !defined(__linux__) /* Linux: std/runtime/fslinux.sal (D8.16) */
+#if !defined(SALIVO_RT_MODULES) || !defined(__linux__) /* Linux: std/runtime/fslinux.sal */
 char* salivo_sys_file_info(const char* p, const char* k) { (void)p; (void)k; return out_cstr(""); }
 #endif
 static long long sys_unlocked_icon_png(const char* e, const char* o) { (void)e; (void)o; return SYS_UNSUPPORTED; }
@@ -1576,7 +1576,7 @@ static char* sys_unlocked_info(const char* k) { (void)k; return out_cstr(""); }
 static long long sys_unlocked_info_int(const char* k) { (void)k; return SYS_UNSUPPORTED; }
 long long salivo_sys_heap_blocks(long long a, long long b, long long w) { (void)a; (void)b; (void)w; return SYS_UNSUPPORTED; }
 #endif
-#if !defined(SALIVO_RT_MODULES) || !defined(__linux__) /* Linux: std/runtime/fslinux.sal (D8.16) */
+#if !defined(SALIVO_RT_MODULES) || !defined(__linux__) /* Linux: std/runtime/fslinux.sal */
 long long salivo_sys_open(const char* t) { (void)t; return SYS_UNSUPPORTED; }
 long long salivo_sys_reveal(const char* p) { (void)p; return SYS_UNSUPPORTED; }
 #endif
@@ -1595,13 +1595,13 @@ long long salivo_sys_reveal(const char* p) { (void)p; return SYS_UNSUPPORTED; }
 #include <sys/wait.h>
 #include <unistd.h>
 
-#if !defined(SALIVO_RT_MODULES) /* ported to std/runtime/sysinfolinux.sal (D8.16) */
+#if !defined(SALIVO_RT_MODULES) /* ported to std/runtime/sysinfolinux.sal */
 long long salivo_sys_mount(const char* src, const char* target, const char* type, long long flags) {
     return mount(src, target, type, (unsigned long)flags, NULL) == 0 ? 0 : -errno;
 }
 #endif
 
-#if !defined(SALIVO_RT_MODULES) /* ported to std/runtime/processlinux.sal (D8.16) */
+#if !defined(SALIVO_RT_MODULES) /* ported to std/runtime/processlinux.sal */
 long long salivo_sys_spawn(const char* path, const char* args, const char* tty) {
     if (!path || !*path) return SYS_INVALID_ARG;
     /* argv lives in the parent's memory until exec copies it */
@@ -1645,14 +1645,14 @@ long long salivo_sys_reap(long long block) {
 }
 #endif
 
-#if !defined(SALIVO_RT_MODULES) /* ported to std/runtime/sysinfolinux.sal (D8.16) */
+#if !defined(SALIVO_RT_MODULES) /* ported to std/runtime/sysinfolinux.sal */
 long long salivo_sys_power(long long mode) {
     sync();
     return reboot(mode == 1 ? RB_AUTOBOOT : RB_POWER_OFF) == 0 ? 0 : -errno;
 }
 #endif
 
-#if !defined(SALIVO_RT_MODULES) /* ported to std/runtime/envlinux.sal (D8.16) */
+#if !defined(SALIVO_RT_MODULES) /* ported to std/runtime/envlinux.sal */
 long long salivo_sys_hostname(const char* name) {
     if (!name) return SYS_INVALID_ARG;
     return sethostname(name, strlen(name)) == 0 ? 0 : -errno;
@@ -1662,7 +1662,7 @@ long long salivo_sys_hostname(const char* name) {
 /* Pseudo-terminals: a terminal emulator written in Salivo drives a shell through these. */
 #include <termios.h>
 #include <signal.h>
-/* Left in C (D8.16): salivo_gfx_linux.inc polls g_pty[] in salivo_sys_ev_wait. The functions are renamed
+/* Left in C: salivo_gfx_linux.inc polls g_pty[] in salivo_sys_ev_wait. The functions are renamed
    salivo_sys_x_pty_*; the public salivo_sys_pty_* symbols are the facade in std/runtime/process.sal. */
 typedef struct { int fd; pid_t pid; int alive; int hup; } SysPty;
 #define SYS_PTYS 16
@@ -1790,7 +1790,7 @@ long long salivo_sys_x_pty_close(long long h) {
 }
 
 #if !defined(SALIVO_RT_MODULES)
-/* Compilers without runtime modules (the Rust pipeline, older Stage 3 seeds) get the public pty names here (D8.16) */
+/* Compilers without runtime modules (the Rust pipeline, older Stage 3 seeds) get the public pty names here */
 long long salivo_sys_pty_open(const char* p, const char* a, long long c, long long r) { return salivo_sys_x_pty_open(p, a, c, r); }
 char* salivo_sys_pty_read(long long h) { return salivo_sys_x_pty_read(h); }
 long long salivo_sys_pty_ready(long long h) { return salivo_sys_x_pty_ready(h); }
@@ -1801,7 +1801,7 @@ long long salivo_sys_pty_close(long long h) { return salivo_sys_x_pty_close(h); 
 #endif
 
 #else
-#if !defined(SALIVO_RT_MODULES) || !defined(_WIN32) /* Windows: std/runtime/{sysinfo,env,process}win.sal (D8.16) */
+#if !defined(SALIVO_RT_MODULES) || !defined(_WIN32) /* Windows: std/runtime/{sysinfo,env,process}win.sal */
 
 long long salivo_sys_mount(const char* s, const char* t, const char* y, long long f) { (void)s; (void)t; (void)y; (void)f; return SYS_UNSUPPORTED; }
 long long salivo_sys_spawn(const char* p, const char* a, const char* t) { (void)p; (void)a; (void)t; return SYS_UNSUPPORTED; }
@@ -1824,7 +1824,7 @@ long long salivo_sys_pty_close(long long h) { (void)h; return SYS_UNSUPPORTED; }
  * is reclaimed per request or per task (salivo.std.web) keeps long-lived text here; writing a
  * slot frees its previous value. */
 
-#if !defined(SALIVO_RT_MODULES) || (!defined(_WIN32) && !defined(__linux__)) /* Windows: std/runtime/envwin.sal, Linux: std/runtime/envlinux.sal (D8.16) */
+#if !defined(SALIVO_RT_MODULES) || (!defined(_WIN32) && !defined(__linux__)) /* Windows: std/runtime/envwin.sal, Linux: std/runtime/envlinux.sal */
 #define SYS_TEXT_SLOTS 65536
 static char** g_text;
 
@@ -1857,7 +1857,7 @@ static char* sys_unlocked_text_get(long long slot) {
  * lot to both streams cannot deadlock against us. Output containing a 0 byte is cut there
  * (Salivo strings are NUL-terminated). Run handles are guarded by a lock; any thread may use them. */
 
-#if !defined(SALIVO_RT_MODULES) || (!defined(_WIN32) && !defined(__linux__)) /* Windows: ported to std/runtime, Linux: std/runtime/processlinux.sal (D8.16) */
+#if !defined(SALIVO_RT_MODULES) || (!defined(_WIN32) && !defined(__linux__)) /* Windows: ported to std/runtime, Linux: std/runtime/processlinux.sal */
 #ifdef _WIN32
 #include <io.h>
 static SRWLOCK g_run_mu = SRWLOCK_INIT;
@@ -1921,7 +1921,7 @@ static void args_load(void) {
 #endif
 }
 
-#if !defined(SALIVO_RT_MODULES) || (!defined(_WIN32) && !defined(__linux__)) /* Windows: std/runtime/fswin.sal, Linux: std/runtime/fslinux.sal (D8.16) */
+#if !defined(SALIVO_RT_MODULES) || (!defined(_WIN32) && !defined(__linux__)) /* Windows: std/runtime/fswin.sal, Linux: std/runtime/fslinux.sal */
 #include <sys/stat.h>
 #include <errno.h>
 /* 0 size, 1 modified time (Unix seconds), 2 directory flag; -errno when the path is missing */
@@ -1943,7 +1943,7 @@ long long salivo_sys_file_stat(const char* path, long long which) {
 }
 #endif
 
-#if !defined(SALIVO_RT_MODULES) || (!defined(_WIN32) && !defined(__linux__)) /* Windows: std/runtime/fswin.sal, Linux: std/runtime/fslinux.sal (D8.16) */
+#if !defined(SALIVO_RT_MODULES) || (!defined(_WIN32) && !defined(__linux__)) /* Windows: std/runtime/fswin.sal, Linux: std/runtime/fslinux.sal */
 /* Whole-machine counters for a task manager (Linux; -12 elsewhere):
    0 disk bytes read 1 disk bytes written 2 disk busy time (ms) 3 disk capacity (bytes)
    4 network bytes received 5 network bytes sent 6 fastest link (Mbps; 0 unknown, -1 no link up)
@@ -2081,11 +2081,11 @@ long long salivo_sys_stat(long long f) { (void)f; return SYS_UNSUPPORTED; }
 #endif
 #endif
 
-#if !defined(SALIVO_RT_MODULES) || (!defined(_WIN32) && !defined(__linux__)) /* Windows: ported to std/runtime, Linux: std/runtime/sysinfo.sal (D8.16) */
+#if !defined(SALIVO_RT_MODULES) || (!defined(_WIN32) && !defined(__linux__)) /* Windows: ported to std/runtime, Linux: std/runtime/sysinfo.sal */
 char* salivo_sys_byte(long long b) { char c[2] = { (char)b, 0 }; return out_cstr(b >= 1 && b <= 255 ? c : ""); }
 #endif
 
-#if !defined(SALIVO_RT_MODULES) || (!defined(_WIN32) && !defined(__linux__)) /* Windows: std/runtime/envwin.sal, Linux: std/runtime/envlinux.sal (D8.16) */
+#if !defined(SALIVO_RT_MODULES) || (!defined(_WIN32) && !defined(__linux__)) /* Windows: std/runtime/envwin.sal, Linux: std/runtime/envlinux.sal */
 long long salivo_sys_argc(void) { args_load(); return g_argc; }
 
 char* salivo_sys_argv(long long i) {
@@ -2095,7 +2095,7 @@ char* salivo_sys_argv(long long i) {
 }
 #endif
 
-#if !defined(SALIVO_RT_MODULES) || (!defined(_WIN32) && !defined(__linux__)) /* Windows: ported to std/runtime, Linux: std/runtime/processlinux.sal (D8.16) */
+#if !defined(SALIVO_RT_MODULES) || (!defined(_WIN32) && !defined(__linux__)) /* Windows: ported to std/runtime, Linux: std/runtime/processlinux.sal */
 typedef struct { int used; long long code; char* out; char* err; } SysRun;
 #define SYS_RUNS 64
 static SysRun g_runs[SYS_RUNS + 1];
@@ -2245,7 +2245,7 @@ static void sys_unlock(void) {
     }
 }
 
-#if !defined(SALIVO_RT_MODULES) || (!defined(_WIN32) && !defined(__linux__)) /* Windows: ported to std/runtime, Linux: std/runtime/sysinfolinux.sal (D8.16) */
+#if !defined(SALIVO_RT_MODULES) || (!defined(_WIN32) && !defined(__linux__)) /* Windows: ported to std/runtime, Linux: std/runtime/sysinfolinux.sal */
 long long salivo_sys_proc_snap(void) { sys_lock(); long long r = sys_unlocked_proc_snap(); sys_unlock(); return r; }
 long long salivo_sys_proc_count(long long h) { sys_lock(); long long r = sys_unlocked_proc_count(h); sys_unlock(); return r; }
 long long salivo_sys_proc_int(long long h, long long i, long long field) { sys_lock(); long long r = sys_unlocked_proc_int(h, i, field); sys_unlock(); return r; }
@@ -2267,7 +2267,7 @@ long long salivo_sys_svc_free(long long h) { sys_lock(); long long r = sys_unloc
 char* salivo_sys_info(const char* key) { sys_lock(); char* r = sys_unlocked_info(key); sys_unlock(); return r; }
 long long salivo_sys_info_int(const char* key) { sys_lock(); long long r = sys_unlocked_info_int(key); sys_unlock(); return r; }
 #endif
-#if !defined(SALIVO_RT_MODULES) || (!defined(_WIN32) && !defined(__linux__)) /* Windows: std/runtime/envwin.sal, Linux: std/runtime/envlinux.sal (D8.16) */
+#if !defined(SALIVO_RT_MODULES) || (!defined(_WIN32) && !defined(__linux__)) /* Windows: std/runtime/envwin.sal, Linux: std/runtime/envlinux.sal */
 long long salivo_sys_text_set(long long slot, const char* text) { sys_lock(); long long r = sys_unlocked_text_set(slot, text); sys_unlock(); return r; }
 char* salivo_sys_text_get(long long slot) { sys_lock(); char* r = sys_unlocked_text_get(slot); sys_unlock(); return r; }
 #endif

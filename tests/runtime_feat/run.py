@@ -1,4 +1,4 @@
-"""D8.14 gate: the runtime-module features, compiled straight with a Stage 3 compiler (sf's own front end would
+"""The runtime-module features, compiled straight with a Stage 3 compiler (sf's own front end would
 reject `extern` / `threadlocal` in a user file). SALIVO_RUNTIME_TEST=1 lets a user file use them.
 
     python tests/runtime_feat/run.py [--comp=PATH] [--backend=llvm|kiln|both] [name ...]

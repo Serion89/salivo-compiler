@@ -41,7 +41,7 @@ extern void (*salivo_thread_enter_hook)(void);
 extern void (*salivo_thread_exit_hook)(void);
 
 #if defined(SALIVO_RT_MODULES) && defined(_WIN32)
-#include "salivo_aio_sys_win32_ext.inc" /* the async runtime is Salivo (std/runtime/aio*.sal, D8.17-U4): two entry points stay C */
+#include "salivo_aio_sys_win32_ext.inc" /* the async runtime is Salivo (std/runtime/aio*.sal): two entry points stay C */
 #elif defined(SALIVO_RT_MODULES) && defined(__linux__)
 #include "salivo_aio_sys_posix.inc" /* Linux: only the fiber entry points stay C (ucontext) */
 #endif

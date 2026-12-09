@@ -66,7 +66,7 @@ long long salivo_channel_send_i64(long long channel_handle, long long val);
 long long salivo_channel_recv_i64(long long channel_handle);
 
 
-#if !defined(SALIVO_RT_MODULES) || (!defined(_WIN32) && !defined(__linux__)) /* the Windows and Linux async runtime is Salivo (std/runtime/aio*.sal, D8.17-U4) */
+#if !defined(SALIVO_RT_MODULES) || (!defined(_WIN32) && !defined(__linux__)) /* the Windows and Linux async runtime is Salivo (std/runtime/aio*.sal) */
 /* Set by the Stage 36.1 async runtime while it runs: legacy blocking primitives report themselves
  * so a blocking call made from an async worker is detected (see salivo_aio_runtime.c). */
 void (*salivo_aio_blocking_hook)(const char* what) = 0;
@@ -75,7 +75,7 @@ void (*salivo_aio_blocking_hook)(const char* what) = 0;
 void (*salivo_thread_enter_hook)(void) = 0;
 void (*salivo_thread_exit_hook)(void) = 0;
 /* The three hook variables above stay C data while the C async runtime (salivo_aio_runtime.c) is live (macOS): it reads and
- * writes them. std/runtime/thread.sal (D8.17-U4) owns salivo_thread_hooks and salivo_rt_blocking
+ * writes them. std/runtime/thread.sal owns salivo_thread_hooks and salivo_rt_blocking
  * and reaches the variables through these entry points. */
 void salivo_c_set_thread_hooks(long long enter, long long exit_fn) {
     salivo_thread_enter_hook = (void (*)(void))(intptr_t)enter;
@@ -83,7 +83,7 @@ void salivo_c_set_thread_hooks(long long enter, long long exit_fn) {
 }
 long long salivo_c_get_blocking_hook(void) { return (long long)(intptr_t)salivo_aio_blocking_hook; }
 #endif
-#if !defined(SALIVO_RT_MODULES) || (!defined(_WIN32) && !defined(__linux__)) /* ported to std/runtime/thread.sal (D8.17-U4) */
+#if !defined(SALIVO_RT_MODULES) || (!defined(_WIN32) && !defined(__linux__)) /* ported to std/runtime/thread.sal */
 void salivo_thread_hooks(void* enter, void* exit_fn) {
     salivo_thread_enter_hook = (void (*)(void))enter;
     salivo_thread_exit_hook = (void (*)(void))exit_fn;
@@ -110,7 +110,7 @@ long long salivo_c_get_offload_hook(void) { return (long long)(intptr_t)salivo_a
 #define SALIVO_COUNTER_ADD(var, n) __atomic_add_fetch(&(var), (n), __ATOMIC_RELAXED)
 #endif
 
-#if !defined(SALIVO_RT_MODULES) || (!defined(_WIN32) && !defined(__linux__)) /* ported to std/runtime/alloc.sal (D8.17-U3) */
+#if !defined(SALIVO_RT_MODULES) || (!defined(_WIN32) && !defined(__linux__)) /* ported to std/runtime/alloc.sal */
 void rtpanic(const char* msg) {
     printf("panic: %s\n", msg ? msg : "Assertion failed");
     fflush(NULL);
@@ -201,7 +201,7 @@ static char* rt_out_str(const char* s, size_t n) {
 }
 static char* rt_out_cstr(const char* s) { return rt_out_str(s ? s : "", s ? strlen(s) : 0); }
 
-/* D8.17-U3: entry points the Salivo runtime modules (std/runtime/rtstr.sal, alloc.sal) call, and for the C files that
+/* Entry points the Salivo runtime modules (std/runtime/rtstr.sal, alloc.sal) call, and for the C files that
    keep the program's string allocator (net, db, sqlite, sys): they use salivo_c_rt_smalloc, never the IR-defined symbol.
    The Salivo salivo_rt_smalloc reads the registered allocator through salivo_c_get_str_alloc. */
 long long salivo_c_get_str_alloc(void) { return (long long)(intptr_t)g_rt_str_alloc; }
@@ -249,7 +249,7 @@ static int salivo_c_utf8bound(const char* s, long long len, long long offset) {
 
 /* Frees a heap string produced by rtconcat/rtsubstr/rtintstr (a heap "" included); only for
  * programs without a registered allocator */
-#if !defined(SALIVO_RT_MODULES) || (!defined(_WIN32) && !defined(__linux__)) /* ported to std/runtime/rtstr.sal (D8.17-U3) */
+#if !defined(SALIVO_RT_MODULES) || (!defined(_WIN32) && !defined(__linux__)) /* ported to std/runtime/rtstr.sal */
 void rtfreestr(char* s) {
     if (s && s != salivo_empty_str) free(s);
 }
@@ -368,7 +368,7 @@ static int salivo_utf8_encode_cp(long long cp, char* out) {
     }
 }
 
-#if !defined(SALIVO_RT_MODULES) || (!defined(_WIN32) && !defined(__linux__)) /* ported to std/runtime/rtstr.sal (D8.17-U3) */
+#if !defined(SALIVO_RT_MODULES) || (!defined(_WIN32) && !defined(__linux__)) /* ported to std/runtime/rtstr.sal */
 char* rtupper(const char* s) {
     if (!s) return rt_out_cstr("");
     long long slen = (long long)strlen(s);
@@ -470,14 +470,14 @@ char* rtstrlower(const char* s) {
 }
 #endif
 
-#if !defined(SALIVO_RT_MODULES) /* ported to std/runtime/string.sal (D8.16) */
+#if !defined(SALIVO_RT_MODULES) /* ported to std/runtime/string.sal */
 long long rtstrlen(const char* s) {
     if (!s) return 0;
     return (long long)strlen(s);
 }
 #endif
 
-#if !defined(SALIVO_RT_MODULES) || (!defined(_WIN32) && !defined(__linux__)) /* ported to std/runtime/rtstr.sal (D8.17-U3) */
+#if !defined(SALIVO_RT_MODULES) || (!defined(_WIN32) && !defined(__linux__)) /* ported to std/runtime/rtstr.sal */
 char* rtsubstr(const char* s, long long start, long long len) {
     /* Always a fresh heap string: callers may free a result they are done with */
     long long total_len = s ? (long long)strlen(s) : 0;
@@ -598,7 +598,7 @@ SalivoString salivo_string_new(const char* s, long long len) {
     return res;
 }
 
-#if !defined(SALIVO_RT_MODULES) /* ported to std/runtime/string.sal (D8.16) */
+#if !defined(SALIVO_RT_MODULES) /* ported to std/runtime/string.sal */
 void salivo_string_copy_to_ptr(long long dest_ptr, const char* s, long long len) {
     if (dest_ptr != 0 && s != NULL && len > 0) {
         memcpy((void*)(uintptr_t)dest_ptr, s, (size_t)len);
@@ -612,7 +612,7 @@ const char* salivo_ptr_to_str(long long ptr) {
     return (const char*)(uintptr_t)ptr;
 }
 
-#if !defined(SALIVO_RT_MODULES) || (!defined(_WIN32) && !defined(__linux__)) /* ported to std/runtime/rtstr.sal (D8.17-U3) */
+#if !defined(SALIVO_RT_MODULES) || (!defined(_WIN32) && !defined(__linux__)) /* ported to std/runtime/rtstr.sal */
 int rtutf8valid(const char* s, long long len) {
     if (!s) return (len == 0) ? 1 : 0;
     if (len < 0) return 0;
@@ -760,7 +760,7 @@ long long rtutf8count(const char* s) {
 }
 #endif
 
-#if !defined(SALIVO_RT_MODULES) /* ported to std/runtime/string.sal (D8.16) */
+#if !defined(SALIVO_RT_MODULES) /* ported to std/runtime/string.sal */
 int salivo_str_contains_raw(const char* s, long long slen, const char* sub, long long sublen) {
     if (!s || !sub || sublen < 0 || slen < sublen) return 0;
     if (sublen == 0) return 1;
@@ -836,7 +836,7 @@ long long rtrfind(const char* s, const char* sub) {
 }
 #endif
 
-#if !defined(SALIVO_RT_MODULES) || (!defined(_WIN32) && !defined(__linux__)) /* ported to std/runtime/rtstr.sal (D8.17-U3) */
+#if !defined(SALIVO_RT_MODULES) || (!defined(_WIN32) && !defined(__linux__)) /* ported to std/runtime/rtstr.sal */
 char* rtreplace(const char* s, const char* from, const char* to) {
     if (!s) return "";
     long long slen = (long long)strlen(s);
@@ -936,7 +936,7 @@ SalivoStrSlice salivo_str_slice_borrow(const char* s, long long total_len, long 
     return slice;
 }
 
-#if !defined(SALIVO_RT_MODULES) || (!defined(_WIN32) && !defined(__linux__)) /* ported to std/runtime/rtstr.sal (D8.17-U3) */
+#if !defined(SALIVO_RT_MODULES) || (!defined(_WIN32) && !defined(__linux__)) /* ported to std/runtime/rtstr.sal */
 char* rtpush(const char* s, const char* append_str) {
     if (!s) s = "";
     if (!append_str) append_str = "";
@@ -1277,7 +1277,7 @@ static int alloc_task_slot(void) {
     return -1;
 }
 
-#if !defined(SALIVO_RT_MODULES) || (!defined(_WIN32) && !defined(__linux__)) /* ported to std/runtime/task.sal, chan.sal (D8.17-U3) */
+#if !defined(SALIVO_RT_MODULES) || (!defined(_WIN32) && !defined(__linux__)) /* ported to std/runtime/task.sal, chan.sal */
 long long salivo_task_spawn(long long task_id) {
     salivo_task_lock();
     if (g_queue_count >= READY_QUEUE_CAP) {
@@ -1661,7 +1661,7 @@ long long salivo_task_is_cancelled(long long task_id) {
 
 // --- STRUCTURED CONCURRENCY SCOPE PRIMITIVES ---
 
-#if !defined(SALIVO_RT_MODULES) || (!defined(_WIN32) && !defined(__linux__)) /* ported to std/runtime/task.sal, chan.sal (D8.17-U3) */
+#if !defined(SALIVO_RT_MODULES) || (!defined(_WIN32) && !defined(__linux__)) /* ported to std/runtime/task.sal, chan.sal */
 long long salivo_scope_create(void) {
     salivo_task_lock();
     for (int i = 1; i <= MAX_SCOPES; i++) {
@@ -1868,7 +1868,7 @@ long long salivo_scope_wait_all(long long scope_id) {
 
 // --- CANCELLATION TOKEN PRIMITIVES ---
 
-#if !defined(SALIVO_RT_MODULES) || (!defined(_WIN32) && !defined(__linux__)) /* ported to std/runtime/task.sal, chan.sal (D8.17-U3) */
+#if !defined(SALIVO_RT_MODULES) || (!defined(_WIN32) && !defined(__linux__)) /* ported to std/runtime/task.sal, chan.sal */
 long long salivo_token_create(void) {
     salivo_task_lock();
     for (int i = 1; i <= MAX_TOKENS; i++) {
@@ -1923,7 +1923,7 @@ typedef struct {
 
 static SalivoChannelSlot g_channel_table[MAX_CHANNELS + 1];
 
-#if !defined(SALIVO_RT_MODULES) || (!defined(_WIN32) && !defined(__linux__)) /* ported to std/runtime/task.sal, chan.sal (D8.17-U3) */
+#if !defined(SALIVO_RT_MODULES) || (!defined(_WIN32) && !defined(__linux__)) /* ported to std/runtime/task.sal, chan.sal */
 long long salivo_channel_create(void) {
     salivo_channel_lock();
     for (int i = 1; i <= MAX_CHANNELS; i++) {
@@ -2029,7 +2029,7 @@ static char* salivo_channel_out(char* msg) {
 }
 
 /* Blocks until a message arrives; "" once the channel is closed (or the handle is invalid) */
-#if !defined(SALIVO_RT_MODULES) || (!defined(_WIN32) && !defined(__linux__)) /* ported to std/runtime/task.sal, chan.sal (D8.17-U3) */
+#if !defined(SALIVO_RT_MODULES) || (!defined(_WIN32) && !defined(__linux__)) /* ported to std/runtime/task.sal, chan.sal */
 char* salivo_channel_recv(long long channel_handle) {
     SALIVO_BLOCKING("channel_recv");
     salivo_channel_lock();
@@ -2050,7 +2050,7 @@ char* salivo_channel_recv(long long channel_handle) {
 #endif
 
 /* Blocks until a message arrives; 0 once the channel is closed (or the handle is invalid) */
-#if !defined(SALIVO_RT_MODULES) || (!defined(_WIN32) && !defined(__linux__)) /* ported to std/runtime/task.sal, chan.sal (D8.17-U3) */
+#if !defined(SALIVO_RT_MODULES) || (!defined(_WIN32) && !defined(__linux__)) /* ported to std/runtime/task.sal, chan.sal */
 long long salivo_channel_recv_i64(long long channel_handle) {
     SALIVO_BLOCKING("channel_recv");
     salivo_channel_lock();
@@ -2083,7 +2083,7 @@ long long salivo_channel_recv_i64(long long channel_handle) {
 
 /* The head message without taking it; "" when the channel is empty, closed or invalid. The copy is
    made under the lock: a concurrent recv may free the message right after unlock */
-#if !defined(SALIVO_RT_MODULES) || (!defined(_WIN32) && !defined(__linux__)) /* ported to std/runtime/task.sal, chan.sal (D8.17-U3) */
+#if !defined(SALIVO_RT_MODULES) || (!defined(_WIN32) && !defined(__linux__)) /* ported to std/runtime/task.sal, chan.sal */
 char* salivo_channel_peek(long long channel_handle) {
     salivo_channel_lock();
     if (channel_handle < 1 || channel_handle > MAX_CHANNELS || !g_channel_table[channel_handle].is_active ||
@@ -2194,7 +2194,7 @@ static void salivo_file_mark_dirty(long long handle) {
 #endif
 }
 
-#if !defined(SALIVO_RT_MODULES) || (!defined(_WIN32) && !defined(__linux__)) /* ported to std/runtime/cfile.sal (D8.17-U3) */
+#if !defined(SALIVO_RT_MODULES) || (!defined(_WIN32) && !defined(__linux__)) /* ported to std/runtime/cfile.sal */
 void salivo_flush_dirty_files(void) {
 #ifdef _WIN32
     if (!InterlockedExchange(&g_files_dirty, 0)) return;
@@ -2310,7 +2310,7 @@ static void salivo_atomic_add_int(volatile int* p, int d) {
 }
 #endif
 
-#if !defined(SALIVO_RT_MODULES) || (!defined(_WIN32) && !defined(__linux__)) /* ported to std/runtime/cfile.sal (D8.17-U3) */
+#if !defined(SALIVO_RT_MODULES) || (!defined(_WIN32) && !defined(__linux__)) /* ported to std/runtime/cfile.sal */
 long long salivo_c_file_open(const char* path, const char* mode) {
     salivo_flush_dirty_files();
     if (!path) path = "";
@@ -2827,7 +2827,7 @@ long long salivo_run_parallel(const char* cmds) {
     return rc;
 }
 
-#if !defined(SALIVO_RT_MODULES) || (!defined(_WIN32) && !defined(__linux__)) /* ported to std/runtime/cfile.sal (D8.17-U3) */
+#if !defined(SALIVO_RT_MODULES) || (!defined(_WIN32) && !defined(__linux__)) /* ported to std/runtime/cfile.sal */
 char* salivo_c_file_read_string(long long handle) {
     salivo_file_settle(handle);
     if (handle < 1 || handle > MAX_FILES || !g_file_table[handle].is_active || !g_file_table[handle].fp) {
@@ -3095,7 +3095,7 @@ char* salivo_c_dir_list_string(const char* path) {
 }
 #endif
 
-#if !defined(SALIVO_RT_MODULES) || (!defined(_WIN32) && !defined(__linux__)) /* ported to std/runtime/task.sal, chan.sal (D8.17-U3) */
+#if !defined(SALIVO_RT_MODULES) || (!defined(_WIN32) && !defined(__linux__)) /* ported to std/runtime/task.sal, chan.sal */
 long long salivo_channel_is_closed(long long channel_handle) {
     if (channel_handle < 1 || channel_handle > MAX_CHANNELS || !g_channel_table[channel_handle].is_active) {
         return 1;
@@ -3127,7 +3127,7 @@ static inline SalivoMemHeader* salivo_get_valid_header(long long addr) {
 
 static volatile long long salivo_active_allocations = 0;
 
-#if !defined(SALIVO_RT_MODULES) || (!defined(_WIN32) && !defined(__linux__)) /* ported to std/runtime/alloc.sal (D8.17-U3) */
+#if !defined(SALIVO_RT_MODULES) || (!defined(_WIN32) && !defined(__linux__)) /* ported to std/runtime/alloc.sal */
 long long salivo_get_active_allocations(void) {
     return salivo_active_allocations;
 }
@@ -3148,7 +3148,7 @@ static __declspec(thread) SalivoTCache g_tcache;
 static __thread SalivoTCache g_tcache;
 #endif
 
-#if !defined(SALIVO_RT_MODULES) || (!defined(_WIN32) && !defined(__linux__)) /* ported to std/runtime/alloc.sal (D8.17-U3) */
+#if !defined(SALIVO_RT_MODULES) || (!defined(_WIN32) && !defined(__linux__)) /* ported to std/runtime/alloc.sal */
 long long salivo_alloc(long long size_bytes, long long alignment) {
     salivo_stat(3, size_bytes);
     if (size_bytes <= 0) {
@@ -3259,7 +3259,7 @@ void salivo_deallocate(long long addr, long long size_bytes, long long alignment
 
 static volatile long long salivo_fmt_temp_free_counter = 0;
 
-#if !defined(SALIVO_RT_MODULES) || (!defined(_WIN32) && !defined(__linux__)) /* ported to std/runtime/alloc.sal (D8.17-U3) */
+#if !defined(SALIVO_RT_MODULES) || (!defined(_WIN32) && !defined(__linux__)) /* ported to std/runtime/alloc.sal */
 void salivo_free_format_temp(void* ptr) {
     if (!ptr) {
         return;
@@ -3328,7 +3328,7 @@ long long salivo_reallocate(long long addr, long long old_size, long long new_si
 }
 #endif
 
-#if !defined(SALIVO_RT_MODULES) /* ported to std/runtime/mem.sal (D8.16) */
+#if !defined(SALIVO_RT_MODULES) /* ported to std/runtime/mem.sal */
 long long salivo_mem_read_byte(long long addr, long long offset) {
     if (!addr || offset < 0) return 0;
     SalivoMemHeader* hdr = salivo_get_valid_header(addr);
@@ -3401,7 +3401,7 @@ void rtmemfill(long long dest_addr, long long val, long long count_bytes) {
 }
 #endif
 
-#if !defined(SALIVO_RT_MODULES) || (!defined(_WIN32) && !defined(__linux__)) /* ported to std/runtime/alloc.sal (D8.17-U3) */
+#if !defined(SALIVO_RT_MODULES) || (!defined(_WIN32) && !defined(__linux__)) /* ported to std/runtime/alloc.sal */
 void salivo_free(void* ptr) {
     if (ptr) {
         salivo_deallocate((long long)(uintptr_t)ptr, 0, 8);
@@ -3427,7 +3427,7 @@ static long long salivo_atomic_load64(long long* p) {
 #endif
 }
 
-#if !defined(SALIVO_RT_MODULES) || (!defined(_WIN32) && !defined(__linux__)) /* ported to std/runtime/alloc.sal (D8.17-U3) */
+#if !defined(SALIVO_RT_MODULES) || (!defined(_WIN32) && !defined(__linux__)) /* ported to std/runtime/alloc.sal */
 long long salivo_arc_weak_release_i(long long addr) {
     if (!addr) return 0;
     long long w = salivo_atomic_add64((long long*)(uintptr_t)addr + 1, -1);
@@ -3446,7 +3446,7 @@ void salivo_arc_release(void* ptr) {
 #endif
 
 /* Salivo-facing ARC ops on the control block address */
-#if !defined(SALIVO_RT_MODULES) || (!defined(_WIN32) && !defined(__linux__)) /* ported to std/runtime/alloc.sal (D8.17-U3) */
+#if !defined(SALIVO_RT_MODULES) || (!defined(_WIN32) && !defined(__linux__)) /* ported to std/runtime/alloc.sal */
 long long salivo_arc_init_i(long long addr) {
     if (addr) {
         long long* c = (long long*)(uintptr_t)addr;
@@ -3479,7 +3479,7 @@ long long salivo_arc_downgrade_i(long long addr) {
 #endif
 
 /* Takes a strong reference only while one still exists; returns the new strong count or 0 */
-#if !defined(SALIVO_RT_MODULES) || (!defined(_WIN32) && !defined(__linux__)) /* ported to std/runtime/alloc.sal (D8.17-U3) */
+#if !defined(SALIVO_RT_MODULES) || (!defined(_WIN32) && !defined(__linux__)) /* ported to std/runtime/alloc.sal */
 long long salivo_arc_upgrade_i(long long addr) {
     if (!addr) return 0;
     long long* sc = (long long*)(uintptr_t)addr;
@@ -3496,7 +3496,7 @@ long long salivo_arc_upgrade_i(long long addr) {
 #endif
 
 /* Weak references excluding the one held jointly by the strong references */
-#if !defined(SALIVO_RT_MODULES) || (!defined(_WIN32) && !defined(__linux__)) /* ported to std/runtime/alloc.sal (D8.17-U3) */
+#if !defined(SALIVO_RT_MODULES) || (!defined(_WIN32) && !defined(__linux__)) /* ported to std/runtime/alloc.sal */
 long long salivo_arc_weak_count_i(long long addr) {
     if (!addr) return 0;
     long long* c = (long long*)(uintptr_t)addr;
@@ -3563,7 +3563,7 @@ static long long salivo_c_clock_nanos(void) {
 #endif
 }
 
-#if !defined(SALIVO_RT_MODULES) || (!defined(_WIN32) && !defined(__linux__)) /* only the ported scheduler and sleeps call it (D8.17-U4) */
+#if !defined(SALIVO_RT_MODULES) || (!defined(_WIN32) && !defined(__linux__)) /* only the ported scheduler and sleeps call it */
 static void salivo_c_sleep_ms(long long ms) {
     SALIVO_BLOCKING("sleep");
     if (ms <= 0) return;
@@ -3579,7 +3579,7 @@ static void salivo_c_sleep_ms(long long ms) {
 #endif
 
 /* Non-negative 63-bit pseudo-random integer (not for secrets: use salivo_crypto_random_bytes) */
-#if !defined(SALIVO_RT_MODULES) || (!defined(_WIN32) && !defined(__linux__)) /* ported to std/runtime/task.sal, chan.sal (D8.17-U3) */
+#if !defined(SALIVO_RT_MODULES) || (!defined(_WIN32) && !defined(__linux__)) /* ported to std/runtime/task.sal, chan.sal */
 long long salivo_random_int(void) {
     unsigned long long x = g_salivo_prng_seed;
     if (x == 0) {
@@ -3618,7 +3618,7 @@ void salivo_sleep_nanos(long long nanos) {
 }
 #endif
 
-#if !defined(SALIVO_RT_MODULES) || (!defined(_WIN32) && !defined(__linux__)) /* ported to std/runtime/cfile.sal (D8.17-U3) */
+#if !defined(SALIVO_RT_MODULES) || (!defined(_WIN32) && !defined(__linux__)) /* ported to std/runtime/cfile.sal */
 char* salivo_process_cwd(void) {
     char buf[4096];
 #ifdef _WIN32
@@ -3662,7 +3662,7 @@ static void salivo_timer_lock(void) { salivo_spin_lock(&g_timer_lock); }
 static void salivo_timer_unlock(void) { salivo_spin_unlock(&g_timer_lock); }
 
 /* Id = generation * SLOTS + slot: freed slots are reused and a stale id never matches. 0 = table full. */
-#if !defined(SALIVO_RT_MODULES) || (!defined(_WIN32) && !defined(__linux__)) /* ported to std/runtime/task.sal, chan.sal (D8.17-U3) */
+#if !defined(SALIVO_RT_MODULES) || (!defined(_WIN32) && !defined(__linux__)) /* ported to std/runtime/task.sal, chan.sal */
 long long salivo_timer_create(long long delay_ms) {
     long long id = 0;
     salivo_timer_lock();
@@ -3686,7 +3686,7 @@ static SalivoTimerSlot* salivo_timer_slot(long long timer_id) {
     return (t->id == timer_id && t->is_active) ? t : NULL;
 }
 
-#if !defined(SALIVO_RT_MODULES) || (!defined(_WIN32) && !defined(__linux__)) /* ported to std/runtime/task.sal, chan.sal (D8.17-U3) */
+#if !defined(SALIVO_RT_MODULES) || (!defined(_WIN32) && !defined(__linux__)) /* ported to std/runtime/task.sal, chan.sal */
 long long salivo_timer_is_active(long long timer_id) {
     salivo_timer_lock();
     long long r = salivo_timer_slot(timer_id) ? 1 : 0;
@@ -3722,7 +3722,7 @@ long long salivo_runtime_process_timers(void) {
 }
 #endif
 
-#if !defined(SALIVO_RT_MODULES) || (!defined(_WIN32) && !defined(__linux__)) /* ported to std/runtime/cfile.sal (D8.17-U3) */
+#if !defined(SALIVO_RT_MODULES) || (!defined(_WIN32) && !defined(__linux__)) /* ported to std/runtime/cfile.sal */
 long long salivo_c_dir_exists(const char* path) {
     if (!path || strlen(path) == 0) return 0;
 #ifdef _WIN32
@@ -3771,7 +3771,7 @@ long long salivo_c_file_remove(const char* path) {
 }
 #endif
 
-#if !defined(SALIVO_RT_MODULES) || (!defined(_WIN32) && !defined(__linux__)) /* ported to std/runtime/rtstr.sal (D8.17-U3) */
+#if !defined(SALIVO_RT_MODULES) || (!defined(_WIN32) && !defined(__linux__)) /* ported to std/runtime/rtstr.sal */
 char* rtintstr(long long val) {
     salivo_stat(2, 32);
     char* buf = (char*)rt_smalloc(32);
@@ -3786,7 +3786,7 @@ long long rtstrint(const char* s) {
 }
 #endif
 
-#if !defined(SALIVO_RT_MODULES) /* ported to std/runtime/fmt.sal (D8.16) */
+#if !defined(SALIVO_RT_MODULES) /* ported to std/runtime/fmt.sal */
 double rtstrfloat(const char* s) {
     if (!s) return 0.0;
     return atof(s);
@@ -3801,7 +3801,7 @@ char* rtfloatstr(double val) {
 }
 #endif
 
-#if !defined(SALIVO_RT_MODULES) || (!defined(_WIN32) && !defined(__linux__)) /* ported to std/runtime/rtstr.sal (D8.17-U3) */
+#if !defined(SALIVO_RT_MODULES) || (!defined(_WIN32) && !defined(__linux__)) /* ported to std/runtime/rtstr.sal */
 char* rtboolstr(long long val) {
     return rt_out_cstr(val ? "true" : "false");
 }
@@ -3833,7 +3833,7 @@ static size_t rt_char_utf8(long long val, char* buf) {
     return n;
 }
 
-#if !defined(SALIVO_RT_MODULES) || (!defined(_WIN32) && !defined(__linux__)) /* ported to std/runtime/rtstr.sal (D8.17-U3) */
+#if !defined(SALIVO_RT_MODULES) || (!defined(_WIN32) && !defined(__linux__)) /* ported to std/runtime/rtstr.sal */
 char* rtcharstr(long long val) {
     char buf[5];
     size_t n = rt_char_utf8(val, buf);
@@ -3880,7 +3880,7 @@ static char* rt_read_line_malloc(size_t* out_len) {
     return buf;
 }
 
-#if !defined(SALIVO_RT_MODULES) || (!defined(_WIN32) && !defined(__linux__)) /* ported to std/runtime/rtstr.sal (D8.17-U3) */
+#if !defined(SALIVO_RT_MODULES) || (!defined(_WIN32) && !defined(__linux__)) /* ported to std/runtime/rtstr.sal */
 char* rtreadline(void) {
     size_t len = 0;
     char* line = rt_read_line_malloc(&len);
@@ -3905,7 +3905,7 @@ char* salivo_c_read_line_malloc(void) {
 }
 #endif
 
-#if !defined(SALIVO_RT_MODULES) /* ported to std/runtime/fmt.sal (D8.16) */
+#if !defined(SALIVO_RT_MODULES) /* ported to std/runtime/fmt.sal */
 double rtreadfloat(void) {
     size_t len = 0;
     char* line = rt_read_line_malloc(&len);
@@ -3916,7 +3916,7 @@ double rtreadfloat(void) {
 }
 #endif
 
-#if !defined(SALIVO_RT_MODULES) || (!defined(_WIN32) && !defined(__linux__)) /* ported to std/runtime/cfile.sal (D8.17-U3) */
+#if !defined(SALIVO_RT_MODULES) || (!defined(_WIN32) && !defined(__linux__)) /* ported to std/runtime/cfile.sal */
 long long salivo_c_file_flush(long long handle) {
     salivo_file_settle(handle);
     if (handle < 1 || handle > MAX_FILES || !g_file_table[handle].is_active || !g_file_table[handle].fp) {
@@ -4141,7 +4141,7 @@ long long salivo_atomic_bool_swap(long long handle, long long val) {
 #endif
 
 /* Takes the head message without waiting; "" when the channel is empty, closed or invalid */
-#if !defined(SALIVO_RT_MODULES) || (!defined(_WIN32) && !defined(__linux__)) /* ported to std/runtime/task.sal, chan.sal (D8.17-U3) */
+#if !defined(SALIVO_RT_MODULES) || (!defined(_WIN32) && !defined(__linux__)) /* ported to std/runtime/task.sal, chan.sal */
 char* salivo_channel_try_recv(long long channel_handle) {
     salivo_channel_lock();
     if (channel_handle < 1 || channel_handle > MAX_CHANNELS || !g_channel_table[channel_handle].is_active ||
@@ -4354,7 +4354,7 @@ void salivo_sha256_final(SalivoSha256* ctx, uint8_t* digest) {
     }
 }
 
-/* Phase 8 (U2): the crypto exports below are std/runtime/crypto.sal on Windows and Linux. The SHA-256 core above
+/* the crypto exports below are std/runtime/crypto.sal on Windows and Linux. The SHA-256 core above
    (salivo_sha256_*, used by salivo_db_runtime.c) and the SHA-NI / AES-NI kernels stay C. */
 #if !defined(SALIVO_RT_MODULES) || (!defined(_WIN32) && !defined(__linux__))
 char* salivo_crypto_sha256_str(const char* s) {
@@ -4378,7 +4378,7 @@ char* salivo_crypto_sha256_str(const char* s) {
 #endif
 
 /* UTF-8 encoding of one code point as a fresh heap string (U+FFFD when invalid) */
-#if !defined(SALIVO_RT_MODULES) || (!defined(_WIN32) && !defined(__linux__)) /* ported to std/runtime/rtstr.sal (D8.17-U3) */
+#if !defined(SALIVO_RT_MODULES) || (!defined(_WIN32) && !defined(__linux__)) /* ported to std/runtime/rtstr.sal */
 char* salivo_codepoint_str(long long cp) {
     if (cp < 0 || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) cp = 0xFFFD;
     char out[5];
@@ -4555,7 +4555,7 @@ static int g_aes_ni = -1; /* -1 unknown, 0 no, 1 yes (a benign race: every threa
 #define AES_HAVE_NI 1
 #endif
 
-/* Phase 8 (U2): the hardware kernels stay C for std/runtime/crypto.sal (Salivo has no vector type): a CPU probe
+/* the hardware kernels stay C for std/runtime/crypto.sal (Salivo has no vector type): a CPU probe
    (bit 0 SHA-NI, bit 1 AES-NI), the SHA-256 block function and the AES-256 block function. Where the CPU or the
    architecture has no such instructions the probe says 0 and the Salivo code runs its portable version. */
 long long salivo_c_ni_probe(void) {
@@ -4983,7 +4983,7 @@ long long salivo_rwlock_destroy(long long handle) {
 // REAL OS TIME & SLEEP ENGINE
 // =============================================================================
 
-#if !defined(SALIVO_RT_MODULES) || (!defined(_WIN32) && !defined(__linux__)) /* ported to std/runtime/task.sal, chan.sal (D8.17-U3) */
+#if !defined(SALIVO_RT_MODULES) || (!defined(_WIN32) && !defined(__linux__)) /* ported to std/runtime/task.sal, chan.sal */
 long long salivo_time_now_ms(void) {
 #ifdef _WIN32
     FILETIME ft;
@@ -5014,7 +5014,7 @@ void salivo_sleep_ms(long long ms) {
 // Native GUI Runtime (Win32 / Headless fallback)
 // =============================================================================
 
-#if !defined(SALIVO_RT_MODULES) || !defined(_WIN32) /* Windows: std/runtime/guiwin.sal (D8.17-U1) */
+#if !defined(SALIVO_RT_MODULES) || !defined(_WIN32) /* Windows: std/runtime/guiwin.sal */
 #define MAX_GUI_WINDOWS 64
 
 typedef struct {
@@ -5245,7 +5245,7 @@ long long salivo_gui_poll_input(long long win_id) {
 // Native OS Threading Runtime (Win32 CreateThread / POSIX pthread)
 // =============================================================================
 
-#if !defined(SALIVO_RT_MODULES) || (!defined(_WIN32) && !defined(__linux__)) /* ported to std/runtime/thread.sal (D8.17-U4) */
+#if !defined(SALIVO_RT_MODULES) || (!defined(_WIN32) && !defined(__linux__)) /* ported to std/runtime/thread.sal */
 typedef struct {
     long long fn_ptr;
     long long arg_ptr;
@@ -5397,13 +5397,13 @@ void salivo_thread_sleep_ms(long long ms) {
 
 
 /* Stage 36.4: strings other runtime files hand to Salivo come from the same allocator */
-#if !defined(SALIVO_RT_MODULES) || (!defined(_WIN32) && !defined(__linux__)) /* ported to std/runtime/rtstr.sal (D8.17-U3) */
+#if !defined(SALIVO_RT_MODULES) || (!defined(_WIN32) && !defined(__linux__)) /* ported to std/runtime/rtstr.sal */
 void* salivo_rt_smalloc(long long n) { return rt_smalloc((size_t)n); }
 #endif
 
 /* Indirect calls of Salivo function values (func(int) -> int, func(int, int) -> int): std map, filter,
    reduce and sortBy pass a function as an int. Every Salivo function takes and returns 64-bit values. */
-#if !defined(SALIVO_RT_MODULES) || (!defined(_WIN32) && !defined(__linux__)) /* ported to std/runtime/cfile.sal (D8.17-U3) */
+#if !defined(SALIVO_RT_MODULES) || (!defined(_WIN32) && !defined(__linux__)) /* ported to std/runtime/cfile.sal */
 long long salivo_call_fn1(long long fn, long long a) {
     return ((long long (*)(long long))(intptr_t)fn)(a);
 }
@@ -5417,7 +5417,7 @@ long long salivo_call_fn2(long long fn, long long a, long long b) {
 #include "salivo_fsx.inc"
 
 /* n bytes at addr as a new program string (the bytes must not contain 0) */
-#if !defined(SALIVO_RT_MODULES) || (!defined(_WIN32) && !defined(__linux__)) /* ported to std/runtime/rtstr.sal (D8.17-U3) */
+#if !defined(SALIVO_RT_MODULES) || (!defined(_WIN32) && !defined(__linux__)) /* ported to std/runtime/rtstr.sal */
 char* salivo_buf_str(long long addr, long long n) {
     if (!addr || n <= 0) return rt_out_cstr("");
     return rt_out_str((const char*)(uintptr_t)addr, (size_t)n);

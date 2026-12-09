@@ -191,11 +191,11 @@ def main():
         if f.startswith("stage3_") and f.endswith(".o"):
             os.remove(os.path.join(ROOT, "target", f))
 
-    # ---- G1 inventory -------------------------------------------------------------------------
+    # ---- Inventory -------------------------------------------------------------------------
     missing = [f for f in REQUIRED if not os.path.exists(os.path.join(ROOT, f))]
     gate("G1", "HTTP source inventory", not missing, "%d files present" % len(REQUIRED) if not missing else "missing " + ", ".join(missing))
 
-    # ---- G2 ABI validation --------------------------------------------------------------------
+    # ---- ABI validation --------------------------------------------------------------------
     ok_abi, problems = s1.abi_consistency()
     used = set(re.findall(r"\b(rtaio\w+)\s*\(", open(os.path.join(ROOT, "std", "http.sal"), encoding="utf-8").read()))
     declared = {f["intrinsic"] for f in s1.parse_abi_def()[2]}
@@ -312,7 +312,7 @@ def main():
          "%d programs compiled by C2 %s (no fallback)" % (len(builds), c2_sha) if all_built
          else "not built: " + ", ".join(n for n, b in builds.items() if not b["built"]))
 
-    # ---- G26 ABI fingerprint: committed manifest == regenerated; tampering is detected ---------------
+    # ---- ABI fingerprint: committed manifest == regenerated; tampering is detected ---------------
     committed = json.load(open(ABI_MANIFEST, encoding="utf-8")) if os.path.exists(ABI_MANIFEST) else {}
     ok_m, d_m = s1.verify_abi_manifest(committed, abi)
     tampered = json.loads(json.dumps(abi))
@@ -344,7 +344,7 @@ def main():
     same = len({(d["exit"], d["stdout_sha256"]) for d in diff.values()}) == 1 and all(d["built"] for d in diff.values())
     c2c3 = diff["C2"] == diff["C3"] and have and s1.sha256_file(C2) == s1.sha256_file(C3)
 
-    # ---- G27 release bundle ----------------------------------------------------------------------
+    # ---- Release bundle ----------------------------------------------------------------------
     meta = os.path.join(OUT, "test_metadata.json")
     json.dump({"builds": builds, "results": results, "differential": diff}, open(meta, "w", encoding="utf-8"), indent=1, sort_keys=True)
     ok27, d27 = False, "C2 or a required file is missing"
@@ -358,7 +358,7 @@ def main():
             else "reproducible=%s; %s" % (a == b, "; ".join(probs)[:400])
     gate("G27", "Release artifact verification", ok27, d27)
 
-    # ---- G28 native ABI smoke: the transport driven from C on this host, and on Linux via Docker ----
+    # ---- Native ABI smoke: the transport driven from C on this host, and on Linux via Docker ----
     smoke_src = os.path.join(ROOT, "tests", "stage36_2", "native_smoke.c")
     smoke_exe = os.path.join(exe_dir, "native_smoke" + EXE)
     libs = ["-lws2_32", "-luser32", "-ladvapi32"] if s1.IS_WIN else ["-pthread"]

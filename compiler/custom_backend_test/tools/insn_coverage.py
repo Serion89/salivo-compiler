@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: FSL-1.1-ALv2
-"""Phase 7e gate 5 (D7.27): how many loops the trip proof covers, by reason.
+"""Instruction-bound coverage: how many loops the trip proof covers, by reason.
 
     python insn_coverage.py FILE.sal ...
 

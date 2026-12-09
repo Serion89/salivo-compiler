@@ -445,7 +445,7 @@ def main():
         if f.startswith("stage3_") and f.endswith(".o"):
             os.remove(os.path.join(ROOT, "target", f))
 
-    # ---- G1 inventory ---------------------------------------------------------------------
+    # ---- Inventory ---------------------------------------------------------------------
     missing = [f for f in REQUIRED_FILES if not os.path.exists(os.path.join(ROOT, f))]
     src_hash = hashlib.sha256()
     for f in sorted(set(REQUIRED_FILES) - set(missing) - {rel(STAGE_MANIFEST), rel(ABI_MANIFEST)}):
@@ -454,7 +454,7 @@ def main():
     gate("G1", "Runtime source inventory", not missing,
          "all %d required files present" % len(REQUIRED_FILES) if not missing else "missing: " + ", ".join(missing))
 
-    # ---- G2 runtime builds ----------------------------------------------------------------
+    # ---- Runtime builds ----------------------------------------------------------------
     code, text = run(["clang", "--target=" + TRIPLE, "-O2", "-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter", "-c",
                       os.path.join(SRC, "salivo_aio_runtime.c"), "-o", os.path.join(OUT, "aio_check.o")], 300)
     code2, text2 = run(["clang", "-O2", "-w", "-c", os.path.join(SRC, "salivo_task_runtime.c"),
@@ -586,7 +586,7 @@ def main():
                    "PASS extreme-async-5000", "PASS extreme-channel-storm", "PASS extreme-lifecycle-churn")
     gate("G26", "Extreme stress suite", ok, d)
 
-    # ---- G16 cross-generation / self-hosted compatibility -------------------------------------
+    # ---- Cross-generation / self-hosted compatibility -------------------------------------
     c0_dir = os.path.join(OUT, "c0")
     os.makedirs(c0_dir, exist_ok=True)
     c0_ok = []
@@ -604,7 +604,7 @@ def main():
          "C2 = C3 = %s; every Stage 36.1 program built by C2 (no host fallback); host-built (C0) suite: %s" % (
              c2_sha, ", ".join("%s %s" % (t, "pass" if o else "FAIL") for t, o in c0_ok)))
 
-    # ---- G19 negative tests (runtime + compile time) ------------------------------------------
+    # ---- Negative tests (runtime + compile time) ------------------------------------------
     neg_ok, neg_d = passed("negative")
     compile_rejects = {}
     for name, expect in COMPILE_FAIL_TESTS.items():
@@ -620,7 +620,7 @@ def main():
     gate("G19", "Negative tests", neg_ok and rej_ok,
          "runtime misuse " + neg_d + "; awaiting a non-Task rejected at compile time by C2 (SEM022) and C0: " + str(rej_ok))
 
-    # ---- G20 examples (built by C2, run as real programs) ----------------------------------
+    # ---- Examples (built by C2, run as real programs) ----------------------------------
     ex_results = {}
     for e in ["file_copy", "timer_demo", "channel_pipeline", "cancellable_task", "timeout_operation"]:
         code, out = run([exes[e]], 120) if exes.get(e) else (None, "not built")
@@ -643,7 +643,7 @@ def main():
     gate("G20", "End-to-end examples", all(ex_results.values()),
          ", ".join("%s %s" % (k, "ok" if v else "FAIL") for k, v in sorted(ex_results.items())))
 
-    # ---- G17 ABI verification -------------------------------------------------------------
+    # ---- ABI verification -------------------------------------------------------------
     layouts = {}
     probe = os.path.join(OUT, "abi_layout_probe.sal")
     open(probe, "w", encoding="utf-8").write(layout_probe_source())
@@ -705,7 +705,7 @@ def main():
     gate("G21", "Benchmarks run and are recorded", all(v["all_runs_ok"] for v in bench.values()),
          "; ".join("%s ok" % k if v["all_runs_ok"] else "%s FAILED" % k for k, v in bench.items()))
 
-    # ---- G18 release bundle ---------------------------------------------------------------
+    # ---- Release bundle ---------------------------------------------------------------
     test_metadata = {
         "compiler_generation": "C2", "compiler_sha256": c2_sha,
         "programs": {k: {"source": v["source"], "built": v["built"], "artifact_sha256": v["artifact_sha256"]} for k, v in sorted(builds.items())},

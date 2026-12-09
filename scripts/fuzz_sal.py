@@ -235,7 +235,7 @@ class Gen:
 
     def algebra(self, s, ind):
         """A counting loop whose accumulators are linear in each other and polynomial in the counter:
-        what Kiln folds into a closed form or a matrix power (D7.5, D7.10, D7.22)."""
+        what Kiln folds into a closed form or a matrix power."""
         r = self.r
         accs = [self.fresh("a") for _ in range(r.randint(1, 3))]
         for a in accs:

@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: FSL-1.1-ALv2
-"""Phase 2 self-host check: the Stage 3 compiler, round-tripped through LIR, must compile exactly
+"""Self-host check: the Stage 3 compiler, round-tripped through LIR, must compile exactly
 like the original.
 
     python compiler/custom_backend_test/tools/ll_selfhost.py [--native]
 
---native (phase 3): compiler B is built by our x64 codegen (`ll-obj`) instead of `ll-rt`.
+--native: compiler B is built by our x64 codegen (`ll-obj`) instead of `ll-rt`.
 
 1. The installed Stage 3 (salivoc) compiles compiler/stage3 at -O0, keeping the .ll: compiler A.
 2. ll-rt lowers A's .ll to LIR and prints LLVM IR back; clang links it: compiler B.

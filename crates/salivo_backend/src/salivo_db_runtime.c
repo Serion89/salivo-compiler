@@ -22,7 +22,7 @@
 #include <string.h>
 #include <ctype.h>
 
-/* D8.17-U5: with runtime modules the whole database runtime is Salivo on Windows and Linux (std/runtime/dbcore, dbconn, db, dbmongo, dbwin, dblinux .sal); macOS keeps this C */
+/* With runtime modules the whole database runtime is Salivo on Windows and Linux (std/runtime/dbcore, dbconn, db, dbmongo, dbwin, dblinux .sal); macOS keeps this C */
 #if !defined(SALIVO_RT_MODULES) || (!defined(_WIN32) && !defined(__linux__))
 
 #ifdef _WIN32
@@ -93,7 +93,7 @@ static void net_init(void) {}
 #endif
 
 /* Strings handed to Salivo come from the program's string allocator (salivo_task_runtime.c). */
-/* D8.17-U3: the program string allocator of salivo_task_runtime.c (the Salivo salivo_rt_smalloc is IR when ported) */
+/* The program string allocator of salivo_task_runtime.c (the Salivo salivo_rt_smalloc is IR when ported) */
 void* salivo_c_rt_smalloc(long long n);
 #define salivo_rt_smalloc salivo_c_rt_smalloc
 static char* out_str(const char* s, size_t n) {

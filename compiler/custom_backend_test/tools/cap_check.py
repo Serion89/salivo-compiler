@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: FSL-1.1-ALv2
-"""Capability check (D3.9): build programs with Kiln and show what their reachable code can do.
+"""Capability check: build programs with Kiln and show what their reachable code can do.
 
     python compiler/custom_backend_test/tools/cap_check.py [--deny CATS] files.sal ...
 

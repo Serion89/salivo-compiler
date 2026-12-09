@@ -75,11 +75,11 @@ void salivo_map_index_free(SalivoMapObj* m) {
     }
 }
 
-/* Phase 8 (U2): std/runtime/shims.sal calls salivo_map_index_free through this integer-address entry (the IR declares
+/* std/runtime/shims.sal calls salivo_map_index_free through this integer-address entry (the IR declares
    the exported one with a `ptr` parameter, which cannot share a name with a Salivo extern). */
 void salivo_c_map_index_free(long long m) { salivo_map_index_free((SalivoMapObj*)m); }
 
-/* Phase 8 (U2): the lookup index below is std/runtime/shims.sal on Windows and Linux (salivo_map_index_free stays here: the IR
+/* the lookup index below is std/runtime/shims.sal on Windows and Linux (salivo_map_index_free stays here: the IR
    drop code calls it with a pointer, and wasm32 builds this file as is). */
 #if !defined(SALIVO_RT_MODULES) || (!defined(_WIN32) && !defined(__linux__))
 /* Slot of the index that holds entry i, or -1 */
@@ -526,10 +526,10 @@ void salivo_panic_trace(void) {
 #endif
 #endif
 
-/* Kiln's portable vector loops (D7.23) pick a variant by the CPU level this returns: 1 SSE2, 2 AVX2,
+/* Kiln's portable vector loops pick a variant by the CPU level this returns: 1 SSE2, 2 AVX2,
    3 AVX-512 (F, BW, VL), each only when the OS saves its registers. A function with such loops calls
    it once on entry, so the answer is cached here. No environment read: that would give every
-   vectorized program the `env` capability (D3.9). */
+   vectorized program the `env` capability. */
 long long salivo_cpu_level(void) {
     static long long cached = 0;
     if (cached) { return cached; }

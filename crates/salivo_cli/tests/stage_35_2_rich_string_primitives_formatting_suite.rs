@@ -71,7 +71,7 @@ fn run_sf_check(test_name: &str, source: &str) -> std::process::Output {
 }
 
 /// Programs that use a language feature the Stage 3 compiler does not support yet. sf no longer falls
-/// back to the Rust pipeline (D8.5), so these run on it explicitly until Stage 3 closes each gap;
+/// back to the Rust pipeline, so these run on it explicitly until Stage 3 closes each gap;
 /// remove a name when its gap is closed.
 const STAGE3_GAPS: &[&str] = &[
     "test_01_check",

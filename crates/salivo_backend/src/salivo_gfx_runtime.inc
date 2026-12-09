@@ -35,14 +35,14 @@
 #define GFX_GRAPHICS (-19)
 
 #if defined(_WIN32) && defined(SALIVO_RT_MODULES)
-/* The Windows code is std/runtime/gfxwin.sal (D8.17-U1). It imports these DLLs; the link learns the
+/* The Windows code is std/runtime/gfxwin.sal. It imports these DLLs; the link learns the
  * libraries from these directives, as it did for this file's own calls. */
 #pragma comment(lib, "opengl32.lib")
 #pragma comment(lib, "user32.lib")
 #pragma comment(lib, "gdi32.lib")
 #endif
 
-#if defined(_WIN32) && !defined(SALIVO_RT_MODULES) /* with runtime modules: std/runtime/gfxwin.sal (D8.17-U1) */
+#if defined(_WIN32) && !defined(SALIVO_RT_MODULES) /* with runtime modules: std/runtime/gfxwin.sal */
 
 #include <math.h>
 #include <stdarg.h>

@@ -1,4 +1,4 @@
-/* Native tests for salivo_db_runtime.c, run by scripts/stage36_4.py (G36.4.18 - G36.4.24):
+/* Native tests for salivo_db_runtime.c, run by scripts/stage36_4.py:
  *   clang -I crates/salivo_backend/src tests/stage36_4/db_runtime_regress.c crates/salivo_backend/src/sqlite3.c
  * Always: shutdown waiters, placeholder scanning, malformed MySQL integers, fake servers sending
  * malformed or no protocol, and the live suite on sqlite::memory:. SALIVO_DB_URLS (';'-separated)

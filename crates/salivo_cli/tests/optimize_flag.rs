@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: FSL-1.1-ALv2
-//! `--optimize=speed|cost` (Kiln's objective, D7.21)
+//! `--optimize=speed|cost` (Kiln's objective)
 use std::process::Command;
 
 fn program(name: &str) -> std::path::PathBuf {

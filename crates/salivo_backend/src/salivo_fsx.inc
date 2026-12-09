@@ -62,7 +62,7 @@ static int fsx_pipe_cloexec(int fds[2]) {
 #endif
 
 #if defined(__linux__)
-/* Phase 8 (D8.16): std/runtime/fslinux.sal and envlinux.sal read the current environment through this accessor (Salivo
+/* std/runtime/fslinux.sal and envlinux.sal read the current environment through this accessor (Salivo
  * cannot read the C data symbol `environ`). Module 11 removes it with the rest of the C runtime. */
 char **salivo_rt_environ(void) { return environ; }
 #endif
@@ -133,7 +133,7 @@ typedef struct _FSX_REPARSE_DATA_BUFFER {
 #endif
 
 /* --- 1. Environment Variables --- */
-#if !defined(SALIVO_RT_MODULES) || (!defined(_WIN32) && !defined(__linux__)) /* Windows: std/runtime/envwin.sal, Linux: std/runtime/envlinux.sal (D8.16); macOS stays on C */
+#if !defined(SALIVO_RT_MODULES) || (!defined(_WIN32) && !defined(__linux__)) /* Windows: std/runtime/envwin.sal, Linux: std/runtime/envlinux.sal; macOS stays on C */
 char* salivo_env_list_str(void) {
 #if defined(_WIN32)
     wchar_t *env_block = GetEnvironmentStringsW();
@@ -238,7 +238,7 @@ long long salivo_env_unset(const char* k) {
 }
 #endif
 
-#if !defined(SALIVO_RT_MODULES) || (!defined(_WIN32) && !defined(__linux__)) /* Windows: std/runtime/fswin.sal, Linux: std/runtime/fslinux.sal (D8.16); macOS stays on C */
+#if !defined(SALIVO_RT_MODULES) || (!defined(_WIN32) && !defined(__linux__)) /* Windows: std/runtime/fswin.sal, Linux: std/runtime/fslinux.sal; macOS stays on C */
 /* --- 2. Temporary Directories & Files --- */
 
 char* salivo_temp_dir_str(void) {
@@ -954,7 +954,7 @@ long long salivo_mmap_close(long long h) {
 }
 #endif
 
-#if !defined(SALIVO_RT_MODULES) || (!defined(_WIN32) && !defined(__linux__)) /* Windows: std/runtime/processwin.sal, Linux: std/runtime/processlinux.sal (D8.16); macOS stays on C */
+#if !defined(SALIVO_RT_MODULES) || (!defined(_WIN32) && !defined(__linux__)) /* Windows: std/runtime/processwin.sal, Linux: std/runtime/processlinux.sal; macOS stays on C */
 /* --- 6. Child processes with streaming pipes (up to 64, lock-guarded) ---
  * The command runs through the system shell (cmd.exe /d /s /c, or /bin/sh -c) with its stdin,
  * stdout and stderr on pipes. Reads return what has arrived (waiting up to timeout_ms for the first

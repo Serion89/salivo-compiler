@@ -224,7 +224,7 @@ SA_NOINLINE static void sa_fiber_switch(void* to) {
 }
 
 #if defined(SALIVO_RT_MODULES) && defined(__linux__)
-/* The Linux async runtime is Salivo (std/runtime/aiolinux.sal, D8.17-U4); the fibers stay C (makecontext is variadic, and no
+/* The Linux async runtime is Salivo (std/runtime/aiolinux.sal); the fibers stay C (makecontext is variadic, and no
  * Salivo context-switch intrinsic exists yet). The Salivo side calls these entry points; the entry argument of a new fiber is a
  * Salivo function address (integer-class, called with NULL by the trampoline). */
 long long salivo_c_aio_fiber_thread_enter(void) { return (long long)(intptr_t)sa_fiber_thread_enter(); }

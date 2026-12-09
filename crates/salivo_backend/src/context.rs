@@ -235,7 +235,7 @@ impl<'ctx> SalivoCodegenContext<'ctx> {
     /// called and succeeds before this function returns `Ok(())`. Object
     /// files cannot be generated from an unverified module.
     pub fn compile(&mut self, _program: &OptimizedSsaProgram) -> Result<(), BackendError> {
-        // Phase 9.3+ will implement function lowering here.
+        // Function lowering is not implemented here yet.
 
         // Architecture Guarantee: Module verification MUST pass before compilation succeeds.
         self.verify_module()

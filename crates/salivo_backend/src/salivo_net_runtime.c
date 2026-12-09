@@ -39,7 +39,7 @@ static salivo_io_len_t salivo_io_len(long long n) { return (size_t)n; }
 
 /* Strings returned to Salivo code come from the program's string allocator (salivo_task_runtime.c),
    so Stage 3 reclaims them like any other string */
-/* D8.17-U3: the program string allocator of salivo_task_runtime.c (the Salivo salivo_rt_smalloc is IR when ported) */
+/* The program string allocator of salivo_task_runtime.c (the Salivo salivo_rt_smalloc is IR when ported) */
 void* salivo_c_rt_smalloc(long long n);
 #define salivo_rt_smalloc salivo_c_rt_smalloc
 static char* net_out_str(const char* s, size_t n) {
@@ -59,7 +59,7 @@ static char* net_out_cstr(const char* s) { return net_out_str(s ? s : "", s ? st
 #define SALIVO_NET_LOG(...) do {} while(0)
 #endif
 
-#if !defined(SALIVO_RT_MODULES) /* ported to std/runtime/net.sal (D8.16) */
+#if !defined(SALIVO_RT_MODULES) /* ported to std/runtime/net.sal */
 typedef struct {
     SOCKET sock;
     int is_active;
@@ -380,7 +380,7 @@ long long salivo_net_get_peer_port(long long handle) {
     }
     return (long long)g_socket_table[handle].peer_port;
 }
-#endif  /* ported to std/runtime/net.sal (D8.16) */
+#endif  /* ported to std/runtime/net.sal */
 
 
 

@@ -32,7 +32,9 @@ func start(text: string, name: string) -> Result<int, string> {
 
 ## What is in this repository
 
-This is the Salivo compiler. The production compiler (Stage 3) is written in Salivo and compiles itself; every change is checked by a bootstrap that must rebuild the compiler bit for bit. It has two backends: **LLVM**, and **Kiln**, our own code generator with our own PE and ELF linkers, which needs no LLVM at all. The repository also holds the Rust command-line tools (`sf`, `spm`, `salivofmt`, `salivolint`, `salivo-lsp`, `salivodoc`), a Rust compiler used to build the first bootstrap generation, the standard library (web, database, UI, desktop and game modules among them), the tests, the benchmarks and the VS Code extension.
+This is the Salivo compiler, version 1.1.29, the first release of the 1.1 line. Kiln ships in every 1.1.29 installer: Windows x64, Linux x86-64 and arm64, and macOS Apple Silicon. The installers are in the [SDK repository](https://github.com/Serion89/Salivo).
+
+ The production compiler (Stage 3) is written in Salivo and compiles itself; every change is checked by a bootstrap that must rebuild the compiler bit for bit. It has two backends: **LLVM**, and **Kiln**, our own code generator with our own PE, ELF and Mach-O linkers, which needs no LLVM at all. The repository also holds the Rust command-line tools (`sf`, `spm`, `salivofmt`, `salivolint`, `salivo-lsp`, `salivodoc`), a Rust compiler used to build the first bootstrap generation, the standard library (web, database, UI, desktop and game modules among them), the tests, the benchmarks and the VS Code extension.
 
 ## Architecture
 
@@ -62,12 +64,13 @@ This is the Salivo compiler. The production compiler (Stage 3) is written in Sal
   the .ll                                ll_lift      .ll -> LIR (typed, block parameters instead of phis)
                                          lir_opt, lir_ra   optimizer and register allocation
                                          isel_x64 / isel_a64, enc_x64 / enc_a64   instruction selection, encoders
-                                         coff_writer / elf_writer   object files
-                                         link_pe / link_elf         own linkers, no external linker
+                                         coff_writer / elf_writer   object files (PE, ELF)
+                                         link_pe / link_elf         own linkers, no external linker (the macOS arm64 Mach-O output is
+                                                      written by Kiln too)
       |                                      |
       +------------------+-------------------+
                          v
-                  executable (PE or ELF; Mach-O through LLVM)
+                  executable (PE, ELF or Mach-O)
 ```
 
 Kiln checks its own output (`kiln_check.sal`, `lir_verify.sal`) and can write a capability manifest and an instruction-bound certificate for a program (`sf build --help`: `--deny`, `--certify`).
@@ -79,8 +82,16 @@ Kiln checks its own output (`kiln_check.sal`, `lir_verify.sal`) and can write a 
 | Windows x64 | yes | yes |
 | Linux x64 | yes | yes (links statically against musl) |
 | Linux arm64 | not verified | yes (run under QEMU by `scripts/native_run.py`) |
-| macOS arm64 | yes | no |
+| macOS arm64 | yes | yes (Mach-O, ad-hoc signed) |
+| macOS x86-64 (Intel) | yes | no |
 | wasm32 (`--target wasm32`) | yes (needs clang and `wasm-ld`) | no, planned |
+
+## What is new in 1.1.29
+
+- Kiln builds Windows x64 (PE), Linux x86-64 and arm64 (ELF, static musl) and macOS arm64 (Mach-O, ad-hoc signed) executables without LLVM. Select it with `SALIVO_BACKEND=kiln` or `--backend kiln`; LLVM stays the default.
+- Capability policies (`SALIVO_DENY`, `SALIVO_CAP_MANIFEST`), the resource Ledger and the machine-code certificate (`SALIVO_BUDGET`, `SALIVO_CERTIFY`) work on every Kiln target.
+- Breaking changes: a plain `let` is immutable (reassigning it, or writing a field through it, needs `let mut`); a struct literal must set every field; an enum may not declare a variant twice; shift amounts are masked by 63; every NaN prints `nan`; a stack overflow exits with code 134 and a message.
+- Details of the optimizer work and the fixes: [CHANGELOG.md](CHANGELOG.md).
 
 ## Building from source
 
@@ -149,9 +160,8 @@ docs/                        design notes and stage specifications
 - [docs/DESIGN.md](docs/DESIGN.md): how Kiln works and why, with measurements.
 - [docs/PROJECT_LAYOUT.md](docs/PROJECT_LAYOUT.md): where each file of a Salivo project goes (`spm new`).
 - [docs/SYNTAX_AND_CLEAN_DESIGN_SPEC.md](docs/SYNTAX_AND_CLEAN_DESIGN_SPEC.md): the language rules.
-- [docs/STAGE3_KNOWN_ISSUES.md](docs/STAGE3_KNOWN_ISSUES.md): known issues of the Stage 3 compiler.
 - Standard library specifications: [runtime](docs/STAGE_36_1_RUNTIME.md), [HTTP](docs/STAGE_36_2_HTTP.md), [web](docs/STAGE_36_3_WEB.md), [databases](docs/STAGE_36_4_DB.md), [wasm32](docs/STAGE_37_1_WASM.md), [browser](docs/STAGE_37_2_BROWSER.md), [UI](docs/STAGE_37_3_UI.md), [desktop](docs/STAGE_38_1_DESKTOP.md), [game](docs/STAGE_38_2_GAME.md), [engine](docs/STAGE_38_3_ENGINE.md).
-- [SALIVO_BOOK.html](SALIVO_BOOK.html): the language manual.
+- The language manual ships with the SDK (`docs/SALIVO_BOOK.html` in the install).
 
 ## Contributing
 
@@ -161,17 +171,16 @@ Read [CONTRIBUTING.md](CONTRIBUTING.md). Contributions need a signed Contributor
 
 Report vulnerabilities privately, as described in [SECURITY.md](SECURITY.md).
 
-## License
+## Source and license
 
-- The compiler, Kiln, the tools and the scripts are under the **Functional Source License 1.1 with an Apache 2.0 future license** ([LICENSE](LICENSE)). In plain words: you may read, build, modify and use the code for any purpose except making a competing commercial product or service out of it. Two years after a release is published, that release becomes Apache-2.0.
+The compiler and Kiln source is coming soon to this repository, with no date set yet. It will be source available under the Functional Source License, and each release becomes open source (Apache-2.0) after two years. The FSL is not an OSI open-source license.
+
+- The compiler, Kiln, the tools and the scripts are under the **Functional Source License 1.1 with an Apache 2.0 future license (FSL-1.1-ALv2)** ([LICENSE](LICENSE)). In plain words: you may read, build, modify and use the code for any purpose, including commercial use, except offering a competing product or a hosted service made from it. Two years after a release is published, that release becomes Apache-2.0.
 - The standard library in `std/`, including `std/runtime/`, is under **Apache-2.0** ([std/LICENSE](std/LICENSE)). It is compiled into your programs.
 - **Programs you write and compile with Salivo carry no Salivo license terms.** You can license them as you like.
+- The installers in the [SDK repository](https://github.com/Serion89/Salivo) use the same FSL-1.1-ALv2 from version 1.1.29. Versions up to 1.0.29 were released under the Business Source License 1.1 and keep those terms.
 - Third-party code keeps its own license: [THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt).
 - A **commercial license** is available for what the FSL does not allow (a competing compiler, toolchain or hosted service built on this code) and for companies that want a warranty, support or indemnity. Open an issue titled "Commercial license" or write through the profile at [github.com/Serion89](https://github.com/Serion89).
-
-## Sponsor
-
-Donations fund Kiln and YUKTI, the planned GPU computing subsystem. The links are in [.github/FUNDING.yml](.github/FUNDING.yml).
 
 ## Trademark
 

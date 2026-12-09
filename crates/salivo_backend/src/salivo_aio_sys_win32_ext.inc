@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: FSL-1.1-ALv2 */
-/* Salivo Stage 36.1 async runtime - the two Windows socket extension calls std/runtime/aiowin.sal cannot make itself
- * (D8.17-U4). AcceptEx and ConnectEx are found through WSAIoctl on a scratch socket, once; the Salivo side calls these
+/* Salivo Stage 36.1 async runtime - the two Windows socket extension calls std/runtime/aiowin.sal cannot make itself.
+ * AcceptEx and ConnectEx are found through WSAIoctl on a scratch socket, once; the Salivo side calls these
  * entry points. Each returns 0 when the operation completed synchronously, else the Winsock error (997 = pending). */
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN

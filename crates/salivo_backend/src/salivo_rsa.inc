@@ -8,7 +8,7 @@
  * reads every entry, and the private exponent always runs over the full modulus length, so signing
  * time and memory access do not depend on the key's bits. */
 
-/* Phase 8 (U2): std/runtime/rsa.sal on Windows and Linux; this C is for macOS, the Rust pipeline and older seeds. */
+/* std/runtime/rsa.sal on Windows and Linux; this C is for macOS, the Rust pipeline and older seeds. */
 #if !defined(SALIVO_RT_MODULES) || (!defined(_WIN32) && !defined(__linux__))
 #define RSA_MAX_LIMBS 128 /* 4096-bit moduli */
 

@@ -9444,7 +9444,7 @@ impl<'a> SemanticAnalyzer<'a> {
             if impl_decl.trait_name == constraint.name {
                 let target_ty = self.resolve_type(&impl_decl.target_type);
                 // Wait, for generic types, we need a looser check or exact match for now.
-                // Simplified for Phase 12: exact match on base type
+                // Simplified: exact match on base type
                 let match_target = match (ty, &target_ty) {
                     (SemanticType::Struct(n1), SemanticType::Struct(n2)) => n1 == n2,
                     (SemanticType::Enum(n1), SemanticType::Enum(n2)) => n1 == n2,

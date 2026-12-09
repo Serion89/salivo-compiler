@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: FSL-1.1-ALv2
-"""Phase 7e gate 4 (D7.27): tampered objects, through `check-obj`.
+"""Instruction-bound tamper check: tampered objects, through `check-obj`.
 
     python insn_tamper.py
 

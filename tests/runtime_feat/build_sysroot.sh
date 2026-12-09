@@ -1,6 +1,6 @@
 #!/bin/sh
 # Rebuilds the C runtime objects of a Linux sysroot from this tree's C sources, the way a compiler with runtime
-# modules builds them (-DSALIVO_RT_MODULES: the C bodies ported to std/runtime are left out, D8.16).
+# modules builds them (-DSALIVO_RT_MODULES: the C bodies ported to std/runtime are left out).
 # Docker Desktop must be running.
 # usage: sh tests/runtime_feat/build_sysroot.sh [x64|a64] [TREE]   (TREE defaults to this checkout)
 # The objects land in TREE/target/<arch>/ and TREE/target/<arch>/sysroot/. A compiler without runtime modules

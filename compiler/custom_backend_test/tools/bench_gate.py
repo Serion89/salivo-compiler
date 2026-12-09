@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: FSL-1.1-ALv2
-"""Phase 6 benchmark gate: Kiln vs LLVM -O2 on the benchmarks/ suite (Windows x64).
+"""Benchmark gate: Kiln vs LLVM -O2 on the benchmarks/ suite (Windows x64).
 
 For each program, Stage 3 writes the .ll and its LLVM -O2 executable (the reference); the sandbox
 lowers the same .ll with Kiln (`ll-obj`) and Kiln's PE linker links it. Both run N times,

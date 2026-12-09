@@ -40,7 +40,7 @@ impl<'ctx> ValueCache<'ctx> {
     }
 
     /// Update a mapping from an SSA variable to its LLVM value.
-    /// This is used for in-place modifications (like FieldAssign) before Phase 9.5 (Heap allocations).
+    /// This is used for in-place modifications (like FieldAssign) before heap allocations are supported.
     pub fn update(&mut self, var: SsaVariableId, val: BasicValueEnum<'ctx>) {
         self.values.insert(var, val);
     }

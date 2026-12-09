@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: FSL-1.1-ALv2
-"""Phase 7e gate 3 (D7.27): the certified instruction bound is never below what the program runs.
+"""Instruction-bound gate: the certified instruction bound is never below what the program runs.
 
     python insn_gate.py [--fuzz N] [--seed S] [--keep DIR] [FILE.sal ...]
 
@@ -29,7 +29,7 @@ COUNT = os.path.join(HERE, "insn_count.py")
 class CGen(fuzz_sal.Gen):
     """Constant-loop integer programs: no output, strings, Vecs, floats or recursion. Loops are `for` loops and, unless
     `whiles` is off, constant `while` loops (counter with constant start, bound and step; the exit test runs before
-    the step, the shape D7.27 covers since the top-test extension) with optional `continue` and `break`."""
+    the step, the shape the trip proof covers) with optional `continue` and `break`."""
 
     whiles = True
 

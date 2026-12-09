@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: FSL-1.1-ALv2
-"""Phase 2 oracle: Stage 3 LLVM IR -> LIR -> LLVM IR must behave like the original.
+"""Differential oracle: Stage 3 LLVM IR -> LIR -> LLVM IR must behave like the original.
 
     python compiler/custom_backend_test/tools/ll_diff.py [--no-build] [--native] [files.sal ...]
 
---native (phase 3): step 2 uses `ll-obj` instead, our x64 codegen writing a COFF object.
---link=kiln (phase 3b): step 3 links with our own PE linker (`custom_backend_test link`) instead of clang.
+--native: step 2 uses `ll-obj` instead, our x64 codegen writing a COFF object.
+--link=kiln: step 3 links with our own PE linker (`custom_backend_test link`) instead of clang.
 --driver [--compiler=PATH]: Stage 3 itself builds the candidate with SALIVO_BACKEND=kiln (lift, isel,
   COFF and PE link in-process), compared with its clang build.
 

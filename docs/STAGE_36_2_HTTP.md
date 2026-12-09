@@ -438,7 +438,7 @@ HTTP/2 writes go straight to the socket once the flow-control window allows.
 - **HTTP/1.1.** The connection closes, because its message state is unknown.
 - **HTTP/2.** Freeing the exchange resets the stream.
 - **Control-frame writes.** They are shielded from the caller's cancellation, so a cancelled
-  handler's RST_STREAM still reaches the peer (test G19).
+  handler's RST_STREAM still reaches the peer.
 - **What gets released.** Buffers are released by reference count; waiters, timers and
   reactor interest by the 36.1 wake rule; stream state by the stream table.
 
@@ -470,7 +470,7 @@ The stress suite accepts connections and hands out exchanges this way and requir
 ## 10. Platform support
 
 The HTTP layer contains no platform code. On Windows it is certified with the IOCP
-transport. On Linux, gate G28 builds the runtime with GCC 14 (`-Wall -Wextra -Werror`) and runs
+transport. On Linux, the verification script builds the runtime with GCC 14 (`-Wall -Wextra -Werror`) and runs
 `tests/stage36_2/native_smoke.c` in a Docker container: HTTP/1.1 keep-alive and chunked
 upload, HTTP/2 with PING, 100 multiplexed streams, a 1 MiB download under flow control,
 RST_STREAM and GOAWAY. It passes 3 times on the epoll reactor and once on the poll(2) reactor,
@@ -565,6 +565,6 @@ cancellation and backpressure.
 - **Stream lookup is linear after the last-stream cache.** It is bounded by the concurrent-stream
   limit (`Limit:` note in the source).
 - **HTTP/2 client connections need prior knowledge.** Without TLS there is no ALPN.
-- **Linux and macOS.** Linux is verified at the C level in Docker (G28); the Salivo-level
+- **Linux and macOS.** Linux is verified at the C level in Docker; the Salivo-level
   suites and macOS run through the script on those hosts.
 

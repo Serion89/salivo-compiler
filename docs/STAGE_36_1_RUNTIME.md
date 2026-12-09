@@ -352,4 +352,4 @@ These are **not** part of 36.1:
 2. It compiles every test, example and benchmark **with C2 only**. There is no fallback to the host compiler, and each artifact records the compiler generation and hash.
 3. It runs everything, repeats the race-sensitive suites, and checks the ABI against the C sources and the committed `STAGE_36_1_ABI_MANIFEST.json`, including two tamper tests.
 4. It builds the release bundle twice under `SOURCE_DATE_EPOCH` and requires the two to be byte-identical. It re-reads the archive, checking members, hashes, manifests and the bundled C2.
-5. It writes `STAGE_36_1_VERIFICATION_REPORT.json`. The verdict is green only when every mandatory gate (G1–G26) passed.
+5. It writes `STAGE_36_1_VERIFICATION_REPORT.json`. The verdict is green only when every mandatory gate passed.

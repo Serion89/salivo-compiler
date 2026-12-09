@@ -120,7 +120,7 @@ impl<'a, 'ctx> BlockLowerer<'a, 'ctx> {
             return Ok(());
         }
 
-        // Fetch the entry block created by FunctionLowerer in Phase 9.3
+        // Fetch the entry block created by FunctionLowerer
         let entry_block = llvm_func.get_first_basic_block().ok_or_else(|| {
             crate::diagnostics::BackendError::InternalCompilerError {
                 message: format!(
@@ -204,7 +204,7 @@ mod tests {
             .codegen_ctx
             .module
             .add_function("test_func", func_type, None);
-        // Emulate Phase 9.3 entry prep
+        // Emulate the entry prep
         ctx.append_basic_block(func, "entry");
 
         let ssa_blocks = vec![
