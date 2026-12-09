@@ -316,6 +316,11 @@ pub enum AssignmentOperator {
     MulAssign, // *=
     DivAssign, // /=
     ModAssign, // %=
+    ShlAssign, // <<=
+    ShrAssign, // >>=
+    AndAssign, // &=
+    OrAssign,  // |=
+    XorAssign, // ^=
 }
 
 #[derive(Debug, Clone, PartialEq)]

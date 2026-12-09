@@ -1,5 +1,8 @@
 /* SPDX-License-Identifier: FSL-1.1-ALv2 */
 /* std `rt*` intrinsics that the host backend lowers inline; Stage 3 links these instead. */
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE /* REG_RSP in <ucontext.h> (salivo_fatal_init) */
+#endif
 #ifdef __wasm__
 #include "salivo_wasm_libc.h"
 #else
@@ -524,6 +527,84 @@ void salivo_panic_trace(void) {
     free(strs);
 }
 #endif
+#endif
+
+/* ---- Fatal stack overflow: the program's `main` calls salivo_fatal_init first. A stack overflow
+   prints "fatal runtime error: stack overflow" to stderr and exits with code 134 on every target
+   (the default is a silent crash). Windows: a vectored exception handler for EXCEPTION_STACK_OVERFLOW.
+   Linux: a SIGSEGV handler on an alternate stack that recognises a fault near the stack pointer; any
+   other SIGSEGV keeps its default action. Threads other than the main one keep the default. ---- */
+#if defined(__wasm__)
+void salivo_fatal_init(void) {}
+#elif defined(_WIN32)
+#include <windows.h>
+static LONG WINAPI shim_overflow_handler(EXCEPTION_POINTERS* ep) {
+    if (ep->ExceptionRecord->ExceptionCode == EXCEPTION_STACK_OVERFLOW) {
+        static const char msg[] = "fatal runtime error: stack overflow\n";
+        DWORD w;
+        WriteFile(GetStdHandle(STD_ERROR_HANDLE), msg, (DWORD)(sizeof msg - 1), &w, NULL);
+        TerminateProcess(GetCurrentProcess(), 134);
+    }
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+void salivo_fatal_init(void) {
+    ULONG guarantee = 32768; /* stack left for the handler once the guard page is hit */
+    SetThreadStackGuarantee(&guarantee);
+    AddVectoredExceptionHandler(1, shim_overflow_handler);
+}
+#elif defined(__linux__)
+#include <signal.h>
+#include <ucontext.h>
+#include <unistd.h>
+static void shim_segv_handler(int sig, siginfo_t* si, void* ctx) {
+    unsigned long long sp = 0;
+    ucontext_t* uc = (ucontext_t*)ctx;
+#if defined(__x86_64__)
+    sp = (unsigned long long)uc->uc_mcontext.gregs[REG_RSP];
+#elif defined(__aarch64__)
+    sp = (unsigned long long)uc->uc_mcontext.sp;
+#else
+    (void)uc;
+#endif
+    unsigned long long addr = (unsigned long long)(size_t)si->si_addr;
+    /* a fault within 64 KB around the stack pointer is the stack running into its guard page */
+    if (sp && addr + 65536ULL >= sp && addr <= sp + 65536ULL) {
+        static const char msg[] = "fatal runtime error: stack overflow\n";
+        if (write(2, msg, sizeof msg - 1)) {}
+        _exit(134);
+    }
+    signal(sig, SIG_DFL);
+}
+void salivo_fatal_init(void) {
+    static char altstack[65536];
+    stack_t ss;
+    ss.ss_sp = altstack;
+    ss.ss_size = sizeof altstack;
+    ss.ss_flags = 0;
+    if (sigaltstack(&ss, NULL) != 0) return;
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_sigaction = shim_segv_handler;
+    sa.sa_flags = SA_SIGINFO | SA_ONSTACK | SA_NODEFER | SA_RESETHAND;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGSEGV, &sa, NULL);
+}
+#else
+void salivo_fatal_init(void) {}
+#endif
+
+/* Float `%` is C fmod (the result has the dividend's sign): both backends call this. wasm32 has no libm here,
+   so it truncates the quotient (exact below 2^53 / |y|). */
+#ifdef __wasm__
+double salivo_fmod(double a, double b) {
+    if (b == 0.0 || a != a || b != b) { return 0.0 / 0.0; }
+    double q = a / b;
+    long long t = (long long)q;
+    return a - (double)t * b;
+}
+#else
+#include <math.h>
+double salivo_fmod(double a, double b) { return fmod(a, b); }
 #endif
 
 /* Kiln's portable vector loops pick a variant by the CPU level this returns: 1 SSE2, 2 AVX2,

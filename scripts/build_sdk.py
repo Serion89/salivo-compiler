@@ -262,9 +262,10 @@ LINUX_TOOLS = TOOLS + ("salivoc",)
 
 
 def build_linux_packages():
-    """dist/salivo_<version>_amd64.deb and dist/salivo-<version>-1.x86_64.rpm: the SDK in /opt/salivo with
+    """dist/salivo_<version>_<amd64|arm64>.deb and dist/salivo-<version>-1.<x86_64|aarch64>.rpm: the SDK in /opt/salivo with
     /usr/bin links to its tools. Programs are linked with clang (wasm32 also needs lld)."""
     out = []
+    deb_arch = "arm64" if ARCH == "arm64" else "amd64"
     if shutil.which("dpkg-deb"):
         root = tempfile.mkdtemp(prefix="salivo-deb-")
         shutil.copytree(STAGE, os.path.join(root, "opt", "salivo"), symlinks=True)
@@ -274,16 +275,16 @@ def build_linux_packages():
         os.makedirs(os.path.join(root, "DEBIAN"))
         size = sum(os.path.getsize(os.path.join(d, f)) for d, _, fs in os.walk(os.path.join(root, "opt")) for f in fs) // 1024
         with open(os.path.join(root, "DEBIAN", "control"), "w") as fh:
-            fh.write("Package: salivo\nVersion: %s\nArchitecture: amd64\nMaintainer: Serion89 <205588838+Serion89@users.noreply.github.com>\n"
+            fh.write("Package: salivo\nVersion: %s\nArchitecture: %s\nMaintainer: Serion89 <205588838+Serion89@users.noreply.github.com>\n"
                      "Installed-Size: %d\nDepends: clang\nRecommends: lld\nSection: devel\nPriority: optional\n"
                      "Homepage: https://github.com/Serion89/Salivo\nDescription: %s\n"
                      " sf (build, run, check, fmt, lint, test), the self-hosted Stage 3 compiler, spm, salivo-lsp\n"
-                     " and the standard library. The VS Code extension is in /opt/salivo/vscode.\n" % (VERSION, size, DESCRIPTION))
+                     " and the standard library. The VS Code extension is in /opt/salivo/vscode.\n" % (VERSION, deb_arch, size, DESCRIPTION))
         with open(os.path.join(root, "DEBIAN", "postinst"), "w") as fh:
             fh.write("#!/bin/sh\nset -e\necho 'Salivo %s installed. Try: sf run hello.sal'\n"
                      "echo 'VS Code extension: code --install-extension /opt/salivo/vscode/salivo-%s.vsix'\n" % (VERSION, VERSION))
         os.chmod(os.path.join(root, "DEBIAN", "postinst"), 0o755)
-        deb = os.path.join(DIST, "salivo_%s_amd64.deb" % VERSION)
+        deb = os.path.join(DIST, "salivo_%s_%s.deb" % (VERSION, deb_arch))
         run(["dpkg-deb", "--root-owner-group", "--build", root, deb])
         shutil.rmtree(root, ignore_errors=True)
         out.append(deb)

@@ -798,6 +798,9 @@ pub fn build(
         if let Some(tools) = Stage3Toolchain::locate() {
             // Same acceptance rules and diagnostics as the Rust compiler
             check(file, verbose)?;
+            if let Some(src) = entry_src.as_deref() {
+                require_main(src, file)?;
+            }
             let out_path = get_out_path(p);
             match crate::stage3_driver::compile(
                 &tools,
@@ -858,13 +861,31 @@ pub fn build(
             .values()
             .filter(|pkg| pkg.package_type == crate::manifest::PackageType::Bin)
             .count();
+        let settings = format!(
+            "{:?}|{}|{:?}|{:?}",
+            opt_level,
+            native_cpu,
+            compiler,
+            stage3.as_ref().map(|t| file_identity(&t.compiler))
+        );
         for step in &build_plan.steps {
-            if !policy && !step.needs_rebuild && step.output_binary.exists() {
+            let stamp_path = PathBuf::from(format!("{}.stamp", step.output_binary.display()));
+            let fingerprint = workspace
+                .packages
+                .get(&step.package_name)
+                .map(|pkg| package_build_fingerprint(&workspace, pkg, &std_dir, &settings))
+                .unwrap_or_default();
+            if !policy
+                && step.output_binary.exists()
+                && fs::read_to_string(&stamp_path).ok().as_deref() == Some(fingerprint.as_str())
+            {
                 if verbose {
                     println!("Skipping package {} (up to date)", step.package_name);
                 }
                 continue;
             }
+            // A failed build must not leave the old stamp next to the old binary
+            let _ = fs::remove_file(&stamp_path);
             if let Some(pkg) = workspace.packages.get(&step.package_name) {
                 // A library has no code of its own to emit: the check above covered it, and its
                 // source is compiled into every binary that depends on it
@@ -881,6 +902,7 @@ pub fn build(
                         }
                     }
                     src.push_str(&package_source(pkg, false)?);
+                    require_main(&src, &pkg.name)?;
                     let joined = step
                         .output_binary
                         .with_file_name(format!("{}.stage3.sal", step.package_name));
@@ -908,7 +930,10 @@ pub fn build(
                         let _ = fs::remove_file(&joined);
                     }
                     match outcome? {
-                        Stage3Outcome::Built => continue,
+                        Stage3Outcome::Built => {
+                            let _ = fs::write(&stamp_path, &fingerprint);
+                            continue;
+                        }
                         Stage3Outcome::Unsupported(reason) => {
                             return Err(CompilerError::BackendError(format!(
                                 "Stage 3 cannot compile package {} yet: {}
@@ -966,6 +991,7 @@ pub fn build(
                     native_cpu,
                     line_offset,
                 )?;
+                let _ = fs::write(&stamp_path, &fingerprint);
             }
         }
     } else {
@@ -985,6 +1011,105 @@ pub fn build(
     }
 
     Ok(())
+}
+
+/// True when the source declares `func main(` (a program needs one; a library does not)
+fn source_has_main(src: &str) -> bool {
+    src.lines().any(|l| {
+        let t = l.trim_start();
+        let t = t.strip_prefix("pub ").unwrap_or(t);
+        let t = t.strip_prefix("async ").unwrap_or(t);
+        t.starts_with("func main(") || t.starts_with("func main (")
+    })
+}
+
+/// A program build without `main` is an error (library packages are checked, not built to a binary)
+fn require_main(src: &str, what: &str) -> Result<(), CompilerError> {
+    if source_has_main(src) {
+        return Ok(());
+    }
+    Err(CompilerError::BackendError(format!(
+        "{} has no 'main' function: a program needs 'func main() -> int' (a library has no main: build it as a library package)",
+        what
+    )))
+}
+
+/// Path, size and modification time of a file: changes when the file is replaced (an SDK update).
+fn file_identity(path: &Path) -> String {
+    let meta = fs::metadata(path).ok();
+    format!(
+        "{}:{:?}:{:?}",
+        path.display(),
+        meta.as_ref().map(|m| m.len()),
+        meta.and_then(|m| m.modified().ok())
+    )
+}
+
+/// Fingerprint of everything a package build reads: the `.sal` files and manifests of the package and of
+/// the dependencies joined into it, the standard library, the `sf` and Stage 3 executables and the build
+/// settings. A package is up to date only when its output exists and its `.stamp` file holds this value.
+fn package_build_fingerprint(
+    workspace: &crate::project::Workspace,
+    pkg: &crate::project::Package,
+    std_dir: &Path,
+    settings: &str,
+) -> String {
+    let mut h = salivo_common::sha256::Sha256::new();
+    h.update(settings.as_bytes());
+    for key in [
+        "SALIVO_BACKEND",
+        "SALIVO_COMPILER",
+        "SALIVO_DEBUG",
+        "SALIVO_STRIP",
+        "SALIVO_OPTIMIZE",
+        "SALIVO_DENY",
+        "SALIVO_TARGET_TRIPLE",
+        "SALIVO_SYSROOT",
+        "SALIVO_REPRODUCIBLE",
+    ] {
+        h.update(format!("\n{}={}", key, std::env::var(key).unwrap_or_default()).as_bytes());
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        h.update(file_identity(&exe).as_bytes());
+    }
+    let mut dirs = vec![pkg.path.clone()];
+    for dep in &pkg.dependencies {
+        if let Some(dep_pkg) = workspace.packages.get(dep) {
+            dirs.push(dep_pkg.path.clone());
+        }
+    }
+    dirs.push(std_dir.to_path_buf());
+    for dir in dirs {
+        let mut files = Vec::new();
+        collect_build_inputs(&dir, &mut files);
+        files.sort();
+        for f in files {
+            if let Ok(bytes) = fs::read(&f) {
+                h.update(f.to_string_lossy().as_bytes());
+                h.update(&(bytes.len() as u64).to_le_bytes());
+                h.update(&bytes);
+            }
+        }
+    }
+    h.finalize()
+}
+
+/// `.sal` files, `salivo.toml` manifests and `salivo.lock` files under `dir`, skipping build output (`target/`) and hidden folders.
+fn collect_build_inputs(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().to_string();
+        if path.is_dir() {
+            if name != "target" && !name.starts_with('.') {
+                collect_build_inputs(&path, out);
+            }
+        } else if name.ends_with(".sal") || name == "salivo.toml" || name == "salivo.lock" {
+            out.push(path);
+        }
+    }
 }
 
 fn get_base_prelude(std_dir: &Path) -> Result<String, CompilerError> {

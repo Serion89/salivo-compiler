@@ -1,0 +1,920 @@
+module compiler.stage3.native.macho_writer;
+// SPDX-License-Identifier: FSL-1.1-ALv2
+
+// Mach-O relocatable object writer for AArch64 (Apple Silicon, from isel_a64.sal in macOS mode):
+// writes an MH_OBJECT with MH_SUBSECTIONS_VIA_SYMBOLS, sections __TEXT,__text, __TEXT,__cstring,
+// __TEXT,__const, __DATA,__const, __DATA,__data, __DATA,__bss, __DATA,__thread_data,
+// __DATA,__thread_bss, __DATA,__thread_vars, __TEXT,__eh_frame, and (with -g) __DWARF debug
+// sections. Every symbol name gets the Mach-O leading underscore. Relocations follow
+// <mach-o/arm64/reloc.h>: UNSIGNED, BRANCH26, PAGE21, PAGEOFF12, TLVP_LOAD_PAGE21/PAGEOFF12,
+// and SUBTRACTOR (for __eh_frame FDE pc_begin).
+
+><compiler.stage3.native.rawvec::{rvNew, rvLen, rvGet, rvSet, rvPush, rvFree, rvFilled};
+><compiler.stage3.native.lir::{LirModule, lirNumSyms, lirSymName, lirNumFuncs, lirFunc, lirFuncSym, lirFlags, lirDeclLine, lirLineFile, lirLineNo, lirNumDebugFiles, lirDebugFile, mget, mlen, M_GSYM, M_GKIND, M_GALIGN, M_GOFF, M_GLEN, M_GDATA, M_GFLAGS, M_RGLOB, M_ROFF, M_RSYM, M_RADD, G_DATA, G_RODATA, G_BSS, G_TLS, FN_EXPORT};
+><compiler.stage3.native.sys::{nsAllocZero, nsDealloc, nsWrite8, nsFileOpen, nsFileOk, nsFileWrite, nsFileClose};
+><compiler.stage3.native.isel_a64::{AI_CODE, AI_RPOS, AI_RSYM, AI_RTYPE, AI_FOFF, AI_ABS64, AI_PG_HI21, AI_ADD_LO12, AI_CALL26, AI_TLVP_PG21, AI_TLVP_LO12, AI_LPOS, AI_LLINE, AI_LFUN, AI_EPI, AI_SAVE};
+
+// ARM64 Mach-O relocation types
+const MO_RELOC_UNSIGNED: int = 0;
+const MO_RELOC_SUBTRACTOR: int = 1;
+const MO_RELOC_BRANCH26: int = 2;
+const MO_RELOC_PAGE21: int = 3;
+const MO_RELOC_PAGEOFF12: int = 4;
+const MO_RELOC_TLVP_PG21: int = 8;
+const MO_RELOC_TLVP_LO12: int = 9;
+
+// Logical slots before omitting empty sections:
+// 0=__TEXT,__text  1=__TEXT,__cstring  2=__TEXT,__const  3=__DATA,__const  4=__DATA,__data
+// 5=__DATA,__bss   6=__DATA,__thread_data  7=__DATA,__thread_bss  8=__DATA,__thread_vars
+// 9=__TEXT,__eh_frame  10..13=__DWARF (__debug_abbrev, __debug_info, __debug_line, __debug_ranges)
+const MO_TEXT: int = 0;
+const MO_CSTR: int = 1;
+const MO_RCONST: int = 2;
+const MO_DCONST: int = 3;
+const MO_DATA: int = 4;
+const MO_BSS: int = 5;
+const MO_TDATA: int = 6;
+const MO_TBSS: int = 7;
+const MO_TVARS: int = 8;
+const MO_EH: int = 9;
+const MO_DABBREV: int = 10;
+const MO_DINFO: int = 11;
+const MO_DLINE: int = 12;
+const MO_DRANGES: int = 13;
+const MO_NSLOT: int = 14;
+
+func moU(b: int, v: int, n: int) {
+    let mut x = v;
+    for (let mut i = 0; i < n; i = i + 1) {
+        let lo = ((x % 256) + 256) % 256;
+        rvPush(b, lo);
+        x = (x - lo) / 256;
+    }
+}
+
+func moSet32(b: int, at: int, v: int) {
+    let mut x = v;
+    for (let mut i = 0; i < 4; i = i + 1) {
+        let lo = ((x % 256) + 256) % 256;
+        rvSet(b, at + i, lo);
+        x = (x - lo) / 256;
+    }
+}
+
+func moSet64(b: int, at: int, v: int) {
+    let mut x = v;
+    for (let mut i = 0; i < 8; i = i + 1) {
+        let lo = ((x % 256) + 256) % 256;
+        rvSet(b, at + i, lo);
+        x = (x - lo) / 256;
+    }
+}
+
+func moPad(b: int, n: int) { while (rvLen(b) < n) { rvPush(b, 0); } }
+func moAlign(v: int, a: int) -> int {
+    if (a <= 1) { return v; }
+    return ((v + a - 1) / a) * a;
+}
+
+func moLog2(a: int) -> int {
+    let mut p = 0;
+    let mut x = a;
+    while (x > 1) {
+        p = p + 1;
+        x = x / 2;
+    }
+    return p;
+}
+
+func moFixedStr(b: int, s: string, width: int) {
+    let n = len(s);
+    for (let mut i = 0; i < width; i = i + 1) {
+        if (i < n) { rvPush(b, rtcharat(s, i)); } else { rvPush(b, 0); }
+    }
+}
+
+func moCStr(b: int, s: string) {
+    for (let mut i = 0; i < len(s); i = i + 1) { rvPush(b, rtcharat(s, i)); }
+    rvPush(b, 0);
+}
+
+func moStr(tab: int, name: string) -> int {
+    let off = rvLen(tab);
+    for (let mut i = 0; i < len(name); i = i + 1) { rvPush(tab, rtcharat(name, i)); }
+    rvPush(tab, 0);
+    return off;
+}
+
+func moULeb(b: int, v: int) {
+    let mut x = v;
+    while (x >= 128) {
+        rvPush(b, 128 + x % 128);
+        x = x / 128;
+    }
+    rvPush(b, x);
+}
+
+func moSLeb(b: int, v: int) {
+    let mut x = v;
+    let mut more = true;
+    while (more) {
+        let low = ((x % 128) + 128) % 128;
+        x = (x - low) / 128;
+        if ((x == 0 && low < 64) || (x == -1 && low >= 64)) {
+            rvPush(b, low);
+            more = false;
+        } else {
+            rvPush(b, low + 128);
+        }
+    }
+}
+
+func moAdvance(b: int, delta: int) {
+    if (delta <= 0) { return; }
+    if (delta < 64) {
+        rvPush(b, 64 + delta);
+    } else if (delta < 256) {
+        rvPush(b, 2);
+        rvPush(b, delta);
+    } else if (delta < 65536) {
+        rvPush(b, 3);
+        moU(b, delta, 2);
+    } else {
+        rvPush(b, 4);
+        moU(b, delta, 4);
+    }
+}
+
+func moPushReloc(rpos: int, rsym: int, rtype: int, rlen: int, rpcrel: int, rextern: int, slot: int, off: int, sym: int, ty: int, ln: int, pc: int, ext: int) {
+    rvPush(rvGet(rpos, slot), off);
+    rvPush(rvGet(rsym, slot), sym);
+    rvPush(rvGet(rtype, slot), ty);
+    rvPush(rvGet(rlen, slot), ln);
+    rvPush(rvGet(rpcrel, slot), pc);
+    rvPush(rvGet(rextern, slot), ext);
+}
+
+/// DWARF CIE for Mach-O AArch64 __eh_frame: "zR" with DW_EH_PE_pcrel | DW_EH_PE_absptr (0x10).
+func moCie(b: int) {
+    moU(b, 0, 4);
+    moU(b, 0, 4);                       // CIE id
+    rvPush(b, 1);                       // version
+    rvPush(b, 122);                     // "zR"
+    rvPush(b, 82);
+    rvPush(b, 0);
+    moULeb(b, 4);                       // code_align = 4
+    moSLeb(b, -8);                      // data_align = -8
+    rvPush(b, 30);                      // return register x30
+    moULeb(b, 1);
+    rvPush(b, 16);                      // DW_EH_PE_pcrel | DW_EH_PE_absptr (8-byte)
+    rvPush(b, 12); rvPush(b, 31); rvPush(b, 0);     // def_cfa sp, 0
+    while (rvLen(b) % 8 != 0) { rvPush(b, 0); }
+    moSet32(b, 0, rvLen(b) - 4);
+}
+
+/// FDE for function f in __TEXT,__eh_frame. pc_begin uses a SUBTRACTOR(ehBaseSym=-10) + UNSIGNED(funcSym)
+/// 8-byte pair with initial value `-pcBeginOff` so the linked value is `funcAddr - pcBeginAddr`.
+func moEhFrame(b: int, s: int, f: int, start: int, size: int, sym: int, rpos: int, rsym: int, rtype: int, rlen: int, rpcrel: int, rextern: int) {
+    let fde = rvLen(b);
+    moU(b, 0, 4);
+    moU(b, fde + 4, 4);                 // CIE pointer back to 0
+    let pcAt = rvLen(b);
+    moPushReloc(rpos, rsym, rtype, rlen, rpcrel, rextern, MO_EH, pcAt, -10, MO_RELOC_SUBTRACTOR, 3, 0, 1);
+    moPushReloc(rpos, rsym, rtype, rlen, rpcrel, rextern, MO_EH, pcAt, sym, MO_RELOC_UNSIGNED, 3, 0, 1);
+    moU(b, -pcAt, 8);                   // initial addend = -pcAt (from __eh_frame base)
+    moU(b, size, 8);                    // pc_range
+    moULeb(b, 0);                       // augmentation data len 0
+    let mut at = 0;
+    moAdvance(b, 1);
+    rvPush(b, 14); rvPush(b, 16);       // def_cfa_offset 16
+    rvPush(b, 157); rvPush(b, 2);       // offset x29, cfa - 16
+    rvPush(b, 158); rvPush(b, 1);       // offset x30, cfa - 8
+    moAdvance(b, 1);
+    rvPush(b, 13); rvPush(b, 29);       // def_cfa_register x29
+    at = 8;
+    let sv = rvGet(s, AI_SAVE);
+    let gm = rvGet(sv, 3 * f);
+    let fm = rvGet(sv, 3 * f + 1);
+    if (gm != 0 || fm != 0) {
+        moAdvance(b, (rvGet(sv, 3 * f + 2) - at) / 4);
+        at = rvGet(sv, 3 * f + 2);
+        let mut k = 0;
+        for (let mut r = 19; r < 29; r = r + 1) {
+            if ((gm / (1 << r)) % 2 == 1) {
+                rvPush(b, 128 + r); rvPush(b, 3 + k);
+                k = k + 1;
+            }
+        }
+        for (let mut r = 8; r < 16; r = r + 1) {
+            if ((fm / (1 << r)) % 2 == 1) {
+                rvPush(b, 5); rvPush(b, 64 + r); rvPush(b, 3 + k);
+                k = k + 1;
+            }
+        }
+    }
+    let epi = rvGet(s, AI_EPI);
+    for (let mut k = 0; k < rvLen(epi); k = k + 1) {
+        let e = rvGet(epi, k) - start;
+        if (e > 0 && e <= size) {
+            moAdvance(b, (e - at) / 4);
+            rvPush(b, 10);              // remember_state
+            rvPush(b, 12); rvPush(b, 31); rvPush(b, 0);
+            rvPush(b, 221);             // restore x29
+            rvPush(b, 222);             // restore x30
+            moAdvance(b, 1);
+            at = e + 4;
+            rvPush(b, 11);              // restore_state
+        }
+    }
+    while ((rvLen(b) - fde) % 8 != 0) { rvPush(b, 0); }
+    moSet32(b, fde, rvLen(b) - fde - 4);
+}
+
+func moDwarfDataReloc(b: int, rpos: int, rsym: int, rtype: int, rlen: int, rpcrel: int, rextern: int, slot: int, sym: int, sz: int, addend: int) {
+    let ln = moLog2(sz);
+    moPushReloc(rpos, rsym, rtype, rlen, rpcrel, rextern, slot, rvLen(b), sym, MO_RELOC_UNSIGNED, ln, 0, 1);
+    moU(b, addend, sz);
+}
+
+/// DWARF 4 debug sections when -g is active (negative symbols -1 abbrev, -2 line, -3 ranges).
+func moDwarf(m: LirModule, s: int, nf: int, bytes: int, rpos: int, rsym: int, rtype: int, rlen: int, rpcrel: int, rextern: int) {
+    let ab = rvGet(bytes, MO_DABBREV);
+    moULeb(ab, 1); rvPush(ab, 17); rvPush(ab, 1);
+    rvPush(ab, 37); rvPush(ab, 8);
+    rvPush(ab, 19); rvPush(ab, 5);
+    rvPush(ab, 3); rvPush(ab, 8);
+    rvPush(ab, 27); rvPush(ab, 8);
+    rvPush(ab, 16); rvPush(ab, 23);
+    rvPush(ab, 17); rvPush(ab, 1);
+    rvPush(ab, 85); rvPush(ab, 23);
+    rvPush(ab, 0); rvPush(ab, 0);
+    for (let mut k = 0; k < 2; k = k + 1) {
+        moULeb(ab, 2 + k); rvPush(ab, 46); rvPush(ab, 0);
+        rvPush(ab, 3); rvPush(ab, 8);
+        rvPush(ab, 17); rvPush(ab, 1);
+        rvPush(ab, 18); rvPush(ab, 6);
+        rvPush(ab, 58); rvPush(ab, 15);
+        rvPush(ab, 59); rvPush(ab, 15);
+        rvPush(ab, 64); rvPush(ab, 24);
+        if (k == 0) { rvPush(ab, 63); rvPush(ab, 25); }
+        rvPush(ab, 0); rvPush(ab, 0);
+    }
+    rvPush(ab, 0);
+
+    let info = rvGet(bytes, MO_DINFO);
+    moU(info, 0, 4);
+    moU(info, 4, 2);
+    moDwarfDataReloc(info, rpos, rsym, rtype, rlen, rpcrel, rextern, MO_DINFO, -1, 4, 0);
+    rvPush(info, 8);
+    moULeb(info, 1);
+    moCStr(info, "Salivo Kiln");
+    moU(info, 12, 2);
+    moCStr(info, lirDebugFile(m, 0));
+    moCStr(info, "/");
+    moDwarfDataReloc(info, rpos, rsym, rtype, rlen, rpcrel, rextern, MO_DINFO, -2, 4, 0);
+    moU(info, 0, 8);
+    moDwarfDataReloc(info, rpos, rsym, rtype, rlen, rpcrel, rextern, MO_DINFO, -3, 4, 0);
+
+    let rg = rvGet(bytes, MO_DRANGES);
+    let lfun = rvGet(s, AI_LFUN);
+    let lpos = rvGet(s, AI_LPOS);
+    let lline = rvGet(s, AI_LLINE);
+    let ln = rvGet(bytes, MO_DLINE);
+    moU(ln, 0, 4);
+    moU(ln, 4, 2);
+    moU(ln, 0, 4);
+    let hdrStart = rvLen(ln);
+    rvPush(ln, 1);
+    rvPush(ln, 1);
+    rvPush(ln, 1);
+    rvPush(ln, 251);
+    rvPush(ln, 14);
+    rvPush(ln, 13);
+    let lens = "0 1 1 1 1 0 0 0 1 0 0 1";
+    for (let mut i = 0; i < len(lens); i = i + 2) { rvPush(ln, rtcharat(lens, i) - 48); }
+    rvPush(ln, 0);
+    for (let mut k = 0; k < lirNumDebugFiles(m); k = k + 1) {
+        moCStr(ln, lirDebugFile(m, k));
+        moULeb(ln, 0);
+        moULeb(ln, 0);
+        moULeb(ln, 0);
+    }
+    rvPush(ln, 0);
+    moSet32(ln, 6, rvLen(ln) - hdrStart);
+
+    let foff = rvGet(s, AI_FOFF);
+    let codeLen = rvLen(rvGet(s, AI_CODE));
+    for (let mut f = 0; f < nf; f = f + 1) {
+        let fn = lirFunc(m, f);
+        let sym = lirFuncSym(fn);
+        let start = rvGet(foff, f);
+        let mut end = codeLen;
+        if (f + 1 < nf) { end = rvGet(foff, f + 1); }
+        let size = end - start;
+        if ((lirFlags(fn) & FN_EXPORT) != 0) { moULeb(info, 2); } else { moULeb(info, 3); }
+        moCStr(info, "_" + lirSymName(m, sym));
+        moDwarfDataReloc(info, rpos, rsym, rtype, rlen, rpcrel, rextern, MO_DINFO, sym, 8, 0);
+        moU(info, size, 4);
+        let decl = lirDeclLine(fn);
+        moULeb(info, lirLineFile(decl) + 1);
+        moULeb(info, lirLineNo(decl));
+        moULeb(info, 1);
+        rvPush(info, 156);              // DW_OP_call_frame_cfa
+
+        moDwarfDataReloc(rg, rpos, rsym, rtype, rlen, rpcrel, rextern, MO_DRANGES, sym, 8, 0);
+        moDwarfDataReloc(rg, rpos, rsym, rtype, rlen, rpcrel, rextern, MO_DRANGES, sym, 8, size);
+
+        let first = rvGet(lfun, f);
+        let mut last = rvLen(lpos);
+        if (f + 1 < nf) { last = rvGet(lfun, f + 1); }
+        if (last > first) {
+            rvPush(ln, 0);
+            moULeb(ln, 9);
+            rvPush(ln, 2);
+            moDwarfDataReloc(ln, rpos, rsym, rtype, rlen, rpcrel, rextern, MO_DLINE, sym, 8, 0);
+            let mut file = 1;
+            let mut line = 1;
+            let mut pc = 0;
+            for (let mut q = first; q < last; q = q + 1) {
+                let rf = lirLineFile(rvGet(lline, q)) + 1;
+                let rl = lirLineNo(rvGet(lline, q));
+                let rp = rvGet(lpos, q) - start;
+                if (rf != file) {
+                    rvPush(ln, 4);
+                    moULeb(ln, rf);
+                    file = rf;
+                }
+                if (rl != line) {
+                    rvPush(ln, 3);
+                    moSLeb(ln, rl - line);
+                    line = rl;
+                }
+                if (rp > pc) {
+                    rvPush(ln, 2);
+                    moULeb(ln, rp - pc);
+                    pc = rp;
+                }
+                rvPush(ln, 1);
+            }
+            if (size > pc) {
+                rvPush(ln, 2);
+                moULeb(ln, size - pc);
+            }
+            rvPush(ln, 0);
+            moULeb(ln, 1);
+            rvPush(ln, 1);
+        }
+    }
+    rvPush(info, 0);
+    moSet32(info, 0, rvLen(info) - 4);
+    moU(rg, 0, 16);
+    moSet32(ln, 0, rvLen(ln) - 4);
+}
+
+func moSegName(slot: int) -> string {
+    if (slot <= MO_RCONST || slot == MO_EH) { return "__TEXT"; }
+    if (slot >= MO_DABBREV) { return "__DWARF"; }
+    return "__DATA";
+}
+
+func moSectName(slot: int) -> string {
+    if (slot == MO_TEXT) { return "__text"; }
+    if (slot == MO_CSTR) { return "__cstring"; }
+    if (slot == MO_RCONST) { return "__const"; }
+    if (slot == MO_DCONST) { return "__const"; }
+    if (slot == MO_DATA) { return "__data"; }
+    if (slot == MO_BSS) { return "__bss"; }
+    if (slot == MO_TDATA) { return "__thread_data"; }
+    if (slot == MO_TBSS) { return "__thread_bss"; }
+    if (slot == MO_TVARS) { return "__thread_vars"; }
+    if (slot == MO_EH) { return "__eh_frame"; }
+    if (slot == MO_DABBREV) { return "__debug_abbrev"; }
+    if (slot == MO_DINFO) { return "__debug_info"; }
+    if (slot == MO_DLINE) { return "__debug_line"; }
+    return "__debug_ranges";
+}
+
+func moSectFlags(slot: int) -> int {
+    if (slot == MO_TEXT) { return 2147484672; }   // S_REGULAR | PURE_INSTRUCTIONS | SOME_INSTRUCTIONS
+    if (slot == MO_CSTR) { return 2; }            // S_CSTRING_LITERALS
+    if (slot == MO_BSS) { return 1; }             // S_ZEROFILL
+    if (slot == MO_TDATA) { return 17; }          // S_THREAD_LOCAL_REGULAR
+    if (slot == MO_TBSS) { return 18; }           // S_THREAD_LOCAL_ZEROFILL
+    if (slot == MO_TVARS) { return 19; }          // S_THREAD_LOCAL_VARIABLES
+    if (slot == MO_EH) { return 1744830475; }     // S_COALESCED (11) | NO_TOC | STRIP_STATIC_SYMS | LIVE_SUPPORT
+    if (slot >= MO_DABBREV) { return 33554432; }  // S_ATTR_DEBUG
+    return 0;
+}
+
+func moIsZeroFill(slot: int) -> bool { return slot == MO_BSS || slot == MO_TBSS; }
+
+func moIsCString(m: LirModule, g: int) -> bool {
+    if (mget(m, M_GKIND, g) != G_RODATA) { return false; }
+    let al = mget(m, M_GALIGN, g);
+    if (al > 1) { return false; }
+    let n = mget(m, M_GLEN, g);
+    if (n <= 0) { return false; }
+    let src = mget(m, M_GOFF, g);
+    if (mget(m, M_GDATA, src + n - 1) != 0) { return false; }
+    for (let mut i = 0; i < n - 1; i = i + 1) {
+        if (mget(m, M_GDATA, src + i) == 0) { return false; }
+    }
+    return true;
+}
+
+func moAllZero(m: LirModule, g: int) -> bool {
+    let n = mget(m, M_GLEN, g);
+    let src = mget(m, M_GOFF, g);
+    for (let mut i = 0; i < n; i = i + 1) {
+        if (mget(m, M_GDATA, src + i) != 0) { return false; }
+    }
+    return true;
+}
+
+func moRelocType(ty: int) -> int {
+    if (ty == AI_CALL26) { return MO_RELOC_BRANCH26; }
+    if (ty == AI_PG_HI21) { return MO_RELOC_PAGE21; }
+    if (ty == AI_ADD_LO12) { return MO_RELOC_PAGEOFF12; }
+    if (ty == AI_TLVP_PG21) { return MO_RELOC_TLVP_PG21; }
+    if (ty == AI_TLVP_LO12) { return MO_RELOC_TLVP_LO12; }
+    return MO_RELOC_UNSIGNED;
+}
+
+func moRelocPcrel(ty: int) -> int {
+    if (ty == MO_RELOC_BRANCH26 || ty == MO_RELOC_PAGE21 || ty == MO_RELOC_TLVP_PG21) { return 1; }
+    return 0;
+}
+
+func moRelocLen(ty: int) -> int {
+    if (ty == MO_RELOC_UNSIGNED) { return 3; }
+    return 2;
+}
+
+func moSave(path: string, b: int) -> string {
+    let f = nsFileOpen(path, "wb");
+    if (!nsFileOk(f)) { return "cannot write " + path; }
+    let n = rvLen(b);
+    let buf = nsAllocZero(n + 16, 16);
+    for (let mut i = 0; i < n; i = i + 1) { nsWrite8(buf, i, rvGet(b, i)); }
+    nsFileWrite(f, buf, n);
+    nsFileClose(f);
+    nsDealloc(buf, n + 16, 16);
+    return "";
+}
+
+/// Writes m's AArch64 code and data as an Apple Mach-O MH_OBJECT file at path.
+pub func machoWrite(m: LirModule, s: int, path: string) -> string {
+    let code = rvGet(s, AI_CODE);
+    let nf = lirNumFuncs(m);
+    let dbg = lirNumDebugFiles(m) > 0;
+    let bytes = rvNew();
+    let rpos = rvNew();
+    let rsym = rvNew();
+    let rtype = rvNew();
+    let rlen = rvNew();
+    let rpcrel = rvNew();
+    let rextern = rvNew();
+    let salign = rvFilled(MO_NSLOT, 1);
+    rvSet(salign, MO_TEXT, 16);
+    rvSet(salign, MO_EH, 8);
+    rvSet(salign, MO_TVARS, 8);
+    for (let mut k = 0; k < MO_NSLOT; k = k + 1) {
+        rvPush(bytes, rvNew());
+        rvPush(rpos, rvNew());
+        rvPush(rsym, rvNew());
+        rvPush(rtype, rvNew());
+        rvPush(rlen, rvNew());
+        rvPush(rpcrel, rvNew());
+        rvPush(rextern, rvNew());
+    }
+
+    // __TEXT,__text
+    let textB = rvGet(bytes, MO_TEXT);
+    for (let mut i = 0; i < rvLen(code); i = i + 1) { rvPush(textB, rvGet(code, i)); }
+    for (let mut r = 0; r < rvLen(rvGet(s, AI_RPOS)); r = r + 1) {
+        let mty = moRelocType(rvGet(rvGet(s, AI_RTYPE), r));
+        moPushReloc(rpos, rsym, rtype, rlen, rpcrel, rextern, MO_TEXT, rvGet(rvGet(s, AI_RPOS), r), rvGet(rvGet(s, AI_RSYM), r), mty, moRelocLen(mty), moRelocPcrel(mty), 1);
+    }
+
+    // __TEXT,__eh_frame
+    let foff = rvGet(s, AI_FOFF);
+    moCie(rvGet(bytes, MO_EH));
+    for (let mut f = 0; f < nf; f = f + 1) {
+        let start = rvGet(foff, f);
+        let mut end = rvLen(code);
+        if (f + 1 < nf) { end = rvGet(foff, f + 1); }
+        moEhFrame(rvGet(bytes, MO_EH), s, f, start, end - start, lirFuncSym(lirFunc(m, f)), rpos, rsym, rtype, rlen, rpcrel, rextern);
+    }
+
+    if (dbg) { moDwarf(m, s, nf, bytes, rpos, rsym, rtype, rlen, rpcrel, rextern); }
+
+    // Globals: classify rodata (cstring / __TEXT,__const / __DATA,__const), data, bss, tls
+    let ng = mlen(m, M_GSYM);
+    let hasGlobRel = rvFilled(ng, 0);
+    for (let mut r = 0; r < mlen(m, M_RGLOB); r = r + 1) { rvSet(hasGlobRel, mget(m, M_RGLOB, r), 1); }
+
+    let gsec = rvNew();
+    let goff = rvNew();
+    let gInitOff = rvFilled(ng, 0);
+    let gInitSec = rvFilled(ng, -1);
+    let mut bssSize = 0;
+    let mut tbssSize = 0;
+    let mut hasTls = false;
+
+    for (let mut g = 0; g < ng; g = g + 1) {
+        let kind = mget(m, M_GKIND, g);
+        let mut al = mget(m, M_GALIGN, g);
+        if (al < 1) { al = 1; }
+        let n = mget(m, M_GLEN, g);
+        if (kind == G_TLS) {
+            hasTls = true;
+            // TLV descriptor (24 bytes) in __DATA,__thread_vars
+            if (8 > rvGet(salign, MO_TVARS)) { rvSet(salign, MO_TVARS, 8); }
+            let tvb = rvGet(bytes, MO_TVARS);
+            moPad(tvb, moAlign(rvLen(tvb), 8));
+            let tvOff = rvLen(tvb);
+            rvPush(gsec, MO_TVARS);
+            rvPush(goff, tvOff);
+            // +0: __tlv_bootstrap (special negative sym -20), +8: key (0), +16: init sym (special -1000 - g)
+            moPushReloc(rpos, rsym, rtype, rlen, rpcrel, rextern, MO_TVARS, tvOff, -20, MO_RELOC_UNSIGNED, 3, 0, 1);
+            moU(tvb, 0, 16);
+            moPushReloc(rpos, rsym, rtype, rlen, rpcrel, rextern, MO_TVARS, tvOff + 16, -1000 - g, MO_RELOC_UNSIGNED, 3, 0, 1);
+            moU(tvb, 0, 8);
+            // Initializer in __thread_bss or __thread_data
+            if (moAllZero(m, g)) {
+                if (al > rvGet(salign, MO_TBSS)) { rvSet(salign, MO_TBSS, al); }
+                let ioff = moAlign(tbssSize, al);
+                rvSet(gInitSec, g, MO_TBSS);
+                rvSet(gInitOff, g, ioff);
+                tbssSize = ioff + n;
+            } else {
+                if (al > rvGet(salign, MO_TDATA)) { rvSet(salign, MO_TDATA, al); }
+                let tdb = rvGet(bytes, MO_TDATA);
+                moPad(tdb, moAlign(rvLen(tdb), al));
+                rvSet(gInitSec, g, MO_TDATA);
+                rvSet(gInitOff, g, rvLen(tdb));
+                let src = mget(m, M_GOFF, g);
+                for (let mut i = 0; i < n; i = i + 1) { rvPush(tdb, mget(m, M_GDATA, src + i)); }
+            }
+        } else if (kind == G_BSS) {
+            if (al > rvGet(salign, MO_BSS)) { rvSet(salign, MO_BSS, al); }
+            let off = moAlign(bssSize, al);
+            rvPush(gsec, MO_BSS);
+            rvPush(goff, off);
+            bssSize = off + n;
+        } else {
+            let mut slot = MO_DATA;
+            if (kind == G_RODATA) {
+                if (rvGet(hasGlobRel, g) != 0) {
+                    slot = MO_DCONST;
+                } else if (moIsCString(m, g)) {
+                    slot = MO_CSTR;
+                } else {
+                    slot = MO_RCONST;
+                }
+            }
+            if (al > rvGet(salign, slot)) { rvSet(salign, slot, al); }
+            let b = rvGet(bytes, slot);
+            moPad(b, moAlign(rvLen(b), al));
+            rvPush(gsec, slot);
+            rvPush(goff, rvLen(b));
+            let src = mget(m, M_GOFF, g);
+            for (let mut i = 0; i < n; i = i + 1) { rvPush(b, mget(m, M_GDATA, src + i)); }
+        }
+    }
+
+    for (let mut r = 0; r < mlen(m, M_RGLOB); r = r + 1) {
+        let g = mget(m, M_RGLOB, r);
+        let slot = rvGet(gsec, g);
+        if (slot == MO_BSS || slot == MO_TVARS) { return "pointer relocation in a bss or tls global"; }
+        let pos = rvGet(goff, g) + mget(m, M_ROFF, r);
+        moSet64(rvGet(bytes, slot), pos, mget(m, M_RADD, r));
+        moPushReloc(rpos, rsym, rtype, rlen, rpcrel, rextern, slot, pos, mget(m, M_RSYM, r), MO_RELOC_UNSIGNED, 3, 0, 1);
+    }
+
+    // Active (non-empty) sections, mapped 1..nact
+    let slotSize = rvFilled(MO_NSLOT, 0);
+    for (let mut k = 0; k < MO_NSLOT; k = k + 1) {
+        if (k == MO_BSS) { rvSet(slotSize, k, bssSize); } else if (k == MO_TBSS) { rvSet(slotSize, k, tbssSize); } else { rvSet(slotSize, k, rvLen(rvGet(bytes, k))); }
+    }
+    let actSlots = rvNew();
+    let slotToSect = rvFilled(MO_NSLOT, 0);
+    for (let mut k = 0; k < MO_NSLOT; k = k + 1) {
+        if (rvGet(slotSize, k) > 0 || k == MO_TEXT) {
+            rvPush(actSlots, k);
+            rvSet(slotToSect, k, rvLen(actSlots));
+        }
+    }
+    let nsect = rvLen(actSlots);
+
+    // Virtual address of each active section (starting at 0 in the single MH_OBJECT segment)
+    let slotAddr = rvFilled(MO_NSLOT, 0);
+    let mut vcur = 0;
+    for (let mut sidx = 0; sidx < nsect; sidx = sidx + 1) {
+        let k = rvGet(actSlots, sidx);
+        vcur = moAlign(vcur, rvGet(salign, k));
+        rvSet(slotAddr, k, vcur);
+        vcur = vcur + rvGet(slotSize, k);
+    }
+    let vmsize = vcur;
+
+    // Collect symbols:
+    // LIR symbols (0..nls-1) + special symbols:
+    //   ehBase (-10): local ltmp_eh at __eh_frame + 0
+    //   tlv_bootstrap (-20): external undef __tlv_bootstrap (only if hasTls)
+    //   tlv init (-1000 - g): local _<name>$tlv$init at gInitSec[g] + gInitOff[g]
+    //   dwarf section temp (-1..-3): local at __debug_{abbrev,line,ranges} + 0
+    let nls = lirNumSyms(m);
+    let defSec = rvFilled(nls, -1);
+    let defVal = rvFilled(nls, 0);
+    let isGlobal = rvFilled(nls, 0);
+    let used = rvFilled(nls, 0);
+    for (let mut fi = 0; fi < nf; fi = fi + 1) {
+        let f = lirFunc(m, fi);
+        let sym = lirFuncSym(f);
+        rvSet(defSec, sym, MO_TEXT);
+        rvSet(defVal, sym, rvGet(slotAddr, MO_TEXT) + rvGet(foff, fi));
+        rvSet(used, sym, 1);
+        if ((lirFlags(f) & FN_EXPORT) != 0) { rvSet(isGlobal, sym, 1); }
+    }
+    for (let mut g = 0; g < ng; g = g + 1) {
+        let sym = mget(m, M_GSYM, g);
+        let slot = rvGet(gsec, g);
+        rvSet(defSec, sym, slot);
+        rvSet(defVal, sym, rvGet(slotAddr, slot) + rvGet(goff, g));
+        rvSet(used, sym, 1);
+        if (mget(m, M_GFLAGS, g) != 0) { rvSet(isGlobal, sym, 1); }
+    }
+    for (let mut k = 0; k < MO_NSLOT; k = k + 1) {
+        for (let mut r = 0; r < rvLen(rvGet(rsym, k)); r = r + 1) {
+            let sym = rvGet(rvGet(rsym, k), r);
+            if (sym >= 0) {
+                rvSet(used, sym, 1);
+                if (rvGet(defSec, sym) < 0) { rvSet(isGlobal, sym, 1); }
+            }
+        }
+    }
+
+    // Build ordered nlist_64 entries: [local defined..., external defined..., undefined external...]
+    let symIdx = rvFilled(nls, -1);
+    let mut ehBaseIdx = -1;
+    let mut tlvBootIdx = -1;
+    let initIdx = rvFilled(ng, -1);
+    let mut dwAbIdx = -1;
+    let mut dwLnIdx = -1;
+    let mut dwRgIdx = -1;
+
+    let symName = rvNew();     // n_strx
+    let symType = rvNew();     // n_type
+    let symSect = rvNew();     // n_sect (1-based)
+    let symDesc = rvNew();     // n_desc
+    let symVal = rvNew();      // n_value
+    let strtab = rvNew();
+    rvPush(strtab, 32);        // leading " \0" as Apple tools emit
+    rvPush(strtab, 0);
+
+    // 1. Local defined symbols
+    for (let mut sym = 0; sym < nls; sym = sym + 1) {
+        if (rvGet(used, sym) != 0 && rvGet(defSec, sym) >= 0 && rvGet(isGlobal, sym) == 0) {
+            rvSet(symIdx, sym, rvLen(symName));
+            rvPush(symName, moStr(strtab, "_" + lirSymName(m, sym)));
+            rvPush(symType, 14);        // N_SECT
+            rvPush(symSect, rvGet(slotToSect, rvGet(defSec, sym)));
+            rvPush(symDesc, 0);
+            rvPush(symVal, rvGet(defVal, sym));
+        }
+    }
+    // ehBase local temp symbol
+    if (rvGet(slotToSect, MO_EH) > 0) {
+        ehBaseIdx = rvLen(symName);
+        rvPush(symName, moStr(strtab, "ltmp_eh"));
+        rvPush(symType, 14);
+        rvPush(symSect, rvGet(slotToSect, MO_EH));
+        rvPush(symDesc, 0);
+        rvPush(symVal, rvGet(slotAddr, MO_EH));
+    }
+    // TLV initializer local symbols
+    for (let mut g = 0; g < ng; g = g + 1) {
+        if (rvGet(gInitSec, g) >= 0) {
+            let isec = rvGet(gInitSec, g);
+            rvSet(initIdx, g, rvLen(symName));
+            rvPush(symName, moStr(strtab, "_" + lirSymName(m, mget(m, M_GSYM, g)) + "$tlv$init"));
+            rvPush(symType, 14);
+            rvPush(symSect, rvGet(slotToSect, isec));
+            rvPush(symDesc, 0);
+            rvPush(symVal, rvGet(slotAddr, isec) + rvGet(gInitOff, g));
+        }
+    }
+    if (dbg) {
+        dwAbIdx = rvLen(symName);
+        rvPush(symName, moStr(strtab, "ltmp_da"));
+        rvPush(symType, 14); rvPush(symSect, rvGet(slotToSect, MO_DABBREV)); rvPush(symDesc, 0); rvPush(symVal, rvGet(slotAddr, MO_DABBREV));
+        dwLnIdx = rvLen(symName);
+        rvPush(symName, moStr(strtab, "ltmp_dl"));
+        rvPush(symType, 14); rvPush(symSect, rvGet(slotToSect, MO_DLINE)); rvPush(symDesc, 0); rvPush(symVal, rvGet(slotAddr, MO_DLINE));
+        dwRgIdx = rvLen(symName);
+        rvPush(symName, moStr(strtab, "ltmp_dr"));
+        rvPush(symType, 14); rvPush(symSect, rvGet(slotToSect, MO_DRANGES)); rvPush(symDesc, 0); rvPush(symVal, rvGet(slotAddr, MO_DRANGES));
+    }
+    let nlocalsym = rvLen(symName);
+
+    // 2. External defined symbols
+    let iextdefsym = rvLen(symName);
+    for (let mut sym = 0; sym < nls; sym = sym + 1) {
+        if (rvGet(used, sym) != 0 && rvGet(defSec, sym) >= 0 && rvGet(isGlobal, sym) != 0) {
+            rvSet(symIdx, sym, rvLen(symName));
+            rvPush(symName, moStr(strtab, "_" + lirSymName(m, sym)));
+            rvPush(symType, 15);        // N_SECT | N_EXT
+            rvPush(symSect, rvGet(slotToSect, rvGet(defSec, sym)));
+            rvPush(symDesc, 0);
+            rvPush(symVal, rvGet(defVal, sym));
+        }
+    }
+    let nextdefsym = rvLen(symName) - iextdefsym;
+
+    // 3. Undefined external symbols
+    let iundefsym = rvLen(symName);
+    for (let mut sym = 0; sym < nls; sym = sym + 1) {
+        if (rvGet(used, sym) != 0 && rvGet(defSec, sym) < 0) {
+            rvSet(symIdx, sym, rvLen(symName));
+            rvPush(symName, moStr(strtab, "_" + lirSymName(m, sym)));
+            rvPush(symType, 1);         // N_UNDF | N_EXT
+            rvPush(symSect, 0);
+            rvPush(symDesc, 0);
+            rvPush(symVal, 0);
+        }
+    }
+    if (hasTls) {
+        tlvBootIdx = rvLen(symName);
+        rvPush(symName, moStr(strtab, "__tlv_bootstrap"));
+        rvPush(symType, 1);
+        rvPush(symSect, 0);
+        rvPush(symDesc, 0);
+        rvPush(symVal, 0);
+    }
+    let nundefsym = rvLen(symName) - iundefsym;
+    let nsyms = rvLen(symName);
+    while (rvLen(strtab) % 8 != 0) { rvPush(strtab, 0); }
+
+    // Load commands: LC_SEGMENT_64 (72 + 80*nsect), LC_BUILD_VERSION (24), LC_SYMTAB (24), LC_DYSYMTAB (80)
+    let segCmdSize = 72 + 80 * nsect;
+    let sizeofcmds = segCmdSize + 24 + 24 + 80;
+    let dataStart = moAlign(32 + sizeofcmds, 16);
+
+    // Compute file offsets of non-zerofill sections
+    let slotFileOff = rvFilled(MO_NSLOT, 0);
+    let mut fcur = dataStart;
+    for (let mut sidx = 0; sidx < nsect; sidx = sidx + 1) {
+        let k = rvGet(actSlots, sidx);
+        if (!moIsZeroFill(k)) {
+            fcur = moAlign(fcur, rvGet(salign, k));
+            rvSet(slotFileOff, k, fcur);
+            fcur = fcur + rvGet(slotSize, k);
+        }
+    }
+    let segFilesize = fcur - dataStart;
+    fcur = moAlign(fcur, 8);
+    let slotRelOff = rvFilled(MO_NSLOT, 0);
+    for (let mut sidx = 0; sidx < nsect; sidx = sidx + 1) {
+        let k = rvGet(actSlots, sidx);
+        if (rvLen(rvGet(rpos, k)) > 0) {
+            fcur = moAlign(fcur, 4);
+            rvSet(slotRelOff, k, fcur);
+            fcur = fcur + 8 * rvLen(rvGet(rpos, k));
+        }
+    }
+    fcur = moAlign(fcur, 8);
+    let symoff = fcur;
+    fcur = fcur + 16 * nsyms;
+    let stroff = fcur;
+    let strsize = rvLen(strtab);
+
+    // Emit Mach-O 64 header
+    let out = rvNew();
+    moU(out, 4277009103, 4);            // MH_MAGIC_64 (0xFEEDFACF)
+    moU(out, 16777228, 4);              // CPU_TYPE_ARM64 (0x0100000C)
+    moU(out, 0, 4);                     // CPU_SUBTYPE_ARM64_ALL
+    moU(out, 1, 4);                     // MH_OBJECT
+    moU(out, 4, 4);                     // ncmds
+    moU(out, sizeofcmds, 4);
+    moU(out, 8192, 4);                  // MH_SUBSECTIONS_VIA_SYMBOLS (0x2000)
+    moU(out, 0, 4);                     // reserved
+
+    // LC_SEGMENT_64 (0x19 = 25)
+    moU(out, 25, 4);
+    moU(out, segCmdSize, 4);
+    moFixedStr(out, "", 16);
+    moU(out, 0, 8);                     // vmaddr
+    moU(out, vmsize, 8);
+    moU(out, dataStart, 8);             // fileoff
+    moU(out, segFilesize, 8);
+    moU(out, 7, 4);                     // maxprot rwx
+    moU(out, 7, 4);                     // initprot rwx
+    moU(out, nsect, 4);
+    moU(out, 0, 4);                     // flags
+    for (let mut sidx = 0; sidx < nsect; sidx = sidx + 1) {
+        let k = rvGet(actSlots, sidx);
+        moFixedStr(out, moSectName(k), 16);
+        moFixedStr(out, moSegName(k), 16);
+        moU(out, rvGet(slotAddr, k), 8);
+        moU(out, rvGet(slotSize, k), 8);
+        moU(out, rvGet(slotFileOff, k), 4);
+        moU(out, moLog2(rvGet(salign, k)), 4);
+        moU(out, rvGet(slotRelOff, k), 4);
+        moU(out, rvLen(rvGet(rpos, k)), 4);
+        moU(out, moSectFlags(k), 4);
+        moU(out, 0, 12);                // reserved1, reserved2, reserved3
+    }
+
+    // LC_BUILD_VERSION (0x32 = 50): macOS 13.0
+    moU(out, 50, 4);
+    moU(out, 24, 4);
+    moU(out, 1, 4);                     // PLATFORM_MACOS
+    moU(out, 851968, 4);                // minos 13.0.0 (0x000D0000)
+    moU(out, 0, 4);                     // sdk n/a
+    moU(out, 0, 4);                     // ntools
+
+    // LC_SYMTAB (0x2)
+    moU(out, 2, 4);
+    moU(out, 24, 4);
+    moU(out, symoff, 4);
+    moU(out, nsyms, 4);
+    moU(out, stroff, 4);
+    moU(out, strsize, 4);
+
+    // LC_DYSYMTAB (0xB = 11)
+    moU(out, 11, 4);
+    moU(out, 80, 4);
+    moU(out, 0, 4);                     // ilocalsym
+    moU(out, nlocalsym, 4);
+    moU(out, iextdefsym, 4);
+    moU(out, nextdefsym, 4);
+    moU(out, iundefsym, 4);
+    moU(out, nundefsym, 4);
+    moU(out, 0, 48);                    // rest 12 u32 fields = 0
+
+    // Section contents
+    for (let mut sidx = 0; sidx < nsect; sidx = sidx + 1) {
+        let k = rvGet(actSlots, sidx);
+        if (!moIsZeroFill(k)) {
+            moPad(out, rvGet(slotFileOff, k));
+            let b = rvGet(bytes, k);
+            for (let mut i = 0; i < rvLen(b); i = i + 1) { rvPush(out, rvGet(b, i)); }
+        }
+    }
+
+    // Relocations
+    for (let mut sidx = 0; sidx < nsect; sidx = sidx + 1) {
+        let k = rvGet(actSlots, sidx);
+        let nr = rvLen(rvGet(rpos, k));
+        if (nr > 0) {
+            moPad(out, rvGet(slotRelOff, k));
+            for (let mut r = 0; r < nr; r = r + 1) {
+                moU(out, rvGet(rvGet(rpos, k), r), 4);
+                let rs = rvGet(rvGet(rsym, k), r);
+                let mut symn = 0;
+                if (rs == -10) { symn = ehBaseIdx; }
+                else if (rs == -20) { symn = tlvBootIdx; }
+                else if (rs <= -1000) { symn = rvGet(initIdx, -rs - 1000); }
+                else if (rs == -1) { symn = dwAbIdx; }
+                else if (rs == -2) { symn = dwLnIdx; }
+                else if (rs == -3) { symn = dwRgIdx; }
+                else { symn = rvGet(symIdx, rs); }
+                let info = (symn & 16777215) | (rvGet(rvGet(rpcrel, k), r) << 24) | (rvGet(rvGet(rlen, k), r) << 25) | (rvGet(rvGet(rextern, k), r) << 27) | (rvGet(rvGet(rtype, k), r) << 28);
+                moU(out, info, 4);
+            }
+        }
+    }
+
+    // nlist_64 table
+    moPad(out, symoff);
+    for (let mut i = 0; i < nsyms; i = i + 1) {
+        moU(out, rvGet(symName, i), 4);
+        rvPush(out, rvGet(symType, i));
+        rvPush(out, rvGet(symSect, i));
+        moU(out, rvGet(symDesc, i), 2);
+        moU(out, rvGet(symVal, i), 8);
+    }
+
+    // String table
+    moPad(out, stroff);
+    for (let mut i = 0; i < strsize; i = i + 1) { rvPush(out, rvGet(strtab, i)); }
+
+    let err = moSave(path, out);
+    for (let mut k = 0; k < MO_NSLOT; k = k + 1) {
+        rvFree(rvGet(bytes, k));
+        rvFree(rvGet(rpos, k));
+        rvFree(rvGet(rsym, k));
+        rvFree(rvGet(rtype, k));
+        rvFree(rvGet(rlen, k));
+        rvFree(rvGet(rpcrel, k));
+        rvFree(rvGet(rextern, k));
+    }
+    rvFree(bytes); rvFree(rpos); rvFree(rsym); rvFree(rtype); rvFree(rlen); rvFree(rpcrel); rvFree(rextern);
+    rvFree(salign); rvFree(hasGlobRel); rvFree(gsec); rvFree(goff); rvFree(gInitOff); rvFree(gInitSec);
+    rvFree(slotSize); rvFree(actSlots); rvFree(slotToSect); rvFree(slotAddr);
+    rvFree(defSec); rvFree(defVal); rvFree(isGlobal); rvFree(used); rvFree(symIdx); rvFree(initIdx);
+    rvFree(symName); rvFree(symType); rvFree(symSect); rvFree(symDesc); rvFree(symVal); rvFree(strtab);
+    rvFree(slotFileOff); rvFree(slotRelOff); rvFree(out);
+    return err;
+}

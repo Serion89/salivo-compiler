@@ -1,0 +1,328 @@
+name: Kiln macOS arm64 Runner
+
+on:
+  push:
+    branches:
+      - kiln/macho
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'Job to run: test, sysroot, or selfhost'
+        required: true
+        default: 'test'
+        type: choice
+        options:
+          - test
+          - sysroot
+          - selfhost
+
+jobs:
+  sysroot:
+    if: ${{ (github.event_name == 'workflow_dispatch' && inputs.mode == 'sysroot') || (github.event_name == 'push' && contains(github.event.head_commit.message, '[mac sysroot]')) }}
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Collect libSystem.tbd, build runtime objects, and dump reference Mach-O
+        run: |
+          set -euo pipefail
+          mkdir -p sysroot/tbd
+          sw_vers
+          uname -m
+          clang --version
+          SDK=$(xcrun --show-sdk-path)
+          echo "SDK=$SDK"
+          cp "$SDK/usr/lib/libSystem.B.tbd" sysroot/libSystem.B.tbd
+          cp "$SDK/usr/lib/libSystem.B.tbd" sysroot/tbd/
+          cp "$SDK/usr/lib/system/"*.tbd sysroot/tbd/
+
+          D=""
+          for n in rtpanic salivo_alloc salivo_alloc_zeroed salivo_deallocate salivo_get_active_allocations salivo_is_allocated salivo_reallocate salivo_string_new salivo_system; do
+            D="$D -D$n=salivo_crt_$n"
+          done
+          CFLAGS="-arch arm64 -mmacosx-version-min=13.0 -O2 -w -fno-strict-aliasing -ffunction-sections -fdata-sections -DSALIVO_RT_MODULES $D"
+
+          for n in task net sqlite aio db sys; do
+            clang $CFLAGS -c "crates/salivo_backend/src/salivo_${n}_runtime.c" -o "sysroot/stage3_${n}_runtime.o"
+          done
+          clang $CFLAGS -c crates/salivo_backend/src/sqlite3.c -o sysroot/stage3_sqlite3.o
+          clang $CFLAGS -c compiler/stage3/runtime_shims.c -o sysroot/stage3_runtime_shims.o
+          ls -lh sysroot/*.o sysroot/libSystem.B.tbd
+
+          {
+            echo "=== Section & Relocation Summary of stage3_*.o ==="
+            for o in sysroot/stage3_*.o; do
+              echo "--- $o ---"
+              otool -l "$o" | grep -E "sectname|segname|size|type" || true
+              otool -r "$o" | head -n 60 || true
+            done
+          } > sysroot/runtime_objs_info.txt
+
+          cat > /tmp/ref_probe.c << 'EOF'
+          #include <stdio.h>
+          #include <stdlib.h>
+          #include <execinfo.h>
+          __thread int tls_a = 42;
+          __thread int tls_b = 0;
+          int global_data = 123;
+          const char* const global_ro = "hello macho";
+          __attribute__((noinline)) void leaf(int x) {
+              void* pcs[16];
+              int n = backtrace(pcs, 16);
+              fprintf(stderr, "bt=%d tls=%d,%d g=%d\n", n, tls_a, tls_b, global_data + x);
+              backtrace_symbols_fd(pcs, n, 2);
+          }
+          __attribute__((noinline)) void mid(int x) { leaf(x + 1); }
+          int main(void) {
+              printf("%s %d\n", global_ro, tls_a);
+              mid(5);
+              return 0;
+          }
+          EOF
+          clang -arch arm64 -mmacosx-version-min=13.0 -O2 /tmp/ref_probe.c -o /tmp/ref_probe
+          /tmp/ref_probe
+          codesign -v --strict /tmp/ref_probe
+          {
+            echo "=== codesign ==="
+            codesign -dvvv /tmp/ref_probe 2>&1 || true
+            echo "=== otool -L ==="
+            otool -L /tmp/ref_probe
+            echo "=== otool -lv ==="
+            otool -lv /tmp/ref_probe
+            echo "=== nm -m ==="
+            nm -m /tmp/ref_probe
+            echo "=== dyld_info ==="
+            dyld_info -fixups -exports -imports /tmp/ref_probe 2>&1 || dyld_info -all_info /tmp/ref_probe 2>&1 || true
+            echo "=== hex dump __thread_vars / __unwind_info / LC_CODE_SIGNATURE ==="
+            python3 - << 'PY'
+          import subprocess, re
+          b = open("/tmp/ref_probe", "rb").read()
+          out = subprocess.check_output(["otool", "-lv", "/tmp/ref_probe"], text=True)
+          print("--- file size:", len(b))
+          for name in ["__thread_vars", "__thread_data", "__eh_frame", "__unwind_info", "__stubs", "__got"]:
+              m = re.search(rf"sectname {name}\b.*?size 0x([0-9a-f]+)\s+offset (\d+)", out, re.S)
+              if m:
+                  sz, off = int(m.group(1), 16), int(m.group(2))
+                  print(f"SECTION {name} off={off} size={sz}:", b[off:off+min(sz, 128)].hex())
+          m = re.search(r"cmd LC_CODE_SIGNATURE.*?dataoff (\d+)\s+datasize (\d+)", out, re.S)
+          if m:
+              off, sz = int(m.group(1)), int(m.group(2))
+              print(f"CODE_SIG off={off} size={sz}:", b[off:off+min(sz, 256)].hex())
+          PY
+          } > sysroot/ref_probe_info.txt
+
+          cat > /tmp/ir_probe.ll << 'EOF'
+          target triple = "arm64-apple-macos13"
+          @tl = internal thread_local global i64 7
+          @.s = private unnamed_addr constant [7 x i8] c"ir=%d\0A\00"
+          declare ptr @llvm.threadlocal.address.p0(ptr)
+          declare i32 @printf(ptr, ...)
+          define i32 @main() {
+            %p = call ptr @llvm.threadlocal.address.p0(ptr @tl)
+            %v = load i64, ptr %p
+            %t = trunc i64 %v to i32
+            call i32 (ptr, ...) @printf(ptr @.s, i32 %t)
+            ret i32 0
+          }
+          EOF
+          clang -arch arm64 -mmacosx-version-min=13.0 -x ir -Wno-override-module -O0 /tmp/ir_probe.ll -o /tmp/ir_probe
+          /tmp/ir_probe | tee -a sysroot/ref_probe_info.txt
+
+      - name: Upload sysroot artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-arm64-sysroot
+          path: sysroot/
+          retention-days: 7
+
+  test:
+    if: ${{ (github.event_name == 'workflow_dispatch' && inputs.mode == 'test') || (github.event_name == 'push' && (contains(github.event.head_commit.message, '[mac test]') || contains(github.event.head_commit.message, '[mac]'))) }}
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Verify, inspect, and run Kiln Mach-O binaries
+        run: |
+          set -u
+          mkdir -p test_logs
+          if [ ! -d tests/macho_bin ]; then
+            echo "No tests/macho_bin directory"
+            exit 1
+          fi
+
+          # Compile runtime objects if any .ll references are present
+          HAS_LL=$(find tests/macho_bin -maxdepth 1 -name '*.ll' | head -n 1 || true)
+          RT_OBJS=""
+          if [ -n "$HAS_LL" ]; then
+            mkdir -p /tmp/rt
+            D=""
+            for n in rtpanic salivo_alloc salivo_alloc_zeroed salivo_deallocate salivo_get_active_allocations salivo_is_allocated salivo_reallocate salivo_string_new salivo_system; do
+              D="$D -D$n=salivo_crt_$n"
+            done
+            CFLAGS="-arch arm64 -mmacosx-version-min=13.0 -O2 -w -fno-strict-aliasing -ffunction-sections -fdata-sections -DSALIVO_RT_MODULES $D"
+            for n in task net sqlite aio db sys; do
+              clang $CFLAGS -c "crates/salivo_backend/src/salivo_${n}_runtime.c" -o "/tmp/rt/stage3_${n}_runtime.o"
+              RT_OBJS="$RT_OBJS /tmp/rt/stage3_${n}_runtime.o"
+            done
+            clang $CFLAGS -c crates/salivo_backend/src/sqlite3.c -o /tmp/rt/stage3_sqlite3.o
+            clang $CFLAGS -c compiler/stage3/runtime_shims.c -o /tmp/rt/stage3_runtime_shims.o
+            RT_OBJS="$RT_OBJS /tmp/rt/stage3_sqlite3.o /tmp/rt/stage3_runtime_shims.o"
+          fi
+
+          OK=0
+          DIFF=0
+          SIGN_FAIL=0
+          OTOOL_FAIL=0
+          TOTAL=0
+
+          for bin in tests/macho_bin/*.kiln; do
+            [ -e "$bin" ] || continue
+            [ "$(basename "$bin")" = "salivoc.kiln" ] && continue
+            TOTAL=$((TOTAL + 1))
+            base="${bin%.kiln}"
+            name=$(basename "$base")
+            chmod +x "$bin"
+
+            if ! codesign -v --strict "$bin" 2> "test_logs/${name}.codesign.err"; then
+              echo "SIGN_FAIL $name"
+              cat "test_logs/${name}.codesign.err"
+              SIGN_FAIL=$((SIGN_FAIL + 1))
+            fi
+
+            if ! otool -l "$bin" > "test_logs/${name}.otool.txt" 2> "test_logs/${name}.otool.err"; then
+              echo "OTOOL_FAIL $name"
+              cat "test_logs/${name}.otool.err"
+              OTOOL_FAIL=$((OTOOL_FAIL + 1))
+            fi
+
+            set +e
+            python3 -c 'import subprocess,sys; p=subprocess.run([sys.argv[1]], stdout=open(sys.argv[2],"wb"), stderr=open(sys.argv[3],"wb"), timeout=30); sys.exit(p.returncode)' "$bin" "test_logs/${name}.kiln.out" "test_logs/${name}.kiln.err"
+            K_RC=$?
+            set -e
+
+            if [ -f "${base}.ll" ]; then
+              if clang -arch arm64 -mmacosx-version-min=13.0 -x ir -Wno-override-module -O0 "${base}.ll" -x none $RT_OBJS -lpthread -lm -Wl,-dead_strip -o "/tmp/${name}.ref" 2> "test_logs/${name}.ref.build.err"; then
+                set +e
+                python3 -c 'import subprocess,sys; p=subprocess.run([sys.argv[1]], stdout=open(sys.argv[2],"wb"), stderr=open(sys.argv[3],"wb"), timeout=30); sys.exit(p.returncode)' "/tmp/${name}.ref" "test_logs/${name}.ref.out" "test_logs/${name}.ref.err"
+                R_RC=$?
+                set -e
+              else
+                echo "REF_BUILD_FAIL $name"
+                cat "test_logs/${name}.ref.build.err"
+                DIFF=$((DIFF + 1))
+                continue
+              fi
+            elif [ -f "${base}.out" ]; then
+              cp "${base}.out" "test_logs/${name}.ref.out"
+              R_RC=$(cat "${base}.exit" 2>/dev/null || echo 0)
+            else
+              echo "NO_REF $name (rc=$K_RC)"
+              OK=$((OK + 1))
+              continue
+            fi
+
+            if [ "$K_RC" -eq "$R_RC" ] && diff -u "test_logs/${name}.ref.out" "test_logs/${name}.kiln.out" > "test_logs/${name}.diff"; then
+              OK=$((OK + 1))
+            else
+              DIFF=$((DIFF + 1))
+              echo "DIFF $name (kiln_rc=$K_RC ref_rc=$R_RC)"
+              head -n 30 "test_logs/${name}.diff" || true
+            fi
+          done
+
+          if [ -f tests/macho_bin/backtrace_probe.bt ]; then
+            chmod +x tests/macho_bin/backtrace_probe.bt
+            codesign -v --strict tests/macho_bin/backtrace_probe.bt || SIGN_FAIL=$((SIGN_FAIL + 1))
+            set +e
+            SALIVO_BACKTRACE=1 tests/macho_bin/backtrace_probe.bt > test_logs/backtrace.out 2> test_logs/backtrace.err
+            BT_RC=$?
+            set -e
+            echo "=== SALIVO_BACKTRACE=1 probe (rc=$BT_RC) ==="
+            cat test_logs/backtrace.err
+          fi
+
+          echo "SUMMARY: TOTAL=$TOTAL OK=$OK DIFF=$DIFF SIGN_FAIL=$SIGN_FAIL OTOOL_FAIL=$OTOOL_FAIL"
+          if [ "$DIFF" -gt 0 ] || [ "$SIGN_FAIL" -gt 0 ] || [ "$OTOOL_FAIL" -gt 0 ]; then
+            exit 1
+          fi
+
+      - name: Upload test logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-test-logs
+          path: test_logs/
+          retention-days: 7
+
+  selfhost:
+    if: ${{ (github.event_name == 'workflow_dispatch' && inputs.mode == 'selfhost') || (github.event_name == 'push' && contains(github.event.head_commit.message, '[mac selfhost]')) }}
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Run Kiln-built Stage 3 on macOS arm64 (hello + C2 == C3)
+        run: |
+          set -euo pipefail
+          mkdir -p selfhost_logs
+          SALIVOC=tests/macho_bin/salivoc.kiln
+          chmod +x "$SALIVOC"
+          codesign -v --strict "$SALIVOC"
+          otool -l "$SALIVOC" > selfhost_logs/salivoc_otool.txt
+
+          # Compile runtime objects into target/ so runtimeObjects() finds fresh ones
+          mkdir -p target
+          D=""
+          for n in rtpanic salivo_alloc salivo_alloc_zeroed salivo_deallocate salivo_get_active_allocations salivo_is_allocated salivo_reallocate salivo_string_new salivo_system; do
+            D="$D -D$n=salivo_crt_$n"
+          done
+          CFLAGS="-arch arm64 -mmacosx-version-min=13.0 -O2 -w -fno-strict-aliasing -ffunction-sections -fdata-sections -DSALIVO_RT_MODULES $D"
+          for n in task net sqlite aio db sys; do
+            clang $CFLAGS -c "crates/salivo_backend/src/salivo_${n}_runtime.c" -o "target/stage3_${n}_runtime.o"
+          done
+          clang $CFLAGS -c crates/salivo_backend/src/sqlite3.c -o target/stage3_sqlite3.o
+          clang $CFLAGS -c compiler/stage3/runtime_shims.c -o target/stage3_runtime_shims.o
+
+          SDK=$(xcrun --show-sdk-path)
+          mkdir -p target/macos-arm64/tbd
+          cp "$SDK/usr/lib/libSystem.B.tbd" target/macos-arm64/libSystem.B.tbd
+          cp "$SDK/usr/lib/system/"*.tbd target/macos-arm64/tbd/
+          cp target/stage3_*.o target/macos-arm64/
+
+          export LC_ALL=C LANG=C TZ=UTC ZERO_AR_DATE=1
+          export SALIVO_BACKEND=kiln
+          export SALIVO_TARGET_OS=macos
+          export SALIVO_TARGET_TRIPLE=arm64-apple-macos13
+          export SALIVO_SYSROOT="$PWD/target/macos-arm64"
+          export SALIVO_STAGE3_DIR="$PWD/compiler/stage3"
+          export SALIVO_STD_DIR="$PWD/std"
+          export SALIVO_STD_PATH="$PWD/std"
+
+          echo "=== Compiling hello with Kiln salivoc ==="
+          SALIVO_SOURCE_FILE="$PWD/hello.sal" SALIVO_BOOTSTRAP_OUTPUT="$PWD/selfhost_logs/hello" "$SALIVOC"
+          test -x "$PWD/selfhost_logs/hello" || { echo "Kiln output is not executable"; exit 1; }
+          codesign -v --strict "$PWD/selfhost_logs/hello"
+          "$PWD/selfhost_logs/hello" | tee selfhost_logs/hello.out
+
+          echo "=== Self-compiling C2 -> C3 ==="
+          SALIVO_REPRODUCIBLE=1 SOURCE_DATE_EPOCH=1700000000 SALIVO_BOOTSTRAP_SELF="$SALIVOC" SALIVO_BOOTSTRAP_OUTPUT="$PWD/selfhost_logs/salivoc_c3" "$SALIVOC"
+          codesign -v --strict "$PWD/selfhost_logs/salivoc_c3"
+          SHA2=$(shasum -a 256 "$SALIVOC" | awk '{print $1}')
+          SHA3=$(shasum -a 256 "$PWD/selfhost_logs/salivoc_c3" | awk '{print $1}')
+          echo "C2=$SHA2"
+          echo "C3=$SHA3"
+          if [ "$SHA2" != "$SHA3" ]; then
+            echo "C2 != C3; checking C3 -> C4 fixpoint..."
+            test -x "$PWD/selfhost_logs/salivoc_c3" || { echo "Kiln output is not executable"; exit 1; }
+            SALIVO_REPRODUCIBLE=1 SOURCE_DATE_EPOCH=1700000000 SALIVO_BOOTSTRAP_SELF="$PWD/selfhost_logs/salivoc_c3" SALIVO_BOOTSTRAP_OUTPUT="$PWD/selfhost_logs/salivoc_c4" "$PWD/selfhost_logs/salivoc_c3"
+            SHA4=$(shasum -a 256 "$PWD/selfhost_logs/salivoc_c4" | awk '{print $1}')
+            echo "C4=$SHA4"
+          fi
+          [ "$SHA2" = "$SHA3" ] || [ "$SHA3" = "${SHA4:-none}" ]
+
+      - name: Upload selfhost logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-selfhost-logs
+          path: selfhost_logs/
+          retention-days: 7

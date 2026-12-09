@@ -998,6 +998,11 @@ impl<'a> HirLowering<'a> {
                             ast::AssignmentOperator::MulAssign => HirBinaryOp::Mul,
                             ast::AssignmentOperator::DivAssign => HirBinaryOp::Div,
                             ast::AssignmentOperator::ModAssign => HirBinaryOp::Mod,
+                            ast::AssignmentOperator::ShlAssign => HirBinaryOp::Shl,
+                            ast::AssignmentOperator::ShrAssign => HirBinaryOp::Shr,
+                            ast::AssignmentOperator::AndAssign => HirBinaryOp::BitAnd,
+                            ast::AssignmentOperator::OrAssign => HirBinaryOp::BitOr,
+                            ast::AssignmentOperator::XorAssign => HirBinaryOp::BitXor,
                             _ => unreachable!(),
                         };
 

@@ -80,7 +80,7 @@ enum Commands {
         /// Code generator: stage3 (default, the self-hosted compiler) or rust. Also SALIVO_COMPILER.
         #[arg(long)]
         compiler: Option<String>,
-        /// Native backend: llvm (default) or kiln (Kiln's own codegen and linker: Windows x64, Linux x86-64 and arm64). Also SALIVO_BACKEND.
+        /// Native backend: llvm (default) or kiln (Kiln's own codegen and linker: Windows x64, Linux x86-64 and arm64, macOS arm64). Also SALIVO_BACKEND.
         #[arg(long)]
         backend: Option<String>,
         /// Fail the build if reachable code can use these capabilities (comma-separated: net, process,
@@ -131,7 +131,7 @@ enum Commands {
         /// Code generator: stage3 (default, the self-hosted compiler) or rust. Also SALIVO_COMPILER.
         #[arg(long)]
         compiler: Option<String>,
-        /// Native backend: llvm (default) or kiln (Kiln's own codegen and linker: Windows x64, Linux x86-64 and arm64). Also SALIVO_BACKEND.
+        /// Native backend: llvm (default) or kiln (Kiln's own codegen and linker: Windows x64, Linux x86-64 and arm64, macOS arm64). Also SALIVO_BACKEND.
         #[arg(long)]
         backend: Option<String>,
         /// Fail the build if reachable code can use these capabilities (comma-separated: net, process,

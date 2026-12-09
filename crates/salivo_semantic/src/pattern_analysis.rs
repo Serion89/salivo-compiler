@@ -582,7 +582,7 @@ impl PatternAnalyzer {
         match ty {
             SemanticType::Int | SemanticType::Long | SemanticType::Short | SemanticType::Byte => {
                 let (min_val, max_val) = match ty {
-                    SemanticType::Int => (i32::MIN as i64, i32::MAX as i64),
+                    SemanticType::Int => (i64::MIN, i64::MAX), // int is 64 bit
                     SemanticType::Long => (i64::MIN, i64::MAX),
                     SemanticType::Short => (i16::MIN as i64, i16::MAX as i64),
                     SemanticType::Byte => (0, 255),

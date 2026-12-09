@@ -210,10 +210,15 @@ fn link_llvm_static(bin: &str, target_os: &str) -> bool {
         if let Some(lib) = flag.strip_prefix("-l") {
             // Compression and terminal libraries go in statically when their archives exist: their
             // shared versions differ between distributions (Fedora's libtinfo has no Debian symbol versions)
-            let archive = ["/usr/lib/x86_64-linux-gnu", "/usr/lib64", "/usr/lib"]
-                .iter()
-                .map(|d| Path::new(d).join(format!("lib{}.a", lib)))
-                .find(|p| p.is_file());
+            let archive = [
+                "/usr/lib/x86_64-linux-gnu",
+                "/usr/lib/aarch64-linux-gnu",
+                "/usr/lib64",
+                "/usr/lib",
+            ]
+            .iter()
+            .map(|d| Path::new(d).join(format!("lib{}.a", lib)))
+            .find(|p| p.is_file());
             match archive {
                 Some(a)
                     if target_os == "linux" && matches!(lib, "tinfo" | "z" | "zstd" | "ffi") =>

@@ -131,7 +131,11 @@ impl<'a> Lexer<'a> {
                 } else if self.match_byte(b'=') {
                     TokenKind::GreaterEqual
                 } else if self.match_byte(b'>') {
-                    TokenKind::Shr
+                    if self.match_byte(b'=') {
+                        TokenKind::ShrEqual
+                    } else {
+                        TokenKind::Shr
+                    }
                 } else {
                     TokenKind::Greater
                 }
@@ -140,7 +144,11 @@ impl<'a> Lexer<'a> {
                 if self.match_byte(b'=') {
                     TokenKind::LessEqual
                 } else if self.match_byte(b'<') {
-                    TokenKind::Shl
+                    if self.match_byte(b'=') {
+                        TokenKind::ShlEqual
+                    } else {
+                        TokenKind::Shl
+                    }
                 } else {
                     TokenKind::Less
                 }
@@ -148,6 +156,8 @@ impl<'a> Lexer<'a> {
             b'&' => {
                 if self.match_byte(b'&') {
                     TokenKind::AndAnd
+                } else if self.match_byte(b'=') {
+                    TokenKind::AmpEqual
                 } else {
                     TokenKind::Ampersand
                 }
@@ -155,11 +165,19 @@ impl<'a> Lexer<'a> {
             b'|' => {
                 if self.match_byte(b'|') {
                     TokenKind::OrOr
+                } else if self.match_byte(b'=') {
+                    TokenKind::PipeEqual
                 } else {
                     TokenKind::Pipe
                 }
             }
-            b'^' => TokenKind::Caret,
+            b'^' => {
+                if self.match_byte(b'=') {
+                    TokenKind::CaretEqual
+                } else {
+                    TokenKind::Caret
+                }
+            }
             b'~' => TokenKind::Tilde,
 
             b'_' => {
@@ -192,12 +210,12 @@ impl<'a> Lexer<'a> {
             b'$' => {
                 if !self.is_at_end() && self.peek() == b'"' {
                     self.advance(); // consume '"'
-                    return self.string_literal(start_pos, start_line, start_column);
+                    return self.string_literal(start_pos, start_line, start_column, true);
                 } else {
                     TokenKind::Dollar
                 }
             }
-            b'"' => return self.string_literal(start_pos, start_line, start_column),
+            b'"' => return self.string_literal(start_pos, start_line, start_column, false),
             b'\'' => return self.char_literal(start_pos, start_line, start_column),
 
             _ if c.is_ascii_digit() => {
@@ -211,10 +229,13 @@ impl<'a> Lexer<'a> {
                 // If it's a non-ascii character that is alphabetic, we handle it
                 let ch = self.source[start_pos..].chars().next().unwrap();
                 if ch.is_alphabetic() {
-                    // Wind back and parse as identifier
-                    self.pos = start_pos;
-                    self.column = start_column;
-                    return self.identifier_or_keyword(start_pos, start_line, start_column);
+                    return Err(LexError::new(
+                        LexErrorKind::Malformed(format!(
+                            "identifiers must be ASCII (found '{}')",
+                            ch
+                        )),
+                        self.current_span(ch.len_utf8()),
+                    ));
                 }
                 return Err(LexError::new(
                     LexErrorKind::InvalidCharacter(ch),
@@ -228,11 +249,58 @@ impl<'a> Lexer<'a> {
         Ok(Token::new(kind, span, lexeme))
     }
 
+    /// Skips an interpolation hole `{ ... }` of a `$"..."` string: the hole may hold string literals
+    /// (with `\"` escapes) and braces of its own. Stops after the matching `}` (or at the end of input).
+    fn skip_template_hole(&mut self) {
+        self.advance(); // consume '{'
+        let mut depth = 1;
+        while !self.is_at_end() && depth > 0 {
+            match self.peek() {
+                b'"' => {
+                    self.advance();
+                    while !self.is_at_end() && self.peek() != b'"' {
+                        if self.peek() == b'\n' {
+                            self.line += 1;
+                            self.column = 1;
+                        }
+                        if self.peek() == b'\\' {
+                            self.advance();
+                            if self.is_at_end() {
+                                break;
+                            }
+                        }
+                        self.advance_char();
+                    }
+                    if !self.is_at_end() {
+                        self.advance(); // closing quote
+                    }
+                }
+                b'{' => {
+                    depth += 1;
+                    self.advance();
+                }
+                b'}' => {
+                    depth -= 1;
+                    self.advance();
+                }
+                b'\n' => {
+                    self.line += 1;
+                    self.column = 1;
+                    self.advance();
+                }
+                _ => {
+                    self.advance_char();
+                }
+            }
+        }
+    }
+
     fn string_literal(
         &mut self,
         start_pos: usize,
         start_line: usize,
         start_column: usize,
+        template: bool,
     ) -> Result<Token<'a>, LexError> {
         while !self.is_at_end() && self.peek() != b'"' {
             if self.peek() == b'\n' {
@@ -243,6 +311,20 @@ impl<'a> Lexer<'a> {
                 self.advance(); // consume '\'
                 if !self.is_at_end() {
                     self.advance(); // consume escaped char
+                }
+            } else if template && self.peek() == b'{' {
+                let next = if self.pos + 1 < self.bytes.len() {
+                    self.bytes[self.pos + 1]
+                } else {
+                    0
+                };
+                if next == b'{' {
+                    self.advance();
+                    self.advance(); // `{{` is a literal brace
+                } else if next == b'\\' {
+                    self.advance(); // `{\"...` is text, not a hole
+                } else {
+                    self.skip_template_hole();
                 }
             } else {
                 self.advance_char();
@@ -378,7 +460,74 @@ impl<'a> Lexer<'a> {
 
         let span = Span::new(start_pos, self.pos, start_line, start_column);
         let lexeme = &self.source[start_pos..self.pos];
+        if let Some(msg) = Self::malformed_number(
+            lexeme,
+            is_float,
+            self.source[..start_pos].trim_end().ends_with('-'),
+        ) {
+            return Err(LexError::new(LexErrorKind::Malformed(msg), span));
+        }
         Ok(Token::new(kind, span, lexeme))
+    }
+
+    /// Why a number lexeme is malformed, or None: a radix prefix without digits, a digit separator
+    /// that is not between two digits, an integer that does not fit in 64 bits.
+    fn malformed_number(lexeme: &str, is_float: bool, negated: bool) -> Option<String> {
+        let lower = lexeme.to_ascii_lowercase();
+        let radix = if lower.starts_with("0x") {
+            16
+        } else if lower.starts_with("0b") {
+            2
+        } else if lower.starts_with("0o") {
+            8
+        } else {
+            10
+        };
+        let digits = if radix == 10 { &lower[..] } else { &lower[2..] };
+        if radix != 10 && !digits.bytes().any(|b| b != b'_') {
+            return Some(format!(
+                "malformed number literal '{}': expected at least one {} digit after the prefix",
+                lexeme,
+                match radix {
+                    16 => "hexadecimal",
+                    2 => "binary",
+                    _ => "octal",
+                }
+            ));
+        }
+        if digits.ends_with('_')
+            || digits.contains("__")
+            || digits.contains("_.")
+            || digits.contains("._")
+        {
+            return Some(format!(
+                "malformed number literal '{}': a digit separator '_' must sit between two digits",
+                lexeme
+            ));
+        }
+        if !is_float {
+            let clean: String = digits.chars().filter(|c| *c != '_').collect();
+            // -9223372036854775808 is a literal: the minus sits in front of 2^63
+            let limit: u128 = if radix != 10 {
+                (1u128 << 64) - 1
+            } else if negated {
+                1u128 << 63
+            } else {
+                (1u128 << 63) - 1
+            };
+            let mut value: u128 = 0;
+            for c in clean.chars() {
+                let d = c.to_digit(radix).unwrap_or(0) as u128;
+                value = value * radix as u128 + d;
+                if value > limit {
+                    return Some(format!(
+                        "integer literal '{}' is out of range for a 64-bit int",
+                        lexeme
+                    ));
+                }
+            }
+        }
+        None
     }
 
     fn identifier_or_keyword(
@@ -395,8 +544,13 @@ impl<'a> Lexer<'a> {
                 // Handle unicode alphabetic characters in identifiers
                 let ch = self.source[self.pos..].chars().next().unwrap();
                 if ch.is_alphabetic() || ch.is_numeric() {
-                    self.pos += ch.len_utf8();
-                    self.column += 1;
+                    return Err(LexError::new(
+                        LexErrorKind::Malformed(format!(
+                            "identifiers must be ASCII (found '{}')",
+                            ch
+                        )),
+                        self.current_span(ch.len_utf8()),
+                    ));
                 } else {
                     break;
                 }

@@ -2,8 +2,8 @@ module compiler.stage3.hir;
 // SPDX-License-Identifier: FSL-1.1-ALv2
 
 ><salivo.std.core::{outln, panic};
-><salivo.std.collections::{Vec, vecNew, veccap, push, get, veclen, HashMap, mapNew, put, lookup, has};
-><compiler.stage3.ast::{AstNode, AstNodeKind};
+><salivo.std.collections::{Vec, vecNew, veccap, push, get, veclen, HashMap, mapNew, put, lookup, lookupOr, has};
+><compiler.stage3.ast::{AstNode, AstNodeKind, createAstNodeFull};
 ><compiler.stage3.tokens::{intToStr};
 ><compiler.stage3.semantic::{SemanticModel, inferExprType, isDropType, FieldDef, StructDef, findStructDef, findFieldDefIndex, makeFunctionSymbolKey, resolveNodeExprType, resolveMemberAccessType, resolveCollectionCallee, collectionDropSuffix, isCollectionBuiltinCall, findSubtreeStartIndex, extractBaseType, getPrimitiveTypeSize, getPrimitiveTypeAlign, lowerBuiltinFields, StructLayout, builtinStructDefs, splitGenericArgs};
 
@@ -99,11 +99,57 @@ pub func scopeHasBinding(scope: BindingScope, name: string) -> bool {
     return false;
 }
 
+/// A call statement whose result is not used (`f(x);`, `let _ = f(x);`) is followed by a `discard` marker node
+/// (parserMarkDiscard). A result of a type that implements Drop becomes `let __discardN = f(x); drop __discardN;`
+/// so it is destroyed at the end of the statement; for any other result the marker is removed.
+pub func lowerDiscardedResults(nodes: Vec<AstNode>) -> Vec<AstNode> {
+    let n = veclen<AstNode>(nodes);
+    let mut markers = 0;
+    let mut max_id = 0;
+    let mut drop_names = mapNew<string, int>();
+    let mut ret_types = mapNew<string, string>();
+    let mut i = 0;
+    while (i < n) {
+        let node = get<AstNode>(nodes, i);
+        if (node.id > max_id) { max_id = node.id; }
+        if (node.kind == AstNodeKind::DropStmt && node.op == "discard") {
+            markers = markers + 1;
+        } else if (node.kind == AstNodeKind::ImplBlock && node.type_name == "Drop") {
+            drop_names = put<string, int>(drop_names, node.name, 1);
+        } else if (node.kind == AstNodeKind::FunctionDecl) {
+            ret_types = put<string, string>(ret_types, node.name, node.type_name);
+        }
+        i = i + 1;
+    }
+    if (markers == 0) { return nodes; }
+    let mut out = veccap<AstNode>(n + markers + 1);
+    let mut next_id = max_id + 1;
+    i = 0;
+    while (i < n) {
+        let node = get<AstNode>(nodes, i);
+        if (node.kind == AstNodeKind::DropStmt && node.op == "discard") {
+            let call_node = get<AstNode>(nodes, i - 1);
+            let rty = lookupOr<string, string>(ret_types, call_node.name, "");
+            if (rty != "" && has<string, int>(drop_names, rty)) {
+                let tmp = "__discard" + intToStr(node.id);
+                out = push<AstNode>(out, createAstNodeFull(node.id, AstNodeKind::LetStmt, tmp, node.line, node.column, 0, "var", tmp, call_node.parent_id, "=", 0, tmp));
+                out = push<AstNode>(out, createAstNodeFull(next_id, AstNodeKind::DropStmt, tmp, node.line, node.column, 1, "cleanup", "", call_node.parent_id, "", 0, ""));
+                next_id = next_id + 1;
+            }
+        } else {
+            out = push<AstNode>(out, node);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
 /// Gives every `let` that re-declares a name already declared in its function (shadowing a visible
 /// binding or reusing a name from a closed sibling scope) a unique name, `<name>__b<node id>`, and
 /// points each reference (identifier, assignment target, drop) at the binding it sees. Runs before
 /// semantic analysis, so every phase keys types, slots and ownership by declaration, not by name.
-pub func renameRedeclaredBindings(nodes: Vec<AstNode>) -> Vec<AstNode> {
+pub func renameRedeclaredBindings(nodes_in: Vec<AstNode>) -> Vec<AstNode> {
+    let nodes = lowerDiscardedResults(nodes_in);
     let n = veclen<AstNode>(nodes);
     let mut out = veccap<AstNode>(n + 1);
     let mut scope = createBindingScope();
@@ -120,7 +166,9 @@ pub func renameRedeclaredBindings(nodes: Vec<AstNode>) -> Vec<AstNode> {
             depth = 0;
             declared = mapNew<string, int>();
         } else if (k == AstNodeKind::Parameter) {
-            scope = scopeDeclareBinding(scope, node.name, node.name, 0);
+            // the backend reserves the SSA name `call` for call instructions: a local of that name gets another IR name
+            if (node.name == "call") { new_name = "call__b" + intToStr(node.id); }
+            scope = scopeDeclareBinding(scope, node.name, new_name, 0);
             declared = put<string, int>(declared, node.name, 1);
         } else if (k == AstNodeKind::IfStmt || k == AstNodeKind::WhileStmt || k == AstNodeKind::ForStmt || k == AstNodeKind::BlockStmt) {
             let marker = node.name;
@@ -139,6 +187,7 @@ pub func renameRedeclaredBindings(nodes: Vec<AstNode>) -> Vec<AstNode> {
             if (!same_scope && (scopeHasBinding(scope, node.name) || has<string, int>(declared, node.name))) {
                 new_name = node.name + "__b" + intToStr(node.id);
             }
+            if (node.name == "call") { new_name = "call__b" + intToStr(node.id); }
             declared = put<string, int>(declared, node.name, 1);
             scope = scopeDeclareBinding(scope, node.name, new_name, depth);
         } else if (k == AstNodeKind::IdentifierExpr || k == AstNodeKind::AssignStmt || k == AstNodeKind::DropStmt) {
@@ -655,6 +704,10 @@ pub func lowerToHir(model: SemanticModel, source_nodes: Vec<AstNode>) -> HirProg
                     call_name = resolveCollectionCallee(node.name, node.value_text) + collectionDropSuffix(node.name, node.value_text, model.drop_types, model.struct_defs);
                 } else if (node.name == "set") {
                     call_name = "set" + collectionDropSuffix(node.name, node.value_text, model.drop_types, model.struct_defs);
+                } else if (node.name == "close" && node.child_count == 1 && i > 0 && resolveOperandType(model, nodes, i - 1) == "Channel") {
+                    // std.sync `close(Channel)`: the std `close` functions are dropped for the file builtin 
+                    // runtimeFunctionNames), so the channel close is std.sync's channelClose
+                    call_name = "channelClose";
                 } else if (node.name == "open" || node.name == "close") {
                     call_name = "salivo_file_" + node.name;
                 }
@@ -688,6 +741,7 @@ pub func lowerToHir(model: SemanticModel, source_nodes: Vec<AstNode>) -> HirProg
                 }
             }
             let mut move_var_name = node.str_val;
+            if (c_op == "struct") { move_var_name = node.name; }
             if (is_move_call) {
                 let h_len = veclen<HirItem>(items);
                 if (h_len > 0) {

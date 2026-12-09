@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: FSL-1.1-ALv2
 """Fix-up tool for DR.1: insert `mut ` on plain `let` declarations flagged as reassigned.
 
+Also fixes `p.x = v` through a plain `let p` (field write; the declaration gets `mut`).
+
 Usage:
     python scripts/add_let_mut.py [--sf PATH] [--dry-run] <path> [<path> ...]
     python scripts/add_let_mut.py --from-lines <file_colon_line.txt>
@@ -21,6 +23,10 @@ DEFAULT_SF = os.path.join(ROOT, "target", "release", "sf.exe" if os.name == "nt"
 
 DIAG_RE = re.compile(
     r"Line\s+(\d+),\s+Col\s+\d+:\s+'([^']+)'\s+is reassigned here but declared immutable:\s+declare it 'let mut [^']+'\s+\(declared on line\s+(\d+)\)"
+)
+# `p.x = v` through a plain `let p` (A14): same fix, the declaration gets `mut`
+DIAG_FIELD_RE = re.compile(
+    r"Line\s+(\d+),\s+Col\s+\d+:\s+a field of '([^']+)' is assigned here but '[^']+' is declared immutable:\s+declare it 'let mut [^']+'\s+\(declared on line\s+(\d+)\)"
 )
 FILE_LINE_RE = re.compile(r"^(.+?):(\d+)(?::\s*'?([A-Za-z_][A-Za-z0-9_]*)'?)?$")
 
@@ -111,8 +117,9 @@ def run_sf_check(sf: str, path: str, env: dict[str, str]) -> list[tuple[int, str
     r = subprocess.run([sf, "check", path], cwd=ROOT, env=env, capture_output=True, text=True)
     text = (r.stdout or "") + "\n" + (r.stderr or "")
     hits: list[tuple[int, str, int]] = []
-    for m in DIAG_RE.finditer(text):
-        hits.append((int(m.group(3)), m.group(2), int(m.group(1))))
+    for rx in (DIAG_RE, DIAG_FIELD_RE):
+        for m in rx.finditer(text):
+            hits.append((int(m.group(3)), m.group(2), int(m.group(1))))
     return hits
 
 

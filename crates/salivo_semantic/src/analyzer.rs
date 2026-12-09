@@ -5738,6 +5738,11 @@ impl<'a> SemanticAnalyzer<'a> {
     fn is_constant_expression(&self, expr: &Expression) -> bool {
         match expr {
             Expression::Literal(_) => true,
+            // a `const` is a constant expression (`global let G = B + 1`)
+            Expression::Identifier(id) => matches!(
+                self.symbol_table.lookup(id.name),
+                Some(crate::symbol_table::Symbol::Variable { is_const: true, .. })
+            ),
             Expression::Unary(u) => self.is_constant_expression(&u.right),
             Expression::Binary(b) => {
                 self.is_constant_expression(&b.left) && self.is_constant_expression(&b.right)
@@ -5971,6 +5976,18 @@ impl<'a> SemanticAnalyzer<'a> {
     }
 
     fn visit_enum_declaration(&mut self, e: &EnumDeclaration) {
+        let mut seen_variants = std::collections::HashSet::new();
+        for v in &e.variants {
+            if !seen_variants.insert(v.name) {
+                self.report_error(
+                    SemanticErrorKind::Custom(format!(
+                        "Duplicate variant '{}' in enum '{}'",
+                        v.name, e.name
+                    )),
+                    v.span,
+                );
+            }
+        }
         let mut added_params = Vec::new();
         if self.current_context.is_empty() {
             for tp in &e.type_parameters {
@@ -6152,7 +6169,7 @@ impl<'a> SemanticAnalyzer<'a> {
             if std::ptr::eq(other, i) {
                 break;
             }
-            if other.trait_name == i.trait_name {
+            if !i.trait_name.is_empty() && other.trait_name == i.trait_name {
                 let other_ty = self.resolve_type(&other.target_type);
                 if other_ty == target_ty {
                     self.report_error(
@@ -6167,15 +6184,25 @@ impl<'a> SemanticAnalyzer<'a> {
             }
         }
 
-        // Ensure trait exists
-        let trait_symbol = match self.resolve_symbol(i.trait_name) {
-            Some(sym) => sym.clone(),
-            None => {
-                self.report_error(
-                    SemanticErrorKind::UnknownType(i.trait_name.to_string()),
-                    i.span,
-                );
-                return;
+        // An inherent impl (`impl Dog { ... }`) has no trait: its methods are only type-checked
+        let trait_symbol = if i.trait_name.is_empty() {
+            Symbol::Trait {
+                name: String::new(),
+                type_parameters: Vec::new(),
+                associated_types: Vec::new(),
+                methods: HashMap::new(),
+            }
+        } else {
+            // Ensure trait exists
+            match self.resolve_symbol(i.trait_name) {
+                Some(sym) => sym.clone(),
+                None => {
+                    self.report_error(
+                        SemanticErrorKind::UnknownType(i.trait_name.to_string()),
+                        i.span,
+                    );
+                    return;
+                }
             }
         };
 
@@ -8300,6 +8327,7 @@ impl<'a> SemanticAnalyzer<'a> {
         // Check if target is assignable (Identifier, MemberAccess, Index) and not const
         let mut current = &*a.target;
         let mut is_member_or_index = false;
+        let mut saw_index = false;
         let mut last_member = String::new();
 
         loop {
@@ -8313,6 +8341,7 @@ impl<'a> SemanticAnalyzer<'a> {
                 }
                 Expression::Index(idx) => {
                     is_member_or_index = true;
+                    saw_index = true;
                     current = &*idx.left;
                 }
                 Expression::Identifier(id) => {
@@ -8340,6 +8369,17 @@ impl<'a> SemanticAnalyzer<'a> {
                             if let Some(decl_line) = *immut_let_line {
                                 self.report_error(
                                     SemanticErrorKind::ImmutableLetReassignment {
+                                        name: id.name.to_string(),
+                                        decl_line,
+                                    },
+                                    a.target.span(),
+                                );
+                            }
+                        } else if !saw_index {
+                            // `p.x = v` through a plain `let p`
+                            if let Some(decl_line) = *immut_let_line {
+                                self.report_error(
+                                    SemanticErrorKind::ImmutableLetFieldWrite {
                                         name: id.name.to_string(),
                                         decl_line,
                                     },
@@ -8503,7 +8543,18 @@ impl<'a> SemanticAnalyzer<'a> {
                 }
             }
         } else if let SemanticType::Enum(enum_name) = obj_ty.clone() {
-            struct_field_ty = Some(SemanticType::Enum(enum_name));
+            // `Kind.Dog` names a variant; any other member (`k.name()`) is a trait method and
+            // goes through the impl registry below.
+            let is_other_member = match self
+                .resolve_symbol(&enum_name)
+                .or_else(|| self.symbol_table.lookup_global(&enum_name).cloned())
+            {
+                Some(Symbol::Enum { variants, .. }) => !variants.contains_key(m.member),
+                _ => false,
+            };
+            if !is_other_member {
+                struct_field_ty = Some(SemanticType::Enum(enum_name));
+            }
         } else if let SemanticType::Module(mod_name) = obj_ty.clone() {
             let mapped_mod = self.resolve_module_name(&mod_name);
 
@@ -8831,22 +8882,31 @@ impl<'a> SemanticAnalyzer<'a> {
 
     fn get_struct_template_fields(&mut self, name: &str) -> Option<HashMap<String, SemanticType>> {
         let s = self.struct_templates.get(name).copied()?;
-        let mut added_params = Vec::new();
+        // Bind the struct's own parameters to themselves, even when the enclosing generic
+        // function uses the same names (`func swap<A, B>(p: Pair<A, B>)`): callers substitute
+        // the type arguments once, so resolving through the caller's `type_env` would apply
+        // them twice.
+        let mut saved = Vec::new();
         for tp in &s.type_parameters {
-            if !self.type_env.contains_key(tp.name) {
-                self.type_env.insert(
-                    tp.name.to_string(),
-                    SemanticType::TypeParameter(tp.name.to_string()),
-                );
-                added_params.push(tp.name.to_string());
-            }
+            let prev = self.type_env.insert(
+                tp.name.to_string(),
+                SemanticType::TypeParameter(tp.name.to_string()),
+            );
+            saved.push((tp.name.to_string(), prev));
         }
         let mut fields = HashMap::new();
         for field in &s.fields {
             fields.insert(field.name.to_string(), self.resolve_type(&field.ty));
         }
-        for tp in added_params {
-            self.type_env.remove(&tp);
+        for (tp, prev) in saved.into_iter().rev() {
+            match prev {
+                Some(ty) => {
+                    self.type_env.insert(tp, ty);
+                }
+                None => {
+                    self.type_env.remove(&tp);
+                }
+            }
         }
         Some(fields)
     }
@@ -8856,15 +8916,15 @@ impl<'a> SemanticAnalyzer<'a> {
         name: &str,
     ) -> Option<HashMap<String, crate::symbol_table::EnumVariantKind>> {
         let e = self.enum_templates.get(name).copied()?;
-        let mut added_params = Vec::new();
+        // Same as get_struct_template_fields: the enum's own parameters bind to themselves even
+        // when the enclosing generic function uses the same names.
+        let mut saved = Vec::new();
         for tp in &e.type_parameters {
-            if !self.type_env.contains_key(tp.name) {
-                self.type_env.insert(
-                    tp.name.to_string(),
-                    SemanticType::TypeParameter(tp.name.to_string()),
-                );
-                added_params.push(tp.name.to_string());
-            }
+            let prev = self.type_env.insert(
+                tp.name.to_string(),
+                SemanticType::TypeParameter(tp.name.to_string()),
+            );
+            saved.push((tp.name.to_string(), prev));
         }
         let mut variants = HashMap::new();
         for variant in &e.variants {
@@ -8887,8 +8947,15 @@ impl<'a> SemanticAnalyzer<'a> {
             };
             variants.insert(variant.name.to_string(), variant_kind);
         }
-        for tp in added_params {
-            self.type_env.remove(&tp);
+        for (tp, prev) in saved.into_iter().rev() {
+            match prev {
+                Some(ty) => {
+                    self.type_env.insert(tp, ty);
+                }
+                None => {
+                    self.type_env.remove(&tp);
+                }
+            }
         }
         Some(variants)
     }
@@ -8943,7 +9010,17 @@ impl<'a> SemanticAnalyzer<'a> {
                         }
                     }
 
-                    // Omitted struct fields in Salivo default to zero-initialized values
+                    let mut missing: Vec<&String> = expected_fields
+                        .keys()
+                        .filter(|k| !c.fields.iter().any(|f| f.name == k.as_str()))
+                        .collect();
+                    missing.sort();
+                    for name in missing {
+                        self.report_error(
+                            SemanticErrorKind::MissingStructField(name.clone()),
+                            c.span,
+                        );
+                    }
 
                     let mut type_args = Vec::new();
                     let mut inferred_all = true;
@@ -9059,7 +9136,15 @@ impl<'a> SemanticAnalyzer<'a> {
                         );
                     }
                 }
-                // Check for missing fields (Omitted struct fields default to zero values)
+                // every declared field needs a value
+                let mut missing: Vec<&String> = fields
+                    .keys()
+                    .filter(|k| !c.fields.iter().any(|f| f.name == k.as_str()))
+                    .collect();
+                missing.sort();
+                for name in missing {
+                    self.report_error(SemanticErrorKind::MissingStructField(name.clone()), c.span);
+                }
                 return ty;
             } else {
                 for field in &c.fields {
@@ -9108,6 +9193,17 @@ impl<'a> SemanticAnalyzer<'a> {
                                 field.span,
                             );
                         }
+                    }
+                    let mut missing: Vec<&String> = expected_fields
+                        .keys()
+                        .filter(|k| !c.fields.iter().any(|f| f.name == k.as_str()))
+                        .collect();
+                    missing.sort();
+                    for name in missing {
+                        self.report_error(
+                            SemanticErrorKind::MissingStructField(name.clone()),
+                            c.span,
+                        );
                     }
                 }
             } else {

@@ -33,6 +33,8 @@ const STAGE3_GAPS: &[&str] = &[
     "associated_types",
     "multiple_associated_types",
     "nested_associated_types",
+    // trait methods on enum values: Stage 3 types enum values as int (after 1.1.29)
+    "edge_a_enum_trait_method",
 ];
 
 fn run_test(test_name: &str, source: &str, expected_stdout: &str, expected_exit_code: i32) {
@@ -1648,7 +1650,7 @@ func main() -> int {
     let mut a = 1;
     a = 2;
     a += 3;
-    let p = BoxVal { val: 10 };
+    let mut p = BoxVal { val: 10 };
     p.val = 20;
     let mut v = vecNew<int>();
     v = push<int>(v, 42);
@@ -1663,4 +1665,107 @@ func main() -> int {
 }
 "#;
     run_test("dr1_mut_fields_push_shadowing", src, "9\n5 20 1 42 8\n", 0);
+}
+
+#[test]
+fn test_56_edge_a_field_write_through_plain_let_is_an_error() {
+    let src = r#"
+module main;
+><salivo.std.core::{outln};
+struct Pair { a: int, b: int }
+func main() -> int {
+    let p = Pair { a: 1, b: 2 };
+    p.a = 7;
+    outln($"{p.a}");
+    return 0;
+}
+"#;
+    run_test_with_error(
+        "edge_a_field_write_plain_let",
+        src,
+        "a field of 'p' is assigned here but 'p' is declared immutable: declare it 'let mut p' (declared on line 6)",
+    );
+}
+
+#[test]
+fn test_57_edge_a_struct_literal_missing_field_is_an_error() {
+    let src = r#"
+module main;
+><salivo.std.core::{outln};
+struct Pair { a: int, b: int }
+func main() -> int {
+    let p = Pair { a: 1 };
+    outln($"{p.a}");
+    return 0;
+}
+"#;
+    run_test_with_error("edge_a_missing_field", src, "Missing struct field 'b'");
+}
+
+#[test]
+fn test_58_edge_a_duplicate_enum_variant_is_an_error() {
+    let src = r#"
+module main;
+enum Color { Red, Green, Red }
+func main() -> int {
+    return 0;
+}
+"#;
+    run_test_with_error(
+        "edge_a_duplicate_variant",
+        src,
+        "Duplicate variant 'Red' in enum 'Color'",
+    );
+}
+
+#[test]
+fn test_59_edge_a_trait_method_on_enum_value() {
+    let src = r#"
+module main;
+><salivo.std.core::{outln};
+
+pub trait Animal {
+    func name(self) -> string;
+    func legs(self) -> int;
+}
+pub enum Kind { Dog, Bird }
+impl Animal for Kind {
+    func name(self) -> string { return "kind"; }
+    func legs(self) -> int { return 4; }
+}
+
+func describe<T: Animal>(x: T) -> string {
+    return x.name();
+}
+
+func main() -> int {
+    let k = Kind::Dog;
+    outln(k.name());
+    outln($"{k.legs()}");
+    outln(describe<Kind>(k));
+    return 0;
+}
+"#;
+    run_test("edge_a_enum_trait_method", src, "kind\n4\nkind\n", 0);
+}
+
+#[test]
+fn test_60_edge_a_generic_function_reuses_struct_parameter_names() {
+    let src = r#"
+module main;
+><salivo.std.core::{outln};
+
+pub struct Pair<A, B> { first: A, second: B }
+
+func swap<A, B>(p: Pair<A, B>) -> Pair<B, A> {
+    return Pair<B, A> { first: p.second, second: p.first };
+}
+
+func main() -> int {
+    let q = swap<int, string>(Pair<int, string> { first: 7, second: "s" });
+    outln($"{q.first} {q.second}");
+    return 0;
+}
+"#;
+    run_test("edge_a_swap_same_param_names", src, "s 7\n", 0);
 }

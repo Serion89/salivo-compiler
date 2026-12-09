@@ -2213,6 +2213,8 @@ pub func bootstrapCompiler(stage3_dir: string, output_bin: string, self_bin: str
     file_names = push<string>(file_names, "native/enc_a64.sal");
     file_names = push<string>(file_names, "native/isel_a64.sal");
     file_names = push<string>(file_names, "native/elf_writer.sal");
+    file_names = push<string>(file_names, "native/macho_writer.sal");
+    file_names = push<string>(file_names, "native/link_macho.sal");
     file_names = push<string>(file_names, "native/kiln.sal");
     file_names = push<string>(file_names, "backend.sal");
     file_names = push<string>(file_names, "optimizer/optimizer_verifier.sal");
@@ -2790,6 +2792,81 @@ pub func typeArgsMentionParams(toks: Vec<Token>, lt: int, type_params: HashMap<s
     return false;
 }
 
+/// True when a use's type arguments contain `Any`: the erased copy of a generic function (`Box<Any>`), which
+/// keeps the erased struct
+pub func typeArgsMentionAny(toks: Vec<Token>, lt: int) -> bool {
+    let close = closeAngle(toks, lt);
+    let mut j = lt + 1;
+    while (j < close) {
+        if (get<Token>(toks, j).text == "Any") {
+            return true;
+        }
+        j = j + 1;
+    }
+    return false;
+}
+
+/// True when the token at i is a use of a specializable generic struct with concrete type arguments
+/// (`Box<int>`, `Pair<int, string>`)
+pub func isSpecStructUse(toks: Vec<Token>, i: int, spec_types: HashMap<string, int>, type_params: HashMap<string, int>) -> bool {
+    let lt = typeArgsAt(toks, i);
+    if (lt < 0 || !has<string, int>(spec_types, get<Token>(toks, i).text)) {
+        return false;
+    }
+    return !typeArgsMentionParams(toks, lt, type_params) && !typeArgsMentionAny(toks, lt);
+}
+
+/// Generic structs of the program's own code that get a concrete instance per use (`Box<int>` -> `Box__int`,
+/// so `b.value` has type int instead of `Any`). Std generic structs (Vec, Option, ...) and structs with an `impl`
+/// (their methods are keyed on the erased struct) stay erased.
+pub func specializedStructs(toks: Vec<Token>, user_structs: HashMap<string, int>) -> HashMap<string, int> {
+    let n = veclen<Token>(toks);
+    let mut impl_targets = mapNew<string, int>();
+    let mut i = 0;
+    while (i < n) {
+        if (get<Token>(toks, i).kind == TokenKind::KeywordImpl) {
+            let mut j = i + 1;
+            while (j < n && get<Token>(toks, j).kind != TokenKind::OpenBrace && get<Token>(toks, j).kind != TokenKind::Semicolon) {
+                impl_targets = put<string, int>(impl_targets, get<Token>(toks, j).text, 1);
+                j = j + 1;
+            }
+        }
+        i = i + 1;
+    }
+    let mut spec = mapNew<string, int>();
+    i = 0;
+    while (i < n) {
+        if (get<Token>(toks, i).kind == TokenKind::KeywordStruct && isGenericDeclAt(toks, i)) {
+            let name = get<Token>(toks, i + 1).text;
+            if (has<string, int>(user_structs, name) && !has<string, int>(impl_targets, name)) {
+                spec = put<string, int>(spec, name, 1);
+            }
+        }
+        i = i + 1;
+    }
+    return spec;
+}
+
+/// Generic structs declared in the program's own source (`user_raw`), as opposed to the std sources joined in
+pub func userGenericStructs(user_raw: Vec<Token>, user_items: Vec<TopItem>) -> HashMap<string, int> {
+    let mut names = mapNew<string, int>();
+    let mut qi = 0;
+    while (qi < veclen<TopItem>(user_items)) {
+        let it = get<TopItem>(user_items, qi);
+        if (it.category == "type") {
+            let mut j = it.start;
+            if (get<Token>(user_raw, j).kind == TokenKind::KeywordPub) {
+                j = j + 1;
+            }
+            if (get<Token>(user_raw, j).kind == TokenKind::KeywordStruct && isGenericItem(user_raw, it)) {
+                names = put<string, int>(names, it.name, 1);
+            }
+        }
+        qi = qi + 1;
+    }
+    return names;
+}
+
 /// True when the type-argument list opened at lt wraps a type in a constructor (`f<Vec<T>>`). Only such
 /// a call can grow without bound through recursion, so it keeps the erased copy as a fallback.
 pub func typeArgsNest(toks: Vec<Token>, lt: int) -> bool {
@@ -3326,8 +3403,9 @@ func inferGenericCallTypes(toks: Vec<Token>, generic_funcs: HashMap<string, int>
 /// Generic functions: each explicit instantiation (`f::<int>(..)`, `f<int>(..)`) gets a specialized copy, and uses
 /// without type arguments share one copy with its type parameters erased to `Any` (every Stage 3 value is a
 /// 64-bit word); a use whose arguments name a struct gets explicit type arguments first (inferGenericCallTypes).
-/// Generic structs and enums are erased.
-pub func eraseGenerics(toks_in: Vec<Token>) -> Vec<Token> {
+/// Generic structs and enums are erased, except the program's own generic structs without an impl: a use with
+/// concrete type arguments (`Box<int>`) gets its own struct (`Box__int`) so its fields keep their types.
+pub func eraseGenerics(toks_in: Vec<Token>, user_structs: HashMap<string, int>) -> Vec<Token> {
     let mut pre_funcs = mapNew<string, int>();
     let mut gi = 0;
     while (gi < veclen<Token>(toks_in)) {
@@ -3351,6 +3429,7 @@ pub func eraseGenerics(toks_in: Vec<Token>) -> Vec<Token> {
         }
         i = i + 1;
     }
+    let spec_types = specializedStructs(toks, user_structs);
     let mut type_params = mapNew<string, int>();
     i = 0;
     while (i < n) {
@@ -3452,7 +3531,7 @@ pub func eraseGenerics(toks_in: Vec<Token>) -> Vec<Token> {
             }
             i = skipDeclaration(toks, i);
 
-        } else if (t.kind == TokenKind::Identifier && !prev_dot && isLayoutGenericStruct(toks, i, generic_types)) {
+        } else if (t.kind == TokenKind::Identifier && !prev_dot && (isLayoutGenericStruct(toks, i, generic_types) || isSpecStructUse(toks, i, spec_types, type_params))) {
             // kept with its arguments: instantiated below so the layout sees the concrete field types
             out = push<Token>(out, t);
             i = i + 1;
@@ -3496,7 +3575,7 @@ pub func eraseGenerics(toks_in: Vec<Token>) -> Vec<Token> {
                 in_layout_struct = false;
             }
             let layout_type = t.kind == TokenKind::Identifier && !prev_dot && lt >= 0 &&
-                (in_layout_struct || isLayoutGenericStruct(out, i, generic_types)) && has<string, int>(generic_types, t.text) &&
+                (in_layout_struct || isLayoutGenericStruct(out, i, generic_types) || isSpecStructUse(out, i, spec_types, type_params)) && has<string, int>(generic_types, t.text) &&
                 get<Token>(toks, lookupOr<string, int>(generic_types, t.text, 0)).kind == TokenKind::KeywordStruct &&
                 !typeArgsMentionParams(out, lt, type_params);
             if (layout_type) {
@@ -4890,6 +4969,8 @@ pub func markUsedIdentifiers(toks: Vec<Token>, n: int) -> HashMap<string, int> {
             seen = put<string, int>(seen, t.text, 1);
             // format!'s `{:?}` calls the std string escaper by type, without naming it
             if (t.text == "fmtDebugArg") { seen = put<string, int>(seen, "debugEscape", 1); }
+            // HIR lowers `close(ch)` on a Channel to std.sync's channelClose, which the program never names
+            if (t.text == "close") { seen = put<string, int>(seen, "channelClose", 1); }
         }
         i = i + 1;
     }
@@ -6223,7 +6304,7 @@ pub func withStdImports(raw_tokens: Vec<Token>) -> Vec<Token> {
         }
         fi = fi + 1;
     }
-    let erased = functionValues(typedIntrinsics(eraseGenerics(renameReservedTypes(lowerGlobals(lowerRuntimeStructLiterals(injectTraitDefaults(final_toks)))))));
+    let erased = functionValues(typedIntrinsics(eraseGenerics(renameReservedTypes(lowerGlobals(lowerRuntimeStructLiterals(injectTraitDefaults(final_toks)))), userGenericStructs(user_raw, user_items))));
     let enum_info = collectPayloadEnums(erased);
     return push<Token>(lowerPayloadEnums(desugarMatches(erased, enum_info), enum_info), eof);
 }

@@ -1,7 +1,7 @@
 module compiler.stage3.backend;
 // SPDX-License-Identifier: FSL-1.1-ALv2
 
-><compiler.stage3.native.kiln::{kilnBuildExe, kilnBuildElfObject, kilnMuslDirs, kilnLinkElf};
+><compiler.stage3.native.kiln::{kilnBuildExe, kilnBuildElfObject, kilnMuslDirs, kilnLinkElf, kilnBuildMachoObject, kilnMacosArch, kilnMacosTbdPaths, kilnLinkMacho};
 ><salivo.std.core::{Option, some, none, outln, panic};
 ><salivo.std.fs::{pathExists, pathJoin, removeFile};
 ><salivo.std.io::{readStr, writeStr, appendStr};
@@ -850,6 +850,13 @@ pub func functionHasBindingSlot(instructions: Vec<SsaInstruction>, param_names: 
     return false;
 }
 
+/// INT_MIN / -1 and INT_MIN % -1 overflow: with SALIVO_OVERFLOW_CHECKS=1 they panic like the other checked
+/// operations (kind 3 division, 4 remainder); with checks off the result wraps (INT_MIN and 0).
+func overflowGuard(kind: string) -> string {
+    if (env("SALIVO_OVERFLOW_CHECKS", "") != "1") { return ""; }
+    return "  %ovf_min = icmp eq i64 %a, -9223372036854775808\n  call void @salivo_overflow_check(i1 %ovf_min, i64 " + kind + ")\n";
+}
+
 /// `nsw ` for an integer add/sub the optimizer proved cannot overflow (markNoWrap)
 /// Integer add/sub/mul. With SALIVO_OVERFLOW_CHECKS=1 an operation the compiler has not proven safe
 /// (no nsw mark) uses llvm.s<op>.with.overflow and panics on overflow; otherwise it wraps. A runtime-module
@@ -1451,7 +1458,7 @@ pub func operandHoldsFloatBits(op_val: int, fn_base_id: int, cur_id: int, instru
         return true;
     }
     // Arithmetic over float operands produces float bits even when its own type was not inferred
-    if (inst.opcode == "add" || inst.opcode == "sub" || inst.opcode == "mul" || inst.opcode == "sdiv" || inst.opcode == "fdiv") {
+    if (inst.opcode == "add" || inst.opcode == "sub" || inst.opcode == "mul" || inst.opcode == "sdiv" || inst.opcode == "fdiv" || inst.opcode == "srem") {
         return operandHoldsFloatBits(inst.op1, fn_base_id, inst.id, instructions) ||
             operandHoldsFloatBits(inst.op2, fn_base_id, inst.id, instructions);
     }
@@ -1474,6 +1481,10 @@ pub func emitFloatArithmetic(inst: SsaInstruction, llvm_op: string, fn_base_id: 
     let f1_name = doubleOperandName(inst.op1, "f1_" + id_s, fn_base_id, inst.id, all_functions, instructions, param_names, param_types);
     let f2_ir = emitDoubleOperand(inst.op2, "f2_" + id_s, fn_base_id, inst.id, all_functions, instructions, param_names, param_types);
     let f2_name = doubleOperandName(inst.op2, "f2_" + id_s, fn_base_id, inst.id, all_functions, instructions, param_names, param_types);
+    if (llvm_op == "frem") {
+        // a libm call (salivo_fmod in runtime_shims.c), not LLVM's frem: both backends link the same fmod
+        return f1_ir + f2_ir + "  %fres_" + id_s + " = call double @salivo_fmod(double " + f1_name + ", double " + f2_name + ")\n  %v_" + id_s + " = bitcast double %fres_" + id_s + " to i64\n";
+    }
     return f1_ir + f2_ir + "  %fres_" + id_s + " = " + llvm_op + " double " + f1_name + ", " + f2_name + "\n  %v_" + id_s + " = bitcast double %fres_" + id_s + " to i64\n";
 }
 
@@ -1970,6 +1981,13 @@ pub func emitInstruction(inst: SsaInstruction, ret_type: string, fn_base_id: int
     }
     if (op == "sub") {
         if (arithmeticIsFloat(inst, raw_ty, fn_base_id, all_functions, instructions, param_names, param_types)) {
+            if (inst.str_val == "neg") {
+                // unary minus on a float flips the sign bit (0.0 - x would turn -0.0 into +0.0)
+                let neg_id = intToStr(inst.id);
+                let n2_ir = emitDoubleOperand(inst.op2, "f2_" + neg_id, fn_base_id, inst.id, all_functions, instructions, param_names, param_types);
+                let n2_name = doubleOperandName(inst.op2, "f2_" + neg_id, fn_base_id, inst.id, all_functions, instructions, param_names, param_types);
+                return n2_ir + "  %fres_" + neg_id + " = fneg double " + n2_name + "\n  %v_" + neg_id + " = bitcast double %fres_" + neg_id + " to i64\n";
+            }
             return emitFloatArithmetic(inst, "fsub", fn_base_id, all_functions, instructions, param_names, param_types);
         }
         let p1 = getOperandPrefix(instructions, all_functions, param_names, param_types, inst.op1, fn_base_id, inst.id, "1");
@@ -2005,9 +2023,18 @@ pub func emitInstruction(inst: SsaInstruction, ret_type: string, fn_base_id: int
         let p2 = getOperandPrefix(instructions, all_functions, param_names, param_types, inst.op2, fn_base_id, inst.id, "2");
         let o2 = getOperandName(instructions, all_functions, param_names, param_types, inst.op2, fn_base_id, inst.id, "2");
         if (op == "bnot") { return p1 + "  %v_" + intToStr(inst.id) + " = xor i64 " + o1 + ", -1\n"; }
+        if (op == "shl" || op == "ashr") {
+            // the shift amount is taken modulo 64 (an amount outside 0..63 is poison for LLVM's shl and ashr)
+            let sid = intToStr(inst.id);
+            return p1 + p2 + "  %v_" + sid + "_sh = and i64 " + o2 + ", 63\n  %v_" + sid + " = " + op + " i64 " + o1 + ", %v_" + sid + "_sh\n";
+        }
         return p1 + p2 + "  %v_" + intToStr(inst.id) + " = " + bitwiseLlvmOp(op) + " i64 " + o1 + ", " + o2 + "\n";
     }
     if (op == "srem") {
+        // float `%` is C fmod: the result has the sign of the dividend
+        if (arithmeticIsFloat(inst, raw_ty, fn_base_id, all_functions, instructions, param_names, param_types)) {
+            return emitFloatArithmetic(inst, "frem", fn_base_id, all_functions, instructions, param_names, param_types);
+        }
         let p1 = getOperandPrefix(instructions, all_functions, param_names, param_types, inst.op1, fn_base_id, inst.id, "1");
         let o1 = getOperandName(instructions, all_functions, param_names, param_types, inst.op1, fn_base_id, inst.id, "1");
         let p2 = getOperandPrefix(instructions, all_functions, param_names, param_types, inst.op2, fn_base_id, inst.id, "2");
@@ -2609,6 +2636,8 @@ pub func getRuntimeHeader(is_windows: bool, target_triple: string) -> string {
     // Fatal-error exits use _Exit: exit() would run CRT teardown while async worker threads still run
     ir = ir + "declare void @_Exit(i32)\n";
     ir = ir + "declare void @salivo_panic_trace()\n";
+    ir = ir + "declare void @salivo_fatal_init()\n";
+    ir = ir + "declare double @salivo_fmod(double, double)\n";
     ir = ir + "declare i32 @fflush(ptr)\n";
     ir = ir + "declare void @llvm.memcpy.p0.p0.i64(ptr noalias nocapture writeonly, ptr noalias nocapture readonly, i64, i1 immarg)\n";
     ir = ir + "declare void @llvm.memmove.p0.p0.i64(ptr nocapture writeonly, ptr nocapture readonly, i64, i1 immarg)\n";
@@ -3148,8 +3177,8 @@ pub func getRuntimeHeader(is_windows: bool, target_triple: string) -> string {
     // and x / -1 is 0 - x (wrapping), so INT_MIN / -1 neither traps nor is undefined
     ir = ir + "@.str_salivo_divzero = private unnamed_addr constant [40 x i8] c\"runtime panic: integer division by zero\\00\"\n";
     ir = ir + "@.str_salivo_modzero = private unnamed_addr constant [38 x i8] c\"runtime panic: integer modulo by zero\\00\"\n";
-    ir = ir + "define i64 @salivo_sdiv(i64 %a, i64 %b) {\nentry:\n  %z = icmp eq i64 %b, 0\n  br i1 %z, label %zero, label %nz\nzero:\n  %m = ptrtoint ptr @.str_salivo_divzero to i64\n  %p = call i64 @panic(i64 %m)\n  unreachable\nnz:\n  %n1 = icmp eq i64 %b, -1\n  br i1 %n1, label %neg, label %div\nneg:\n  %r = sub i64 0, %a\n  ret i64 %r\ndiv:\n  %q = sdiv i64 %a, %b\n  ret i64 %q\n}\n\n";
-    ir = ir + "define i64 @salivo_srem(i64 %a, i64 %b) {\nentry:\n  %z = icmp eq i64 %b, 0\n  br i1 %z, label %zero, label %nz\nzero:\n  %m = ptrtoint ptr @.str_salivo_modzero to i64\n  %p = call i64 @panic(i64 %m)\n  unreachable\nnz:\n  %n1 = icmp eq i64 %b, -1\n  br i1 %n1, label %neg, label %rem\nneg:\n  ret i64 0\nrem:\n  %q = srem i64 %a, %b\n  ret i64 %q\n}\n\n";
+    ir = ir + "define i64 @salivo_sdiv(i64 %a, i64 %b) {\nentry:\n  %z = icmp eq i64 %b, 0\n  br i1 %z, label %zero, label %nz\nzero:\n  %m = ptrtoint ptr @.str_salivo_divzero to i64\n  %p = call i64 @panic(i64 %m)\n  unreachable\nnz:\n  %n1 = icmp eq i64 %b, -1\n  br i1 %n1, label %neg, label %div\nneg:\n" + overflowGuard("3") + "  %r = sub i64 0, %a\n  ret i64 %r\ndiv:\n  %q = sdiv i64 %a, %b\n  ret i64 %q\n}\n\n";
+    ir = ir + "define i64 @salivo_srem(i64 %a, i64 %b) {\nentry:\n  %z = icmp eq i64 %b, 0\n  br i1 %z, label %zero, label %nz\nzero:\n  %m = ptrtoint ptr @.str_salivo_modzero to i64\n  %p = call i64 @panic(i64 %m)\n  unreachable\nnz:\n  %n1 = icmp eq i64 %b, -1\n  br i1 %n1, label %neg, label %rem\nneg:\n" + overflowGuard("4") + "  ret i64 0\nrem:\n  %q = srem i64 %a, %b\n  ret i64 %q\n}\n\n";
     ir = ir + "define i64 @rtpanic(i64 %msg_int) {\nentry:\n  %res = call i64 @panic(i64 %msg_int)\n  ret i64 %res\n}\n\n";
 
     ir = ir + "define ptr @salivo_alloc_zeroed(i64 %size, i64 %align) {\n";
@@ -3209,6 +3238,9 @@ pub func getRuntimeHeader(is_windows: bool, target_triple: string) -> string {
     // (len, cap, data), so Kiln may also read the data pointer through it ahead of a loop.
     ir = ir + "@salivo_vec_empty = internal constant [3 x i64] zeroinitializer\n";
     ir = ir + "@.str_set_oob = private unnamed_addr constant [9 x i8] c\"Vec::set\\00\"\n";
+    ir = ir + "@.str_remove_oob = private unnamed_addr constant [12 x i8] c\"Vec::remove\\00\"\n";
+    ir = ir + "@.str_insert_oob = private unnamed_addr constant [12 x i8] c\"Vec::insert\\00\"\n";
+    ir = ir + "@.str_swapremove_oob = private unnamed_addr constant [16 x i8] c\"Vec::swapRemove\\00\"\n";
     ir = ir + "@.str_vec_oob_fmt = private unnamed_addr constant [50 x i8] c\"panic: %s index %lld out of bounds (length %lld)\\0A\\00\"\n";
     // One cold reporter for every Vec bounds failure: names the operation, the index and the length
     ir = ir + "declare { i64, i1 } @llvm.sadd.with.overflow.i64(i64, i64)\ndeclare { i64, i1 } @llvm.ssub.with.overflow.i64(i64, i64)\ndeclare { i64, i1 } @llvm.smul.with.overflow.i64(i64, i64)\n";
@@ -3216,8 +3248,10 @@ pub func getRuntimeHeader(is_windows: bool, target_triple: string) -> string {
     ir = ir + "@.str_ovf_add = private unnamed_addr constant [9 x i8] c\"addition\\00\"\n";
     ir = ir + "@.str_ovf_sub = private unnamed_addr constant [12 x i8] c\"subtraction\\00\"\n";
     ir = ir + "@.str_ovf_mul = private unnamed_addr constant [15 x i8] c\"multiplication\\00\"\n";
+    ir = ir + "@.str_ovf_div = private unnamed_addr constant [9 x i8] c\"division\\00\"\n";
+    ir = ir + "@.str_ovf_rem = private unnamed_addr constant [10 x i8] c\"remainder\\00\"\n";
     // SALIVO_OVERFLOW_CHECKS=1: called after every unproven int add/sub/mul; inlined, so the cold path costs one branch
-    ir = ir + "define void @salivo_overflow_check(i1 %of, i64 %kind) alwaysinline {\nentry:\n  br i1 %of, label %bad, label %ok\nbad:\n  %is_add = icmp eq i64 %kind, 0\n  %is_sub = icmp eq i64 %kind, 1\n  %m1 = select i1 %is_sub, ptr @.str_ovf_sub, ptr @.str_ovf_mul\n  %m = select i1 %is_add, ptr @.str_ovf_add, ptr %m1\n  call i32 (ptr, ...) @printf(ptr @.str_ovf_fmt, ptr %m)\n  call i32 @fflush(ptr null)\n  call void @salivo_panic_trace()\n  call void @_Exit(i32 1)\n  unreachable\nok:\n  ret void\n}\n\n";
+    ir = ir + "define void @salivo_overflow_check(i1 %of, i64 %kind) alwaysinline {\nentry:\n  br i1 %of, label %bad, label %ok\nbad:\n  %is_add = icmp eq i64 %kind, 0\n  %is_sub = icmp eq i64 %kind, 1\n  %m1 = select i1 %is_sub, ptr @.str_ovf_sub, ptr @.str_ovf_mul\n  %is_div = icmp eq i64 %kind, 3\n  %is_rem = icmp eq i64 %kind, 4\n  %m2 = select i1 %is_div, ptr @.str_ovf_div, ptr %m1\n  %m3 = select i1 %is_rem, ptr @.str_ovf_rem, ptr %m2\n  %m = select i1 %is_add, ptr @.str_ovf_add, ptr %m3\n  call i32 (ptr, ...) @printf(ptr @.str_ovf_fmt, ptr %m)\n  call i32 @fflush(ptr null)\n  call void @salivo_panic_trace()\n  call void @_Exit(i32 1)\n  unreachable\nok:\n  ret void\n}\n\n";
     ir = ir + "define void @salivo_vec_oob(ptr %what, i64 %idx, i64 %len) noinline cold {\nentry:\n  call i32 (ptr, ...) @printf(ptr @.str_vec_oob_fmt, ptr %what, i64 %idx, i64 %len)\n  call i32 @fflush(ptr null)\n  call void @salivo_panic_trace()\n  call void @_Exit(i32 1)\n  unreachable\n}\n\n";
     if (is_windows) {
         ir = ir + "@.str_path_fmt = private unnamed_addr constant [6 x i8] c\"%s\\\\%s\\00\"\n\n";
@@ -4238,7 +4272,8 @@ pub func getCoreAndIoRuntime(is_windows: bool) -> string {
 
     // slice clamps like std/prelude.sal: a negative start counts from 0 and the copy stops at the terminator, so an end past
     // the string reads nothing beyond it (one pass over the slice). A start past the terminator stays unchecked: no length is stored.
-    ir = ir + "define i64 @slice(i64 %s_int, i64 %start0, i64 %end) {\nentry:\n  %p = inttoptr i64 %s_int to ptr\n  %is_null = icmp eq ptr %p, null\n  br i1 %is_null, label %ret_empty, label %do_slice\nret_empty:\n  %r_empty = ptrtoint ptr @.str_empty to i64\n  ret i64 %r_empty\ndo_slice:\n  %neg = icmp slt i64 %start0, 0\n  %start = select i1 %neg, i64 0, i64 %start0\n  %p_sub = getelementptr inbounds i8, ptr %p, i64 %start\n  %want = sub i64 %end, %start\n  %cmp_neg = icmp sle i64 %want, 0\n  br i1 %cmp_neg, label %ret_empty, label %scan\nscan:\n  %si = phi i64 [ 0, %do_slice ], [ %si1, %scan_next ]\n  %sat = getelementptr inbounds i8, ptr %p_sub, i64 %si\n  %sc = load i8, ptr %sat\n  %sz = icmp eq i8 %sc, 0\n  br i1 %sz, label %scanned, label %scan_next\nscan_next:\n  %si1 = add i64 %si, 1\n  %smore = icmp ult i64 %si1, %want\n  br i1 %smore, label %scan, label %scanned\nscanned:\n  %sub_len = phi i64 [ %si, %scan ], [ %si1, %scan_next ]\n  %none = icmp eq i64 %sub_len, 0\n  br i1 %none, label %ret_empty, label %alloc_sub\nalloc_sub:\n  %alloc_sz = add i64 %sub_len, 1\n  %buf = call ptr @salivo_str_alloc(i64 %alloc_sz)\n  call void @llvm.memcpy.p0.p0.i64(ptr %buf, ptr %p_sub, i64 %sub_len, i1 false)\n  %null_slot = getelementptr inbounds i8, ptr %buf, i64 %sub_len\n  store i8 0, ptr %null_slot\n  %res = ptrtoint ptr %buf to i64\n  ret i64 %res\n}\n\n";
+    // slice(s, a, b): bytes [a, b) of s with both bounds clamped to 0..strlen(s) like Python; a >= b gives ""
+    ir = ir + "define i64 @slice(i64 %s_int, i64 %start0, i64 %end0) {\nentry:\n  %p = inttoptr i64 %s_int to ptr\n  %is_null = icmp eq ptr %p, null\n  br i1 %is_null, label %ret_empty, label %do_slice\nret_empty:\n  %r_empty = ptrtoint ptr @.str_empty to i64\n  ret i64 %r_empty\ndo_slice:\n  %slen = call i64 @strlen(ptr %p)\n  %sneg = icmp slt i64 %start0, 0\n  %sa = select i1 %sneg, i64 0, i64 %start0\n  %sbig = icmp sgt i64 %sa, %slen\n  %start = select i1 %sbig, i64 %slen, i64 %sa\n  %eneg = icmp slt i64 %end0, 0\n  %ea = select i1 %eneg, i64 0, i64 %end0\n  %ebig = icmp sgt i64 %ea, %slen\n  %end = select i1 %ebig, i64 %slen, i64 %ea\n  %sub_len = sub i64 %end, %start\n  %cmp_neg = icmp sle i64 %sub_len, 0\n  br i1 %cmp_neg, label %ret_empty, label %alloc_sub\nalloc_sub:\n  %p_sub = getelementptr inbounds i8, ptr %p, i64 %start\n  %alloc_sz = add i64 %sub_len, 1\n  %buf = call ptr @salivo_str_alloc(i64 %alloc_sz)\n  call void @llvm.memcpy.p0.p0.i64(ptr %buf, ptr %p_sub, i64 %sub_len, i1 false)\n  %null_slot = getelementptr inbounds i8, ptr %buf, i64 %sub_len\n  store i8 0, ptr %null_slot\n  %res = ptrtoint ptr %buf to i64\n  ret i64 %res\n}\n\n";
 
     // Not @open and @close: on a static link those would capture the C runtime's libc calls
     ir = ir + "define i64 @salivo_file_open(i64 %path_int, i64 %mode_int) {\nentry:\n  %p = inttoptr i64 %path_int to ptr\n  %m = inttoptr i64 %mode_int to ptr\n  %is_p_null = icmp eq ptr %p, null\n  %is_m_null = icmp eq ptr %m, null\n  %any_null = or i1 %is_p_null, %is_m_null\n  br i1 %any_null, label %ret_zero, label %do_open\ndo_open:\n  %f = call ptr @fopen(ptr %p, ptr %m)\n  %r = ptrtoint ptr %f to i64\n  ret i64 %r\nret_zero:\n  ret i64 0\n}\n\n";
@@ -4389,7 +4424,8 @@ pub func getCoreAndIoRuntime(is_windows: bool) -> string {
     ir = ir + "digit:\n  %u = phi i64 [ %u0, %entry ], [ %q, %digit ]\n  %i = phi i64 [ 24, %entry ], [ %i1, %digit ]\n  %q = udiv i64 %u, 10\n  %q10 = mul i64 %q, 10\n  %d = sub i64 %u, %q10\n  %d8 = trunc i64 %d to i8\n  %ch = add i8 %d8, 48\n  %i1 = sub i64 %i, 1\n  %dp = getelementptr inbounds i8, ptr %buf, i64 %i1\n  store i8 %ch, ptr %dp\n  %more = icmp ne i64 %q, 0\n  br i1 %more, label %digit, label %sign\n";
     ir = ir + "sign:\n  %im = sub i64 %i1, 1\n  br i1 %neg, label %minus, label %copy\nminus:\n  %mp = getelementptr inbounds i8, ptr %buf, i64 %im\n  store i8 45, ptr %mp\n  br label %copy\n";
     ir = ir + "copy:\n  %start = phi i64 [ %i1, %sign ], [ %im, %minus ]\n  %n = sub i64 24, %start\n  %src = getelementptr inbounds i8, ptr %buf, i64 %start\n  call void @llvm.memmove.p0.p0.i64(ptr %buf, ptr %src, i64 %n, i1 false)\n  %endp = getelementptr inbounds i8, ptr %buf, i64 %n\n  store i8 0, ptr %endp\n  %res = ptrtoint ptr %buf to i64\n  ret i64 %res\n}\n\n";
-    ir = ir + "define i64 @salivo_fmt_float(i64 %bits) {\nentry:\n  %buf = call ptr @salivo_str_alloc(i64 48)\n  %p = ptrtoint ptr %buf to i64\n  call i64 @salivo_fmt_f64_into(i64 %p, i64 48, i64 %bits)\n  %res = ptrtoint ptr %buf to i64\n  ret i64 %res\n}\n\n";
+    // 48 bytes hold every ordinary float; a text of 48 or more characters (1e100 prints 101 digits) gets a buffer of its own size
+    ir = ir + "define i64 @salivo_fmt_float(i64 %bits) {\nentry:\n  %buf = call ptr @salivo_str_alloc(i64 48)\n  %p = ptrtoint ptr %buf to i64\n  %n = call i64 @salivo_fmt_f64_into(i64 %p, i64 48, i64 %bits)\n  %big = icmp sge i64 %n, 48\n  br i1 %big, label %again, label %done\nagain:\n  call void @salivo_deallocate(ptr %buf, i64 48, i64 1)\n  %sz = add i64 %n, 1\n  %buf2 = call ptr @salivo_str_alloc(i64 %sz)\n  %p2 = ptrtoint ptr %buf2 to i64\n  call i64 @salivo_fmt_f64_into(i64 %p2, i64 %sz, i64 %bits)\n  ret i64 %p2\ndone:\n  ret i64 %p\n}\n\n";
     ir = ir + "define i64 @salivo_fmt_bool(i64 %v) {\nentry:\n  %is_true = icmp ne i64 %v, 0\n  %p = select i1 %is_true, ptr @.str_salivo_true, ptr @.str_salivo_false\n  %res = ptrtoint ptr %p to i64\n  ret i64 %res\n}\n\n";
     if (len(ir) > 4096) { acc = acc + ir; ir = ""; }
     ir = ir + "define i64 @salivo_fmt_view(i64 %h) {\nentry:\n  %is_null = icmp eq i64 %h, 0\n  br i1 %is_null, label %empty, label %copy\nempty:\n  %e = ptrtoint ptr @.str_salivo_empty to i64\n  ret i64 %e\ncopy:\n  %obj = inttoptr i64 %h to ptr\n  %data = load ptr, ptr %obj\n  %p_len = getelementptr inbounds i64, ptr %obj, i64 1\n  %n = load i64, ptr %p_len\n  %sz = add i64 %n, 1\n  %buf = call ptr @salivo_str_alloc(i64 %sz)\n  call void @llvm.memcpy.p0.p0.i64(ptr %buf, ptr %data, i64 %n, i1 false)\n  %end = getelementptr inbounds i8, ptr %buf, i64 %n\n  store i8 0, ptr %end\n  %res = ptrtoint ptr %buf to i64\n  ret i64 %res\n}\n\n";
@@ -4913,7 +4949,7 @@ pub func emitRuntimeIntrinsicDeclares(ssa: SsaProgram) -> string {
     // The header declares these libc and runtime C functions with ptr types; a runtime module's `extern` for one of them
     // (std/runtime) would declare it again, which LLVM rejects. Its call names its own signature, so the header's
     // declaration serves (the registers are the same).
-    let header_names = "getenv puts system fflush strlen fopen fclose fseek ftell fread fwrite remove _Exit salivo_out_str salivo_flush_stdout salivo_run_parallel salivo_panic_trace strcmp printf ";
+    let header_names = "getenv puts system fflush strlen fopen fclose fseek ftell fread fwrite remove _Exit salivo_out_str salivo_flush_stdout salivo_run_parallel salivo_panic_trace salivo_fatal_init strcmp printf ";
     let mut hn_start = 0;
     let mut hn_i = 0;
     while (hn_i < len(header_names)) {
@@ -5278,7 +5314,7 @@ pub func emitLlvmIrToFile(ssa_in: SsaProgram, struct_defs: Vec<StructDef>, drop_
     // Authentic main function emission directly from SSA instructions
     let main_arena = arenaMark();
     scratchCacheClear();
-    let mut main_ir = "define i32 @main() {\nentry:\n  call void @salivo_ac_thread_enter()\n";
+    let mut main_ir = "define i32 @main() {\nentry:\n  call void @salivo_fatal_init()\n  call void @salivo_ac_thread_enter()\n";
     if (!runtimeHooksInModule()) {
         main_ir = main_ir + "  call void @salivo_thread_hooks(ptr @salivo_ac_thread_enter, ptr @salivo_ac_thread_exit)\n";
     } else {
@@ -5911,6 +5947,24 @@ pub func compileClangExecutable(ll_path: string, output_path: string) -> int {
     return status;
 }
 
+/// Runtime object paths inside SALIVO_SYSROOT when prebuilt there, else runtimeObjects().
+func sysrootRuntimeObjects() -> Vec<string> {
+    let sysroot = env("SALIVO_SYSROOT", "");
+    if (sysroot != "" && pathExists(pathJoin(sysroot, "stage3_task_runtime.o"))) {
+        let mut rt = vecNew<string>();
+        let names = vecNew<string>();
+        let rnames = push<string>(push<string>(push<string>(push<string>(push<string>(push<string>(push<string>(push<string>(names, "task"), "net"), "sqlite"), "aio"), "db"), "sys"), "sqlite3"), "runtime_shims");
+        let mut ri = 0;
+        while (ri < veclen<string>(rnames)) {
+            let nm = get<string>(rnames, ri);
+            if (nm == "sqlite3" || nm == "runtime_shims") { rt = push<string>(rt, pathJoin(sysroot, "stage3_" + nm + ".o")); } else { rt = push<string>(rt, pathJoin(sysroot, "stage3_" + nm + "_runtime.o")); }
+            ri = ri + 1;
+        }
+        return rt;
+    }
+    return runtimeObjects();
+}
+
 /// compileClangExecutable with `compat` (clang flags for reading the IR) added to every clang run
 /// that parses the IR
 pub func compileClangExecutableWith(ll_path: string, output_path: string, compat: string) -> int {
@@ -5969,13 +6023,13 @@ pub func compileClangExecutableWith(ll_path: string, output_path: string, compat
     // A capability policy (SALIVO_DENY / SALIVO_CAP_MANIFEST) is enforced only by Kiln's linker:
     // fail rather than link without it
     let kiln_policy = env("SALIVO_DENY", "") != "" || env("SALIVO_CAP_MANIFEST", "") != "";
-    if (kiln_policy && (is_macos || env("SALIVO_BACKEND", "llvm") != "kiln")) {
-        reportBackendError("BE023", "capability enforcement (SALIVO_DENY, SALIVO_CAP_MANIFEST) needs SALIVO_BACKEND=kiln on a Windows x64 or Linux (musl) target");
+    if (kiln_policy && env("SALIVO_BACKEND", "llvm") != "kiln") {
+        reportBackendError("BE023", "capability enforcement (SALIVO_DENY, SALIVO_CAP_MANIFEST) needs SALIVO_BACKEND=kiln on a Windows x64, Linux (musl), or macOS arm64 target");
         return 1;
     }
     // The Ledger and the machine-code certificate (SALIVO_BUDGET, SALIVO_CERTIFY) come from Kiln too
-    if ((env("SALIVO_BUDGET", "") != "" || env("SALIVO_CERTIFY", "") == "1" || env("SALIVO_SLA_INSNS", "") != "") && (is_macos || env("SALIVO_BACKEND", "llvm") != "kiln")) {
-        reportBackendError("BE023", "a budget or certificate (SALIVO_BUDGET, SALIVO_CERTIFY) needs SALIVO_BACKEND=kiln on a Windows x64 or Linux target");
+    if ((env("SALIVO_BUDGET", "") != "" || env("SALIVO_CERTIFY", "") == "1" || env("SALIVO_SLA_INSNS", "") != "") && env("SALIVO_BACKEND", "llvm") != "kiln") {
+        reportBackendError("BE023", "a budget or certificate (SALIVO_BUDGET, SALIVO_CERTIFY) needs SALIVO_BACKEND=kiln on a Windows x64, Linux, or macOS arm64 target");
         return 1;
     }
     if (is_windows && env("SALIVO_BACKEND", "llvm") == "kiln") {
@@ -5986,14 +6040,43 @@ pub func compileClangExecutableWith(ll_path: string, output_path: string, compat
         }
         return 0;
     }
+    if (is_macos && env("SALIVO_BACKEND", "llvm") == "kiln") {
+        let march = kilnMacosArch();
+        if (march == "") {
+            reportBackendError("BE022", "Kiln on macOS supports arm64 only for now");
+            return 1;
+        }
+        let kiln_obj = clean_out + ".kiln.o";
+        let kiln_err = kilnBuildMachoObject(ll_path, kiln_obj);
+        if (kiln_err != "") {
+            reportBackendError("BE022", "Kiln: " + kiln_err);
+            return 1;
+        }
+        let tbds = kilnMacosTbdPaths(kiln_obj);
+        if (veclen<string>(tbds) == 0) {
+            removeFile(kiln_obj);
+            reportBackendError("BE022", "Kiln: no libSystem.B.tbd found (set SALIVO_SYSROOT to a macOS arm64 sysroot)");
+            return 1;
+        }
+        let rt = sysrootRuntimeObjects();
+        let link_err = kilnLinkMacho(kiln_obj, rt, tbds, clean_out);
+        removeFile(kiln_obj);
+        if (link_err != "") {
+            reportBackendError("BE022", "Kiln: link: " + link_err);
+            return 1;
+        }
+        // Kiln's linker writes the file with fopen, which never sets the execute bits
+        let mx = rtfschmod(clean_out, 493);
+        return 0;
+    }
     // Linux arm64 / x86-64: Kiln writes the ELF object. Against musl (the host's C library, or
     // SALIVO_SYSROOT: a directory with crt1.o crti.o crtn.o libc.a libgcc.a ... and, for cross builds,
     // the runtime's stage3_*.o) Kiln's own ELF linker links it, which a capability policy requires;
     // otherwise the system clang does (non-PIE: Kiln's x86-64 code reaches data through PC32)
     if (!is_windows && env("SALIVO_BACKEND", "llvm") == "kiln") {
         let kiln_arch = kilnLinuxArch();
-        if (is_macos || kiln_arch == "") {
-            reportBackendError("BE022", "Kiln builds Windows x64, Linux arm64 and Linux x86-64 executables only");
+        if (kiln_arch == "") {
+            reportBackendError("BE022", "Kiln builds Windows x64, Linux arm64, Linux x86-64 and macOS arm64 executables only");
             return 1;
         }
         let kiln_obj = clean_out + ".kiln.o";
@@ -6004,26 +6087,15 @@ pub func compileClangExecutableWith(ll_path: string, output_path: string, compat
         }
         let musl = kilnMuslDirs(kiln_obj);
         if (veclen<string>(musl) > 0) {
-            let mut rt = vecNew<string>();
-            let sysroot = env("SALIVO_SYSROOT", "");
-            if (sysroot != "" && pathExists(pathJoin(sysroot, "stage3_task_runtime.o"))) {
-                let names = vecNew<string>();
-                let rnames = push<string>(push<string>(push<string>(push<string>(push<string>(push<string>(push<string>(push<string>(names, "task"), "net"), "sqlite"), "aio"), "db"), "sys"), "sqlite3"), "runtime_shims");
-                let mut ri = 0;
-                while (ri < veclen<string>(rnames)) {
-                    let nm = get<string>(rnames, ri);
-                    if (nm == "sqlite3" || nm == "runtime_shims") { rt = push<string>(rt, pathJoin(sysroot, "stage3_" + nm + ".o")); } else { rt = push<string>(rt, pathJoin(sysroot, "stage3_" + nm + "_runtime.o")); }
-                    ri = ri + 1;
-                }
-            } else {
-                rt = runtimeObjects();
-            }
+            let rt = sysrootRuntimeObjects();
             let link_err = kilnLinkElf(kiln_obj, rt, musl, kiln_arch == "x64", clean_out);
             removeFile(kiln_obj);
             if (link_err != "") {
                 reportBackendError("BE022", "Kiln: link: " + link_err);
                 return 1;
             }
+            // Kiln's linker writes the file with fopen, which never sets the execute bits
+            let ex = rtfschmod(clean_out, 493);
             return 0;
         }
         if (kiln_policy) {
@@ -7387,7 +7459,7 @@ pub func isFreshStringBuiltin(callee: string) -> bool {
     return callee == "slice" || callee == "strConcat" || callee == "salivo_fmt_int" || callee == "salivo_fmt_float" || isFreshBrowserString(callee) ||
         isFreshAioString(callee) ||
         // emitted wrappers that only forward a fresh result (intstr -> salivo_fmt_int, strconcat -> strConcat)
-        callee == "intstr" || callee == "strconcat" ||
+        callee == "intstr" || callee == "floatstr" || callee == "strconcat" ||
         isFreshRuntimeString(runtimeIntrinsicPart(callee, 0));
 }
 
@@ -8858,7 +8930,8 @@ pub func getExtendedCollectionsRuntime() -> string {
     ir = ir + "  %neg = icmp slt i64 %idx, 0\n";
     ir = ir + "  %oob = icmp sge i64 %idx, %len\n";
     ir = ir + "  %bad = or i1 %neg, %oob\n";
-    ir = ir + "  br i1 %bad, label %done, label %shift_check\n";
+    ir = ir + "  br i1 %bad, label %oob_panic, label %shift_check\n";
+    ir = ir + "oob_panic:\n  call void @salivo_vec_oob(ptr @.str_remove_oob, i64 %idx, i64 %len)\n  unreachable\n";
     ir = ir + "shift_check:\n";
     ir = ir + "  %i = phi i64 [ %idx, %entry ], [ %next, %shift ]\n";
     ir = ir + "  %next = add i64 %i, 1\n";
@@ -8885,7 +8958,8 @@ pub func getExtendedCollectionsRuntime() -> string {
     ir = ir + "  %neg = icmp slt i64 %idx, 0\n";
     ir = ir + "  %oob = icmp sge i64 %idx, %len\n";
     ir = ir + "  %bad = or i1 %neg, %oob\n";
-    ir = ir + "  br i1 %bad, label %done, label %swap\n";
+    ir = ir + "  br i1 %bad, label %oob_panic, label %swap\n";
+    ir = ir + "oob_panic:\n  call void @salivo_vec_oob(ptr @.str_swapremove_oob, i64 %idx, i64 %len)\n  unreachable\n";
     ir = ir + "swap:\n";
     ir = ir + "  %last = sub i64 %len, 1\n";
     ir = ir + "  %dst = call ptr @salivo_vec_slot_ptr(i64 %vec, i64 %idx)\n";
@@ -8905,7 +8979,8 @@ pub func getExtendedCollectionsRuntime() -> string {
     ir = ir + "  %oob = icmp sgt i64 %idx, %len\n";
     if (len(ir) > 4096) { acc = acc + ir; ir = ""; }
     ir = ir + "  %bad = or i1 %neg, %oob\n";
-    ir = ir + "  br i1 %bad, label %done, label %grow\n";
+    ir = ir + "  br i1 %bad, label %oob_panic, label %grow\n";
+    ir = ir + "oob_panic:\n  call void @salivo_vec_oob(ptr @.str_insert_oob, i64 %idx, i64 %len)\n  unreachable\n";
     ir = ir + "grow:\n";
     ir = ir + "  %grown = call i64 @push(i64 %vec, i64 0)\n";
     ir = ir + "  br label %shift_check\n";

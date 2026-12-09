@@ -120,6 +120,69 @@ pub func classifySingleChar(ch: string) -> TokenKind {
 }
 
 /// Unescapes standard escape sequences in string literals
+/// Value of one hexadecimal digit byte, or -1
+func lexHexDigit(c: int) -> int {
+    if (c >= 48 && c <= 57) { return c - 48; }
+    if (c >= 97 && c <= 102) { return c - 87; }
+    if (c >= 65 && c <= 70) { return c - 55; }
+    return 0 - 1;
+}
+
+/// The UTF-8 text of a code point ("" for a surrogate or a value above U+10FFFF)
+func lexUtf8(cp: int) -> string {
+    if (cp < 0 || cp > 1114111 || (cp >= 55296 && cp <= 57343)) { return ""; }
+    let mut n = 1;
+    if (cp >= 128) { n = 2; }
+    if (cp >= 2048) { n = 3; }
+    if (cp >= 65536) { n = 4; }
+    let buf = rtalloczeroed(n + 1, 1);
+    if (n == 1) {
+        rtmemwritebyte(buf, 0, cp);
+    } else if (n == 2) {
+        rtmemwritebyte(buf, 0, 192 + cp / 64);
+        rtmemwritebyte(buf, 1, 128 + cp % 64);
+    } else if (n == 3) {
+        rtmemwritebyte(buf, 0, 224 + cp / 4096);
+        rtmemwritebyte(buf, 1, 128 + (cp / 64) % 64);
+        rtmemwritebyte(buf, 2, 128 + cp % 64);
+    } else {
+        rtmemwritebyte(buf, 0, 240 + cp / 262144);
+        rtmemwritebyte(buf, 1, 128 + (cp / 4096) % 64);
+        rtmemwritebyte(buf, 2, 128 + (cp / 64) % 64);
+        rtmemwritebyte(buf, 3, 128 + cp % 64);
+    }
+    return rtptrtostr(buf);
+}
+
+/// `{{` and `}}` of an interpolated string's text stand for one brace each
+func lexUnbrace(raw: string) -> string {
+    let n = len(raw);
+    let mut out_str = "";
+    let mut run = 0;
+    let mut i = 0;
+    while (i + 1 < n) {
+        let c = rtcharat(raw, i);
+        if ((c == 123 || c == 125) && rtcharat(raw, i + 1) == c) {
+            out_str = strConcat(out_str, slice(raw, run, i + 1));
+            i = i + 2;
+            run = i;
+        } else {
+            i = i + 1;
+        }
+    }
+    if (run == 0) { return raw; }
+    return strConcat(out_str, slice(raw, run, n));
+}
+
+/// text without its leading and trailing spaces, tabs and line breaks
+func lexTrimSpaces(text: string) -> string {
+    let mut a = 0;
+    let mut b = len(text);
+    while (a < b && (rtcharat(text, a) == 32 || rtcharat(text, a) == 9 || rtcharat(text, a) == 10 || rtcharat(text, a) == 13)) { a = a + 1; }
+    while (b > a && (rtcharat(text, b - 1) == 32 || rtcharat(text, b - 1) == 9 || rtcharat(text, b - 1) == 10 || rtcharat(text, b - 1) == 13)) { b = b - 1; }
+    return slice(text, a, b);
+}
+
 pub func unescapeString(raw: string) -> string {
     // Copies runs of plain characters in one slice each (a strConcat per character made long
     // literals quadratic in time and memory)
@@ -131,7 +194,24 @@ pub func unescapeString(raw: string) -> string {
         if (rtcharat(raw, i) == 92 && i + 1 < r_len) {
             let nc = rtcharat(raw, i + 1);
             let mut esc = "";
-            if (nc == 110) {
+            let mut esc_len = 2;
+            if (nc == 117 && i + 3 < r_len && rtcharat(raw, i + 2) == 123) {
+                // \u{XXXX}: the code point as UTF-8
+                let mut ue = i + 3;
+                let mut cp = 0;
+                let mut digits = 0;
+                while (ue < r_len && lexHexDigit(rtcharat(raw, ue)) >= 0 && digits < 8) {
+                    cp = cp * 16 + lexHexDigit(rtcharat(raw, ue));
+                    digits = digits + 1;
+                    ue = ue + 1;
+                }
+                if (digits > 0 && ue < r_len && rtcharat(raw, ue) == 125) {
+                    esc = lexUtf8(cp);
+                    esc_len = ue + 1 - i;
+                }
+            } else if (nc == 123) {
+                esc = "{";
+            } else if (nc == 110) {
                 esc = "\n";
             } else if (nc == 116) {
                 esc = "\t";
@@ -146,7 +226,7 @@ pub func unescapeString(raw: string) -> string {
             }
             if (esc != "") {
                 out_str = strConcat(strConcat(out_str, slice(raw, run, i)), esc);
-                i = i + 2;
+                i = i + esc_len;
                 run = i;
             } else {
                 // An unknown escape keeps its backslash
@@ -306,7 +386,7 @@ pub func tokenize(source: string) -> Vec<Token> {
                 if (cur_ch == "\"") {
                     in_tstr = false;
                     let raw_piece = slice(source, seg_start, cursor);
-                    let str_piece = unescapeString(raw_piece);
+                    let str_piece = unescapeString(lexUnbrace(raw_piece));
                     if (emitted_any) {
                         tokens = push<Token>(tokens, createToken(TokenKind::Plus, "+", line, col));
                     }
@@ -315,9 +395,18 @@ pub func tokenize(source: string) -> Vec<Token> {
                 } else if (cur_ch == "\\") {
                     cursor = cursor + 2;
                     col = col + 2;
+                } else if (cur_ch == "{" && cursor + 1 < s_len && (rtcharat(source, cursor + 1) == 123 || rtcharat(source, cursor + 1) == 92)) {
+                    // `{{` is a literal brace (lexUnbrace); `{\"` is text, not a hole
+                    if (rtcharat(source, cursor + 1) == 123) {
+                        cursor = cursor + 2;
+                        col = col + 2;
+                    } else {
+                        cursor = cursor + 1;
+                        col = col + 1;
+                    }
                 } else if (cur_ch == "{") {
                     let raw_piece = slice(source, seg_start, cursor);
-                    let str_piece = unescapeString(raw_piece);
+                    let str_piece = unescapeString(lexUnbrace(raw_piece));
                     if (emitted_any) {
                         tokens = push<Token>(tokens, createToken(TokenKind::Plus, "+", line, col));
                     }
@@ -327,7 +416,26 @@ pub func tokenize(source: string) -> Vec<Token> {
                     col = col + 1;
                     let expr_start = cursor;
                     let expr_col = col;
-                    while (cursor < s_len && rtcharat(source, cursor) != 125 && rtcharat(source, cursor) != 34) {
+                    // the hole ends at the `}` that closes it: braces nest and a string literal is skipped whole
+                    let mut hole_depth = 0;
+                    let mut hole_in_str = false;
+                    while (cursor < s_len) {
+                        let hc = rtcharat(source, cursor);
+                        if (hole_in_str) {
+                            if (hc == 92) {
+                                cursor = cursor + 1;
+                                col = col + 1;
+                            } else if (hc == 34) {
+                                hole_in_str = false;
+                            }
+                        } else if (hc == 34) {
+                            hole_in_str = true;
+                        } else if (hc == 123) {
+                            hole_depth = hole_depth + 1;
+                        } else if (hc == 125) {
+                            if (hole_depth == 0) { break; }
+                            hole_depth = hole_depth - 1;
+                        }
                         cursor = cursor + 1;
                         col = col + 1;
                     }
@@ -342,16 +450,23 @@ pub func tokenize(source: string) -> Vec<Token> {
                     // modifiers start at the first single ':' outside brackets (`Color::Red`, `f(a:b)` stay whole)
                     let mut ci = 0;
                     let mut depth = 0;
+                    let mut in_quote = false;
                     while (ci < elen) {
                         let cc = rtcharat(expr_text, ci);
-                        if (cc == 40 || cc == 91 || cc == 60) { depth = depth + 1; }
-                        if (cc == 41 || cc == 93 || cc == 62) { depth = depth - 1; }
-                        if (cc == 58 && ci + 1 < elen && rtcharat(expr_text, ci + 1) == 58) {
-                            ci = ci + 1;
-                        } else if (cc == 58 && depth <= 0) {
-                            base_expr = slice(expr_text, 0, ci);
-                            modifiers = slice(expr_text, ci, elen);
-                            ci = elen;
+                        if (in_quote) {
+                            if (cc == 92) { ci = ci + 1; } else if (cc == 34) { in_quote = false; }
+                        } else if (cc == 34) {
+                            in_quote = true;
+                        } else {
+                            if (cc == 40 || cc == 91 || cc == 60) { depth = depth + 1; }
+                            if (cc == 41 || cc == 93 || cc == 62) { depth = depth - 1; }
+                            if (cc == 58 && ci + 1 < elen && rtcharat(expr_text, ci + 1) == 58) {
+                                ci = ci + 1;
+                            } else if (cc == 58 && depth <= 0) {
+                                base_expr = slice(expr_text, 0, ci);
+                                modifiers = slice(expr_text, ci, elen);
+                                ci = elen;
+                            }
                         }
                         ci = ci + 1;
                     }
@@ -364,7 +479,7 @@ pub func tokenize(source: string) -> Vec<Token> {
                     let mut mi = len(modifiers) - 1;
                     while (mi >= 0) {
                         if (rtcharat(modifiers, mi) == 58) {
-                            let mod_text = slice(modifiers, mi + 1, mod_end);
+                            let mod_text = lexTrimSpaces(slice(modifiers, mi + 1, mod_end));
                             let callee = postfixModifierCallee(mod_text);
                             if (callee != "" && callee != "str") {
                                 tokens = push<Token>(tokens, createToken(TokenKind::Identifier, callee, line, col));

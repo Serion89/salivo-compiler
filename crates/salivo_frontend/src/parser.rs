@@ -555,6 +555,21 @@ impl<'a> Parser<'a> {
         let name;
         let is_mut;
 
+        // `let _ = expr;` evaluates expr and discards the result: an expression statement
+        if is_let && !is_global && self.check(TokenKind::Underscore) {
+            self.advance();
+            if self.match_token(TokenKind::Colon) {
+                self.parse_type()?;
+            }
+            self.consume(TokenKind::Equal, "Expected '=' after 'let _'")?;
+            let expr = self.parse_expression()?;
+            self.consume(
+                TokenKind::Semicolon,
+                "Expected ';' after variable declaration",
+            )?;
+            return Ok(Statement::Expression(expr));
+        }
+
         if is_let {
             is_mut = self.match_token(TokenKind::Mut);
             name = self
@@ -1307,6 +1322,20 @@ impl<'a> Parser<'a> {
             | TokenKind::Tilde
             | TokenKind::PlusPlus
             | TokenKind::MinusMinus => {
+                if token.kind == TokenKind::PlusPlus || token.kind == TokenKind::MinusMinus {
+                    let (op, repl) = if token.kind == TokenKind::PlusPlus {
+                        ("++", "+= 1")
+                    } else {
+                        ("--", "-= 1")
+                    };
+                    return Err(ParseError::new(
+                        ParseErrorKind::Custom(format!(
+                            "'{}' is not supported: write 'x {}' instead",
+                            op, repl
+                        )),
+                        token.span,
+                    ));
+                }
                 let operator = match token.kind {
                     TokenKind::Minus => UnaryOperator::Negate,
                     TokenKind::Bang => UnaryOperator::Not,
@@ -1634,16 +1663,18 @@ impl<'a> Parser<'a> {
                 }));
             }
             TokenKind::PlusPlus | TokenKind::MinusMinus => {
-                let operator = if token.kind == TokenKind::PlusPlus {
-                    UnaryOperator::PostIncrement
+                let (op, repl) = if token.kind == TokenKind::PlusPlus {
+                    ("++", "+= 1")
                 } else {
-                    UnaryOperator::PostDecrement
+                    ("--", "-= 1")
                 };
-                return Ok(Expression::Unary(UnaryExpression {
-                    span: left.span().merge(token.span),
-                    operator,
-                    right: Box::new(left),
-                }));
+                return Err(ParseError::new(
+                    ParseErrorKind::Custom(format!(
+                        "'{}' is not supported: write 'x {}' instead",
+                        op, repl
+                    )),
+                    token.span,
+                ));
             }
             TokenKind::Question => {
                 return Ok(Expression::Try(TryExpression {
@@ -1656,7 +1687,12 @@ impl<'a> Parser<'a> {
             | TokenKind::MinusEqual
             | TokenKind::StarEqual
             | TokenKind::SlashEqual
-            | TokenKind::PercentEqual => {
+            | TokenKind::PercentEqual
+            | TokenKind::ShlEqual
+            | TokenKind::ShrEqual
+            | TokenKind::AmpEqual
+            | TokenKind::PipeEqual
+            | TokenKind::CaretEqual => {
                 let operator = match token.kind {
                     TokenKind::Equal => AssignmentOperator::Assign,
                     TokenKind::PlusEqual => AssignmentOperator::AddAssign,
@@ -1664,6 +1700,11 @@ impl<'a> Parser<'a> {
                     TokenKind::StarEqual => AssignmentOperator::MulAssign,
                     TokenKind::SlashEqual => AssignmentOperator::DivAssign,
                     TokenKind::PercentEqual => AssignmentOperator::ModAssign,
+                    TokenKind::ShlEqual => AssignmentOperator::ShlAssign,
+                    TokenKind::ShrEqual => AssignmentOperator::ShrAssign,
+                    TokenKind::AmpEqual => AssignmentOperator::AndAssign,
+                    TokenKind::PipeEqual => AssignmentOperator::OrAssign,
+                    TokenKind::CaretEqual => AssignmentOperator::XorAssign,
                     _ => unreachable!(),
                 };
                 let right = self.parse_precedence(Precedence::Assignment)?;
@@ -1719,7 +1760,12 @@ impl<'a> Parser<'a> {
             | TokenKind::MinusEqual
             | TokenKind::StarEqual
             | TokenKind::SlashEqual
-            | TokenKind::PercentEqual => Precedence::Assignment,
+            | TokenKind::PercentEqual
+            | TokenKind::ShlEqual
+            | TokenKind::ShrEqual
+            | TokenKind::AmpEqual
+            | TokenKind::PipeEqual
+            | TokenKind::CaretEqual => Precedence::Assignment,
             TokenKind::OrOr => Precedence::Or,
             TokenKind::AndAnd => Precedence::And,
             TokenKind::Pipe => Precedence::BitOr,
@@ -2822,7 +2868,8 @@ impl<'a> Parser<'a> {
         s: &'a str,
         span: Span,
     ) -> Option<Expression<'a>> {
-        if !s.contains('{') || !s.contains('}') {
+        let has_brace_escape = s.contains("{{") || s.contains("}}");
+        if (!s.contains('{') || !s.contains('}')) && !has_brace_escape {
             return None;
         }
 
@@ -2837,15 +2884,24 @@ impl<'a> Parser<'a> {
                 i += 2;
                 continue;
             }
+            // `{{` and `}}` are literal braces: the first one ends the literal part, the second is skipped
+            if (bytes[i] == b'{' || bytes[i] == b'}') && i + 1 < len && bytes[i + 1] == bytes[i] {
+                if i + 1 > curr_literal_start {
+                    segments.push(FormatSegment::Literal(&s[curr_literal_start..i + 1]));
+                }
+                i += 2;
+                curr_literal_start = i;
+                continue;
+            }
             if bytes[i] == b'{' {
-                if i + 1 < len && (bytes[i + 1] == b'"' || bytes[i + 1] == b'\\') {
+                if i + 1 < len && bytes[i + 1] == b'\\' {
                     i += 1;
                     continue;
                 }
-                if let Some(close_rel) = s[i + 1..].find('}') {
+                if let Some(close_rel) = find_interpolation_close(&s[i + 1..]) {
                     let close_idx = i + 1 + close_rel;
                     let expr_str = s[i + 1..close_idx].trim();
-                    if !expr_str.is_empty() && !expr_str.contains('"') {
+                    if !expr_str.is_empty() {
                         if i > curr_literal_start || segments.is_empty() {
                             let literal_part = &s[curr_literal_start..i];
                             segments.push(FormatSegment::Literal(literal_part));
@@ -2862,7 +2918,10 @@ impl<'a> Parser<'a> {
                         };
 
                         let mut inner_expr =
-                            if base_str.chars().all(|c| c.is_alphanumeric() || c == '_') {
+                            if let Some(lit) = interpolation_number_literal(base_str, base_span) {
+                                // `{5}`, `{1_000}`, `{2.5}`
+                                lit
+                            } else if base_str.chars().all(|c| c.is_alphanumeric() || c == '_') {
                                 Expression::Identifier(Identifier {
                                     name: base_str,
                                     span: base_span,
@@ -2958,7 +3017,7 @@ impl<'a> Parser<'a> {
             i += 1;
         }
 
-        if segments.len() <= 1 {
+        if segments.len() <= 1 && !has_brace_escape {
             return None;
         }
 
@@ -3223,6 +3282,57 @@ fn parse_char_literal(lexeme: &str) -> char {
     }
 }
 
+/// Offset in `s` (the text after a `{`) of the `}` that closes the hole: braces nest, string literals
+/// (`"a}"`) are skipped whole.
+fn find_interpolation_close(s: &str) -> Option<usize> {
+    let b = s.as_bytes();
+    let mut depth = 0;
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'"' => {
+                i += 1;
+                while i < b.len() && b[i] != b'"' {
+                    if b[i] == b'\\' {
+                        i += 1;
+                    }
+                    i += 1;
+                }
+            }
+            b'{' => depth += 1,
+            b'}' => {
+                if depth == 0 {
+                    return Some(i);
+                }
+                depth -= 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// A number written in an interpolation hole (`{5}`, `{1_000}`, `{2.5}`) is a literal, not a name
+fn interpolation_number_literal<'a>(text: &str, span: Span) -> Option<Expression<'a>> {
+    let first = text.chars().next()?;
+    if !first.is_ascii_digit() {
+        return None;
+    }
+    let is_hex = text.starts_with("0x") || text.starts_with("0X");
+    if text.contains('.') || (!is_hex && (text.contains('e') || text.contains('E'))) {
+        let v: f64 = text.replace('_', "").parse().ok()?;
+        return Some(Expression::Literal(Literal::Float(v, span)));
+    }
+    if !text.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        return None;
+    }
+    Some(Expression::Literal(Literal::Integer(
+        parse_int_literal(text),
+        span,
+    )))
+}
+
 /// Splits an interpolation hole into its expression and `:modifier` parts on single colons outside
 /// brackets, so `Color::Red` and `f(a, b)` stay whole
 fn split_interpolation_modifiers(hole: &str) -> Vec<&str> {
@@ -3235,6 +3345,15 @@ fn split_interpolation_modifiers(hole: &str) -> Vec<&str> {
         match bytes[i] {
             b'(' | b'[' | b'<' => depth += 1,
             b')' | b']' | b'>' => depth -= 1,
+            b'"' => {
+                i += 1;
+                while i < bytes.len() && bytes[i] != b'"' {
+                    if bytes[i] == b'\\' {
+                        i += 1;
+                    }
+                    i += 1;
+                }
+            }
             b':' if i + 1 < bytes.len() && bytes[i + 1] == b':' => {
                 i += 2;
                 continue;

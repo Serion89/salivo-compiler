@@ -72,6 +72,11 @@ pub enum TokenKind {
     StarEqual,    // *=
     SlashEqual,   // /=
     PercentEqual, // %=
+    ShlEqual,     // <<=
+    ShrEqual,     // >>=
+    AmpEqual,     // &=
+    PipeEqual,    // |=
+    CaretEqual,   // ^=
     Shl,          // <<
     Shr,          // >>
     Tilde,        // ~

@@ -1,0 +1,2232 @@
+module compiler.stage3.native.link_macho;
+// SPDX-License-Identifier: FSL-1.1-ALv2
+
+// Kiln's Mach-O linker: AArch64 MH_OBJECT relocatable objects + Apple .tbd stubs (libSystem.B.tbd)
+// -> a dynamically linked, ad-hoc signed macOS arm64 executable (MH_EXECUTE). Runs on any host,
+// so Windows cross-links macOS arm64 executables using SALIVO_SYSROOT (libSystem.B.tbd, tbd/*.tbd,
+// and stage3_*.o runtime objects).
+// - Atom splitting: objects with MH_SUBSECTIONS_VIA_SYMBOLS split code/data sections at symbol
+//   boundaries for dead-code stripping from _main and capability enforcement (--deny / --caps).
+// - Dynamic linking: __TEXT,__stubs (12-byte adrp/ldr/br trampolines) + __DATA_CONST,__got,
+//   driven by LC_DYLD_INFO_ONLY (rebase + non-lazy bind opcodes against /usr/lib/libSystem.B.dylib).
+// - Thread-local variables: __DATA,__thread_vars descriptors bound to __tlv_bootstrap, offsets into
+//   the __thread_data / __thread_bss template, and TLVP_LOAD_PAGEOFF12 ldr->add relaxation.
+// - Code signature: LC_CODE_SIGNATURE (SuperBlob + SHA-256 CodeDirectory per 4 KiB page, CS_ADHOC |
+//   CS_LINKER_SIGNED, fixed identifier "salivo-output" for reproducible C2 == C3).
+
+><salivo.std.collections::{Vec, vecNew, push, get, veclen};
+><salivo.std.fs::{pathExists};
+><compiler.stage3.native.rawvec::{rvNew, rvLen, rvGet, rvSet, rvPush, rvFree, rvTruncate, rvFilled};
+><compiler.stage3.native.sys::{nsAllocZero, nsChr, nsCharAt, nsCopy, nsDealloc, nsRead64, nsRead8, nsWrite64, nsWrite8, nsFileOpen, nsFileOk, nsFileSize, nsFileRead, nsFileWrite, nsFileClose};
+
+// ---- state columns ----
+const LM_NOFF: int = 0;        // interned names: offset, length, byte pool, hash table
+const LM_NLEN: int = 1;
+const LM_NBYTES: int = 2;
+const LM_NHASH: int = 3;
+const LM_GKIND: int = 4;       // per name: kind, atom/section, value, size, weak, strong ref,
+const LM_GSEC: int = 5;        // any ref, GOT slot, stub slot, dylib ordinal
+const LM_GVAL: int = 6;
+const LM_GSIZE: int = 7;
+const LM_GWEAK: int = 8;
+const LM_GSREF: int = 9;
+const LM_GREF: int = 10;
+const LM_GGOT: int = 11;
+const LM_GSTUB: int = 12;
+const LM_GDYLIB: int = 13;
+const LM_SDATA: int = 14;      // atoms/sections: bytes addr, size, kind, output bucket (-1 dropped),
+const LM_SSIZE: int = 15;      // offset in bucket, align, first reloc, nrelocs
+const LM_SKIND: int = 16;
+const LM_SOUT: int = 17;
+const LM_SOFF: int = 18;
+const LM_SALIGN: int = 19;
+const LM_SRF: int = 20;
+const LM_SRN: int = 21;
+const LM_ROFF: int = 22;       // relocations: offset in atom, type, length, pcrel, obj sym, addend
+const LM_RTYPE: int = 23;
+const LM_RLEN: int = 24;
+const LM_RPCREL: int = 25;
+const LM_RSYM: int = 26;
+const LM_RADD: int = 27;
+const LM_OKIND: int = 28;      // object symbols: kind, a (atom or name id), b (offset or value)
+const LM_OA: int = 29;
+const LM_OB: int = 30;
+const LM_OSIZE: int = 31;      // output buckets: size, vmaddr, fileoff, align
+const LM_OADDR: int = 32;
+const LM_OFILE: int = 33;
+const LM_OALIGN: int = 34;
+const LM_GOTS: int = 35;       // GOT entries: object symbol index
+const LM_STUBS: int = 36;      // Stub entries: global name id (imported dylib fn)
+const LM_META: int = 37;       // [scratch, image base, page size, tlsBaseVa, segIdxText, segIdxDConst, segIdxData]
+const LM_FSEC: int = 38;       // symbols for final LC_SYMTAB: atom, value, name id, external
+const LM_FVAL: int = 39;
+const LM_FNAME: int = 40;
+const LM_FEXT: int = 41;
+const LM_EHREC: int = 42;      // __eh_frame records: raw sec data addr, rec off, rec len, target atom, func sym os, cie idx, out off
+const LM_EHOFF: int = 43;
+const LM_EHLEN: int = 44;
+const LM_EHTARGET: int = 45;
+const LM_EHSYM: int = 46;
+const LM_EHCIE: int = 47;
+const LM_EHOUT: int = 48;
+const LM_REBASE_SEG: int = 49; // rebase fixups: segment index, segment offset
+const LM_REBASE_OFF: int = 50;
+const LM_BIND_SEG: int = 51;   // bind fixups: segment index, segment offset, name id
+const LM_BIND_OFF: int = 52;
+const LM_BIND_NAME: int = 53;
+const LM_NCOLS: int = 54;
+
+// Global symbol kinds
+const LM_UNDEF: int = 0;
+const LM_DEF: int = 1;
+const LM_COMMON: int = 2;
+const LM_DYLIB: int = 3;
+const LM_LINKER: int = 4;
+
+// Object symbol kinds
+const LM_OLOCAL: int = 0;      // a = atom, b = offset in atom
+const LM_OGLOBAL: int = 1;     // a = name id
+const LM_OABS: int = 2;        // b = value
+const LM_ONONE: int = 3;
+
+// Output buckets
+const LM_TEXT: int = 0;
+const LM_STUBS_SEC: int = 1;
+const LM_CSTR: int = 2;
+const LM_RCONST: int = 3;
+const LM_EHFRAME: int = 4;
+const LM_GOT_SEC: int = 5;
+const LM_DCONST: int = 6;
+const LM_INITFUNC: int = 7;
+const LM_DATA: int = 8;
+const LM_TVARS: int = 9;
+const LM_TDATA: int = 10;
+const LM_TBSS: int = 11;
+const LM_BSS: int = 12;
+const LM_NOUT: int = 13;
+
+// ARM64 Mach-O reloc types
+const LM_R_UNSIGNED: int = 0;
+const LM_R_SUBTRACTOR: int = 1;
+const LM_R_BRANCH26: int = 2;
+const LM_R_PAGE21: int = 3;
+const LM_R_PAGEOFF12: int = 4;
+const LM_R_GOT_PG21: int = 5;
+const LM_R_GOT_LO12: int = 6;
+const LM_R_PTR_GOT: int = 7;
+const LM_R_TLVP_PG21: int = 8;
+const LM_R_TLVP_LO12: int = 9;
+const LM_R_ADDEND: int = 10;
+
+const LM_BASE: int = 4294967296;       // 0x100000000
+const LM_PAGE: int = 16384;            // 16 KiB Apple Silicon page
+
+func lmc(L: int, c: int) -> int { return rvGet(L, c); }
+func lmg(L: int, c: int, i: int) -> int { return rvGet(rvGet(L, c), i); }
+func lms(L: int, c: int, i: int, v: int) { rvSet(rvGet(L, c), i, v); }
+func lmp(L: int, c: int, v: int) { rvPush(rvGet(L, c), v); }
+func lmn(L: int, c: int) -> int { return rvLen(rvGet(L, c)); }
+
+func lmU16(a: int, o: int) -> int { return nsRead8(a, o) + nsRead8(a, o + 1) * 256; }
+func lmU32(a: int, o: int) -> int { return lmU16(a, o) + lmU16(a, o + 2) * 65536; }
+func lmI32(a: int, o: int) -> int {
+    let v = lmU32(a, o);
+    if (v >= 2147483648) { return v - 4294967296; }
+    return v;
+}
+func lmW32(a: int, o: int, v: int) {
+    let mut x = v;
+    for (let mut k = 0; k < 4; k = k + 1) {
+        let lo = ((x % 256) + 256) % 256;
+        nsWrite8(a, o + k, lo);
+        x = (x - lo) / 256;
+    }
+}
+func lmAlign(v: int, a: int) -> int {
+    if (a <= 1) { return v; }
+    return ((v + a - 1) / a) * a;
+}
+func lmPut(b: int, v: int, n: int) {
+    let mut x = v;
+    for (let mut i = 0; i < n; i = i + 1) {
+        let lo = ((x % 256) + 256) % 256;
+        rvPush(b, lo);
+        x = (x - lo) / 256;
+    }
+}
+func lmPutBE32(b: int, v: int) {
+    rvPush(b, (v >> 24) & 255);
+    rvPush(b, (v >> 16) & 255);
+    rvPush(b, (v >> 8) & 255);
+    rvPush(b, v & 255);
+}
+func lmPutBE64(b: int, v: int) {
+    lmPutBE32(b, (v >> 32) & 4294967295);
+    lmPutBE32(b, v & 4294967295);
+}
+func lmPutFixed(b: int, s: string, w: int) {
+    let n = len(s);
+    for (let mut i = 0; i < w; i = i + 1) {
+        if (i < n) { rvPush(b, rtcharat(s, i)); } else { rvPush(b, 0); }
+    }
+}
+func lmULeb(b: int, v: int) {
+    let mut x = v;
+    while (x >= 128) {
+        rvPush(b, 128 + x % 128);
+        x = x / 128;
+    }
+    rvPush(b, x);
+}
+
+// ---- names ----
+
+func lmHash(a: int, n: int) -> int {
+    let mut h = 5381;
+    for (let mut i = 0; i < n; i = i + 1) { h = (h * 33 + nsRead8(a, i)) & 268435455; }
+    return h;
+}
+
+func lmSame(L: int, id: int, a: int, n: int) -> bool {
+    if (lmg(L, LM_NLEN, id) != n) { return false; }
+    let off = lmg(L, LM_NOFF, id);
+    let bytes = lmc(L, LM_NBYTES);
+    for (let mut i = 0; i < n; i = i + 1) {
+        if (rvGet(bytes, off + i) != nsRead8(a, i)) { return false; }
+    }
+    return true;
+}
+
+func lmFindAt(L: int, a: int, n: int) -> int {
+    let cap = lmn(L, LM_NHASH);
+    let mut k = lmHash(a, n) & (cap - 1);
+    while (true) {
+        let e = lmg(L, LM_NHASH, k);
+        if (e == 0) { return -1; }
+        if (lmSame(L, e - 1, a, n)) { return e - 1; }
+        k = (k + 1) & (cap - 1);
+    }
+    return -1;
+}
+
+func lmHashPut(L: int, id: int) {
+    let cap = lmn(L, LM_NHASH);
+    let off = lmg(L, LM_NOFF, id);
+    let bytes = lmc(L, LM_NBYTES);
+    let mut h = 5381;
+    for (let mut i = 0; i < lmg(L, LM_NLEN, id); i = i + 1) { h = (h * 33 + rvGet(bytes, off + i)) & 268435455; }
+    let mut k = h & (cap - 1);
+    while (lmg(L, LM_NHASH, k) != 0) { k = (k + 1) & (cap - 1); }
+    lms(L, LM_NHASH, k, id + 1);
+}
+
+func lmIntern(L: int, a: int, n: int) -> int {
+    let found = lmFindAt(L, a, n);
+    if (found >= 0) { return found; }
+    let id = lmn(L, LM_NOFF);
+    lmp(L, LM_NOFF, lmn(L, LM_NBYTES));
+    lmp(L, LM_NLEN, n);
+    for (let mut i = 0; i < n; i = i + 1) { lmp(L, LM_NBYTES, nsRead8(a, i)); }
+    lmp(L, LM_GKIND, LM_UNDEF);
+    lmp(L, LM_GSEC, -1);
+    lmp(L, LM_GVAL, 0);
+    lmp(L, LM_GSIZE, 0);
+    lmp(L, LM_GWEAK, 0);
+    lmp(L, LM_GSREF, 0);
+    lmp(L, LM_GREF, 0);
+    lmp(L, LM_GGOT, -1);
+    lmp(L, LM_GSTUB, -1);
+    lmp(L, LM_GDYLIB, 0);
+    if ((id + 1) * 2 > lmn(L, LM_NHASH)) {
+        let cap = lmn(L, LM_NHASH) * 2;
+        let t = lmc(L, LM_NHASH);
+        rvTruncate(t, 0);
+        for (let mut i = 0; i < cap; i = i + 1) { rvPush(t, 0); }
+        for (let mut q = 0; q < id; q = q + 1) { lmHashPut(L, q); }
+    }
+    lmHashPut(L, id);
+    return id;
+}
+
+func lmCLen(a: int, o: int) -> int {
+    let mut n = 0;
+    while (nsRead8(a, o + n) != 0) { n = n + 1; }
+    return n;
+}
+
+func lmName(L: int, s: string) -> int {
+    let a = lmg(L, LM_META, 0);
+    let n = len(s);
+    for (let mut i = 0; i < n; i = i + 1) { nsWrite8(a, i, rtcharat(s, i)); }
+    return lmIntern(L, a, n);
+}
+
+func lmText(L: int, id: int) -> string {
+    let off = lmg(L, LM_NOFF, id);
+    let bytes = lmc(L, LM_NBYTES);
+    let mut s = "";
+    for (let mut i = 0; i < lmg(L, LM_NLEN, id); i = i + 1) { s = s + nsChr(rvGet(bytes, off + i)); }
+    return s;
+}
+
+func lmIsStr(a: int, o: int, width: int, p: string) -> bool {
+    let n = len(p);
+    if (n > width) { return false; }
+    for (let mut i = 0; i < n; i = i + 1) {
+        if (nsRead8(a, o + i) != rtcharat(p, i)) { return false; }
+    }
+    return n == width || nsRead8(a, o + n) == 0;
+}
+
+// ---- files ----
+
+pub struct LmFile { addr: int, size: int }
+
+func lmRead(path: string) -> LmFile {
+    let f = nsFileOpen(path, "rb");
+    if (!nsFileOk(f)) { return LmFile { addr: 0, size: 0 }; }
+    let size = nsFileSize(f);
+    let buf = nsAllocZero(size + 16, 16);
+    nsFileRead(f, buf, size);
+    nsFileClose(f);
+    return LmFile { addr: buf, size: size };
+}
+
+// ---- .tbd parser (Apple TBD v3 / v4) ----
+
+func lmSubstr(a: int, start: int, end: int, pat: string) -> bool {
+    let pn = len(pat);
+    if (end - start < pn) { return false; }
+    for (let mut i = start; i + pn <= end; i = i + 1) {
+        let mut ok = true;
+        for (let mut j = 0; j < pn; j = j + 1) {
+            if (nsRead8(a, i + j) != rtcharat(pat, j)) { ok = false; break; }
+        }
+        if (ok) { return true; }
+    }
+    return false;
+}
+
+func lmLineStarts(a: int, s: int, e: int, pat: string) -> bool {
+    let mut i = s;
+    while (i < e && (nsRead8(a, i) == 32 || nsRead8(a, i) == 9)) { i = i + 1; }
+    let pn = len(pat);
+    if (e - i < pn) { return false; }
+    for (let mut j = 0; j < pn; j = j + 1) {
+        if (nsRead8(a, i + j) != rtcharat(pat, j)) { return false; }
+    }
+    return true;
+}
+
+/// Registers exported arm64 symbols from an Apple .tbd file under ordinal 1 (/usr/lib/libSystem.B.dylib).
+func lmLoadTbd(L: int, path: string) -> string {
+    let f = lmRead(path);
+    if (f.addr == 0) { return "cannot read " + path; }
+    let a = f.addr;
+    let sz = f.size;
+    let mut inExports = false;
+    let mut matchTarget = true;
+    let mut inSyms = false;
+    let mut pos = 0;
+    while (pos < sz) {
+        let mut eol = pos;
+        while (eol < sz && nsRead8(a, eol) != 10 && nsRead8(a, eol) != 13) { eol = eol + 1; }
+        if (lmLineStarts(a, pos, eol, "---") || lmLineStarts(a, pos, eol, "...")) {
+            inExports = false;
+            inSyms = false;
+            matchTarget = true;
+        } else if (lmLineStarts(a, pos, eol, "exports:")) {
+            inExports = true;
+            inSyms = false;
+            matchTarget = true;
+        } else if (lmLineStarts(a, pos, eol, "reexported-libraries:") || lmLineStarts(a, pos, eol, "undefineds:")) {
+            inExports = false;
+            inSyms = false;
+        } else if (inExports && (lmLineStarts(a, pos, eol, "- targets:") || lmLineStarts(a, pos, eol, "targets:"))) {
+            matchTarget = lmSubstr(a, pos, eol, "arm64-macos") || lmSubstr(a, pos, eol, "arm64e-macos");
+            inSyms = false;
+        } else if (inExports && (lmLineStarts(a, pos, eol, "- archs:") || lmLineStarts(a, pos, eol, "archs:"))) {
+            matchTarget = lmSubstr(a, pos, eol, "arm64");
+            inSyms = false;
+        } else if (inExports && matchTarget && (lmLineStarts(a, pos, eol, "symbols:") || lmLineStarts(a, pos, eol, "re-exports:") || lmLineStarts(a, pos, eol, "weak-symbols:"))) {
+            inSyms = true;
+        } else if (inExports && (lmLineStarts(a, pos, eol, "objc-classes:") || lmLineStarts(a, pos, eol, "objc-ivars:") || lmLineStarts(a, pos, eol, "objc-eh-types:") || lmLineStarts(a, pos, eol, "thread-local-symbols:"))) {
+            inSyms = false;
+        }
+        if (inExports && matchTarget && inSyms) {
+            let mut k = pos;
+            while (k < eol) {
+                let c = nsRead8(a, k);
+                if (c == 93) { inSyms = false; break; }
+                // symbols start after '[' or ',' or whitespace; skip 'symbols:' prefix
+                if (c == 95 || c == 39 || c == 34 || c == 36) {
+                    let mut quoted = false;
+                    let mut qc = 0;
+                    if (c == 39 || c == 34) { quoted = true; qc = c; k = k + 1; }
+                    let s0 = k;
+                    while (k < eol) {
+                        let ch = nsRead8(a, k);
+                        if (quoted) {
+                            if (ch == qc) { break; }
+                        } else {
+                            if (ch == 44 || ch == 93 || ch == 32 || ch == 9) { break; }
+                        }
+                        k = k + 1;
+                    }
+                    let slen = k - s0;
+                    if (slen > 0 && nsRead8(a, s0) == 95) {
+                        // Skip $ld$ compatibility entries
+                        if (!lmSubstr(a, s0, s0 + slen, "$ld$")) {
+                            let id = lmIntern(L, a + s0, slen);
+                            if (lmg(L, LM_GKIND, id) == LM_UNDEF) {
+                                lms(L, LM_GKIND, id, LM_DYLIB);
+                                lms(L, LM_GDYLIB, id, 1);
+                            }
+                        }
+                    }
+                    if (quoted && k < eol) { k = k + 1; }
+                } else {
+                    k = k + 1;
+                }
+            }
+        }
+        pos = eol + 1;
+        while (pos < sz && (nsRead8(a, pos) == 10 || nsRead8(a, pos) == 13)) { pos = pos + 1; }
+    }
+    nsDealloc(a, sz + 16, 16);
+    return "";
+}
+
+// ---- Mach-O MH_OBJECT loader ----
+
+func lmClassify(a: int, secHdr: int, nreloc: int) -> int {
+    let ty = lmU32(a, secHdr + 64) & 255;
+    let flags = lmU32(a, secHdr + 64);
+    if ((flags & 33554432) != 0) { return -1; }         // S_ATTR_DEBUG (__DWARF, __compact_unwind)
+    if (lmIsStr(a, secHdr + 16, 16, "__LD")) { return -1; }
+    if (lmIsStr(a, secHdr + 16, 16, "__DWARF")) { return -1; }
+    if (lmIsStr(a, secHdr, 16, "__text") && lmIsStr(a, secHdr + 16, 16, "__TEXT")) { return LM_TEXT; }
+    if (lmIsStr(a, secHdr, 16, "__cstring")) { return LM_CSTR; }
+    if (lmIsStr(a, secHdr, 16, "__eh_frame")) { return LM_EHFRAME; }
+    if (lmIsStr(a, secHdr, 16, "__thread_vars") || ty == 19) { return LM_TVARS; }
+    if (lmIsStr(a, secHdr, 16, "__thread_data") || ty == 17) { return LM_TDATA; }
+    if (lmIsStr(a, secHdr, 16, "__thread_bss") || ty == 18) { return LM_TBSS; }
+    if (lmIsStr(a, secHdr, 16, "__mod_init_func") || ty == 9) { return LM_INITFUNC; }
+    if (ty == 1) { return LM_BSS; }                     // S_ZEROFILL (__bss, __common)
+    if (lmIsStr(a, secHdr, 16, "__const")) {
+        if (lmIsStr(a, secHdr + 16, 16, "__DATA") || lmIsStr(a, secHdr + 16, 16, "__DATA_CONST") || nreloc > 0) {
+            return LM_DCONST;
+        }
+        return LM_RCONST;
+    }
+    if (lmIsStr(a, secHdr + 16, 16, "__TEXT")) {
+        if (nreloc > 0) { return LM_DCONST; }
+        return LM_RCONST;
+    }
+    if (lmIsStr(a, secHdr, 16, "__data") || lmIsStr(a, secHdr + 16, 16, "__DATA")) { return LM_DATA; }
+    return LM_DATA;
+}
+
+func lmSortInts(v: int) {
+    let n = rvLen(v);
+    for (let mut i = 1; i < n; i = i + 1) {
+        let key = rvGet(v, i);
+        let mut j = i - 1;
+        while (j >= 0 && rvGet(v, j) > key) {
+            rvSet(v, j + 1, rvGet(v, j));
+            j = j - 1;
+        }
+        rvSet(v, j + 1, key);
+    }
+}
+
+/// Finds atom index in sorted starts `st[0..m-1]` containing `off`.
+func lmFindAtom(st: int, m: int, off: int) -> int {
+    let mut lo = 0;
+    let mut hi = m - 1;
+    while (lo < hi) {
+        let mid = (lo + hi + 1) / 2;
+        if (rvGet(st, mid) <= off) { lo = mid; } else { hi = mid - 1; }
+    }
+    return lo;
+}
+
+func lmPow2Align(baseAlign: int, off: int) -> int {
+    let mut al = baseAlign;
+    if (al < 1) { al = 1; }
+    if (off == 0) { return al; }
+    while (al > 1 && off % al != 0) { al = al / 2; }
+    return al;
+}
+
+/// Parses __eh_frame FDEs and CIEs into LM_EHREC; CIEs are pushed first, then FDEs referencing their CIE index.
+func lmLoadEhFrame(L: int, dataAddr: int, size: int, reloff: int, nreloc: int, a: int, symBase: int, secAtomBase: int, secAtomStarts: int, secNAtoms: int, ehOrigAddr: int, nsect: int) {
+    // Build relocation map for __eh_frame: for each offset, find target os (from UNSIGNED following SUBTRACTOR or direct)
+    let rAt = rvNew();
+    let rTarget = rvNew();
+    let mut r = 0;
+    while (r < nreloc) {
+        let ro = reloff + 8 * r;
+        let addr = lmU32(a, ro);
+        let info = lmU32(a, ro + 4);
+        let symnum = info & 16777215;
+        let ext = (info >> 27) & 1;
+        let ty = (info >> 28) & 15;
+        if (ty == LM_R_SUBTRACTOR && r + 1 < nreloc) {
+            let ro2 = reloff + 8 * (r + 1);
+            let info2 = lmU32(a, ro2 + 4);
+            let symnum2 = info2 & 16777215;
+            let ext2 = (info2 >> 27) & 1;
+            if (ext2 == 1) {
+                rvPush(rAt, addr);
+                rvPush(rTarget, symBase + symnum2);
+            }
+            r = r + 2;
+        } else {
+            if (ext == 1) {
+                rvPush(rAt, addr);
+                rvPush(rTarget, symBase + symnum);
+            }
+            r = r + 1;
+        }
+    }
+
+    let cieOffs = rvNew();
+    let cieIdx = rvNew();
+    let mut off = 0;
+    while (off + 8 <= size) {
+        let recLen = lmU32(dataAddr, off);
+        if (recLen == 0) { break; }
+        let total = 4 + recLen;
+        if (off + total > size) { break; }
+        let cieId = lmU32(dataAddr, off + 4);
+        if (cieId == 0) {
+            let idx = lmn(L, LM_EHREC);
+            lmp(L, LM_EHREC, dataAddr);
+            lmp(L, LM_EHOFF, off);
+            lmp(L, LM_EHLEN, total);
+            lmp(L, LM_EHTARGET, -1);
+            lmp(L, LM_EHSYM, -1);
+            lmp(L, LM_EHCIE, -1);
+            lmp(L, LM_EHOUT, -1);
+            rvPush(cieOffs, off);
+            rvPush(cieIdx, idx);
+        } else {
+            let cieAt = off + 4 - cieId;
+            let mut ci = -1;
+            for (let mut k = 0; k < rvLen(cieOffs); k = k + 1) {
+                if (rvGet(cieOffs, k) == cieAt) { ci = rvGet(cieIdx, k); }
+            }
+            let mut os = -1;
+            for (let mut k = 0; k < rvLen(rAt); k = k + 1) {
+                if (rvGet(rAt, k) == off + 8) { os = rvGet(rTarget, k); }
+            }
+            let mut targetAtom = -1;
+            if (os >= 0) {
+                let knd = lmg(L, LM_OKIND, os);
+                if (knd == LM_OLOCAL) { targetAtom = lmg(L, LM_OA, os); }
+                else if (knd == LM_OGLOBAL) {
+                    let gid = lmg(L, LM_OA, os);
+                    if (lmg(L, LM_GKIND, gid) == LM_DEF) { targetAtom = lmg(L, LM_GSEC, gid); }
+                }
+            }
+            lmp(L, LM_EHREC, dataAddr);
+            lmp(L, LM_EHOFF, off);
+            lmp(L, LM_EHLEN, total);
+            lmp(L, LM_EHTARGET, targetAtom);
+            lmp(L, LM_EHSYM, os);
+            lmp(L, LM_EHCIE, ci);
+            lmp(L, LM_EHOUT, -1);
+        }
+        off = off + total;
+    }
+    rvFree(rAt); rvFree(rTarget); rvFree(cieOffs); rvFree(cieIdx);
+}
+
+func lmLoadObj(L: int, a: int, path: string) -> string {
+    if (lmU32(a, 0) != 4277009103) { return path + ": not a 64-bit Mach-O object"; }
+    if (lmU32(a, 4) != 16777228) { return path + ": not ARM64"; }
+    if (lmU32(a, 12) != 1) { return path + ": not MH_OBJECT"; }
+    let ncmds = lmU32(a, 16);
+    let mhFlags = lmU32(a, 24);
+    let subsecs = (mhFlags & 8192) != 0;
+
+    let mut segOff = -1;
+    let mut symoff = 0;
+    let mut nsyms = 0;
+    let mut stroff = 0;
+    let mut cmd = 32;
+    for (let mut i = 0; i < ncmds; i = i + 1) {
+        let lc = lmU32(a, cmd);
+        let lsz = lmU32(a, cmd + 4);
+        if (lc == 25) { segOff = cmd; }
+        if (lc == 2) {
+            symoff = lmU32(a, cmd + 8);
+            nsyms = lmU32(a, cmd + 12);
+            stroff = lmU32(a, cmd + 16);
+        }
+        cmd = cmd + lsz;
+    }
+    if (segOff < 0) { return path + ": no LC_SEGMENT_64"; }
+    let nsect = lmU32(a, segOff + 64);
+
+    let secKind = rvNew();
+    let secAddr = rvNew();
+    let secSize = rvNew();
+    let secFileOff = rvNew();
+    let secAlign = rvNew();
+    let secRelOff = rvNew();
+    let secNReloc = rvNew();
+    for (let mut s = 0; s < nsect; s = s + 1) {
+        let sh = segOff + 72 + 80 * s;
+        let nr = lmU32(a, sh + 60);
+        rvPush(secKind, lmClassify(a, sh, nr));
+        rvPush(secAddr, nsRead64(a, sh + 32));
+        rvPush(secSize, nsRead64(a, sh + 40));
+        rvPush(secFileOff, lmU32(a, sh + 48));
+        rvPush(secAlign, 1 << lmU32(a, sh + 52));
+        rvPush(secRelOff, lmU32(a, sh + 56));
+        rvPush(secNReloc, nr);
+    }
+
+    // Collect atom split boundaries per splittable section from nlist_64
+    let secSplits = rvNew();
+    for (let mut s = 0; s < nsect; s = s + 1) {
+        let sp = rvNew();
+        rvPush(sp, 0);
+        rvPush(secSplits, sp);
+    }
+    if (subsecs) {
+        for (let mut q = 0; q < nsyms; q = q + 1) {
+            let nl = symoff + 16 * q;
+            let ntype = nsRead8(a, nl + 4);
+            if ((ntype & 224) != 0) { continue; }        // N_STAB
+            if ((ntype & 14) == 14) {                   // N_SECT
+                let s1 = nsRead8(a, nl + 5);
+                let ndesc = lmU16(a, nl + 6);
+                if (s1 >= 1 && s1 <= nsect && (ndesc & 512) == 0) {
+                    let s = s1 - 1;
+                    let sk = rvGet(secKind, s);
+                    if (sk == LM_TEXT || sk == LM_CSTR || sk == LM_RCONST || sk == LM_DCONST || sk == LM_DATA || sk == LM_TDATA || sk == LM_TVARS) {
+                        let off = nsRead64(a, nl + 8) - rvGet(secAddr, s);
+                        if (off > 0 && off < rvGet(secSize, s)) {
+                            let nstrx = lmU32(a, nl);
+                            if (nsRead8(a, stroff + nstrx) != 108 || nsRead8(a, stroff + nstrx + 1) != 116) {
+                                // Skip ltmp* markers; keep real symbols and l_.str* literals
+                                rvPush(rvGet(secSplits, s), off);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Build deduplicated sorted split starts -> create atoms
+    let secAtomBase = rvNew();
+    let secNAtoms = rvNew();
+    let secAtomStarts = rvNew();
+    for (let mut s = 0; s < nsect; s = s + 1) {
+        let sk = rvGet(secKind, s);
+        let sp = rvGet(secSplits, s);
+        lmSortInts(sp);
+        let uniq = rvNew();
+        let mut prev = -1;
+        for (let mut k = 0; k < rvLen(sp); k = k + 1) {
+            let v = rvGet(sp, k);
+            if (v != prev) {
+                rvPush(uniq, v);
+                prev = v;
+            }
+        }
+        rvFree(sp);
+        rvPush(secAtomStarts, uniq);
+        if (sk < 0 || sk == LM_EHFRAME) {
+            rvPush(secAtomBase, -1);
+            rvPush(secNAtoms, 0);
+        } else {
+            let baseAtom = lmn(L, LM_SSIZE);
+            let m = rvLen(uniq);
+            let sz = rvGet(secSize, s);
+            let foff = rvGet(secFileOff, s);
+            let sal = rvGet(secAlign, s);
+            for (let mut j = 0; j < m; j = j + 1) {
+                let aStart = rvGet(uniq, j);
+                let mut aEnd = sz;
+                if (j + 1 < m) { aEnd = rvGet(uniq, j + 1); }
+                let mut daddr = 0;
+                if (sk != LM_BSS && sk != LM_TBSS && sz > 0) { daddr = a + foff + aStart; }
+                lmp(L, LM_SDATA, daddr);
+                lmp(L, LM_SSIZE, aEnd - aStart);
+                lmp(L, LM_SKIND, sk);
+                lmp(L, LM_SOUT, -1);
+                lmp(L, LM_SOFF, 0);
+                lmp(L, LM_SALIGN, lmPow2Align(sal, aStart));
+                lmp(L, LM_SRF, 0);
+                lmp(L, LM_SRN, 0);
+            }
+            rvPush(secAtomBase, baseAtom);
+            rvPush(secNAtoms, m);
+        }
+    }
+    rvFree(secSplits);
+
+    // Map symbols
+    let symBase = lmn(L, LM_OKIND);
+    for (let mut q = 0; q < nsyms; q = q + 1) {
+        let nl = symoff + 16 * q;
+        let nstrx = lmU32(a, nl);
+        let ntype = nsRead8(a, nl + 4);
+        let s1 = nsRead8(a, nl + 5);
+        let ndesc = lmU16(a, nl + 6);
+        let nval = nsRead64(a, nl + 8);
+        if ((ntype & 224) != 0) {
+            lmp(L, LM_OKIND, LM_ONONE); lmp(L, LM_OA, 0); lmp(L, LM_OB, 0);
+            continue;
+        }
+        let ext = (ntype & 1) != 0;
+        let stype = ntype & 14;
+        if (stype == 0) {
+            // N_UNDF: common if ext && nval > 0, else undef
+            if (ext && nval > 0) {
+                let nmOff = stroff + nstrx;
+                let id = lmIntern(L, a + nmOff, lmCLen(a, nmOff));
+                let curKind = lmg(L, LM_GKIND, id);
+                let cal = 1 << ((ndesc >> 8) & 15);
+                if (curKind == LM_UNDEF || (curKind == LM_COMMON && nval > lmg(L, LM_GSIZE, id))) {
+                    lms(L, LM_GKIND, id, LM_COMMON);
+                    lms(L, LM_GSIZE, id, nval);
+                    lms(L, LM_GVAL, id, cal);
+                }
+                lmp(L, LM_OKIND, LM_OGLOBAL); lmp(L, LM_OA, id); lmp(L, LM_OB, 0);
+            } else if (ext) {
+                let nmOff = stroff + nstrx;
+                let id = lmIntern(L, a + nmOff, lmCLen(a, nmOff));
+                lmp(L, LM_OKIND, LM_OGLOBAL); lmp(L, LM_OA, id); lmp(L, LM_OB, 0);
+            } else {
+                lmp(L, LM_OKIND, LM_ONONE); lmp(L, LM_OA, 0); lmp(L, LM_OB, 0);
+            }
+        } else if (stype == 2) {
+            // N_ABS
+            if (ext) {
+                let nmOff = stroff + nstrx;
+                let id = lmIntern(L, a + nmOff, lmCLen(a, nmOff));
+                if (lmg(L, LM_GKIND, id) != LM_DEF) {
+                    lms(L, LM_GKIND, id, LM_DEF);
+                    lms(L, LM_GSEC, id, -1);
+                    lms(L, LM_GVAL, id, nval);
+                }
+                lmp(L, LM_OKIND, LM_OGLOBAL); lmp(L, LM_OA, id); lmp(L, LM_OB, 0);
+            } else {
+                lmp(L, LM_OKIND, LM_OABS); lmp(L, LM_OA, 0); lmp(L, LM_OB, nval);
+            }
+        } else if (stype == 14 && s1 >= 1 && s1 <= nsect) {
+            let s = s1 - 1;
+            let ab = rvGet(secAtomBase, s);
+            if (ab < 0) {
+                lmp(L, LM_OKIND, LM_ONONE); lmp(L, LM_OA, 0); lmp(L, LM_OB, 0);
+                continue;
+            }
+            let offInSec = nval - rvGet(secAddr, s);
+            let starts = rvGet(secAtomStarts, s);
+            let ai = lmFindAtom(starts, rvGet(secNAtoms, s), offInSec);
+            let atom = ab + ai;
+            let offInAtom = offInSec - rvGet(starts, ai);
+            if (ext) {
+                let nmOff = stroff + nstrx;
+                let id = lmIntern(L, a + nmOff, lmCLen(a, nmOff));
+                let weak = (ndesc & 128) != 0;         // N_WEAK_DEF (0x0080)
+                let curKind = lmg(L, LM_GKIND, id);
+                let curWeak = lmg(L, LM_GWEAK, id) != 0;
+                if (curKind != LM_DEF || (curWeak && !weak)) {
+                    lms(L, LM_GKIND, id, LM_DEF);
+                    lms(L, LM_GSEC, id, atom);
+                    lms(L, LM_GVAL, id, offInAtom);
+                    if (weak) { lms(L, LM_GWEAK, id, 1); } else { lms(L, LM_GWEAK, id, 0); }
+                }
+                lmp(L, LM_OKIND, LM_OGLOBAL); lmp(L, LM_OA, id); lmp(L, LM_OB, 0);
+                let sk = rvGet(secKind, s);
+                if (sk == LM_TEXT || sk == LM_DATA || sk == LM_DCONST || sk == LM_RCONST) {
+                    lmp(L, LM_FSEC, atom);
+                    lmp(L, LM_FVAL, offInAtom);
+                    lmp(L, LM_FNAME, id);
+                    lmp(L, LM_FEXT, 1);
+                }
+            } else {
+                lmp(L, LM_OKIND, LM_OLOCAL); lmp(L, LM_OA, atom); lmp(L, LM_OB, offInAtom);
+                let nmOff = stroff + nstrx;
+                let sk = rvGet(secKind, s);
+                if (sk == LM_TEXT && nsRead8(a, nmOff) != 108) {
+                    let id = lmIntern(L, a + nmOff, lmCLen(a, nmOff));
+                    lmp(L, LM_FSEC, atom);
+                    lmp(L, LM_FVAL, offInAtom);
+                    lmp(L, LM_FNAME, id);
+                    lmp(L, LM_FEXT, 0);
+                }
+            }
+        } else {
+            lmp(L, LM_OKIND, LM_ONONE); lmp(L, LM_OA, 0); lmp(L, LM_OB, 0);
+        }
+    }
+
+    // Relocations per atom + __eh_frame records
+    for (let mut s = 0; s < nsect; s = s + 1) {
+        let sk = rvGet(secKind, s);
+        let nr = rvGet(secNReloc, s);
+        let roff = rvGet(secRelOff, s);
+        if (sk == LM_EHFRAME) {
+            if (rvGet(secSize, s) > 0) {
+                lmLoadEhFrame(L, a + rvGet(secFileOff, s), rvGet(secSize, s), roff, nr, a, symBase, secAtomBase, secAtomStarts, secNAtoms, rvGet(secAddr, s), nsect);
+            }
+            continue;
+        }
+        let ab = rvGet(secAtomBase, s);
+        if (ab < 0 || nr == 0) { continue; }
+        let starts = rvGet(secAtomStarts, s);
+        let na = rvGet(secNAtoms, s);
+        // Temporary per-atom reloc buckets because Mach-O relocs can appear out of atom order
+        let atomRels = rvNew();
+        for (let mut j = 0; j < na; j = j + 1) { rvPush(atomRels, rvNew()); }
+        let mut pendingAddend = 0;
+        let mut hasAddend = false;
+        let mut r = 0;
+        while (r < nr) {
+            let rpos = roff + 8 * r;
+            let addr = lmU32(a, rpos);
+            let info = lmU32(a, rpos + 4);
+            let symnum = info & 16777215;
+            let pcrel = (info >> 24) & 1;
+            let rlen = (info >> 25) & 3;
+            let ext = (info >> 27) & 1;
+            let rty = (info >> 28) & 15;
+            if (rty == LM_R_ADDEND) {
+                if (symnum >= 8388608) { pendingAddend = symnum - 16777216; } else { pendingAddend = symnum; }
+                hasAddend = true;
+                r = r + 1;
+                continue;
+            }
+            let ai = lmFindAtom(starts, na, addr);
+            let offInAtom = addr - rvGet(starts, ai);
+            let mut os = -1;
+            if (ext == 1) {
+                os = symBase + symnum;
+            } else {
+                // Section-based relocation: symnum is 1-based section index; create local atom+off obj sym
+                let ts = symnum - 1;
+                let mut tAtom = -1;
+                let mut tOff = 0;
+                if (ts >= 0 && ts < nsect && rvGet(secAtomBase, ts) >= 0) {
+                    let atomAddr = rvGet(secFileOff, s) + addr;
+                    let mut inPlace = 0;
+                    if (rlen == 3) { inPlace = nsRead64(a, atomAddr); } else { inPlace = lmI32(a, atomAddr); }
+                    if (rty == LM_R_UNSIGNED) {
+                        let offTarget = inPlace - rvGet(secAddr, ts);
+                        let tStarts = rvGet(secAtomStarts, ts);
+                        let tai = lmFindAtom(tStarts, rvGet(secNAtoms, ts), offTarget);
+                        tAtom = rvGet(secAtomBase, ts) + tai;
+                        tOff = offTarget - rvGet(tStarts, tai);
+                    } else if (hasAddend) {
+                        let tStarts = rvGet(secAtomStarts, ts);
+                        let tai = lmFindAtom(tStarts, rvGet(secNAtoms, ts), pendingAddend);
+                        tAtom = rvGet(secAtomBase, ts) + tai;
+                        tOff = pendingAddend - rvGet(tStarts, tai);
+                        pendingAddend = 0;
+                        hasAddend = false;
+                    } else {
+                        tAtom = rvGet(secAtomBase, ts);
+                        tOff = 0;
+                    }
+                }
+                os = lmn(L, LM_OKIND);
+                lmp(L, LM_OKIND, LM_OLOCAL);
+                lmp(L, LM_OA, tAtom);
+                lmp(L, LM_OB, tOff);
+            }
+            let mut addend = 0;
+            if (hasAddend) {
+                addend = pendingAddend;
+                pendingAddend = 0;
+                hasAddend = false;
+            } else if (rty == LM_R_UNSIGNED && ext == 1) {
+                let fp = rvGet(secFileOff, s) + addr;
+                if (rlen == 3) { addend = nsRead64(a, fp); } else if (rlen == 2) { addend = lmI32(a, fp); }
+            }
+            let rIdx = lmn(L, LM_ROFF);
+            lmp(L, LM_ROFF, offInAtom);
+            lmp(L, LM_RTYPE, rty);
+            lmp(L, LM_RLEN, rlen);
+            lmp(L, LM_RPCREL, pcrel);
+            lmp(L, LM_RSYM, os);
+            lmp(L, LM_RADD, addend);
+            rvPush(rvGet(atomRels, ai), rIdx);
+            r = r + 1;
+        }
+        // Pack reloc indices into contiguous ranges if needed? Notice we can reorder LM_R* or keep them contiguous per atom!
+        // Actually if we sort or emit per atom, wait: each atom needs contiguous [SRF, SRF+SRN).
+        // Copy atomRels into a second pass or append copies so each atom has contiguous relocs!
+        for (let mut j = 0; j < na; j = j + 1) {
+            let ar = rvGet(atomRels, j);
+            let cnt = rvLen(ar);
+            if (cnt > 0) {
+                let first = lmn(L, LM_ROFF);
+                for (let mut k = 0; k < cnt; k = k + 1) {
+                    let src = rvGet(ar, k);
+                    lmp(L, LM_ROFF, lmg(L, LM_ROFF, src));
+                    lmp(L, LM_RTYPE, lmg(L, LM_RTYPE, src));
+                    lmp(L, LM_RLEN, lmg(L, LM_RLEN, src));
+                    lmp(L, LM_RPCREL, lmg(L, LM_RPCREL, src));
+                    lmp(L, LM_RSYM, lmg(L, LM_RSYM, src));
+                    lmp(L, LM_RADD, lmg(L, LM_RADD, src));
+                }
+                lms(L, LM_SRF, ab + j, first);
+                lms(L, LM_SRN, ab + j, cnt);
+            }
+            rvFree(ar);
+        }
+        rvFree(atomRels);
+    }
+
+    for (let mut s = 0; s < nsect; s = s + 1) { rvFree(rvGet(secAtomStarts, s)); }
+    rvFree(secKind); rvFree(secAddr); rvFree(secSize); rvFree(secFileOff); rvFree(secAlign);
+    rvFree(secRelOff); rvFree(secNReloc); rvFree(secAtomBase); rvFree(secNAtoms); rvFree(secAtomStarts);
+    return "";
+}
+
+// ---- symbol resolution, GC & capabilities ----
+
+func lmDefAtom(L: int, id: int) -> int {
+    if (lmg(L, LM_GKIND, id) == LM_DEF) { return lmg(L, LM_GSEC, id); }
+    return -1;
+}
+
+func lmGc(L: int, mainId: int) {
+    let q = rvNew();
+    let ms = lmDefAtom(L, mainId);
+    if (ms >= 0) {
+        lms(L, LM_SOUT, ms, lmg(L, LM_SKIND, ms));
+        rvPush(q, ms);
+    }
+    // Keep __mod_init_func atoms too
+    for (let mut s = 0; s < lmn(L, LM_SSIZE); s = s + 1) {
+        if (lmg(L, LM_SKIND, s) == LM_INITFUNC) {
+            lms(L, LM_SOUT, s, LM_INITFUNC);
+            rvPush(q, s);
+        }
+    }
+    let mut head = 0;
+    while (head < rvLen(q)) {
+        let s = rvGet(q, head);
+        head = head + 1;
+        let first = lmg(L, LM_SRF, s);
+        for (let mut r = first; r < first + lmg(L, LM_SRN, s); r = r + 1) {
+            let os = lmg(L, LM_RSYM, r);
+            if (os < 0) { continue; }
+            let ok = lmg(L, LM_OKIND, os);
+            let mut target = -1;
+            if (ok == LM_OLOCAL) { target = lmg(L, LM_OA, os); }
+            if (ok == LM_OGLOBAL) {
+                let id = lmg(L, LM_OA, os);
+                lms(L, LM_GREF, id, 1);
+                target = lmDefAtom(L, id);
+            }
+            if (target >= 0 && lmg(L, LM_SOUT, target) < 0) {
+                lms(L, LM_SOUT, target, lmg(L, LM_SKIND, target));
+                rvPush(q, target);
+            }
+        }
+    }
+    rvFree(q);
+}
+
+func lmWord(list: string, name: string) -> bool {
+    let needle = " " + name + " ";
+    let hn = len(list);
+    let nn = len(needle);
+    let mut i = 0;
+    while (i + nn <= hn) {
+        if (slice(list, i, i + nn) == needle) { return true; }
+        i = i + 1;
+    }
+    return false;
+}
+
+/// Strips leading '_' and any '$...' Darwin ABI suffix (e.g. _open$NOCANCEL -> open).
+func lmBareName(sym: string) -> string {
+    let mut s = sym;
+    if (len(s) > 0 && rtcharat(s, 0) == 95) { s = slice(s, 1, len(s)); }
+    let mut end = len(s);
+    for (let mut i = 0; i < end; i = i + 1) {
+        if (rtcharat(s, i) == 36) { end = i; break; }
+    }
+    return slice(s, 0, end);
+}
+
+pub func lmCapability(sym: string) -> string {
+    let name = lmBareName(sym);
+    if (lmWord(" socket socketpair connect bind listen accept accept4 send sendto sendmsg recv recvfrom recvmsg shutdown getaddrinfo getnameinfo gethostbyname gethostbyname2 gethostbyname_r gethostbyaddr getpeername getsockname getsockopt setsockopt res_query res_search ", name)) { return "net"; }
+    if (lmWord(" fork vfork _Fork execve execv execvp execvpe execl execlp execle fexecve posix_spawn posix_spawnp system popen ", name)) { return "process"; }
+    if (lmWord(" pthread_create thrd_create ", name)) { return "thread"; }
+    if (lmWord(" dlopen dlsym dlclose ", name)) { return "dynload"; }
+    if (lmWord(" getenv secure_getenv setenv unsetenv putenv clearenv ", name)) { return "env"; }
+    if (lmWord(" open open64 openat creat fopen fopen64 freopen tmpfile mkstemp mkdtemp remove rename renameat unlink unlinkat mkdir mkdirat rmdir opendir opendir2 fdopendir stat stat64 lstat lstat64 fstatat access faccessat chdir chmod chown truncate realpath symlink link readlink utime utimes utimensat statvfs mknod getcwd ", name)) { return "fs"; }
+    if (lmWord(" clock_gettime gettimeofday time clock nanosleep clock_nanosleep sleep usleep localtime localtime_r mach_absolute_time ", name)) { return "time"; }
+    return "";
+}
+
+func lmDenied(deny: string, cat: string) -> bool {
+    let mut norm = " ";
+    for (let mut i = 0; i < len(deny); i = i + 1) {
+        let c = slice(deny, i, i + 1);
+        if (c == ",") { norm = norm + " "; } else { norm = norm + c; }
+    }
+    return lmWord(norm + " ", cat);
+}
+
+func lmAtomDefName(L: int, atom: int) -> string {
+    for (let mut id = 0; id < lmn(L, LM_GKIND); id = id + 1) {
+        if (lmg(L, LM_GKIND, id) == LM_DEF && lmg(L, LM_GSEC, id) == atom) { return lmBareName(lmText(L, id)); }
+    }
+    return "";
+}
+
+func lmChainToImport(L: int, mainAtom: int, targetId: int, last: string) -> string {
+    let n = lmn(L, LM_SSIZE);
+    let parent = rvFilled(n, -2);
+    let queue = rvNew();
+    if (mainAtom >= 0) {
+        rvSet(parent, mainAtom, -1);
+        rvPush(queue, mainAtom);
+    }
+    let mut head = 0;
+    let mut found = -1;
+    let mut seeded = false;
+    while (found < 0) {
+        if (head >= rvLen(queue)) {
+            if (seeded) { break; }
+            seeded = true;
+            for (let mut s = 0; s < n; s = s + 1) {
+                if (lmg(L, LM_SOUT, s) >= 0 && rvGet(parent, s) == -2) {
+                    rvSet(parent, s, -1);
+                    rvPush(queue, s);
+                }
+            }
+            continue;
+        }
+        let s = rvGet(queue, head);
+        head = head + 1;
+        let first = lmg(L, LM_SRF, s);
+        for (let mut r = first; r < first + lmg(L, LM_SRN, s); r = r + 1) {
+            let os = lmg(L, LM_RSYM, r);
+            if (os < 0) { continue; }
+            let ok = lmg(L, LM_OKIND, os);
+            if (ok == LM_OGLOBAL && lmg(L, LM_OA, os) == targetId) {
+                found = s;
+                break;
+            }
+            let mut t = -1;
+            if (ok == LM_OLOCAL) { t = lmg(L, LM_OA, os); }
+            if (ok == LM_OGLOBAL) { t = lmDefAtom(L, lmg(L, LM_OA, os)); }
+            if (t >= 0 && lmg(L, LM_SOUT, t) >= 0 && rvGet(parent, t) == -2) {
+                rvSet(parent, t, s);
+                rvPush(queue, t);
+            }
+        }
+    }
+    let mut path = last;
+    let mut cur = found;
+    let mut prev = last;
+    while (found >= 0 && cur >= 0) {
+        let mut nm = lmAtomDefName(L, cur);
+        if (nm == "") { nm = "(static)"; }
+        if (nm != prev) { path = nm + " -> " + path; }
+        prev = nm;
+        cur = rvGet(parent, cur);
+    }
+    rvFree(parent);
+    rvFree(queue);
+    return path;
+}
+
+func lmSetStr(v: Vec<string>, i: int, s: string) -> Vec<string> {
+    let mut out = vecNew<string>();
+    for (let mut k = 0; k < veclen<string>(v); k = k + 1) {
+        if (k == i) { out = push<string>(out, s); } else { out = push<string>(out, get<string>(v, k)); }
+    }
+    return out;
+}
+
+func lmCapCheck(L: int, mainId: int, deny: string, manifestPath: string) -> string {
+    let mut cats = vecNew<string>();
+    let mut lists = vecNew<string>();
+    let mut firstId = vecNew<int>();
+    let mut firstName = vecNew<string>();
+    for (let mut id = 0; id < lmn(L, LM_GKIND); id = id + 1) {
+        if (lmg(L, LM_GKIND, id) == LM_DYLIB && lmg(L, LM_GREF, id) != 0) {
+            let nm = lmBareName(lmText(L, id));
+            let cat = lmCapability(lmText(L, id));
+            if (cat != "") {
+                let mut idx = -1;
+                for (let mut c = 0; c < veclen<string>(cats); c = c + 1) {
+                    if (get<string>(cats, c) == cat) { idx = c; }
+                }
+                if (idx < 0) {
+                    cats = push<string>(cats, cat);
+                    lists = push<string>(lists, nm);
+                    firstId = push<int>(firstId, id);
+                    firstName = push<string>(firstName, nm);
+                } else {
+                    lists = lmSetStr(lists, idx, get<string>(lists, idx) + " " + nm);
+                }
+            }
+        }
+    }
+    if (manifestPath != "") {
+        let mut text = "capabilities: core";
+        for (let mut c = 0; c < veclen<string>(cats); c = c + 1) { text = text + " " + get<string>(cats, c); }
+        text = text + "\n";
+        for (let mut c = 0; c < veclen<string>(cats); c = c + 1) { text = text + get<string>(cats, c) + ": " + get<string>(lists, c) + "\n"; }
+        let f = nsFileOpen(manifestPath, "wb");
+        if (!nsFileOk(f)) { return "cannot write " + manifestPath; }
+        let n = len(text);
+        let buf = nsAllocZero(n + 16, 16);
+        for (let mut i = 0; i < n; i = i + 1) { nsWrite8(buf, i, nsCharAt(text, i)); }
+        nsFileWrite(f, buf, n);
+        nsFileClose(f);
+        nsDealloc(buf, n + 16, 16);
+    }
+    if (deny != "") {
+        let mainAtom = lmDefAtom(L, mainId);
+        let mut err = "";
+        for (let mut c = 0; c < veclen<string>(cats); c = c + 1) {
+            let cat = get<string>(cats, c);
+            if (lmDenied(deny, cat)) {
+                err = err + "\n  denied capability '" + cat + "': " + get<string>(firstName, c) + " (libSystem), reached via " + lmChainToImport(L, mainAtom, get<int>(firstId, c), get<string>(firstName, c));
+            }
+        }
+        if (err != "") { return "capability policy violation:" + err; }
+    }
+    return "";
+}
+
+// ---- address resolution & relocation application ----
+
+func lmSymAddr(L: int, os: int) -> int {
+    if (os < 0) { return 0; }
+    let ok = lmg(L, LM_OKIND, os);
+    if (ok == LM_OLOCAL) {
+        let s = lmg(L, LM_OA, os);
+        if (s < 0) { return 0; }
+        let out = lmg(L, LM_SOUT, s);
+        if (out < 0) { return 0; }
+        return lmg(L, LM_OADDR, out) + lmg(L, LM_SOFF, s) + lmg(L, LM_OB, os);
+    }
+    if (ok == LM_OABS) { return lmg(L, LM_OB, os); }
+    if (ok == LM_OGLOBAL) {
+        let id = lmg(L, LM_OA, os);
+        let k = lmg(L, LM_GKIND, id);
+        if (k == LM_LINKER) { return lmg(L, LM_GVAL, id); }
+        if (k == LM_DYLIB) {
+            let st = lmg(L, LM_GSTUB, id);
+            if (st >= 0) { return lmg(L, LM_OADDR, LM_STUBS_SEC) + 12 * st; }
+            return 0;
+        }
+        if (k != LM_DEF) { return 0; }
+        let s = lmg(L, LM_GSEC, id);
+        if (s < 0) { return lmg(L, LM_GVAL, id); }
+        let out = lmg(L, LM_SOUT, s);
+        if (out < 0) { return 0; }
+        return lmg(L, LM_OADDR, out) + lmg(L, LM_SOFF, s) + lmg(L, LM_GVAL, id);
+    }
+    return 0;
+}
+
+func lmIsDylibSym(L: int, os: int) -> bool {
+    if (os < 0 || lmg(L, LM_OKIND, os) != LM_OGLOBAL) { return false; }
+    return lmg(L, LM_GKIND, lmg(L, LM_OA, os)) == LM_DYLIB;
+}
+
+func lmSymIsTls(L: int, os: int) -> bool {
+    if (os < 0) { return false; }
+    let ok = lmg(L, LM_OKIND, os);
+    if (ok == LM_OLOCAL) {
+        let s = lmg(L, LM_OA, os);
+        return s >= 0 && lmg(L, LM_SOUT, s) == LM_TVARS;
+    }
+    if (ok == LM_OGLOBAL) {
+        let id = lmg(L, LM_OA, os);
+        if (lmg(L, LM_GKIND, id) != LM_DEF) { return false; }
+        let s = lmg(L, LM_GSEC, id);
+        return s >= 0 && lmg(L, LM_SOUT, s) == LM_TVARS;
+    }
+    return false;
+}
+
+func lmGotSlotAddr(L: int, os: int) -> int {
+    let ok = lmg(L, LM_OKIND, os);
+    if (ok == LM_OGLOBAL) {
+        let g = lmg(L, LM_GGOT, lmg(L, LM_OA, os));
+        if (g >= 0) { return lmg(L, LM_OADDR, LM_GOT_SEC) + 8 * g; }
+    }
+    for (let mut k = 0; k < lmn(L, LM_GOTS); k = k + 1) {
+        if (lmg(L, LM_GOTS, k) == os) { return lmg(L, LM_OADDR, LM_GOT_SEC) + 8 * k; }
+    }
+    return 0;
+}
+
+func lmOutSegIdx(L: int, out: int) -> int {
+    if (out <= LM_EHFRAME) { return lmg(L, LM_META, 4); }
+    if (out <= LM_INITFUNC) { return lmg(L, LM_META, 5); }
+    return lmg(L, LM_META, 6);
+}
+
+func lmSegStartVa(L: int, out: int) -> int {
+    if (out <= LM_EHFRAME) { return LM_BASE; }
+    if (out <= LM_INITFUNC) { return lmg(L, LM_META, 7); }
+    return lmg(L, LM_META, 8);
+}
+
+func lmRecordRebase(L: int, out: int, va: int) {
+    lmp(L, LM_REBASE_SEG, lmOutSegIdx(L, out));
+    lmp(L, LM_REBASE_OFF, va - lmSegStartVa(L, out));
+}
+
+func lmRecordBind(L: int, out: int, va: int, nameId: int) {
+    lmp(L, LM_BIND_SEG, lmOutSegIdx(L, out));
+    lmp(L, LM_BIND_OFF, va - lmSegStartVa(L, out));
+    lmp(L, LM_BIND_NAME, nameId);
+}
+
+func lmPage(v: int) -> int {
+    if (v >= 0) { return v / 4096; }
+    return (v - 4095) / 4096;
+}
+
+func lmPatchAdrp(img: int, fo: int, siteVa: int, targetVa: int, symLabel: string) -> string {
+    let pages = lmPage(targetVa) - lmPage(siteVa);
+    if (pages < -1048576 || pages > 1048575) {
+        return "macho link: ADRP page displacement out of +-4GB range for " + symLabel;
+    }
+    let w = lmU32(img, fo);
+    lmW32(img, fo, (w & 2667577375) | ((pages & 3) << 29) | (((pages >> 2) & 524287) << 5));
+    return "";
+}
+
+func lmPatchPageOff(img: int, fo: int, targetVa: int, symLabel: string) -> string {
+    let w = lmU32(img, fo);
+    let pageOff = targetVa & 4095;
+    let mut shift = 0;
+    if ((w & 528482304) == 285212672) {
+        // ADD/SUB immediate: unscaled 12-bit offset
+        shift = 0;
+    } else {
+        // LDR/STR unsigned immediate: scale by size (or 16 for 128-bit q)
+        let sz = (w >> 30) & 3;
+        let fp = (w >> 26) & 1;
+        let opc = (w >> 22) & 3;
+        if (fp == 1 && sz == 0 && opc >= 2) { shift = 4; } else { shift = sz; }
+        if (shift > 0 && (pageOff & ((1 << shift) - 1)) != 0) {
+            return "macho link: unaligned PAGEOFF12 access for " + symLabel;
+        }
+    }
+    let imm = (pageOff >> shift) & 4095;
+    lmW32(img, fo, (w & 4290774015) | (imm << 10));
+    return "";
+}
+
+func lmSymLabel(L: int, os: int) -> string {
+    if (os >= 0 && lmg(L, LM_OKIND, os) == LM_OGLOBAL) { return lmText(L, lmg(L, LM_OA, os)); }
+    return "<local>";
+}
+
+func lmApplyRelocs(L: int, s: int, img: int) -> string {
+    let out = lmg(L, LM_SOUT, s);
+    let atomVa = lmg(L, LM_OADDR, out) + lmg(L, LM_SOFF, s);
+    let atomFo = lmg(L, LM_OFILE, out) + lmg(L, LM_SOFF, s);
+    let first = lmg(L, LM_SRF, s);
+    let nr = lmg(L, LM_SRN, s);
+    let mut r = first;
+    while (r < first + nr) {
+        let roff = lmg(L, LM_ROFF, r);
+        let rty = lmg(L, LM_RTYPE, r);
+        let rlen = lmg(L, LM_RLEN, r);
+        let os = lmg(L, LM_RSYM, r);
+        let add = lmg(L, LM_RADD, r);
+        let fo = atomFo + roff;
+        let va = atomVa + roff;
+        let lbl = lmSymLabel(L, os);
+
+        if (rty == LM_R_SUBTRACTOR && r + 1 < first + nr) {
+            let os2 = lmg(L, LM_RSYM, r + 1);
+            let add2 = lmg(L, LM_RADD, r + 1);
+            let val = lmSymAddr(L, os2) + add2 - lmSymAddr(L, os);
+            if (rlen == 3) { nsWrite64(img, fo, val); } else { lmW32(img, fo, val); }
+            r = r + 2;
+            continue;
+        }
+        if (rty == LM_R_UNSIGNED) {
+            if (out == LM_TVARS) {
+                if (roff % 24 == 0) {
+                    // +0: __tlv_bootstrap bind
+                    if (os >= 0 && lmg(L, LM_OKIND, os) == LM_OGLOBAL) {
+                        nsWrite64(img, fo, 0);
+                        lmRecordBind(L, out, va, lmg(L, LM_OA, os));
+                    }
+                } else {
+                    // +16: offset relative to __thread_data/__thread_bss start
+                    let tlsBase = lmg(L, LM_META, 3);
+                    nsWrite64(img, fo, lmSymAddr(L, os) + add - tlsBase);
+                }
+            } else if (lmIsDylibSym(L, os)) {
+                nsWrite64(img, fo, 0);
+                lmRecordBind(L, out, va, lmg(L, LM_OA, os));
+            } else {
+                let target = lmSymAddr(L, os) + add;
+                if (rlen == 3) {
+                    nsWrite64(img, fo, target);
+                    if (out >= LM_GOT_SEC) { lmRecordRebase(L, out, va); }
+                } else {
+                    lmW32(img, fo, target);
+                }
+            }
+        } else if (rty == LM_R_BRANCH26) {
+            let target = lmSymAddr(L, os) + add;
+            let disp = target - va;
+            if ((disp & 3) != 0 || disp < -134217728 || disp > 134217724) {
+                return "macho link: BRANCH26 displacement out of +-128MB or unaligned for " + lbl;
+            }
+            let w = lmU32(img, fo);
+            lmW32(img, fo, (w & 4227858432) | ((disp >> 2) & 67108863));
+        } else if (rty == LM_R_PAGE21) {
+            let mut tv = 0;
+            if (lmIsDylibSym(L, os)) {
+                if (add != 0) { return "macho link: non-zero addend on dylib PAGE21 for " + lbl; }
+                tv = lmGotSlotAddr(L, os);
+            } else {
+                tv = lmSymAddr(L, os) + add;
+            }
+            let err = lmPatchAdrp(img, fo, va, tv, lbl);
+            if (err != "") { return err; }
+        } else if (rty == LM_R_PAGEOFF12) {
+            if (lmIsDylibSym(L, os)) {
+                if (add != 0) { return "macho link: non-zero addend on dylib PAGEOFF12 for " + lbl; }
+                let w = lmU32(img, fo);
+                // Rewrite `add Xd, Xn, #lo12` (0x91000000) to `ldr Xd, [Xn, #got_lo12]` (0xF9400000)
+                if ((w & 4290772992) != 2432696320) {
+                    return "macho link: unsupported PAGEOFF12 instruction for dylib symbol " + lbl;
+                }
+                let gva = lmGotSlotAddr(L, os);
+                lmW32(img, fo, 4181721088 | (((gva & 4095) >> 3) << 10) | (w & 1023));
+            } else {
+                let err = lmPatchPageOff(img, fo, lmSymAddr(L, os) + add, lbl);
+                if (err != "") { return err; }
+            }
+        } else if (rty == LM_R_GOT_PG21) {
+            let err = lmPatchAdrp(img, fo, va, lmGotSlotAddr(L, os), lbl);
+            if (err != "") { return err; }
+        } else if (rty == LM_R_GOT_LO12) {
+            let err = lmPatchPageOff(img, fo, lmGotSlotAddr(L, os), lbl);
+            if (err != "") { return err; }
+        } else if (rty == LM_R_TLVP_PG21) {
+            let mut tv = 0;
+            if (lmSymIsTls(L, os)) { tv = lmSymAddr(L, os) + add; } else { tv = lmGotSlotAddr(L, os); }
+            let err = lmPatchAdrp(img, fo, va, tv, lbl);
+            if (err != "") { return err; }
+        } else if (rty == LM_R_TLVP_LO12) {
+            if (lmSymIsTls(L, os)) {
+                let tv = lmSymAddr(L, os) + add;
+                let w = lmU32(img, fo);
+                // Relax `ldr xR, [xN, #0]` (0xF9400000) to `add xR, xN, #(tv & 4095)` (0x91000000)
+                if ((w & 4290772992) == 4181721088) {
+                    if (((w >> 10) & 4095) != 0) {
+                        return "macho link: non-zero immediate in TLVP_LOAD_PAGEOFF12 ldr for " + lbl;
+                    }
+                    lmW32(img, fo, 2432696320 | ((tv & 4095) << 10) | (w & 1023));
+                } else {
+                    let err = lmPatchPageOff(img, fo, tv, lbl);
+                    if (err != "") { return err; }
+                }
+            } else {
+                let err = lmPatchPageOff(img, fo, lmGotSlotAddr(L, os), lbl);
+                if (err != "") { return err; }
+            }
+        } else if (rty == LM_R_PTR_GOT) {
+            let gva = lmGotSlotAddr(L, os);
+            if (rlen == 3) { nsWrite64(img, fo, gva); } else { lmW32(img, fo, gva - va); }
+        }
+        r = r + 1;
+    }
+    return "";
+}
+
+// ---- __eh_frame selection & emission ----
+
+func lmEhSelect(L: int) -> int {
+    let n = lmn(L, LM_EHREC);
+    let keep = rvFilled(n, 0);
+    for (let mut k = 0; k < n; k = k + 1) {
+        let ci = lmg(L, LM_EHCIE, k);
+        if (ci >= 0) {
+            let mut t = lmg(L, LM_EHTARGET, k);
+            let os = lmg(L, LM_EHSYM, k);
+            if (t < 0 && os >= 0 && lmg(L, LM_OKIND, os) == LM_OGLOBAL) {
+                let gid = lmg(L, LM_OA, os);
+                if (lmg(L, LM_GKIND, gid) == LM_DEF) { t = lmg(L, LM_GSEC, gid); }
+            }
+            if (t >= 0 && lmg(L, LM_SOUT, t) >= 0) {
+                rvSet(keep, k, 1);
+                rvSet(keep, ci, 1);
+            }
+        }
+    }
+    let mut off = 0;
+    for (let mut k = 0; k < n; k = k + 1) {
+        if (rvGet(keep, k) != 0) {
+            lms(L, LM_EHOUT, k, off);
+            off = off + lmg(L, LM_EHLEN, k);
+        }
+    }
+    rvFree(keep);
+    if (off > 0) { off = off + 4; }
+    return off;
+}
+
+func lmEhWrite(L: int, img: int) {
+    let ehVa = lmg(L, LM_OADDR, LM_EHFRAME);
+    let ehFo = lmg(L, LM_OFILE, LM_EHFRAME);
+    for (let mut k = 0; k < lmn(L, LM_EHREC); k = k + 1) {
+        let outOff = lmg(L, LM_EHOUT, k);
+        if (outOff >= 0) {
+            let len = lmg(L, LM_EHLEN, k);
+            nsCopy(lmg(L, LM_EHREC, k) + lmg(L, LM_EHOFF, k), img + ehFo + outOff, len);
+            let ci = lmg(L, LM_EHCIE, k);
+            if (ci >= 0) {
+                let cieOut = lmg(L, LM_EHOUT, ci);
+                lmW32(img, ehFo + outOff + 4, outOff + 4 - cieOut);
+                let funcVa = lmSymAddr(L, lmg(L, LM_EHSYM, k));
+                nsWrite64(img, ehFo + outOff + 8, funcVa - (ehVa + outOff + 8));
+            }
+        }
+    }
+}
+
+// ---- SHA-256 (NIST FIPS 180-4) for ad-hoc LC_CODE_SIGNATURE and deterministic LC_UUID ----
+
+func lmRoR32(x: int, n: int) -> int {
+    let v = x & 4294967295;
+    let hi = (v >> n) & ((1 << (32 - n)) - 1);
+    let lo = (v << (32 - n)) & 4294967295;
+    return hi | lo;
+}
+
+func lmShR32(x: int, n: int) -> int {
+    return (x & 4294967295) >> n;
+}
+
+func lmInitShaK(k: int) {
+    // 64 round constants of SHA-256
+    rvPush(k, 1116352408); rvPush(k, 1899447441); rvPush(k, 3049323471); rvPush(k, 3921009573);
+    rvPush(k, 961987163);  rvPush(k, 1508970993); rvPush(k, 2453635748); rvPush(k, 2870763221);
+    rvPush(k, 3624381080); rvPush(k, 310598401);  rvPush(k, 607225278);  rvPush(k, 1426881987);
+    rvPush(k, 1925078388); rvPush(k, 2162078206); rvPush(k, 2614888103); rvPush(k, 3248222580);
+    rvPush(k, 3835390401); rvPush(k, 4022224774); rvPush(k, 264347078);  rvPush(k, 604807628);
+    rvPush(k, 770255983);  rvPush(k, 1249150122); rvPush(k, 1555081692); rvPush(k, 1996064986);
+    rvPush(k, 2554220882); rvPush(k, 2821834349); rvPush(k, 2952996808); rvPush(k, 3210313671);
+    rvPush(k, 3336571891); rvPush(k, 3584528711); rvPush(k, 113926993);  rvPush(k, 338241895);
+    rvPush(k, 666307205);  rvPush(k, 773529912);  rvPush(k, 1294757372); rvPush(k, 1396182291);
+    rvPush(k, 1695183700); rvPush(k, 1986661051); rvPush(k, 2177026350); rvPush(k, 2456956037);
+    rvPush(k, 2730485921); rvPush(k, 2820302411); rvPush(k, 3259730800); rvPush(k, 3345764771);
+    rvPush(k, 3516065817); rvPush(k, 3600352804); rvPush(k, 4094571909); rvPush(k, 275423344);
+    rvPush(k, 430227734);  rvPush(k, 506948616);  rvPush(k, 659060556);  rvPush(k, 883997877);
+    rvPush(k, 958139571);  rvPush(k, 1322822218); rvPush(k, 1537002063); rvPush(k, 1747873779);
+    rvPush(k, 1955562222); rvPush(k, 2024104815); rvPush(k, 2227730452); rvPush(k, 2361852424);
+    rvPush(k, 2428436474); rvPush(k, 2756734187); rvPush(k, 3204031479); rvPush(k, 3329325298);
+}
+
+func lmShaBlock(h: int, w: int, ktab: int) {
+    for (let mut i = 16; i < 64; i = i + 1) {
+        let w15 = rvGet(w, i - 15);
+        let s0 = lmRoR32(w15, 7) ^ lmRoR32(w15, 18) ^ lmShR32(w15, 3);
+        let w2 = rvGet(w, i - 2);
+        let s1 = lmRoR32(w2, 17) ^ lmRoR32(w2, 19) ^ lmShR32(w2, 10);
+        rvSet(w, i, (rvGet(w, i - 16) + s0 + rvGet(w, i - 7) + s1) & 4294967295);
+    }
+    let mut a = rvGet(h, 0);
+    let mut b = rvGet(h, 1);
+    let mut c = rvGet(h, 2);
+    let mut d = rvGet(h, 3);
+    let mut e = rvGet(h, 4);
+    let mut f = rvGet(h, 5);
+    let mut g = rvGet(h, 6);
+    let mut hh = rvGet(h, 7);
+    for (let mut i = 0; i < 64; i = i + 1) {
+        let s1 = lmRoR32(e, 6) ^ lmRoR32(e, 11) ^ lmRoR32(e, 25);
+        let ch = (e & f) ^ ((e ^ 4294967295) & g);
+        let temp1 = (hh + s1 + ch + rvGet(ktab, i) + rvGet(w, i)) & 4294967295;
+        let s0 = lmRoR32(a, 2) ^ lmRoR32(a, 13) ^ lmRoR32(a, 22);
+        let maj = (a & b) ^ (a & c) ^ (b & c);
+        let temp2 = (s0 + maj) & 4294967295;
+        hh = g; g = f; f = e;
+        e = (d + temp1) & 4294967295;
+        d = c; c = b; b = a;
+        a = (temp1 + temp2) & 4294967295;
+    }
+    rvSet(h, 0, (rvGet(h, 0) + a) & 4294967295);
+    rvSet(h, 1, (rvGet(h, 1) + b) & 4294967295);
+    rvSet(h, 2, (rvGet(h, 2) + c) & 4294967295);
+    rvSet(h, 3, (rvGet(h, 3) + d) & 4294967295);
+    rvSet(h, 4, (rvGet(h, 4) + e) & 4294967295);
+    rvSet(h, 5, (rvGet(h, 5) + f) & 4294967295);
+    rvSet(h, 6, (rvGet(h, 6) + g) & 4294967295);
+    rvSet(h, 7, (rvGet(h, 7) + hh) & 4294967295);
+}
+
+/// Appends the 32-byte SHA-256 digest of buf[off .. off + n) into `out`.
+func lmSha256Into(buf: int, off: int, n: int, out: int, ktab: int, w: int, blk: int) {
+    let h = rvNew();
+    rvPush(h, 1779033703); rvPush(h, 3144134277); rvPush(h, 1013904242); rvPush(h, 2773480762);
+    rvPush(h, 1359893119); rvPush(h, 2600822924); rvPush(h, 528734635);  rvPush(h, 1541459225);
+    let mut pos = 0;
+    while (pos + 64 <= n) {
+        for (let mut j = 0; j < 16; j = j + 1) {
+            let p = off + pos + 4 * j;
+            rvSet(w, j, (nsRead8(buf, p) << 24) | (nsRead8(buf, p + 1) << 16) | (nsRead8(buf, p + 2) << 8) | nsRead8(buf, p + 3));
+        }
+        lmShaBlock(h, w, ktab);
+        pos = pos + 64;
+    }
+    let rem = n - pos;
+    for (let mut j = 0; j < 128; j = j + 1) { rvSet(blk, j, 0); }
+    for (let mut j = 0; j < rem; j = j + 1) { rvSet(blk, j, nsRead8(buf, off + pos + j)); }
+    rvSet(blk, rem, 128);
+    let mut totalBlocks = 1;
+    if (rem >= 56) { totalBlocks = 2; }
+    let bitLen = n * 8;
+    let lAt = totalBlocks * 64 - 8;
+    for (let mut b = 0; b < 8; b = b + 1) { rvSet(blk, lAt + 7 - b, (bitLen >> (b * 8)) & 255); }
+    for (let mut bl = 0; bl < totalBlocks; bl = bl + 1) {
+        for (let mut j = 0; j < 16; j = j + 1) {
+            let p = bl * 64 + 4 * j;
+            rvSet(w, j, (rvGet(blk, p) << 24) | (rvGet(blk, p + 1) << 16) | (rvGet(blk, p + 2) << 8) | rvGet(blk, p + 3));
+        }
+        lmShaBlock(h, w, ktab);
+    }
+    for (let mut i = 0; i < 8; i = i + 1) { lmPutBE32(out, rvGet(h, i)); }
+    rvFree(h);
+}
+
+// ---- driver ----
+
+/// Finds path matching `name` in dirs, or "" if absent.
+func lmFind(dirs: Vec<string>, name: string) -> string {
+    for (let mut d = 0; d < veclen<string>(dirs); d = d + 1) {
+        let p = get<string>(dirs, d) + "/" + name;
+        if (pathExists(p)) { return p; }
+    }
+    return "";
+}
+
+func lmAddGot(L: int, os: int) {
+    let ok = lmg(L, LM_OKIND, os);
+    if (ok == LM_OGLOBAL) {
+        let id = lmg(L, LM_OA, os);
+        if (lmg(L, LM_GGOT, id) < 0) {
+            lms(L, LM_GGOT, id, lmn(L, LM_GOTS));
+            lmp(L, LM_GOTS, os);
+        }
+    } else {
+        for (let mut k = 0; k < lmn(L, LM_GOTS); k = k + 1) {
+            if (lmg(L, LM_GOTS, k) == os) { return; }
+        }
+        lmp(L, LM_GOTS, os);
+    }
+}
+
+func lmAddStub(L: int, id: int) {
+    if (lmg(L, LM_GSTUB, id) < 0) {
+        lms(L, LM_GSTUB, id, lmn(L, LM_STUBS));
+        lmp(L, LM_STUBS, id);
+        // Each stub loads from its GOT entry
+        let os = lmn(L, LM_OKIND);
+        lmp(L, LM_OKIND, LM_OGLOBAL);
+        lmp(L, LM_OA, id);
+        lmp(L, LM_OB, 0);
+        lmAddGot(L, os);
+    }
+}
+
+/// Links objs (Kiln's Mach-O object + runtime objects) against libSystem.B.tbd (+ tbd/*.tbd in
+/// tbdPaths) into an ad-hoc signed macOS arm64 executable at outPath.
+pub func linkMacho(objs: Vec<string>, tbdPaths: Vec<string>, outPath: string, deny: string, manifestPath: string) -> string {
+    let L = rvNew();
+    for (let mut c = 0; c < LM_NCOLS; c = c + 1) { rvPush(L, rvNew()); }
+    for (let mut i = 0; i < 1024; i = i + 1) { lmp(L, LM_NHASH, 0); }
+    for (let mut i = 0; i < 10; i = i + 1) { lmp(L, LM_META, 0); }
+    lms(L, LM_META, 0, nsAllocZero(65536, 16));
+    lms(L, LM_META, 1, LM_BASE);
+    lms(L, LM_META, 2, LM_PAGE);
+    for (let mut k = 0; k < LM_NOUT; k = k + 1) {
+        lmp(L, LM_OSIZE, 0);
+        lmp(L, LM_OADDR, 0);
+        lmp(L, LM_OFILE, 0);
+        lmp(L, LM_OALIGN, 1);
+    }
+
+    for (let mut i = 0; i < veclen<string>(objs); i = i + 1) {
+        let p = get<string>(objs, i);
+        let f = lmRead(p);
+        if (f.addr == 0) { return "cannot read " + p; }
+        let err = lmLoadObj(L, f.addr, p);
+        if (err != "") { return err; }
+    }
+
+    for (let mut i = 0; i < veclen<string>(tbdPaths); i = i + 1) {
+        let err = lmLoadTbd(L, get<string>(tbdPaths, i));
+        if (err != "") { return err; }
+    }
+
+    // Linker-defined symbols + common symbols
+    let mhHdrId = lmName(L, "__mh_execute_header");
+    if (lmg(L, LM_GKIND, mhHdrId) != LM_DEF) {
+        lms(L, LM_GKIND, mhHdrId, LM_LINKER);
+        lms(L, LM_GVAL, mhHdrId, LM_BASE);
+    }
+    let dsoId = lmName(L, "___dso_handle");
+    if (lmg(L, LM_GKIND, dsoId) != LM_DEF) {
+        lms(L, LM_GKIND, dsoId, LM_LINKER);
+        lms(L, LM_GVAL, dsoId, LM_BASE);
+    }
+    for (let mut id = 0; id < lmn(L, LM_GKIND); id = id + 1) {
+        if (lmg(L, LM_GKIND, id) == LM_COMMON) {
+            let s = lmn(L, LM_SSIZE);
+            lmp(L, LM_SDATA, 0);
+            lmp(L, LM_SSIZE, lmg(L, LM_GSIZE, id));
+            lmp(L, LM_SKIND, LM_BSS);
+            lmp(L, LM_SOUT, -1);
+            lmp(L, LM_SOFF, 0);
+            let mut al = lmg(L, LM_GVAL, id);
+            if (al < 1) { al = 1; }
+            lmp(L, LM_SALIGN, al);
+            lmp(L, LM_SRF, 0);
+            lmp(L, LM_SRN, 0);
+            lms(L, LM_GKIND, id, LM_DEF);
+            lms(L, LM_GSEC, id, s);
+            lms(L, LM_GVAL, id, 0);
+        }
+    }
+
+    let mainId = lmName(L, "_main");
+    if (lmg(L, LM_GKIND, mainId) != LM_DEF) { return "no _main"; }
+    lmGc(L, mainId);
+
+    // Verify all referenced symbols are resolved
+    let mut missing = "";
+    let mut nmiss = 0;
+    for (let mut id = 0; id < lmn(L, LM_GKIND); id = id + 1) {
+        if (lmg(L, LM_GKIND, id) == LM_UNDEF && lmg(L, LM_GREF, id) != 0) {
+            nmiss = nmiss + 1;
+            if (nmiss <= 20) { missing = missing + " " + lmText(L, id); }
+        }
+    }
+    if (nmiss > 0) { return "undefined symbols (" + intstr(nmiss) + "):" + missing; }
+
+    if (deny != "" || manifestPath != "") {
+        let caperr = lmCapCheck(L, mainId, deny, manifestPath);
+        if (caperr != "") { return caperr; }
+    }
+
+    // Collect GOT slots and stubs for live relocations
+    for (let mut s = 0; s < lmn(L, LM_SSIZE); s = s + 1) {
+        if (lmg(L, LM_SOUT, s) >= 0) {
+            let first = lmg(L, LM_SRF, s);
+            for (let mut r = first; r < first + lmg(L, LM_SRN, s); r = r + 1) {
+                let rty = lmg(L, LM_RTYPE, r);
+                let os = lmg(L, LM_RSYM, r);
+                if (rty == LM_R_GOT_PG21 || rty == LM_R_GOT_LO12 || rty == LM_R_PTR_GOT) {
+                    lmAddGot(L, os);
+                } else if (rty == LM_R_BRANCH26) {
+                    if (lmIsDylibSym(L, os)) { lmAddStub(L, lmg(L, LM_OA, os)); }
+                } else if (rty == LM_R_PAGE21 || rty == LM_R_PAGEOFF12) {
+                    if (lmIsDylibSym(L, os)) { lmAddGot(L, os); }
+                } else if ((rty == LM_R_TLVP_PG21 || rty == LM_R_TLVP_LO12) && !lmSymIsTls(L, os)) {
+                    lmAddGot(L, os);
+                }
+            }
+        }
+    }
+
+    // Section offsets within each output bucket
+    for (let mut s = 0; s < lmn(L, LM_SSIZE); s = s + 1) {
+        let out = lmg(L, LM_SOUT, s);
+        if (out >= 0) {
+            let al = lmg(L, LM_SALIGN, s);
+            if (al > lmg(L, LM_OALIGN, out)) { lms(L, LM_OALIGN, out, al); }
+            let off = lmAlign(lmg(L, LM_OSIZE, out), al);
+            lms(L, LM_SOFF, s, off);
+            lms(L, LM_OSIZE, out, off + lmg(L, LM_SSIZE, s));
+        }
+    }
+    if (lmn(L, LM_STUBS) > 0) {
+        lms(L, LM_OSIZE, LM_STUBS_SEC, 12 * lmn(L, LM_STUBS));
+        lms(L, LM_OALIGN, LM_STUBS_SEC, 4);
+    }
+    if (lmn(L, LM_GOTS) > 0) {
+        lms(L, LM_OSIZE, LM_GOT_SEC, 8 * lmn(L, LM_GOTS));
+        lms(L, LM_OALIGN, LM_GOT_SEC, 8);
+    }
+    let ehSize = lmEhSelect(L);
+    lms(L, LM_OSIZE, LM_EHFRAME, ehSize);
+    lms(L, LM_OALIGN, LM_EHFRAME, 8);
+
+    // Count non-empty sections per segment to compute exact header + load command size
+    let mut nTextSec = 0;
+    for (let mut k = LM_TEXT; k <= LM_EHFRAME; k = k + 1) {
+        if (lmg(L, LM_OSIZE, k) > 0) { nTextSec = nTextSec + 1; }
+    }
+    let mut nDConstSec = 0;
+    for (let mut k = LM_GOT_SEC; k <= LM_INITFUNC; k = k + 1) {
+        if (lmg(L, LM_OSIZE, k) > 0) { nDConstSec = nDConstSec + 1; }
+    }
+    let mut nDataSec = 0;
+    for (let mut k = LM_DATA; k <= LM_BSS; k = k + 1) {
+        if (lmg(L, LM_OSIZE, k) > 0) { nDataSec = nDataSec + 1; }
+    }
+
+    // Load commands: __PAGEZERO, __TEXT, [__DATA_CONST], [__DATA], __LINKEDIT,
+    // LC_DYLD_INFO_ONLY(48), LC_SYMTAB(24), LC_DYSYMTAB(80), LC_LOAD_DYLINKER(32),
+    // LC_UUID(24), LC_BUILD_VERSION(24), LC_MAIN(24), LC_LOAD_DYLIB(56), LC_CODE_SIGNATURE(16)
+    let mut ncmds = 12;
+    let mut sizeofcmds = 72 + (72 + 80 * nTextSec) + 72 + 48 + 24 + 80 + 32 + 24 + 24 + 24 + 56 + 16;
+    if (nDConstSec > 0) {
+        ncmds = ncmds + 1;
+        sizeofcmds = sizeofcmds + 72 + 80 * nDConstSec;
+    }
+    if (nDataSec > 0) {
+        ncmds = ncmds + 1;
+        sizeofcmds = sizeofcmds + 72 + 80 * nDataSec;
+    }
+    let hdrEnd = lmAlign(32 + sizeofcmds, 16);
+
+    // Segment indices (0 = __PAGEZERO, 1 = __TEXT, ...)
+    let mut segNext = 2;
+    lms(L, LM_META, 4, 1);
+    if (nDConstSec > 0) { lms(L, LM_META, 5, segNext); segNext = segNext + 1; } else { lms(L, LM_META, 5, -1); }
+    if (nDataSec > 0) { lms(L, LM_META, 6, segNext); segNext = segNext + 1; } else { lms(L, LM_META, 6, -1); }
+
+    // Layout __TEXT segment (starts at fileoff 0, vmaddr LM_BASE)
+    let mut va = LM_BASE + hdrEnd;
+    let mut fo = hdrEnd;
+    for (let mut k = LM_TEXT; k <= LM_EHFRAME; k = k + 1) {
+        let sz = lmg(L, LM_OSIZE, k);
+        if (sz > 0) {
+            let al = lmg(L, LM_OALIGN, k);
+            va = lmAlign(va, al);
+            fo = lmAlign(fo, al);
+            lms(L, LM_OADDR, k, va);
+            lms(L, LM_OFILE, k, fo);
+            va = va + sz;
+            fo = fo + sz;
+        }
+    }
+    let textVmSize = lmAlign(va - LM_BASE, LM_PAGE);
+    let textFileSize = textVmSize;
+    va = LM_BASE + textVmSize;
+    fo = textFileSize;
+
+    // Layout __DATA_CONST segment
+    let dconstVmStart = va;
+    let dconstFileStart = fo;
+    lms(L, LM_META, 7, dconstVmStart);
+    if (nDConstSec > 0) {
+        for (let mut k = LM_GOT_SEC; k <= LM_INITFUNC; k = k + 1) {
+            let sz = lmg(L, LM_OSIZE, k);
+            if (sz > 0) {
+                let al = lmg(L, LM_OALIGN, k);
+                va = lmAlign(va, al);
+                fo = lmAlign(fo, al);
+                lms(L, LM_OADDR, k, va);
+                lms(L, LM_OFILE, k, fo);
+                va = va + sz;
+                fo = fo + sz;
+            }
+        }
+        va = dconstVmStart + lmAlign(va - dconstVmStart, LM_PAGE);
+        fo = dconstFileStart + lmAlign(fo - dconstFileStart, LM_PAGE);
+    }
+    let dconstVmSize = va - dconstVmStart;
+    let dconstFileSize = fo - dconstFileStart;
+
+    // Layout __DATA segment
+    let dataVmStart = va;
+    let dataFileStart = fo;
+    lms(L, LM_META, 8, dataVmStart);
+    let mut tlsBaseVa = 0;
+    if (nDataSec > 0) {
+        for (let mut k = LM_DATA; k <= LM_TDATA; k = k + 1) {
+            let sz = lmg(L, LM_OSIZE, k);
+            if (sz > 0) {
+                let al = lmg(L, LM_OALIGN, k);
+                va = lmAlign(va, al);
+                fo = lmAlign(fo, al);
+                lms(L, LM_OADDR, k, va);
+                lms(L, LM_OFILE, k, fo);
+                va = va + sz;
+                fo = fo + sz;
+            }
+        }
+        let dataFileEnd = fo;
+        for (let mut k = LM_TBSS; k <= LM_BSS; k = k + 1) {
+            let sz = lmg(L, LM_OSIZE, k);
+            if (sz > 0) {
+                let al = lmg(L, LM_OALIGN, k);
+                va = lmAlign(va, al);
+                lms(L, LM_OADDR, k, va);
+                lms(L, LM_OFILE, k, 0);
+                va = va + sz;
+            }
+        }
+        if (lmg(L, LM_OSIZE, LM_TDATA) > 0) { tlsBaseVa = lmg(L, LM_OADDR, LM_TDATA); } else if (lmg(L, LM_OSIZE, LM_TBSS) > 0) { tlsBaseVa = lmg(L, LM_OADDR, LM_TBSS); }
+        va = dataVmStart + lmAlign(va - dataVmStart, LM_PAGE);
+        fo = dataFileStart + lmAlign(dataFileEnd - dataFileStart, LM_PAGE);
+    }
+    lms(L, LM_META, 3, tlsBaseVa);
+    let dataVmSize = va - dataVmStart;
+    let dataFileSize = fo - dataFileStart;
+
+    let linkeditVmStart = va;
+    let linkeditFileStart = fo;
+    let preLinkeditSize = linkeditFileStart;
+
+    // Allocate image buffer up to __LINKEDIT start, copy section bytes, build stubs/GOT/relocs
+    let img = nsAllocZero(preLinkeditSize + 16, 16);
+    for (let mut s = 0; s < lmn(L, LM_SSIZE); s = s + 1) {
+        let out = lmg(L, LM_SOUT, s);
+        if (out >= 0 && out != LM_TBSS && out != LM_BSS && lmg(L, LM_SDATA, s) != 0) {
+            nsCopy(lmg(L, LM_SDATA, s), img + lmg(L, LM_OFILE, out) + lmg(L, LM_SOFF, s), lmg(L, LM_SSIZE, s));
+        }
+    }
+
+    // Populate __TEXT,__stubs (12 bytes per stub: adrp x16, got; ldr x16, [x16, got]; br x16)
+    let stubsFo = lmg(L, LM_OFILE, LM_STUBS_SEC);
+    let stubsVa = lmg(L, LM_OADDR, LM_STUBS_SEC);
+    for (let mut k = 0; k < lmn(L, LM_STUBS); k = k + 1) {
+        let id = lmg(L, LM_STUBS, k);
+        let gslot = lmg(L, LM_GGOT, id);
+        let gva = lmg(L, LM_OADDR, LM_GOT_SEC) + 8 * gslot;
+        let sva = stubsVa + 12 * k;
+        let sfo = stubsFo + 12 * k;
+        let pages = lmPage(gva) - lmPage(sva);
+        let imm = ((gva & 4095) >> 3) & 4095;
+        lmW32(img, sfo, 2415919104 | ((pages & 3) << 29) | (((pages >> 2) & 524287) << 5) | 16);
+        lmW32(img, sfo + 4, 4181721088 | (imm << 10) | (16 << 5) | 16);
+        lmW32(img, sfo + 8, 3592355840 | (16 << 5));
+    }
+
+    // Populate __DATA_CONST,__got (dyld bind for dylib symbols, rebase for local symbols)
+    let gotFo = lmg(L, LM_OFILE, LM_GOT_SEC);
+    let gotVa = lmg(L, LM_OADDR, LM_GOT_SEC);
+    for (let mut k = 0; k < lmn(L, LM_GOTS); k = k + 1) {
+        let os = lmg(L, LM_GOTS, k);
+        if (lmIsDylibSym(L, os)) {
+            nsWrite64(img, gotFo + 8 * k, 0);
+            lmRecordBind(L, LM_GOT_SEC, gotVa + 8 * k, lmg(L, LM_OA, os));
+        } else {
+            nsWrite64(img, gotFo + 8 * k, lmSymAddr(L, os));
+            lmRecordRebase(L, LM_GOT_SEC, gotVa + 8 * k);
+        }
+    }
+
+    // Apply all relocations (and record data rebases/TLV binds)
+    for (let mut s = 0; s < lmn(L, LM_SSIZE); s = s + 1) {
+        let out = lmg(L, LM_SOUT, s);
+        if (out >= 0 && out != LM_TBSS && out != LM_BSS) {
+            let err = lmApplyRelocs(L, s, img);
+            if (err != "") { return err; }
+        }
+    }
+    if (ehSize > 0) { lmEhWrite(L, img); }
+
+    // Build __LINKEDIT contents: rebase opcodes, bind opcodes, nlist_64, indirect syms, strtab
+    let le = rvNew();
+
+    // 1. Rebase opcodes (LC_DYLD_INFO_ONLY)
+    let rebaseOff = linkeditFileStart + rvLen(le);
+    if (lmn(L, LM_REBASE_SEG) > 0) {
+        rvPush(le, 17);                 // REBASE_OPCODE_SET_TYPE_IMM(1 = POINTER)
+        for (let mut i = 0; i < lmn(L, LM_REBASE_SEG); i = i + 1) {
+            rvPush(le, 32 | lmg(L, LM_REBASE_SEG, i));
+            lmULeb(le, lmg(L, LM_REBASE_OFF, i));
+            rvPush(le, 81);             // REBASE_OPCODE_DO_REBASE_IMM_TIMES(1)
+        }
+        rvPush(le, 0);                  // REBASE_OPCODE_DONE
+    }
+    while (rvLen(le) % 8 != 0) { rvPush(le, 0); }
+    let rebaseSize = linkeditFileStart + rvLen(le) - rebaseOff;
+
+    // 2. Bind opcodes (LC_DYLD_INFO_ONLY, ordinal 1 = libSystem.B.dylib)
+    let bindOff = linkeditFileStart + rvLen(le);
+    if (lmn(L, LM_BIND_SEG) > 0) {
+        rvPush(le, 17);                 // BIND_OPCODE_SET_DYLIB_ORDINAL_IMM(1)
+        rvPush(le, 81);                 // BIND_OPCODE_SET_TYPE_IMM(1 = POINTER)
+        for (let mut i = 0; i < lmn(L, LM_BIND_SEG); i = i + 1) {
+            let nm = lmText(L, lmg(L, LM_BIND_NAME, i));
+            rvPush(le, 64);             // BIND_OPCODE_SET_SYMBOL_TRAILING_FLAGS_IMM(0)
+            for (let mut c = 0; c < len(nm); c = c + 1) { rvPush(le, rtcharat(nm, c)); }
+            rvPush(le, 0);
+            rvPush(le, 112 | lmg(L, LM_BIND_SEG, i));   // BIND_OPCODE_SET_SEGMENT_AND_OFFSET_ULEB
+            lmULeb(le, lmg(L, LM_BIND_OFF, i));
+            rvPush(le, 144);            // BIND_OPCODE_DO_BIND
+        }
+        rvPush(le, 0);                  // BIND_OPCODE_DONE
+    }
+    while (rvLen(le) % 8 != 0) { rvPush(le, 0); }
+    let bindSize = linkeditFileStart + rvLen(le) - bindOff;
+
+    // 3. Symbol table (1-based section index map in executable)
+    let secOrd = rvFilled(LM_NOUT, 0);
+    let mut ord = 1;
+    for (let mut k = LM_TEXT; k <= LM_EHFRAME; k = k + 1) {
+        if (lmg(L, LM_OSIZE, k) > 0) { rvSet(secOrd, k, ord); ord = ord + 1; }
+    }
+    for (let mut k = LM_GOT_SEC; k <= LM_INITFUNC; k = k + 1) {
+        if (lmg(L, LM_OSIZE, k) > 0) { rvSet(secOrd, k, ord); ord = ord + 1; }
+    }
+    for (let mut k = LM_DATA; k <= LM_BSS; k = k + 1) {
+        if (lmg(L, LM_OSIZE, k) > 0) { rvSet(secOrd, k, ord); ord = ord + 1; }
+    }
+
+    let strip = env("SALIVO_STRIP", "") == "1";
+    let strtab = rvNew();
+    rvPush(strtab, 32);
+    rvPush(strtab, 0);
+    let symRecs = rvNew();
+    let undefMap = rvFilled(lmn(L, LM_GKIND), -1);
+    let mut nLoc = 0;
+    let mut nExt = 0;
+    let mut nUndef = 0;
+    if (!strip) {
+        for (let mut pass = 0; pass < 2; pass = pass + 1) {
+            for (let mut q = 0; q < lmn(L, LM_FSEC); q = q + 1) {
+                let s = lmg(L, LM_FSEC, q);
+                let out = lmg(L, LM_SOUT, s);
+                let isExt = lmg(L, LM_FEXT, q);
+                let mut keep = out >= 0 && isExt == pass;
+                if (keep && isExt == 1) {
+                    let id = lmg(L, LM_FNAME, q);
+                    keep = lmg(L, LM_GKIND, id) == LM_DEF && lmg(L, LM_GSEC, id) == s && lmg(L, LM_GVAL, id) == lmg(L, LM_FVAL, q);
+                }
+                if (keep) {
+                    let nm = lmText(L, lmg(L, LM_FNAME, q));
+                    let noff = rvLen(strtab);
+                    for (let mut c = 0; c < len(nm); c = c + 1) { rvPush(strtab, rtcharat(nm, c)); }
+                    rvPush(strtab, 0);
+                    lmPut(symRecs, noff, 4);
+                    if (isExt == 1) { rvPush(symRecs, 15); nExt = nExt + 1; } else { rvPush(symRecs, 14); nLoc = nLoc + 1; }
+                    rvPush(symRecs, rvGet(secOrd, out));
+                    lmPut(symRecs, 0, 2);
+                    lmPut(symRecs, lmg(L, LM_OADDR, out) + lmg(L, LM_SOFF, s) + lmg(L, LM_FVAL, q), 8);
+                }
+            }
+        }
+    }
+    // Undef symbols (always needed for indirect symbol table entries)
+    for (let mut id = 0; id < lmn(L, LM_GKIND); id = id + 1) {
+        if (lmg(L, LM_GKIND, id) == LM_DYLIB && (lmg(L, LM_GSTUB, id) >= 0 || lmg(L, LM_GGOT, id) >= 0)) {
+            rvSet(undefMap, id, nLoc + nExt + nUndef);
+            let nm = lmText(L, id);
+            let noff = rvLen(strtab);
+            for (let mut c = 0; c < len(nm); c = c + 1) { rvPush(strtab, rtcharat(nm, c)); }
+            rvPush(strtab, 0);
+            lmPut(symRecs, noff, 4);
+            rvPush(symRecs, 1);         // N_UNDF | N_EXT
+            rvPush(symRecs, 0);
+            lmPut(symRecs, 256, 2);     // ordinal 1 << 8
+            lmPut(symRecs, 0, 8);
+            nUndef = nUndef + 1;
+        }
+    }
+    let nsyms = nLoc + nExt + nUndef;
+    let symoff = linkeditFileStart + rvLen(le);
+    for (let mut i = 0; i < rvLen(symRecs); i = i + 1) { rvPush(le, rvGet(symRecs, i)); }
+    rvFree(symRecs);
+
+    // 4. Indirect symbol table (stubs first, then GOT)
+    let indirectSymOff = linkeditFileStart + rvLen(le);
+    let nIndirect = lmn(L, LM_STUBS) + lmn(L, LM_GOTS);
+    for (let mut k = 0; k < lmn(L, LM_STUBS); k = k + 1) {
+        let idx = rvGet(undefMap, lmg(L, LM_STUBS, k));
+        lmPut(le, idx, 4);
+    }
+    for (let mut k = 0; k < lmn(L, LM_GOTS); k = k + 1) {
+        let os = lmg(L, LM_GOTS, k);
+        if (lmIsDylibSym(L, os)) {
+            lmPut(le, rvGet(undefMap, lmg(L, LM_OA, os)), 4);
+        } else {
+            lmPut(le, 2147483648, 4);   // INDIRECT_SYMBOL_LOCAL (0x80000000)
+        }
+    }
+    if (nIndirect % 2 != 0) { lmPut(le, 0, 4); }
+    rvFree(undefMap);
+
+    // 5. String table
+    let stroff = linkeditFileStart + rvLen(le);
+    for (let mut i = 0; i < rvLen(strtab); i = i + 1) { rvPush(le, rvGet(strtab, i)); }
+    while ((linkeditFileStart + rvLen(le)) % 16 != 0) { rvPush(le, 0); }
+    let strsize = linkeditFileStart + rvLen(le) - stroff;
+    rvFree(strtab);
+
+    // Compute exact LC_CODE_SIGNATURE offsets (16-byte aligned at end of __LINKEDIT)
+    let codeLimit = linkeditFileStart + rvLen(le);
+    let ident = "salivo-output";
+    let nCodeSlots = (codeLimit + 4095) / 4096;
+    let cdSize = 88 + len(ident) + 1 + nCodeSlots * 32;
+    let sigSize = lmAlign(20 + cdSize, 16);
+    let linkeditFilesize = codeLimit - linkeditFileStart + sigSize;
+    let linkeditVmsize = lmAlign(linkeditFilesize, LM_PAGE);
+
+    // Emit Mach-O 64 header + Load Commands into img[0 .. hdrEnd)
+    let mainAddr = lmg(L, LM_OADDR, LM_TEXT) + lmg(L, LM_SOFF, lmDefAtom(L, mainId)) + lmg(L, LM_GVAL, mainId);
+    let h = rvNew();
+    lmPut(h, 4277009103, 4);            // MH_MAGIC_64
+    lmPut(h, 16777228, 4);              // CPU_TYPE_ARM64
+    lmPut(h, 0, 4);                     // CPU_SUBTYPE_ARM64_ALL
+    lmPut(h, 2, 4);                     // MH_EXECUTE
+    lmPut(h, ncmds, 4);
+    lmPut(h, sizeofcmds, 4);
+    let mut mhFlags = 2097285;          // MH_NOUNDEFS | MH_DYLDLINK | MH_TWOLEVEL | MH_PIE (0x200085)
+    if (lmg(L, LM_OSIZE, LM_TVARS) > 0) { mhFlags = mhFlags | 8388608; } // MH_HAS_TLV_DESCRIPTORS (0x800000)
+    lmPut(h, mhFlags, 4);
+    lmPut(h, 0, 4);
+
+    // __PAGEZERO
+    lmPut(h, 25, 4); lmPut(h, 72, 4);
+    lmPutFixed(h, "__PAGEZERO", 16);
+    lmPut(h, 0, 8); lmPut(h, LM_BASE, 8); lmPut(h, 0, 8); lmPut(h, 0, 8);
+    lmPut(h, 0, 4); lmPut(h, 0, 4); lmPut(h, 0, 4); lmPut(h, 0, 4);
+
+    // __TEXT
+    lmPut(h, 25, 4); lmPut(h, 72 + 80 * nTextSec, 4);
+    lmPutFixed(h, "__TEXT", 16);
+    lmPut(h, LM_BASE, 8); lmPut(h, textVmSize, 8); lmPut(h, 0, 8); lmPut(h, textFileSize, 8);
+    lmPut(h, 5, 4); lmPut(h, 5, 4); lmPut(h, nTextSec, 4); lmPut(h, 0, 4);
+    for (let mut k = LM_TEXT; k <= LM_EHFRAME; k = k + 1) {
+        let sz = lmg(L, LM_OSIZE, k);
+        if (sz > 0) {
+            let mut sn = "__text";
+            let mut fl = 2147484672;
+            let mut r1 = 0;
+            let mut r2 = 0;
+            if (k == LM_STUBS_SEC) { sn = "__stubs"; fl = 2147484680; r1 = 0; r2 = 12; }
+            else if (k == LM_CSTR) { sn = "__cstring"; fl = 2; }
+            else if (k == LM_RCONST) { sn = "__const"; fl = 0; }
+            else if (k == LM_EHFRAME) { sn = "__eh_frame"; fl = 0; }
+            lmPutFixed(h, sn, 16);
+            lmPutFixed(h, "__TEXT", 16);
+            lmPut(h, lmg(L, LM_OADDR, k), 8);
+            lmPut(h, sz, 8);
+            lmPut(h, lmg(L, LM_OFILE, k), 4);
+            let mut al = lmg(L, LM_OALIGN, k);
+            let mut lg2 = 0;
+            while (al > 1) { lg2 = lg2 + 1; al = al / 2; }
+            lmPut(h, lg2, 4);
+            lmPut(h, 0, 4); lmPut(h, 0, 4);
+            lmPut(h, fl, 4);
+            lmPut(h, r1, 4); lmPut(h, r2, 4); lmPut(h, 0, 4);
+        }
+    }
+
+    // __DATA_CONST
+    if (nDConstSec > 0) {
+        lmPut(h, 25, 4); lmPut(h, 72 + 80 * nDConstSec, 4);
+        lmPutFixed(h, "__DATA_CONST", 16);
+        lmPut(h, dconstVmStart, 8); lmPut(h, dconstVmSize, 8); lmPut(h, dconstFileStart, 8); lmPut(h, dconstFileSize, 8);
+        lmPut(h, 3, 4); lmPut(h, 3, 4); lmPut(h, nDConstSec, 4); lmPut(h, 16, 4);   // SG_READ_ONLY
+        for (let mut k = LM_GOT_SEC; k <= LM_INITFUNC; k = k + 1) {
+            let sz = lmg(L, LM_OSIZE, k);
+            if (sz > 0) {
+                let mut sn = "__const";
+                let mut fl = 0;
+                let mut r1 = 0;
+                if (k == LM_GOT_SEC) { sn = "__got"; fl = 6; r1 = lmn(L, LM_STUBS); }
+                else if (k == LM_INITFUNC) { sn = "__mod_init_func"; fl = 9; }
+                lmPutFixed(h, sn, 16);
+                lmPutFixed(h, "__DATA_CONST", 16);
+                lmPut(h, lmg(L, LM_OADDR, k), 8);
+                lmPut(h, sz, 8);
+                lmPut(h, lmg(L, LM_OFILE, k), 4);
+                let mut al = lmg(L, LM_OALIGN, k);
+                let mut lg2 = 0;
+                while (al > 1) { lg2 = lg2 + 1; al = al / 2; }
+                lmPut(h, lg2, 4);
+                lmPut(h, 0, 4); lmPut(h, 0, 4);
+                lmPut(h, fl, 4);
+                lmPut(h, r1, 4); lmPut(h, 0, 4); lmPut(h, 0, 4);
+            }
+        }
+    }
+
+    // __DATA
+    if (nDataSec > 0) {
+        lmPut(h, 25, 4); lmPut(h, 72 + 80 * nDataSec, 4);
+        lmPutFixed(h, "__DATA", 16);
+        lmPut(h, dataVmStart, 8); lmPut(h, dataVmSize, 8); lmPut(h, dataFileStart, 8); lmPut(h, dataFileSize, 8);
+        lmPut(h, 3, 4); lmPut(h, 3, 4); lmPut(h, nDataSec, 4); lmPut(h, 0, 4);
+        for (let mut k = LM_DATA; k <= LM_BSS; k = k + 1) {
+            let sz = lmg(L, LM_OSIZE, k);
+            if (sz > 0) {
+                let mut sn = "__data";
+                let mut fl = 0;
+                if (k == LM_TVARS) { sn = "__thread_vars"; fl = 19; }
+                else if (k == LM_TDATA) { sn = "__thread_data"; fl = 17; }
+                else if (k == LM_TBSS) { sn = "__thread_bss"; fl = 18; }
+                else if (k == LM_BSS) { sn = "__bss"; fl = 1; }
+                lmPutFixed(h, sn, 16);
+                lmPutFixed(h, "__DATA", 16);
+                lmPut(h, lmg(L, LM_OADDR, k), 8);
+                lmPut(h, sz, 8);
+                lmPut(h, lmg(L, LM_OFILE, k), 4);
+                let mut al = lmg(L, LM_OALIGN, k);
+                let mut lg2 = 0;
+                while (al > 1) { lg2 = lg2 + 1; al = al / 2; }
+                lmPut(h, lg2, 4);
+                lmPut(h, 0, 4); lmPut(h, 0, 4);
+                lmPut(h, fl, 4);
+                lmPut(h, 0, 12);
+            }
+        }
+    }
+
+    // __LINKEDIT
+    lmPut(h, 25, 4); lmPut(h, 72, 4);
+    lmPutFixed(h, "__LINKEDIT", 16);
+    lmPut(h, linkeditVmStart, 8); lmPut(h, linkeditVmsize, 8);
+    lmPut(h, linkeditFileStart, 8); lmPut(h, linkeditFilesize, 8);
+    lmPut(h, 1, 4); lmPut(h, 1, 4); lmPut(h, 0, 4); lmPut(h, 0, 4);
+
+    // LC_DYLD_INFO_ONLY (0x80000022 = 2147483682)
+    lmPut(h, 2147483682, 4); lmPut(h, 48, 4);
+    if (rebaseSize > 0) { lmPut(h, rebaseOff, 4); lmPut(h, rebaseSize, 4); } else { lmPut(h, 0, 8); }
+    if (bindSize > 0) { lmPut(h, bindOff, 4); lmPut(h, bindSize, 4); } else { lmPut(h, 0, 8); }
+    lmPut(h, 0, 24);                    // weak_bind, lazy_bind, export
+
+    // LC_SYMTAB (0x2)
+    lmPut(h, 2, 4); lmPut(h, 24, 4);
+    lmPut(h, symoff, 4); lmPut(h, nsyms, 4); lmPut(h, stroff, 4); lmPut(h, strsize, 4);
+
+    // LC_DYSYMTAB (0xB)
+    lmPut(h, 11, 4); lmPut(h, 80, 4);
+    lmPut(h, 0, 4); lmPut(h, nLoc, 4);
+    lmPut(h, nLoc, 4); lmPut(h, nExt, 4);
+    lmPut(h, nLoc + nExt, 4); lmPut(h, nUndef, 4);
+    lmPut(h, 0, 24);
+    lmPut(h, indirectSymOff, 4); lmPut(h, nIndirect, 4);
+    lmPut(h, 0, 16);
+
+    // LC_LOAD_DYLINKER (0xE)
+    lmPut(h, 14, 4); lmPut(h, 32, 4); lmPut(h, 12, 4);
+    lmPutFixed(h, "/usr/lib/dyld", 20);
+
+    // LC_UUID (0x1B = 27) - deterministic placeholder patched after pre-sig SHA-256
+    let uuidPos = rvLen(h) + 8;
+    lmPut(h, 27, 4); lmPut(h, 24, 4);
+    lmPut(h, 0, 16);
+
+    // LC_BUILD_VERSION (0x32 = 50)
+    lmPut(h, 50, 4); lmPut(h, 24, 4);
+    lmPut(h, 1, 4);                     // PLATFORM_MACOS
+    lmPut(h, 851968, 4);                // minos 13.0.0
+    lmPut(h, 851968, 4);                // sdk 13.0.0
+    lmPut(h, 0, 4);
+
+    // LC_MAIN (0x80000028 = 2147483688)
+    lmPut(h, 2147483688, 4); lmPut(h, 24, 4);
+    lmPut(h, mainAddr - LM_BASE, 8);
+    lmPut(h, 0, 8);
+
+    // LC_LOAD_DYLIB (0xC = 12)
+    lmPut(h, 12, 4); lmPut(h, 56, 4); lmPut(h, 24, 4);
+    lmPut(h, 2, 4); lmPut(h, 86835200, 4); lmPut(h, 65536, 4);
+    lmPutFixed(h, "/usr/lib/libSystem.B.dylib", 32);
+
+    // LC_CODE_SIGNATURE (0x1D = 29)
+    lmPut(h, 29, 4); lmPut(h, 16, 4);
+    lmPut(h, codeLimit, 4); lmPut(h, sigSize, 4);
+
+    for (let mut i = 0; i < rvLen(h); i = i + 1) { nsWrite8(img, i, rvGet(h, i)); }
+    rvFree(h);
+
+    // Assemble pre-signature flat buffer [0 .. codeLimit)
+    let fullBuf = nsAllocZero(codeLimit + sigSize + 16, 16);
+    nsCopy(img, fullBuf, preLinkeditSize);
+    for (let mut i = 0; i < rvLen(le); i = i + 1) { nsWrite8(fullBuf, linkeditFileStart + i, rvGet(le, i)); }
+    rvFree(le);
+    nsDealloc(img, preLinkeditSize + 16, 16);
+
+    // SHA-256 helpers for deterministic LC_UUID + ad-hoc LC_CODE_SIGNATURE
+    let ktab = rvNew();
+    lmInitShaK(ktab);
+    let shaW = rvFilled(64, 0);
+    let shaBlk = rvFilled(128, 0);
+
+    // Deterministic UUID hashed from section payload/reloc-patched bytes [hdrEnd .. linkeditFileStart)
+    let uuidBytes = rvNew();
+    let mut uuidSpan = linkeditFileStart - hdrEnd;
+    if (uuidSpan <= 0) { uuidSpan = codeLimit; }
+    lmSha256Into(fullBuf, hdrEnd, uuidSpan, uuidBytes, ktab, shaW, shaBlk);
+    for (let mut i = 0; i < 16; i = i + 1) { nsWrite8(fullBuf, uuidPos + i, rvGet(uuidBytes, i)); }
+    // RFC 4122 version 4 / variant bits
+    nsWrite8(fullBuf, uuidPos + 6, (nsRead8(fullBuf, uuidPos + 6) & 15) | 64);
+    nsWrite8(fullBuf, uuidPos + 8, (nsRead8(fullBuf, uuidPos + 8) & 63) | 128);
+    rvFree(uuidBytes);
+
+    // Build CS_SuperBlob + CS_CodeDirectory (big-endian)
+    let sig = rvNew();
+    lmPutBE32(sig, 4208856256);         // CSMAGIC_EMBEDDED_SIGNATURE (0xFADE0CC0)
+    lmPutBE32(sig, 20 + cdSize);        // SuperBlob length
+    lmPutBE32(sig, 1);                  // count = 1
+    lmPutBE32(sig, 0);                  // CSSLOT_CODEDIRECTORY
+    lmPutBE32(sig, 20);                 // offset to CodeDirectory
+
+    // CodeDirectory (version 0x20400, 88-byte fixed header)
+    lmPutBE32(sig, 4208856066);         // CSMAGIC_CODEDIRECTORY (0xFADE0C02)
+    lmPutBE32(sig, cdSize);
+    lmPutBE32(sig, 132096);             // version 0x20400
+    lmPutBE32(sig, 131074);             // CS_ADHOC (0x2) | CS_LINKER_SIGNED (0x20000)
+    lmPutBE32(sig, 88 + len(ident) + 1);    // hashOffset
+    lmPutBE32(sig, 88);                 // identOffset
+    lmPutBE32(sig, 0);                  // nSpecialSlots
+    lmPutBE32(sig, nCodeSlots);
+    lmPutBE32(sig, codeLimit);
+    rvPush(sig, 32);                    // hashSize = 32
+    rvPush(sig, 2);                     // hashType = SHA256
+    rvPush(sig, 0);                     // platform
+    rvPush(sig, 12);                    // pageSize = log2(4096) = 12
+    lmPutBE32(sig, 0);                  // spare2
+    lmPutBE32(sig, 0);                  // scatterOffset
+    lmPutBE32(sig, 0);                  // teamOffset
+    lmPutBE32(sig, 0);                  // spare3
+    lmPutBE64(sig, 0);                  // codeLimit64
+    lmPutBE64(sig, 0);                  // execSegBase
+    lmPutBE64(sig, textFileSize);       // execSegLimit
+    lmPutBE64(sig, 1);                  // execSegFlags (CS_EXECSEG_MAIN_BINARY)
+    for (let mut i = 0; i < len(ident); i = i + 1) { rvPush(sig, rtcharat(ident, i)); }
+    rvPush(sig, 0);
+    for (let mut slot = 0; slot < nCodeSlots; slot = slot + 1) {
+        let off = slot * 4096;
+        let mut chunk = 4096;
+        if (off + chunk > codeLimit) { chunk = codeLimit - off; }
+        lmSha256Into(fullBuf, off, chunk, sig, ktab, shaW, shaBlk);
+    }
+    while (rvLen(sig) < sigSize) { rvPush(sig, 0); }
+    for (let mut i = 0; i < sigSize; i = i + 1) { nsWrite8(fullBuf, codeLimit + i, rvGet(sig, i)); }
+
+    let outFile = nsFileOpen(outPath, "wb");
+    if (!nsFileOk(outFile)) { return "cannot write " + outPath; }
+    nsFileWrite(outFile, fullBuf, codeLimit + sigSize);
+    nsFileClose(outFile);
+
+    rvFree(sig); rvFree(ktab); rvFree(shaW); rvFree(shaBlk); rvFree(secOrd);
+    nsDealloc(fullBuf, codeLimit + sigSize + 16, 16);
+    for (let mut c = 0; c < LM_NCOLS; c = c + 1) { rvFree(rvGet(L, c)); }
+    rvFree(L);
+    return "";
+}

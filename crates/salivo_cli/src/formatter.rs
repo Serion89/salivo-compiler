@@ -1083,6 +1083,11 @@ impl Formatter {
                     AssignmentOperator::MulAssign => "*=",
                     AssignmentOperator::DivAssign => "/=",
                     AssignmentOperator::ModAssign => "%=",
+                    AssignmentOperator::ShlAssign => "<<=",
+                    AssignmentOperator::ShrAssign => ">>=",
+                    AssignmentOperator::AndAssign => "&=",
+                    AssignmentOperator::OrAssign => "|=",
+                    AssignmentOperator::XorAssign => "^=",
                 };
                 format!("{} {} {}", target, op, value)
             }

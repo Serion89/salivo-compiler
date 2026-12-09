@@ -120,6 +120,17 @@ pub fn format_semantic_error(source: &str, err: &SemanticError, line_offset: usi
                 name, name, actual_decl
             )
         }
+        salivo_common::error::SemanticErrorKind::ImmutableLetFieldWrite { name, decl_line } => {
+            let actual_decl = if *decl_line > line_offset {
+                *decl_line - line_offset
+            } else {
+                *decl_line
+            };
+            format!(
+                "a field of '{}' is assigned here but '{}' is declared immutable: declare it 'let mut {}' (declared on line {})",
+                name, name, name, actual_decl
+            )
+        }
         _ => err.kind.to_string(),
     };
     format!(

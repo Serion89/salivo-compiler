@@ -402,6 +402,8 @@ pub fn host_target_triple() -> &'static str {
         "aarch64-apple-darwin"
     } else if cfg!(target_os = "macos") {
         "x86_64-apple-darwin"
+    } else if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
+        "aarch64-unknown-linux-gnu"
     } else {
         "x86_64-unknown-linux-gnu"
     }
@@ -753,6 +755,8 @@ pub fn run_bootstrap(options: BootstrapOptions) -> Result<(), CompilerError> {
         "arm64-apple-darwin"
     } else if cfg!(target_os = "macos") {
         "x86_64-apple-darwin"
+    } else if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
+        "aarch64-unknown-linux-gnu"
     } else {
         "x86_64-unknown-linux-gnu"
     };
@@ -1324,7 +1328,7 @@ pub func endOf(s: Seg) -> Pt {
 
 pub func containerStructs() -> int {
     let mut v = vecNew<Pt>();
-    let p = Pt { x: 1, y: 2 };
+    let mut p = Pt { x: 1, y: 2 };
     v = push<Pt>(v, p);
     p.x = 9;
     let mut e = get<Pt>(v, 0);
@@ -2057,7 +2061,7 @@ pub func main() -> int {{
             "schema_version": "1.0.0",
             "stage": "Stage 35.4",
             "status": status,
-            "target_triple": if cfg!(windows) { "x86_64-pc-windows-msvc" } else { "x86_64-unknown-linux-gnu" },
+            "target_triple": host_target_triple(),
             "timestamp_utc": release_timestamp,
             "bootstrap_chain": ["C0", "C1", "C2", "C3"],
             "convergence": {

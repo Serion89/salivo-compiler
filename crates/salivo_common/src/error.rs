@@ -10,6 +10,8 @@ pub enum LexErrorKind {
     UnterminatedComment,
     InvalidCharacter(char),
     InvalidEscapeSequence(char),
+    /// A malformed number literal or identifier; the text is the whole message.
+    Malformed(String),
 }
 
 impl fmt::Display for LexErrorKind {
@@ -21,6 +23,7 @@ impl fmt::Display for LexErrorKind {
             LexErrorKind::InvalidEscapeSequence(c) => {
                 write!(f, "Invalid escape sequence: '\\{}'", c)
             }
+            LexErrorKind::Malformed(msg) => write!(f, "{}", msg),
         }
     }
 }
@@ -114,6 +117,11 @@ pub enum SemanticErrorKind {
     InvalidAssignmentTarget,
     ConstantReassignment(String),
     ImmutableLetReassignment {
+        name: String,
+        decl_line: usize,
+    },
+    /// `p.x = v` where `p` is a plain `let` binding
+    ImmutableLetFieldWrite {
         name: String,
         decl_line: usize,
     },
@@ -277,6 +285,11 @@ impl fmt::Display for SemanticErrorKind {
             SemanticErrorKind::TypeMismatch { expected, found } => write!(f, "Type mismatch: expected '{}', found '{}'", expected, found),
             SemanticErrorKind::InvalidAssignmentTarget => write!(f, "Invalid assignment target"),
             SemanticErrorKind::ConstantReassignment(name) => write!(f, "Cannot reassign to constant '{}'", name),
+            SemanticErrorKind::ImmutableLetFieldWrite { name, decl_line } => write!(
+                f,
+                "a field of '{}' is assigned here but '{}' is declared immutable: declare it 'let mut {}' (declared on line {})",
+                name, name, name, decl_line
+            ),
             SemanticErrorKind::ImmutableLetReassignment { name, decl_line } => write!(
                 f,
                 "'{}' is reassigned here but declared immutable: declare it 'let mut {}' (declared on line {})",

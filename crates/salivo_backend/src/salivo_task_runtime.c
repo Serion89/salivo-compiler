@@ -5275,14 +5275,9 @@ static DWORD WINAPI salivo_os_thread_proc(LPVOID param) {
     long long arg = g_os_threads[slot_idx].arg_ptr;
     SALIVO_THREAD_ENTER();
     
-    long long res = 0;
-    if (arg != 0) {
-        salivo_fn_arg f = (salivo_fn_arg)(intptr_t)fn_addr;
-        res = f(arg);
-    } else {
-        salivo_fn_noarg f = (salivo_fn_noarg)(intptr_t)fn_addr;
-        res = f();
-    }
+    /* always pass the argument (0 included): a function taking one must not read a stale register */
+    salivo_fn_arg f = (salivo_fn_arg)(intptr_t)fn_addr;
+    long long res = f(arg);
     
     SALIVO_THREAD_EXIT();
     g_os_threads[slot_idx].result = res;
@@ -5301,14 +5296,9 @@ static void* salivo_os_thread_proc(void* param) {
     long long arg = g_os_threads[slot_idx].arg_ptr;
     SALIVO_THREAD_ENTER();
     
-    long long res = 0;
-    if (arg != 0) {
-        salivo_fn_arg f = (salivo_fn_arg)(intptr_t)fn_addr;
-        res = f(arg);
-    } else {
-        salivo_fn_noarg f = (salivo_fn_noarg)(intptr_t)fn_addr;
-        res = f();
-    }
+    /* always pass the argument (0 included): a function taking one must not read a stale register */
+    salivo_fn_arg f = (salivo_fn_arg)(intptr_t)fn_addr;
+    long long res = f(arg);
     
     SALIVO_THREAD_EXIT();
     g_os_threads[slot_idx].result = res;

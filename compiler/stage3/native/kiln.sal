@@ -12,7 +12,7 @@ module compiler.stage3.native.kiln;
 ><salivo.std.collections::{Vec, vecNew, push, get, veclen};
 
 ><salivo.std.io::{readStr, writeStr};
-><salivo.std.fs::{removeFile};
+><salivo.std.fs::{pathExists, removeFile};
 ><salivo.std.process::{system};
 ><compiler.stage3.native.lir_verify::{lirVerify};
 ><compiler.stage3.native.lir_opt::{loOptimize};
@@ -24,9 +24,11 @@ module compiler.stage3.native.kiln;
 ><compiler.stage3.native.coff_writer::{coffWrite};
 ><compiler.stage3.native.link_pe::{linkPe};
 ><compiler.stage3.native.link_elf::{linkElf, leIsMusl};
-><compiler.stage3.native.isel_a64::{aiModule, AI_FUNW};
+><compiler.stage3.native.isel_a64::{aiModule, aiModuleMacos, AI_FUNW};
 ><compiler.stage3.native.elf_writer::{elfWrite};
-><compiler.stage3.native.sys::{nsSplit};
+><compiler.stage3.native.macho_writer::{machoWrite};
+><compiler.stage3.native.link_macho::{linkMacho};
+><compiler.stage3.native.sys::{nsSplit, nsDirList};
 ><compiler.stage3.native.rawvec::{rvNew, rvGet, rvPush, rvFree};
 
 func knLower(c: int) -> int {
@@ -256,6 +258,118 @@ pub func kilnLinkElf(obj: string, runtimeObjs: Vec<string>, dirs: Vec<string>, x
     if (cr.is_ok) { cert = cr.value; }
     removeFile(obj + ".cert");
     return linkElf(objs, dirs, x64, outPath, env("SALIVO_DENY", ""), env("SALIVO_CAP_MANIFEST", ""), cert);
+}
+
+/// Writes an Apple arm64 Mach-O object for the IR at llPath to objPath; returns "" or an error.
+pub func kilnBuildMachoObject(llPath: string, objPath: string) -> string {
+    let read = readStr(llPath);
+    if (!read.is_ok) { return "cannot read " + llPath; }
+    let r = llLift(read.value);
+    if (r.err != "") { return "lowering: " + r.err; }
+    let opt = env("SALIVO_KILN_OPT", "1") != "0";
+    if (!opt || env("SALIVO_KILN_VERIFY", "") == "1") {
+        let verr = lirVerify(r.m);
+        if (verr != "") { return "LIR verifier: " + verr; }
+    }
+    if (opt) {
+        loOptimize(r.m, false);
+        let oerr = lirVerify(r.m);
+        if (oerr != "") { return "LIR verifier after optimization: " + oerr; }
+    }
+    let xa = aiModuleMacos(r.m);
+    if (xa.err != "") { return "code generation: " + xa.err; }
+    let want = knWanted();
+    let mut led = LedgerOut { text: "", mainStack: -1, taskStack: -1, heap: -1 };
+    let mut sigN = vecNew<string>();
+    let mut sigA = vecNew<int>();
+    let mut sigF = vecNew<int>();
+    let mut indS = vecNew<int>();
+    let mut indC = vecNew<int>();
+    if (want) {
+        let frames = knFrames(r.m, xa.s, true);
+        led = ledgerBuild(r.m, frames, knAllowance(), "arm64-macos");
+        rvFree(frames);
+        sigN = knSigNames(r.m);
+        sigA = knSigArgs(r.m, true);
+        sigF = knFnSigs(r.m);
+        indS = knIndSigs(r.m);
+        indC = knIndCounts(r.m);
+    }
+    let werr = machoWrite(r.m, xa.s, objPath);
+    lirModuleFree(r.m);
+    if (werr != "" || !want) { return werr; }
+    let cert = knCertify(led, objPath, false, false, sigN, sigA, sigF, indS, indC);
+    if (knIsErr(cert)) { return slice(cert, 1, len(cert)); }
+    writeStr(objPath + ".cert", cert);
+    return "";
+}
+
+/// Target architecture on macOS: "arm64" or "".
+pub func kilnMacosArch() -> string {
+    let mut arch = env("SALIVO_TARGET_TRIPLE", "");
+    if (arch == "") {
+        let probe = env("TEMP", "/tmp") + "/.kiln_macos_arch";
+        system("uname -m > \"" + probe + "\"");
+        let text = readStr(probe);
+        removeFile(probe);
+        if (text.is_ok) { arch = text.value; }
+    }
+    if ((len(arch) >= 5 && slice(arch, 0, 5) == "arm64") || (len(arch) >= 7 && slice(arch, 0, 7) == "aarch64")) { return "arm64"; }
+    return "";
+}
+
+func knAddTbdDir(out: Vec<string>, dir: string) -> Vec<string> {
+    let mut res = out;
+    let list = nsDirList(dir);
+    if (list == "") { return res; }
+    let names = nsSplit(list, "\n");
+    for (let mut i = 0; i < veclen<string>(names); i = i + 1) {
+        let nm = get<string>(names, i);
+        if (len(nm) > 4 && slice(nm, len(nm) - 4, len(nm)) == ".tbd") {
+            res = push<string>(res, dir + "/" + nm);
+        }
+    }
+    return res;
+}
+
+/// Text stubs (.tbd) for libSystem from SALIVO_SYSROOT or the macOS SDK (xcrun --show-sdk-path).
+pub func kilnMacosTbdPaths(scratch: string) -> Vec<string> {
+    let mut out = vecNew<string>();
+    let sysroot = env("SALIVO_SYSROOT", "");
+    if (sysroot != "") {
+        if (pathExists(sysroot + "/libSystem.B.tbd")) {
+            out = push<string>(out, sysroot + "/libSystem.B.tbd");
+        } else if (pathExists(sysroot + "/libSystem.tbd")) {
+            out = push<string>(out, sysroot + "/libSystem.tbd");
+        }
+        out = knAddTbdDir(out, sysroot + "/tbd");
+        return out;
+    }
+    let tmp = scratch + ".sdk.txt";
+    removeFile(tmp);
+    system("xcrun --show-sdk-path > \"" + tmp + "\"");
+    let read = readStr(tmp);
+    removeFile(tmp);
+    if (!read.is_ok) { return out; }
+    let mut sdk = read.value;
+    while (len(sdk) > 0 && (rtcharat(sdk, len(sdk) - 1) == 10 || rtcharat(sdk, len(sdk) - 1) == 13 || rtcharat(sdk, len(sdk) - 1) == 32)) {
+        sdk = slice(sdk, 0, len(sdk) - 1);
+    }
+    if (sdk == "") { return out; }
+    if (pathExists(sdk + "/usr/lib/libSystem.B.tbd")) {
+        out = push<string>(out, sdk + "/usr/lib/libSystem.B.tbd");
+    }
+    out = knAddTbdDir(out, sdk + "/usr/lib/system");
+    return out;
+}
+
+/// Links Kiln's Mach-O object with the runtime objects and .tbd stubs into a signed macOS arm64 executable.
+pub func kilnLinkMacho(obj: string, runtimeObjs: Vec<string>, tbdPaths: Vec<string>, outPath: string) -> string {
+    let mut objs = vecNew<string>();
+    objs = push<string>(objs, obj);
+    for (let mut i = 0; i < veclen<string>(runtimeObjs); i = i + 1) { objs = push<string>(objs, get<string>(runtimeObjs, i)); }
+    removeFile(obj + ".cert");
+    return linkMacho(objs, tbdPaths, outPath, env("SALIVO_DENY", ""), env("SALIVO_CAP_MANIFEST", ""));
 }
 
 // ---- Ledger and machine-code certificate (SALIVO_BUDGET=path, SALIVO_CERTIFY=1) ----
