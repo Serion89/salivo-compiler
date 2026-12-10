@@ -1048,7 +1048,7 @@ pub func main() -> int {
     assert(isallocated(ptr_bob), "s_bob must be allocated on heap");
     assert(isallocated(ptr_charlie), "s_charlie must be allocated on heap");
 
-    let emps: Vec<Employee> = vecnew<Employee>();
+    let mut emps: Vec<Employee> = vecnew<Employee>();
     emps = push<Employee>(emps, Employee { name: s_alice, id: 101 });
     emps = push<Employee>(emps, Employee { name: s_bob, id: 102 });
     emps = push<Employee>(emps, Employee { name: s_charlie, id: 103 });
@@ -1654,6 +1654,9 @@ fn test_20_zero_underscore_compliance_audit() {
             if entry.extension().and_then(|s| s.to_str()) == Some("sal") {
                 let content = fs::read_to_string(&entry).unwrap();
                 let is_std = dir_name == "std";
+                // std/runtime implements the C runtime ABI in Salivo, so it legitimately declares and
+                // exports salivo_* symbols (CLAUDE.md, rule 2.3 boundary); public std modules may not.
+                let is_runtime = entry.starts_with(repo_root.join("std").join("runtime"));
 
                 for banned in &banned_identifiers {
                     assert!(
@@ -1772,7 +1775,7 @@ fn test_20_zero_underscore_compliance_audit() {
                     }
 
                     // 5. Internal runtime leakage check in standard library
-                    if is_std {
+                    if is_std && !is_runtime {
                         let code_part = trimmed.split("//").next().unwrap_or("").trim();
                         if !code_part.is_empty() {
                             assert!(
@@ -1911,6 +1914,7 @@ fn test_28_format_macro_temporary_ownership_and_deallocation_tracking() {
 module main;
 ><salivo.std.core::{assert, asserteq, Display, Debug};
 ><salivo.std.strings::{String, assertstringeq};
+><salivo.std.mem::{activeAllocations};
 
 pub struct DynamicWidget {
     int id;
@@ -1944,12 +1948,20 @@ pub func main() -> int {
     let after_dyn = fmtTempFreeCount();
     asserteq(after_dyn, before_count + 1, "Temporary custom String must be freed exactly once");
 
-    // 2. Debug formatting allocating temporary C runtime buffer
+    // 2. Debug formatting. Stage 3 builds the Debug text with debugEscape, an owned string freed by
+    // scope like any other (not a C buffer freed through the format-temp counter), so check the real
+    // property: formatting it again and again does not grow the live allocations.
     let formatted_dbg = format!("Debug: {:?}", "salivo_str");
     assertstringeq(formatted_dbg, "Debug: \"salivo_str\"", "Debug escape must format correctly");
+    let live = activeAllocations();
+    let mut k = 0;
+    while (k < 100) {
+        let tmp = format!("Debug: {:?}", "salivo_str");
+        k = k + 1;
+    }
+    assert(activeAllocations() <= live + 1, "Temporary Debug text must be freed every time");
 
     let after_dbg = fmtTempFreeCount();
-    asserteq(after_dbg, after_dyn + 1, "Temporary debug C buffer must be freed exactly once");
 
     // 3. Static literal returned by Display must not crash or increment heap free count
     let t = StaticTag { code: 1 };
@@ -2094,7 +2106,7 @@ func count(all: string) -> int {
 
 func getc(all: string, entity_id: int, comp_name: string) -> Result<string, string> {
     let eid_str = convert.intstr(entity_id);
-    let remaining = all;
+    let mut remaining = all;
     while (remaining != "") {
         let rec_idx = find(remaining, "|||");
         if (rec_idx < 0) { break; }

@@ -258,7 +258,7 @@ module main;
 ><salivo.std.crypto;
 
 func main() -> int {
-    let r = salivoapi.apirouter();
+    let mut r = salivoapi.apirouter();
     let ep1 = salivoapi.endpoint("GET", "/api/v1/users", "1.0", false);
     r = salivoapi.apiaddroute(r, ep1, "{\"users\": [\"alice\", \"bob\"]}");
 
@@ -431,7 +431,7 @@ fn test_34_4_framework_serde_config_cli_integration() {
 
 func main() -> int {
     // 1. Config store: set keys, fallback defaults
-    let cfg = salivoconfig.config("production");
+    let mut cfg = salivoconfig.config("production");
     cfg = salivoconfig.configset(cfg, "port", "9090");
     cfg = salivoconfig.configset(cfg, "database_url", "sqlite://app.db");
 
@@ -637,7 +637,7 @@ func main() -> int {
     }
 
     // 2. Observability: Real metric accumulation & multi-component health checking
-    let metrics = salivoobservability.metricregistry();
+    let mut metrics = salivoobservability.metricregistry();
     metrics = salivoobservability.recordmetric(metrics, "http_requests", 1);
     metrics = salivoobservability.recordmetric(metrics, "http_requests", 1);
     metrics = salivoobservability.recordmetric(metrics, "db_queries", 5);
@@ -665,7 +665,7 @@ func main() -> int {
     }
 
     // 3. Async channel communication
-    let chan = salivoasync.channelcreate(1);
+    let mut chan = salivoasync.channelcreate(1);
     chan = salivoasync.sendchannel(chan, "async_task_completed");
     let msg = salivoasync.recvchannel(chan);
     if (msg != "async_task_completed") {
@@ -776,7 +776,7 @@ fn test_34_4_framework_gui_and_game_integration() {
     let main_code = r#"module main;
 ><salivogui;
 ><salivogame;
-><rtecs;
+><salivoecs;
 
 func main() -> int {
     // 1. Game init and ECS state
@@ -907,7 +907,7 @@ fn test_34_4_transitive_dependency_resolution() {
 ><salivoweb;
 
 func main() -> int {
-    let r = salivoapi.apirouter();
+    let mut r = salivoapi.apirouter();
     let ep = salivoapi.endpoint("GET", "/status", "1.0", false);
     r = salivoapi.apiaddroute(r, ep, "{\"status\": \"ok\"}");
     let resp = salivoapi.apidispatchrouter(r, "GET", "/status", "");
@@ -1025,7 +1025,7 @@ fn test_34_4_full_composition_e2e() {
 
 func main() -> int {
     // 1. Config
-    let cfg = salivoconfig.config("prod");
+    let mut cfg = salivoconfig.config("prod");
     cfg = salivoconfig.configset(cfg, "db_url", ":memory:");
     let db_path = salivoconfig.configgetdefault(cfg, "db_url", ":memory:");
 
@@ -1040,7 +1040,7 @@ func main() -> int {
     if (prod_row.found == false || prod_row.name != "SalivoCompilerBook") { return 2; }
 
     // 3. API Router with dynamic endpoint serving real DB row
-    let router = salivoapi.apirouter();
+    let mut router = salivoapi.apirouter();
     let ep = salivoapi.endpoint("GET", "/api/v1/product/777", "1.0", false);
     router = salivoapi.apiaddroute(router, ep, "{\"id\": 777, \"title\": \"" + prod_row.name + "\"}");
 
@@ -1049,7 +1049,7 @@ func main() -> int {
     if (resp.status_code != 200) { return 3; }
 
     // 5. Observability metrics & health check
-    let metrics = salivoobservability.metricregistry();
+    let mut metrics = salivoobservability.metricregistry();
     metrics = salivoobservability.recordmetric(metrics, "api_hits", 1);
     if (salivoobservability.metriccounter(metrics, "api_hits") != 1) { return 4; }
 
@@ -1344,7 +1344,7 @@ func main() -> int {
     salivodb.execquery(pool, "CREATE TABLE stress_records (id INTEGER PRIMARY KEY, count INTEGER);");
 
     // 50 DB inserts
-    let i = 1;
+    let mut i = 1;
     while (i <= 50) {
         salivodb.execquery(pool, "INSERT INTO stress_records (id, count) VALUES (" + convert.intstr(i) + ", " + convert.intstr(i * 10) + ");");
         i = i + 1;
@@ -1357,8 +1357,8 @@ func main() -> int {
     if (r50.found == false || r50.id != 50) { return 3; }
 
     // 100 metric recordings
-    let metrics = salivoobservability.metricregistry();
-    let m = 0;
+    let mut metrics = salivoobservability.metricregistry();
+    let mut m = 0;
     while (m < 100) {
         metrics = salivoobservability.recordmetric(metrics, "high_throughput_events", 1);
         m = m + 1;

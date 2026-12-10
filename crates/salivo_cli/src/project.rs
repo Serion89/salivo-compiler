@@ -95,14 +95,21 @@ pub fn load_workspace(root: &Path) -> Result<Workspace, CompilerError> {
     }
 
     // Path dependencies that are not members (building one member, or a package outside a
-    // workspace): load them too, so their sources are there to compile
+    // workspace), and registry dependencies `spm install` placed in <root>/packages/<name>: load
+    // them too, so their sources are there to compile
     loop {
         let mut missing = Vec::new();
         for pkg in packages.values() {
             for (dep_name, dep) in pkg.manifest.dependencies.iter().flatten() {
+                if packages.contains_key(dep_name) {
+                    continue;
+                }
                 if let Some(rel) = dep.get_path() {
-                    if !packages.contains_key(dep_name) {
-                        missing.push((dep_name.clone(), pkg.path.join(rel)));
+                    missing.push((dep_name.clone(), pkg.path.join(rel)));
+                } else {
+                    let installed = root.join("packages").join(dep_name);
+                    if installed.join("salivo.toml").is_file() {
+                        missing.push((dep_name.clone(), installed));
                     }
                 }
             }

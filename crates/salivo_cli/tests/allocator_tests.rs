@@ -99,12 +99,12 @@ module main;
 func main() -> int {
     let ptr = mem.allocate(64, 8);
     if (ptr == 0) { return 1; }
-    let i = 0;
+    let mut i = 0;
     while (i < 64) {
         mem.writebyte(ptr, i, (i + 10) % 256);
         i = i + 1;
     }
-    let j = 0;
+    let mut j = 0;
     while (j < 64) {
         let b = mem.readbyte(ptr, j);
         let expected = (j + 10) % 256;
@@ -245,7 +245,7 @@ module main;
 ><salivo.std.mem;
 
 func main() -> int {
-    let i = 0;
+    let mut i = 0;
     while (i < 100) {
         let size = (i + 1) * 8;
         let ptr = mem.allocate(size, 8);

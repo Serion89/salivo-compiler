@@ -239,6 +239,41 @@ fn has_module_declaration(content: &str) -> bool {
     false
 }
 
+/// The package stem a `><header` names, with the official prefixes removed (`salivoasync` -> `async`)
+fn package_header_stem(header: &str) -> &str {
+    if let Some(suffix) = header.strip_prefix("salivo_") {
+        suffix
+    } else if let Some(suffix) = header.strip_prefix("@salivo/") {
+        suffix
+    } else if let Some(suffix) = header.strip_prefix("@salivostd/") {
+        suffix
+    } else if let Some(suffix) = header.strip_prefix("salivostd_") {
+        suffix
+    } else if let Some(suffix) = header.strip_prefix("salivo.") {
+        suffix
+    } else if let Some(suffix) = header.strip_prefix("salivo") {
+        if suffix.is_empty() {
+            header
+        } else {
+            suffix
+        }
+    } else {
+        header
+    }
+}
+
+/// Marks the packages whose source is already joined (their `module` declarations) as loaded, so
+/// the header resolver does not add them a second time from packages/
+fn mark_joined_packages(src: &str, loaded: &mut HashSet<String>) {
+    for line in src.lines() {
+        if let Some(rest) = line.trim().strip_prefix("module ") {
+            if let Some(name) = rest.trim().strip_suffix(';') {
+                loaded.insert(format!("pkg_{}", package_header_stem(name.trim())));
+            }
+        }
+    }
+}
+
 fn resolve_on_demand_headers(
     headers: &[String],
     std_dir: &Path,
@@ -292,25 +327,7 @@ fn resolve_on_demand_headers(
         }
 
         // 2. Check if it's an official package header
-        let pkg_stem = if let Some(suffix) = header.strip_prefix("salivo_") {
-            suffix
-        } else if let Some(suffix) = header.strip_prefix("@salivo/") {
-            suffix
-        } else if let Some(suffix) = header.strip_prefix("@salivostd/") {
-            suffix
-        } else if let Some(suffix) = header.strip_prefix("salivostd_") {
-            suffix
-        } else if let Some(suffix) = header.strip_prefix("salivo.") {
-            suffix
-        } else if let Some(suffix) = header.strip_prefix("salivo") {
-            if suffix.is_empty() {
-                header.as_str()
-            } else {
-                suffix
-            }
-        } else {
-            header.as_str()
-        };
+        let pkg_stem = package_header_stem(header);
 
         let pkg_stem_hyphen = pkg_stem.replace('_', "-");
 
@@ -955,6 +972,7 @@ pub fn build(
                 for dep_name in &pkg.dependencies {
                     if let Some(dep_pkg) = workspace.packages.get(dep_name) {
                         let dep_src = get_package_source(dep_pkg)?;
+                        mark_joined_packages(&dep_src, &mut loaded_modules);
                         all_headers.extend(extract_header_imports(&dep_src));
                         combined.push_str(&dep_src);
                     }
@@ -1321,8 +1339,8 @@ pub fn check(file: &str, verbose: bool) -> Result<(), CompilerError> {
         let base_prelude = get_base_prelude(&std_dir)?;
 
         for pkg_name in workspace.build_order {
-            // registry dependencies appear in the build order but are not workspace packages:
-            // they are checked as part of the packages that import them (like the build loops)
+            // a registry dependency that is not installed in packages/ is not a workspace package:
+            // it is checked as part of the packages that import it (like the build loops)
             let Some(pkg) = workspace.packages.get(&pkg_name) else {
                 continue;
             };
@@ -1338,6 +1356,7 @@ pub fn check(file: &str, verbose: bool) -> Result<(), CompilerError> {
             for dep_name in &pkg.dependencies {
                 if let Some(dep_pkg) = workspace.packages.get(dep_name) {
                     let dep_src = get_package_source(dep_pkg)?;
+                    mark_joined_packages(&dep_src, &mut loaded_modules);
                     all_headers.extend(extract_header_imports(&dep_src));
                     combined.push_str(&dep_src);
                 }

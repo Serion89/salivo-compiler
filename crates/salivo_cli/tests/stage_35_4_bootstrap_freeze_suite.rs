@@ -206,6 +206,8 @@ fn test_03_bootstrap_1_compilation_success() {
     let output = sf_command()
         .arg("build")
         .arg(&stage3_dir)
+        .arg("--compiler")
+        .arg("rust")
         .arg("-O")
         .arg("3")
         .output()
@@ -247,6 +249,8 @@ fn test_04_bootstrap_1_execution_and_self_compilation() {
         let output = sf_command()
             .arg("build")
             .arg(&stage3_dir)
+            .arg("--compiler")
+            .arg("rust")
             .arg("-O")
             .arg("3")
             .output()
@@ -1284,6 +1288,8 @@ fn test_20_stage_3_semantic_fail_closed_regression_suite() {
         let output = sf_command()
             .arg("build")
             .arg(&stage3_dir)
+            .arg("--compiler")
+            .arg("rust")
             .arg("-O")
             .arg("3")
             .output()
@@ -3035,8 +3041,14 @@ pub func main() -> int {
         ll_13e.contains("fcmp oge double"),
         "Fix 13 Test E: Must contain 'fcmp oge double'"
     );
+    // Only main's body: the program also links the Salivo runtime, whose integer compares use icmp
+    let main_13e = ll_13e
+        .split("define i32 @main(")
+        .nth(1)
+        .and_then(|body| body.split("\n}").next())
+        .expect("main must be defined in the IR");
     assert!(
-        !ll_13e.contains("icmp slt i64 %v_"),
+        !main_13e.contains("icmp slt i64 %v_"),
         "Fix 13 Test E: Float comparisons must never use integer icmp"
     );
 
@@ -3166,6 +3178,8 @@ fn test_21_stage_3_backend_fail_closed_regression_suite() {
         let output = sf_command()
             .arg("build")
             .arg(&stage3_dir)
+            .arg("--compiler")
+            .arg("rust")
             .arg("-O")
             .arg("3")
             .output()
@@ -3418,6 +3432,8 @@ fn test_22_stage_3_typed_function_abi_regression_suite() {
         let output = sf_command()
             .arg("build")
             .arg(&stage3_dir)
+            .arg("--compiler")
+            .arg("rust")
             .arg("-O")
             .arg("3")
             .output()
@@ -3876,6 +3892,8 @@ fn test_23_stage_3_struct_layout_and_field_abi_regression_suite() {
         let output = sf_command()
             .arg("build")
             .arg(&stage3_dir)
+            .arg("--compiler")
+            .arg("rust")
             .arg("-O")
             .arg("3")
             .output()
@@ -5235,9 +5253,10 @@ fn test_27_stage_3_self_hosting_language_semantics_regression_suite() {
     // Float literals keep their value
     let (code, _, ll) = run_program("float_literal", "module t;\npub func main() -> int {\n    let f: float = 1.5;\n    let g: float = f + 1.25;\n    if (g > 2.7) {\n        if (g < 2.8) {\n            return 7;\n        }\n    }\n    return 1;\n}\n");
     assert_eq!(code, Some(7), "1.5 + 1.25 must equal 2.75");
+    // 1.5 and 1.25 as their exact IEEE-754 bit patterns (0x3FF8000000000000, 0x3FF4000000000000)
     assert!(
-        ll.contains("call double @strtod("),
-        "float literal must be materialized from its text"
+        ll.contains("4609434218613702656") && ll.contains("4608308318706860032"),
+        "float literal must be materialized as its exact IEEE-754 bits"
     );
 
     // String literals passed to String parameters are owned temporaries destroyed after the call

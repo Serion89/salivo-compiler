@@ -166,11 +166,11 @@ module main;
 ><salivo.std.collections::{Vec, vecnew, push, get, veclen, capacity};
 
 pub func main() -> int {
-    let v: Vec<int> = vecnew<int>();
+    let mut v: Vec<int> = vecnew<int>();
     asserteq(veclen<int>(v), 0, "Initial len should be 0");
     asserteq(capacity<int>(v), 8, "Initial capacity should be 8");
 
-    let i = 0;
+    let mut i = 0;
     while (i < 100) {
         v = push<int>(v, i * 2);
         i = i + 1;
@@ -179,7 +179,7 @@ pub func main() -> int {
     asserteq(veclen<int>(v), 100, "Len should be 100");
     assert(capacity<int>(v) >= 100, "Capacity should be >= 100");
 
-    let j = 0;
+    let mut j = 0;
     while (j < 100) {
         asserteq(get<int>(v, j), j * 2, "Element value must match");
         j = j + 1;
@@ -216,7 +216,7 @@ module main;
 ><salivo.std.collections::{Vec, vecnew, veccap, push, pop, clear, reserve, veclen, capacity, empty};
 
 pub func main() -> int {
-    let v: Vec<int> = veccap<int>(16);
+    let mut v: Vec<int> = veccap<int>(16);
     asserteq(capacity<int>(v), 16, "Capacity should be 16");
     assert(empty<int>(v), "Should be empty");
 
@@ -369,7 +369,7 @@ pub func main() -> int {
     drop<bool>(true);
 
     // 2. Direct drop<T> on standalone Vec frees backing buffer
-    let standalone: Vec<int> = vecnew<int>();
+    let mut standalone: Vec<int> = vecnew<int>();
     standalone = push<int>(standalone, 999);
     let s_buf = standalone.buffer_address;
     assert(isallocated(s_buf), "standalone buffer must be allocated before drop");
@@ -377,7 +377,7 @@ pub func main() -> int {
     assert(!isallocated(s_buf), "standalone buffer must be deallocated after drop");
 
     // 3. Vector of structs
-    let people: Vec<Person> = vecnew<Person>();
+    let mut people: Vec<Person> = vecnew<Person>();
     people = push<Person>(people, Person { name: "Alice", age: 30 });
     people = push<Person>(people, Person { name: "Bob", age: 25 });
     let p_buf = people.buffer_address;
@@ -388,15 +388,15 @@ pub func main() -> int {
     asserteq(p0.age, 30, "p0 age should be 30");
 
     // 4. Nested vectors (Vec<Vec<int>>)
-    let matrix: Vec<Vec<int>> = vecnew<Vec<int>>();
-    let row1: Vec<int> = vecnew<int>();
+    let mut matrix: Vec<Vec<int>> = vecnew<Vec<int>>();
+    let mut row1: Vec<int> = vecnew<int>();
     row1 = push<int>(row1, 100);
     row1 = push<int>(row1, 200);
     let r1_buf = row1.buffer_address;
     assert(isallocated(r1_buf), "row1 buffer must be allocated");
     matrix = push<Vec<int>>(matrix, row1);
 
-    let row2: Vec<int> = vecnew<int>();
+    let mut row2: Vec<int> = vecnew<int>();
     row2 = push<int>(row2, 300);
     let r2_buf = row2.buffer_address;
     assert(isallocated(r2_buf), "row2 buffer must be allocated");
@@ -433,10 +433,10 @@ pub func main() -> int {
     assert(!isallocated(m_buf), "matrix buffer must be deallocated after vecdrop");
 
     // 7. Direct drop<Vec<Vec<int>>> (proves recursive element destruction by compiler drop<Vec<T>>)
-    let nested_grid: Vec<Vec<int>> = vecnew<Vec<int>>();
-    let sub_row_a: Vec<int> = vecnew<int>();
+    let mut nested_grid: Vec<Vec<int>> = vecnew<Vec<int>>();
+    let mut sub_row_a: Vec<int> = vecnew<int>();
     sub_row_a = push<int>(sub_row_a, 111);
-    let sub_row_b: Vec<int> = vecnew<int>();
+    let mut sub_row_b: Vec<int> = vecnew<int>();
     sub_row_b = push<int>(sub_row_b, 222);
     let a_buf = sub_row_a.buffer_address;
     let b_buf = sub_row_b.buffer_address;
@@ -456,8 +456,8 @@ pub func main() -> int {
     assert(!isallocated(g_buf), "nested_grid buffer MUST be deallocated by drop<Vec<Vec<int>>>");
 
     // 8. Move semantics & Slot scrub verification in pop
-    let pop_vec: Vec<Vec<int>> = vecnew<Vec<int>>();
-    let pop_row: Vec<int> = vecnew<int>();
+    let mut pop_vec: Vec<Vec<int>> = vecnew<Vec<int>>();
+    let mut pop_row: Vec<int> = vecnew<int>();
     pop_row = push<int>(pop_row, 777);
     let pop_row_buf = pop_row.buffer_address;
     pop_vec = push<Vec<int>>(pop_vec, pop_row);
@@ -633,8 +633,8 @@ module main;
 ><salivo.std.mem::{Slice, slicelen, sliceget, slicesub};
 
 pub func sum_slice(s: [int]) -> int {
-    let total = 0;
-    let i = 0;
+    let mut total = 0;
+    let mut i = 0;
     let len = slicelen<int>(s);
     while (i < len) {
         total = total + sliceget<int>(s, i);
@@ -644,7 +644,7 @@ pub func sum_slice(s: [int]) -> int {
 }
 
 pub func main() -> int {
-    let v: Vec<int> = vecnew<int>();
+    let mut v: Vec<int> = vecnew<int>();
     v = push<int>(v, 10);
     v = push<int>(v, 20);
     v = push<int>(v, 30);
@@ -820,14 +820,14 @@ pub struct Department {
 
 pub func main() -> int {
     // 1. Vector of Departments (Vec<Department> where Department contains Vec<Person>)
-    let depts: Vec<Department> = vecnew<Department>();
+    let mut depts: Vec<Department> = vecnew<Department>();
 
-    let eng_staff: Vec<Person> = vecnew<Person>();
+    let mut eng_staff: Vec<Person> = vecnew<Person>();
     eng_staff = push<Person>(eng_staff, Person { name: "Alice", age: 30 });
     eng_staff = push<Person>(eng_staff, Person { name: "Bob", age: 28 });
     let eng_staff_buf = eng_staff.buffer_address;
 
-    let res_staff: Vec<Person> = vecnew<Person>();
+    let mut res_staff: Vec<Person> = vecnew<Person>();
     res_staff = push<Person>(res_staff, Person { name: "Carol", age: 35 });
     let res_staff_buf = res_staff.buffer_address;
 
@@ -851,12 +851,12 @@ pub func main() -> int {
     assert(!isallocated(depts_buf), "depts buffer must be deallocated upon drop<Vec<Department>>");
 
     // 2. 3D Nested Vector: Vec<Vec<Vec<int>>> (cube/tensor)
-    let cube: Vec<Vec<Vec<int>>> = vecnew<Vec<Vec<int>>>();
+    let mut cube: Vec<Vec<Vec<int>>> = vecnew<Vec<Vec<int>>>();
 
-    let slice1: Vec<Vec<int>> = vecnew<Vec<int>>();
-    let row1a: Vec<int> = vecnew<int>();
+    let mut slice1: Vec<Vec<int>> = vecnew<Vec<int>>();
+    let mut row1a: Vec<int> = vecnew<int>();
     row1a = push<int>(row1a, 10);
-    let row1b: Vec<int> = vecnew<int>();
+    let mut row1b: Vec<int> = vecnew<int>();
     row1b = push<int>(row1b, 20);
     let r1a_buf = row1a.buffer_address;
     let r1b_buf = row1b.buffer_address;
@@ -864,8 +864,8 @@ pub func main() -> int {
     slice1 = push<Vec<int>>(slice1, row1b);
     let s1_buf = slice1.buffer_address;
 
-    let slice2: Vec<Vec<int>> = vecnew<Vec<int>>();
-    let row2a: Vec<int> = vecnew<int>();
+    let mut slice2: Vec<Vec<int>> = vecnew<Vec<int>>();
+    let mut row2a: Vec<int> = vecnew<int>();
     row2a = push<int>(row2a, 30);
     let r2a_buf = row2a.buffer_address;
     slice2 = push<Vec<int>>(slice2, row2a);
@@ -932,10 +932,10 @@ module main;
 
 pub func main() -> int {
     // 1. resize on primitive type (grows and initializes new slots with default value)
-    let v: Vec<int> = vecnew<int>();
+    let mut v: Vec<int> = vecnew<int>();
     v = resize<int>(v, 5, 99);
     asserteq(veclen<int>(v), 5, "Len after resize(5) should be 5");
-    let i = 0;
+    let mut i = 0;
     while (i < 5) {
         asserteq(get<int>(v, i), 99, "Every newly exposed element must equal default_val");
         i = i + 1;
@@ -949,12 +949,12 @@ pub func main() -> int {
     drop<Vec<int>>(v);
 
     // 3. truncate on non-trivial type Vec<Vec<int>>
-    let matrix: Vec<Vec<int>> = vecnew<Vec<int>>();
-    let row0: Vec<int> = vecnew<int>();
+    let mut matrix: Vec<Vec<int>> = vecnew<Vec<int>>();
+    let mut row0: Vec<int> = vecnew<int>();
     row0 = push<int>(row0, 10);
-    let row1: Vec<int> = vecnew<int>();
+    let mut row1: Vec<int> = vecnew<int>();
     row1 = push<int>(row1, 20);
-    let row2: Vec<int> = vecnew<int>();
+    let mut row2: Vec<int> = vecnew<int>();
     row2 = push<int>(row2, 30);
 
     let buf0 = row0.buffer_address;
@@ -986,10 +986,10 @@ pub func main() -> int {
     assert(!isallocated(buf0), "buf0 must be deallocated after matrix drop");
 
     // 4. truncate shrinking non-trivial type Vec<Vec<int>>
-    let nested: Vec<Vec<int>> = vecnew<Vec<int>>();
-    let r0: Vec<int> = vecnew<int>();
+    let mut nested: Vec<Vec<int>> = vecnew<Vec<int>>();
+    let mut r0: Vec<int> = vecnew<int>();
     r0 = push<int>(r0, 100);
-    let r1: Vec<int> = vecnew<int>();
+    let mut r1: Vec<int> = vecnew<int>();
     r1 = push<int>(r1, 200);
     let b0 = r0.buffer_address;
     let b1 = r1.buffer_address;
@@ -1047,19 +1047,19 @@ module main;
 
 pub func main() -> int {
     // 1. insert with nested vectors (Vec<Vec<int>>)
-    let matrix: Vec<Vec<int>> = vecnew<Vec<int>>();
+    let mut matrix: Vec<Vec<int>> = vecnew<Vec<int>>();
 
-    let rowA: Vec<int> = vecnew<int>();
+    let mut rowA: Vec<int> = vecnew<int>();
     rowA = push<int>(rowA, 10);
     rowA = push<int>(rowA, 11);
     let bufA = rowA.buffer_address;
 
-    let rowB: Vec<int> = vecnew<int>();
+    let mut rowB: Vec<int> = vecnew<int>();
     rowB = push<int>(rowB, 20);
     rowB = push<int>(rowB, 21);
     let bufB = rowB.buffer_address;
 
-    let rowC: Vec<int> = vecnew<int>();
+    let mut rowC: Vec<int> = vecnew<int>();
     rowC = push<int>(rowC, 30);
     rowC = push<int>(rowC, 31);
     let bufC = rowC.buffer_address;
@@ -1086,7 +1086,7 @@ pub func main() -> int {
     asserteq(get<int>(getC, 0), 30, "Index 2 should be rowC");
 
     // Insert rowFront at index 0 (front insert) -> shifts all elements right
-    let rowFront: Vec<int> = vecnew<int>();
+    let mut rowFront: Vec<int> = vecnew<int>();
     rowFront = push<int>(rowFront, 1);
     let bufFront = rowFront.buffer_address;
     matrix = insert<Vec<int>>(matrix, 0, rowFront);
@@ -1102,7 +1102,7 @@ pub func main() -> int {
     asserteq(get<int>(getA_shifted, 0), 10, "Index 1 should now be rowA");
 
     // Insert rowBack at index 4 (end insert)
-    let rowBack: Vec<int> = vecnew<int>();
+    let mut rowBack: Vec<int> = vecnew<int>();
     rowBack = push<int>(rowBack, 99);
     let bufBack = rowBack.buffer_address;
     matrix = insert<Vec<int>>(matrix, 4, rowBack);
@@ -1177,17 +1177,17 @@ pub struct Department {
 
 pub func main() -> int {
     // 2. insert with composite resource struct (Vec<Department>)
-    let depts: Vec<Department> = vecnew<Department>();
+    let mut depts: Vec<Department> = vecnew<Department>();
 
-    let staff1: Vec<Person> = vecnew<Person>();
+    let mut staff1: Vec<Person> = vecnew<Person>();
     staff1 = push<Person>(staff1, Person { name: "Alice", age: 30 });
     let s1_buf = staff1.buffer_address;
 
-    let staff2: Vec<Person> = vecnew<Person>();
+    let mut staff2: Vec<Person> = vecnew<Person>();
     staff2 = push<Person>(staff2, Person { name: "Bob", age: 28 });
     let s2_buf = staff2.buffer_address;
 
-    let staff3: Vec<Person> = vecnew<Person>();
+    let mut staff3: Vec<Person> = vecnew<Person>();
     staff3 = push<Person>(staff3, Person { name: "Carol", age: 35 });
     let s3_buf = staff3.buffer_address;
 
@@ -1266,14 +1266,14 @@ pub struct Department {
 
 pub func main() -> int {
     // 1. Slice mutation on Vec<Vec<int>>: Replacing element drops old and takes ownership of new
-    let matrix: Vec<Vec<int>> = vecnew<Vec<int>>();
+    let mut matrix: Vec<Vec<int>> = vecnew<Vec<int>>();
 
-    let old_row: Vec<int> = vecnew<int>();
+    let mut old_row: Vec<int> = vecnew<int>();
     old_row = push<int>(old_row, 100);
     old_row = push<int>(old_row, 200);
     let old_buf = old_row.buffer_address;
 
-    let other_row: Vec<int> = vecnew<int>();
+    let mut other_row: Vec<int> = vecnew<int>();
     other_row = push<int>(other_row, 300);
     let other_buf = other_row.buffer_address;
 
@@ -1288,7 +1288,7 @@ pub func main() -> int {
     let s: Slice<Vec<int>> = toslice<Vec<int>>(matrix);
 
     // Create replacement row
-    let new_row: Vec<int> = vecnew<int>();
+    let mut new_row: Vec<int> = vecnew<int>();
     new_row = push<int>(new_row, 777);
     new_row = push<int>(new_row, 888);
     new_row = push<int>(new_row, 999);
@@ -1319,9 +1319,9 @@ pub func main() -> int {
     assert(!isallocated(m_buf), "matrix buffer MUST be deallocated");
 
     // 2. Slice mutation on composite struct (Slice<Department>)
-    let depts: Vec<Department> = vecnew<Department>();
+    let mut depts: Vec<Department> = vecnew<Department>();
 
-    let staff_orig: Vec<Person> = vecnew<Person>();
+    let mut staff_orig: Vec<Person> = vecnew<Person>();
     staff_orig = push<Person>(staff_orig, Person { name: "Alice", age: 30 });
     let orig_staff_buf = staff_orig.buffer_address;
 
@@ -1329,7 +1329,7 @@ pub func main() -> int {
 
     let s_dept: Slice<Department> = toslice<Department>(depts);
 
-    let staff_repl: Vec<Person> = vecnew<Person>();
+    let mut staff_repl: Vec<Person> = vecnew<Person>();
     staff_repl = push<Person>(staff_repl, Person { name: "Bob", age: 25 });
     let repl_staff_buf = staff_repl.buffer_address;
 

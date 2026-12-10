@@ -339,7 +339,7 @@ fn test_02_ecs_entity_lifecycle_and_queries() {
 func main() -> int {
     outln("=== Testing Full ECS Implementation ===");
 
-    let world = salivoecs.world();
+    let mut world = salivoecs.world();
 
     // 1. Spawn entities
     world = salivoecs.spawnentity(world);
@@ -477,7 +477,7 @@ fn test_03_web_router_unlimited_routes() {
 func main() -> int {
     outln("=== Testing Unlimited Web Router (10 Routes) ===");
 
-    let r = salivoweb.router();
+    let mut r = salivoweb.router();
 
     // Register 10 distinct routes (exceeds previous 6-route limit)
     r = salivoweb.routerget(r, "/route1", "body1");
@@ -604,7 +604,7 @@ fn test_04_config_delimiter_escaping() {
 func main() -> int {
     outln("=== Testing Config Delimiter Escaping ===");
 
-    let cfg = salivoconfig.config("development");
+    let mut cfg = salivoconfig.config("development");
 
     // Set values containing delicate delimiter tokens |!| and |||
     let tricky_val = "postgres://user:pass|!|special|||char@localhost/db";
@@ -715,7 +715,7 @@ fn test_05_serde_multi_field_objects() {
 func main() -> int {
     outln("=== Testing Multi-Field SerdeObject ===");
 
-    let obj = salivoserde.objnew();
+    let mut obj = salivoserde.objnew();
     obj = salivoserde.objsetstr(obj, "name", "Alice");
     obj = salivoserde.objsetint(obj, "age", 30);
     obj = salivoserde.objsetbool(obj, "is_admin", true);
@@ -826,7 +826,7 @@ fn test_06_cli_framework_dynamic_help() {
 func main() -> int {
     outln("=== Testing Dynamic CLI Help Screen ===");
 
-    let cmd = salivocliframework.command("salivo-tool", "Production Developer Tool");
+    let mut cmd = salivocliframework.command("salivo-tool", "Production Developer Tool");
     cmd = salivocliframework.addflag(cmd, "verbose", "Enable debug logs");
     cmd = salivocliframework.addflag(cmd, "release", "Build optimized artifacts");
     cmd = salivocliframework.addsubcommand(cmd, "build", "Compile package targets");

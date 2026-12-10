@@ -3085,10 +3085,8 @@ impl ToolchainUninstaller {
             let _ = fs::remove_dir(&bin_dir);
         }
 
-        let lib_std = prefix.join("lib").join("salivo").join("std");
-        if lib_std.exists() && Self::is_dir_empty(&lib_std) {
-            let _ = fs::remove_dir(&lib_std);
-        }
+        // std has subfolders (std/runtime, ...): remove the empty tree the manifest files left
+        Self::prune_empty_dirs(&prefix.join("lib").join("salivo").join("std"));
 
         let lib_rt = prefix.join("lib").join("salivo").join("rt");
         if lib_rt.exists() && Self::is_dir_empty(&lib_rt) {
@@ -3132,6 +3130,21 @@ impl ToolchainUninstaller {
             failed_removals: failed,
             preserved_directories: preserved,
         })
+    }
+
+    /// Removes every empty folder under `dir`, then `dir` itself if it ended up empty
+    fn prune_empty_dirs(dir: &Path) {
+        if let Ok(entries) = fs::read_dir(dir) {
+            for e in entries.flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    Self::prune_empty_dirs(&p);
+                }
+            }
+        }
+        if dir.is_dir() && Self::is_dir_empty(dir) {
+            let _ = fs::remove_dir(dir);
+        }
     }
 
     fn is_dir_empty(dir: &Path) -> bool {
