@@ -31,18 +31,8 @@
 #if defined(__linux__)
 #include <sys/inotify.h>
 #else
-/* No inotify (macOS): directory watches report failure (-1), like an unwatchable path */
-struct inotify_event { int wd; unsigned mask, cookie, len; char name[]; };
-#define IN_NONBLOCK 0
-#define IN_CLOEXEC 0
-#define IN_CREATE 0
-#define IN_DELETE 0
-#define IN_MODIFY 0
-#define IN_ATTRIB 0
-#define IN_MOVED_FROM 0
-#define IN_MOVED_TO 0
-#define inotify_init1(f) (-1)
-#define inotify_add_watch(fd, p, m) (-1)
+#include <dirent.h>
+#include <time.h>
 #endif
 #include <errno.h>
 extern char **environ;
@@ -555,7 +545,7 @@ static char* fsx_watch_take(fsx_watch_t *w) {
     free(utf8);
     return res;
 }
-#else
+#elif defined(__linux__)
 typedef struct {
     int active;
     int inotify_fd;
@@ -567,6 +557,138 @@ typedef struct {
 
 static fsx_watch_t fsx_watches[FSX_MAX_WATCHES];
 static pthread_mutex_t fsx_watch_mtx = PTHREAD_MUTEX_INITIALIZER;
+#else
+/* No inotify (macOS, BSD): a watch keeps a snapshot of the directory (name, modification time, size) and
+ * watchNext rescans it every 10 ms, reporting each created, deleted or changed name.
+ * Limit: polling rescan, O(entries^2) per scan; move to kqueue/FSEvents if large directories need it. */
+typedef struct {
+    char *name;
+    long long mtime_ns;
+    long long size;
+} fsx_snap_ent;
+
+typedef struct {
+    int active;
+    char *dir;
+    fsx_snap_ent *ents;
+    int count;
+    char **queue; /* changed names not yet returned */
+    int qhead;
+    int qlen;
+} fsx_watch_t;
+
+static fsx_watch_t fsx_watches[FSX_MAX_WATCHES];
+static pthread_mutex_t fsx_watch_mtx = PTHREAD_MUTEX_INITIALIZER;
+
+#if defined(__APPLE__)
+#define FSX_MTIME_NS(st) ((long long)(st).st_mtimespec.tv_sec * 1000000000LL + (st).st_mtimespec.tv_nsec)
+#else
+#define FSX_MTIME_NS(st) ((long long)(st).st_mtim.tv_sec * 1000000000LL + (st).st_mtim.tv_nsec)
+#endif
+
+static void fsx_snap_free(fsx_snap_ent *ents, int count) {
+    for (int i = 0; i < count; i++) free(ents[i].name);
+    free(ents);
+}
+
+/* The directory's entries, or -1 when it cannot be read */
+static int fsx_snap_take(const char *dir, fsx_snap_ent **out) {
+    DIR *d = opendir(dir);
+    if (!d) return -1;
+    int count = 0, cap = 16;
+    fsx_snap_ent *ents = (fsx_snap_ent *)malloc(sizeof(fsx_snap_ent) * cap);
+    size_t dlen = strlen(dir);
+    struct dirent *de;
+    while (ents && (de = readdir(d)) != NULL) {
+        if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
+        if (count == cap) {
+            fsx_snap_ent *grown = (fsx_snap_ent *)realloc(ents, sizeof(fsx_snap_ent) * cap * 2);
+            if (!grown) break;
+            ents = grown;
+            cap *= 2;
+        }
+        size_t nlen = strlen(de->d_name);
+        char *path = (char *)malloc(dlen + nlen + 2);
+        char *name = strdup(de->d_name);
+        if (!path || !name) {
+            free(path);
+            free(name);
+            break;
+        }
+        memcpy(path, dir, dlen);
+        path[dlen] = '/';
+        memcpy(path + dlen + 1, de->d_name, nlen + 1);
+        struct stat st;
+        int ok = lstat(path, &st) == 0;
+        free(path);
+        ents[count].name = name;
+        ents[count].mtime_ns = ok ? FSX_MTIME_NS(st) : 0;
+        ents[count].size = ok ? (long long)st.st_size : -1;
+        count++;
+    }
+    closedir(d);
+    if (!ents) return -1;
+    *out = ents;
+    return count;
+}
+
+static void fsx_watch_push(fsx_watch_t *w, const char *name) {
+    char **grown = (char **)realloc(w->queue, sizeof(char *) * (w->qlen + 1));
+    char *copy = strdup(name);
+    if (!grown || !copy) {
+        if (grown) w->queue = grown;
+        free(copy);
+        return;
+    }
+    w->queue = grown;
+    w->queue[w->qlen++] = copy;
+}
+
+/* Rescans w's directory, queues every name that appeared, disappeared or changed, keeps the new snapshot (lock held) */
+static void fsx_watch_rescan(fsx_watch_t *w) {
+    fsx_snap_ent *now = NULL;
+    int n = fsx_snap_take(w->dir, &now);
+    if (n < 0) return;
+    for (int i = 0; i < n; i++) {
+        int found = 0;
+        for (int j = 0; j < w->count; j++) {
+            if (strcmp(now[i].name, w->ents[j].name) == 0) {
+                found = 1;
+                if (now[i].mtime_ns != w->ents[j].mtime_ns || now[i].size != w->ents[j].size) fsx_watch_push(w, now[i].name);
+                break;
+            }
+        }
+        if (!found) fsx_watch_push(w, now[i].name);
+    }
+    for (int j = 0; j < w->count; j++) {
+        int found = 0;
+        for (int i = 0; i < n && !found; i++) found = strcmp(now[i].name, w->ents[j].name) == 0;
+        if (!found) fsx_watch_push(w, w->ents[j].name);
+    }
+    fsx_snap_free(w->ents, w->count);
+    w->ents = now;
+    w->count = n;
+}
+
+/* Next queued name as a program string, or NULL (lock held) */
+static char* fsx_watch_pop(fsx_watch_t *w) {
+    if (w->qhead >= w->qlen) return NULL;
+    char *name = w->queue[w->qhead++];
+    char *res = rt_out_cstr(name);
+    free(name);
+    if (w->qhead == w->qlen) {
+        free(w->queue);
+        w->queue = NULL;
+        w->qhead = w->qlen = 0;
+    }
+    return res;
+}
+
+static long long fsx_now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
 #endif
 
 long long salivo_watch_open(const char* dir) {
@@ -607,7 +729,7 @@ long long salivo_watch_open(const char* dir) {
         return -1;
     }
     return (long long)(slot + 1);
-#else
+#elif defined(__linux__)
     int ifd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
     if (ifd < 0) return -1;
     int wd = inotify_add_watch(ifd, dir, IN_CREATE | IN_DELETE | IN_MODIFY | IN_ATTRIB | IN_MOVED_FROM | IN_MOVED_TO);
@@ -630,6 +752,33 @@ long long salivo_watch_open(const char* dir) {
     pthread_mutex_unlock(&fsx_watch_mtx);
     if (slot < 0) {
         close(ifd);
+        return -1;
+    }
+    return (long long)(slot + 1);
+#else
+    fsx_snap_ent *ents = NULL;
+    int count = fsx_snap_take(dir, &ents);
+    char *copy = count >= 0 ? strdup(dir) : NULL;
+    if (!copy) {
+        if (count >= 0) fsx_snap_free(ents, count);
+        return -1;
+    }
+    pthread_mutex_lock(&fsx_watch_mtx);
+    int slot = -1;
+    for (int i = 0; i < FSX_MAX_WATCHES; i++) {
+        if (!fsx_watches[i].active) { slot = i; break; }
+    }
+    if (slot >= 0) {
+        memset(&fsx_watches[slot], 0, sizeof(fsx_watch_t));
+        fsx_watches[slot].active = 1;
+        fsx_watches[slot].dir = copy;
+        fsx_watches[slot].ents = ents;
+        fsx_watches[slot].count = count;
+    }
+    pthread_mutex_unlock(&fsx_watch_mtx);
+    if (slot < 0) {
+        free(copy);
+        fsx_snap_free(ents, count);
         return -1;
     }
     return (long long)(slot + 1);
@@ -676,7 +825,7 @@ char* salivo_watch_next_str(long long h, long long timeout_ms) {
     }
     ReleaseSRWLockExclusive(&fsx_watch_lock);
     return res ? res : rt_out_cstr("");
-#else
+#elif defined(__linux__)
     fsx_watch_t *w = &fsx_watches[slot];
     for (;;) {
         pthread_mutex_lock(&fsx_watch_mtx);
@@ -711,6 +860,26 @@ char* salivo_watch_next_str(long long h, long long timeout_ms) {
         pthread_mutex_unlock(&fsx_watch_mtx);
         if (n < 0 && errno != EAGAIN) return rt_out_cstr("");
     }
+#else
+    fsx_watch_t *w = &fsx_watches[slot];
+    long long deadline = timeout_ms < 0 ? -1 : fsx_now_ms() + timeout_ms;
+    for (;;) {
+        pthread_mutex_lock(&fsx_watch_mtx);
+        if (!w->active) {
+            pthread_mutex_unlock(&fsx_watch_mtx);
+            return rt_out_cstr("");
+        }
+        char *res = fsx_watch_pop(w);
+        if (!res) {
+            fsx_watch_rescan(w);
+            res = fsx_watch_pop(w);
+        }
+        pthread_mutex_unlock(&fsx_watch_mtx);
+        if (res) return res;
+        if (deadline >= 0 && fsx_now_ms() >= deadline) return rt_out_cstr("");
+        struct timespec nap = {0, 10 * 1000000L};
+        nanosleep(&nap, NULL);
+    }
 #endif
 }
 
@@ -741,7 +910,15 @@ long long salivo_watch_close(long long h) {
         pthread_mutex_unlock(&fsx_watch_mtx);
         return -1;
     }
+#if defined(__linux__)
     close(fsx_watches[slot].inotify_fd);
+#else
+    fsx_watch_t *w = &fsx_watches[slot];
+    free(w->dir);
+    fsx_snap_free(w->ents, w->count);
+    for (int i = w->qhead; i < w->qlen; i++) free(w->queue[i]);
+    free(w->queue);
+#endif
     memset(&fsx_watches[slot], 0, sizeof(fsx_watch_t));
     pthread_mutex_unlock(&fsx_watch_mtx);
     return 0;
