@@ -2126,6 +2126,50 @@ impl ToolchainArchive {
             }
         }
 
+        // 3b. Bundle the Stage 3 compiler that `sf` builds with, in the installed layout that
+        // Stage3Toolchain::locate finds next to sf: bin/salivoc, stage3/compiler/stage3/runtime_shims.c
+        // and the backend runtime sources under stage3/crates/salivo_backend/src (the runtime objects
+        // are compiled from them on first use). Host builds only: the compiler is a host binary.
+        let salivoc = workspace_root
+            .join("target")
+            .join("bootstrap")
+            .join(format!("salivoc_gen2{}", exe_ext));
+        let shims = workspace_root
+            .join("compiler")
+            .join("stage3")
+            .join("runtime_shims.c");
+        if !is_cross_target && salivoc.is_file() && shims.is_file() && backend_src.is_dir() {
+            let mut stage3_files = vec![
+                (salivoc, format!("bin/salivoc{}", exe_ext)),
+                (shims, "stage3/compiler/stage3/runtime_shims.c".to_string()),
+            ];
+            let mut sources: Vec<PathBuf> = fs::read_dir(&backend_src)
+                .map_err(CompilerError::IoError)?
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| {
+                    p.is_file()
+                        && matches!(
+                            p.extension().and_then(|e| e.to_str()),
+                            Some("c" | "h" | "inc" | "def")
+                        )
+                })
+                .collect();
+            sources.sort();
+            for src in sources {
+                let name = src.file_name().unwrap().to_string_lossy().to_string();
+                stage3_files.push((src, format!("stage3/crates/salivo_backend/src/{}", name)));
+            }
+            for (path, rel_path) in stage3_files {
+                let content = fs::read(&path).map_err(CompilerError::IoError)?;
+                file_checksums.insert(rel_path.clone(), Self::compute_sha256(&content));
+                archive_files.push(ArchiveFile {
+                    relative_path: rel_path,
+                    content,
+                });
+            }
+        }
+
         // 4. Add root documentation and license files
         for doc in &[
             "README.md",

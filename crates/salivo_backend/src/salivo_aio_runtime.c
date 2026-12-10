@@ -27,6 +27,13 @@
 #if !defined(_WIN32) && !defined(_GNU_SOURCE)
 #define _GNU_SOURCE
 #endif
+#if defined(__APPLE__) && !defined(_XOPEN_SOURCE)
+/* Before the first system header: <stdlib.h> already defines ucontext_t on macOS, and only with
+ * _XOPEN_SOURCE does it hold the register save area (__mcontext_data) that getcontext fills in.
+ * Without it getcontext writes past the end of every fiber context. */
+#define _XOPEN_SOURCE 700
+#define _DARWIN_C_SOURCE
+#endif
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>

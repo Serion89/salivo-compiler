@@ -28,6 +28,12 @@
 #include <time.h>
 #include <ucontext.h>
 #include <unistd.h>
+#if defined(__APPLE__)
+#include <stddef.h>
+/* getcontext fills __mcontext_data, which ucontext_t has only if _XOPEN_SOURCE was defined before the
+ * first system header of this translation unit */
+_Static_assert(offsetof(ucontext_t, __mcontext_data) > 0, "define _XOPEN_SOURCE before the first #include");
+#endif
 #if defined(__linux__)
 #include <sys/epoll.h>
 #endif
