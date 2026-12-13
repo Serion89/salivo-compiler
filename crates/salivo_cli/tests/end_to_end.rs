@@ -27,17 +27,26 @@ fn llvm_path() -> String {
 /// Programs that use a language feature the Stage 3 compiler does not support yet. sf no longer falls
 /// back to the Rust pipeline, so these run on it explicitly until Stage 3 closes each gap;
 /// remove a name when its gap is closed.
-const STAGE3_GAPS: &[&str] = &[
-    "traits",
-    "trait_defaults",
-    "associated_types",
-    "multiple_associated_types",
-    "nested_associated_types",
-    // trait methods on enum values: Stage 3 types enum values as int (after 1.1.29)
-    "edge_a_enum_trait_method",
-];
+const STAGE3_GAPS: &[&str] = &[];
+// A test named `rust_*` runs on the Rust pipeline (`--compiler rust`), which Salivo developers still use
 
 fn run_test(test_name: &str, source: &str, expected_stdout: &str, expected_exit_code: i32) {
+    run_test_with(test_name, source, expected_stdout, expected_exit_code, true);
+}
+
+/// A program the Rust pipeline cannot take (`impl Drop`): only the Stage 3 compiler runs it, so the
+/// Rust diagnostic commands are skipped
+fn run_test_stage3(test_name: &str, source: &str, expected_stdout: &str, expected_exit_code: i32) {
+    run_test_with(test_name, source, expected_stdout, expected_exit_code, false);
+}
+
+fn run_test_with(
+    test_name: &str,
+    source: &str,
+    expected_stdout: &str,
+    expected_exit_code: i32,
+    rust_front_end: bool,
+) {
     let test_dir = std::env::temp_dir().join(format!(
         "salivo_test_dir_{}_{}",
         std::process::id(),
@@ -47,52 +56,55 @@ fn run_test(test_name: &str, source: &str, expected_stdout: &str, expected_exit_
     let test_file = test_dir.join(format!("{}.sal", test_name));
     fs::write(&test_file, source).unwrap();
     let llvm_path = llvm_path();
-    // Test basic diagnostic commands
-    let commands = ["tokens", "ast", "hir", "mir", "ssa", "ir"];
-    for cmd_str in &commands {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_sf"));
-        let output = cmd
+    if rust_front_end {
+        // Test basic diagnostic commands
+        let commands = ["tokens", "ast", "hir", "mir", "ssa", "ir"];
+        for cmd_str in &commands {
+            let mut cmd = Command::new(env!("CARGO_BIN_EXE_sf"));
+            let output = cmd
+                .env("PATH", &llvm_path)
+                .arg(cmd_str)
+                .arg(&test_file)
+                .output()
+                .unwrap();
+            if !output.status.success() {
+                panic!(
+                    "{} failed on {}\nSTDOUT: {}\nSTDERR: {}",
+                    cmd_str,
+                    test_name,
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
+        }
+
+        // Test check command
+        let output = Command::new(env!("CARGO_BIN_EXE_sf"))
             .env("PATH", &llvm_path)
-            .arg(cmd_str)
+            .arg("check")
             .arg(&test_file)
             .output()
             .unwrap();
-        if !output.status.success() {
-            panic!(
-                "{} failed on {}\nSTDOUT: {}\nSTDERR: {}",
-                cmd_str,
-                test_name,
-                String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr)
-            );
-        }
+        assert!(output.status.success(), "check failed on {}", test_name);
+
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_sf"));
+        let output = cmd
+            .env("PATH", &llvm_path)
+            .arg("ir")
+            .arg(&test_file)
+            .output()
+            .unwrap();
+        println!("IR:\n{}", String::from_utf8_lossy(&output.stdout));
+        println!("ERR:\n{}", String::from_utf8_lossy(&output.stderr));
+
     }
-
-    // Test check command
-    let output = Command::new(env!("CARGO_BIN_EXE_sf"))
-        .env("PATH", &llvm_path)
-        .arg("check")
-        .arg(&test_file)
-        .output()
-        .unwrap();
-    assert!(output.status.success(), "check failed on {}", test_name);
-
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_sf"));
-    let output = cmd
-        .env("PATH", &llvm_path)
-        .arg("ir")
-        .arg(&test_file)
-        .output()
-        .unwrap();
-    println!("IR:\n{}", String::from_utf8_lossy(&output.stdout));
-    println!("ERR:\n{}", String::from_utf8_lossy(&output.stderr));
 
     // Test run command
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_sf"));
     cmd.env("PATH", &llvm_path)
         .env(
             "SALIVO_COMPILER",
-            if STAGE3_GAPS.contains(&test_name) {
+            if STAGE3_GAPS.contains(&test_name) || test_name.starts_with("rust_") {
                 "rust"
             } else {
                 "stage3"
@@ -1768,4 +1780,461 @@ func main() -> int {
 }
 "#;
     run_test("edge_a_swap_same_param_names", src, "s 7\n", 0);
+}
+
+#[test]
+fn test_61_module_named_like_a_package_runs_main() {
+    // A module name starting with `salivo` once namespaced the program like a package: its `main`
+    // became `salivoapp__main` and the program exited 0 without running
+    let src = r#"
+module salivoapp;
+><salivo.std.core::{outln};
+
+func main() -> int {
+    outln("ran");
+    return 0;
+}
+"#;
+    run_test("module_named_like_package", src, "ran\n", 0);
+}
+
+#[test]
+fn test_62_untyped_vec_get_keeps_float_elements() {
+    // get(v, i) without type arguments once typed a Vec<float> element as int, so float arithmetic
+    // converted its bit pattern by value
+    let src = r#"
+module main;
+><salivo.std.core::{outln};
+><salivo.std.collections::{vecNew, push, get};
+
+func main() -> int {
+    let mut v = vecNew<float>();
+    v = push<float>(v, 2.5);
+    let mut s = 1.5;
+    s = s + get(v, 0);
+    outln($"{s} {1.5 + get(v, 0)}");
+    return 0;
+}
+"#;
+    run_test("untyped_vec_get_float", src, "4.000000 4.000000\n", 0);
+}
+
+#[test]
+fn test_63_user_display_in_string_concat_does_not_leak() {
+    // `"p=" + p` with a user `display` returning a String: the String the call returns and the C string copied
+    // from it are both released, and a String function returning a concatenation owns that buffer. 1000 rounds
+    // may leave at most the one live temporary the final measurement itself allocates.
+    let src = r#"
+module main;
+><salivo.std.core::{outln, Display};
+><salivo.std.convert::{intstr};
+><salivo.std.mem::{activeAllocations};
+
+pub struct P { int x; }
+
+impl Display for P {
+    pub func display(self) -> String {
+        return "P(" + intstr(self.x) + ")";
+    }
+}
+
+pub func main() -> int {
+    let p = P { x: 7 };
+    let mut i = 0;
+    let mut n = 0;
+    let before = activeAllocations();
+    while (i < 1000) {
+        let s = "p=" + p;
+        n = n + len(s);
+        i = i + 1;
+    }
+    outln($"{n}");
+    if (activeAllocations() - before > 2) { return 1; }
+    return 0;
+}
+"#;
+    run_test("display_concat_no_leak", src, "6000\n", 0);
+}
+
+#[test]
+fn test_64_format_keeps_embedded_nul() {
+    // `let name = format!(...)` read by its length is a String built from the byte counts of its parts, so a
+    // NUL inside a String or StrSlice argument is neither cut off nor measured with strlen. Formatting the same
+    // String twice must keep both copies intact, and 500 rounds must not leak.
+    let src = r#"
+module main;
+><salivo.std.core::{outln, assertEq};
+><salivo.std.convert::{intstr};
+><salivo.std.mem::{activeAllocations, readbyte};
+><salivo.std.strings::{String, stringNew, pushStr, pushByte, asStr};
+
+pub func main() -> int {
+    let mut s = stringNew();
+    s = pushStr(s, "ab");
+    s = pushByte(s, 0);
+    s = pushStr(s, "cd");
+
+    let first = format!("<{}|{}>", s, s);
+    assertEq(first.len, 13, "first length");
+    assertEq(readbyte(first.ptr, 3), 0, "NUL after ab in the first copy");
+    assertEq(readbyte(first.ptr, 4), 99, "c follows the NUL in the first copy");
+    assertEq(readbyte(first.ptr, 9), 0, "NUL after ab in the second copy");
+    assertEq(readbyte(first.ptr, 13), 0, "terminator");
+
+    let slice = asStr(s);
+    let second = format!("{}-{}-{}", slice, 42, true);
+    assertEq(second.len, 5 + 1 + 2 + 1 + 4, "second length");
+    assertEq(readbyte(second.ptr, 2), 0, "NUL in the StrSlice part");
+    assertEq(readbyte(second.ptr, 3), 99, "byte after the NUL");
+
+    let before = activeAllocations();
+    let mut i = 0;
+    let mut n = 0;
+    while (i < 500) {
+        let t = format!("{}{}", s, i);
+        n = n + t.len;
+        i = i + 1;
+    }
+    outln(intstr(n));
+    if (activeAllocations() - before > 2) { return 1; }
+    return 0;
+}
+"#;
+    // 5 bytes of s per round plus the digits of 0..499 (10 + 180 + 1200)
+    run_test("format_keeps_embedded_nul", src, "3890\n", 0);
+}
+
+#[test]
+fn test_65_slice_over_struct_vec() {
+    let src = r#"
+module main;
+><salivo.std.core::{assertEq, outln, Option, some};
+><salivo.std.convert::{intstr};
+><salivo.std.mem::{activeAllocations, alloczero, dealloc, strideof, fromrawparts, sliceget, sliceset, moveval, drop, Slice};
+><salivo.std.collections::{Vec, vecNew, push, veclen, toslice};
+><salivo.std.strings::{String, stringNew, pushStr};
+
+global let drop_count = 0;
+
+pub struct Named {
+    int id;
+    String name;
+}
+
+pub struct Res {
+    int id;
+}
+
+impl Drop for Res {
+    func drop(self) {
+        drop_count = drop_count + 1;
+    }
+}
+
+pub struct Pt {
+    int x;
+    int y;
+}
+
+pub struct Rec {
+    int id;
+    String name;
+    Vec<String> words;
+    Option<Pt> at;
+}
+
+pub func makeTag(int odd) -> String {
+    let mut s = stringNew();
+    s = pushStr(s, "elem");
+    if (odd != 0) {
+        s = pushStr(s, "-odd");
+    }
+    return s;
+}
+
+pub func testSlotString() -> int {
+    let mut v: Vec<Named> = vecNew<Named>();
+    let mut k = 0;
+    while (k < 4) {
+        v = push<Named>(v, Named { id: k, name: makeTag(0) });
+        k = k + 1;
+    }
+    let sl: Slice<Named> = toslice<Named>(v);
+    let before = activeAllocations();
+    let mut i = 0;
+    let mut sum = 0;
+    while (i < 1000) {
+        let idx = i % 4;
+        sliceset<Named>(sl, idx, Named { id: 100 + i, name: makeTag(i % 2) });
+        let got = sliceget<Named>(sl, idx);
+        sum = sum + got.id + got.name.len;
+        i = i + 1;
+    }
+    if (sum != 605500) { return 3; }
+    if (activeAllocations() - before > 2) { return 1; }
+    let last = sliceget<Named>(sl, 3);
+    outln("slot_string: " + intstr(last.id) + " " + intstr(last.name.len));
+    return 0;
+}
+
+pub func runDropLoop() -> int {
+    let mut v: Vec<Res> = vecNew<Res>();
+    v = push<Res>(v, Res { id: 0 });
+    v = push<Res>(v, Res { id: 1 });
+    v = push<Res>(v, Res { id: 2 });
+    let sl: Slice<Res> = toslice<Res>(v);
+    let mut i = 0;
+    while (i < 100) {
+        sliceset<Res>(sl, i % 3, Res { id: 10 + i });
+        i = i + 1;
+    }
+    let got = sliceget<Res>(sl, 0);
+    return got.id;
+}
+
+pub func rawOwningOnce() -> int {
+    let stride = strideof<Rec>();
+    let addr = alloczero(2 * stride, 8);
+    let s: Slice<Rec> = fromrawparts<Rec>(addr, 2);
+    let mut i = 0;
+    while (i < 2) {
+        let name: String = stringNew();
+        let mut words = vecNew<String>();
+        words = push<String>(words, stringNew());
+        let rec = Rec { id: i, name: name, words: words, at: some<Pt>(Pt { x: i, y: 5 }) };
+        sliceset<Rec>(s, i, rec);
+        i = i + 1;
+    }
+    let g = sliceget<Rec>(s, 1);
+    let total = g.id + veclen<String>(g.words) + g.at.value.y;
+    i = 0;
+    while (i < 2) {
+        let old = moveval<Rec>(addr, i * stride);
+        drop<Rec>(old);
+        i = i + 1;
+    }
+    dealloc(addr, 2 * stride, 8);
+    return total;
+}
+
+pub func main() -> int {
+    if (testSlotString() != 0) { return 1; }
+
+    let got_id = runDropLoop();
+    assertEq(drop_count, 103, "expected 3 + 100 Res drops");
+    outln("slot_drop: " + intstr(drop_count) + " " + intstr(got_id));
+
+    let before_raw = activeAllocations();
+    let mut iter = 0;
+    let mut total = 0;
+    while (iter < 200) {
+        total = rawOwningOnce();
+        iter = iter + 1;
+    }
+    if (activeAllocations() - before_raw > 2) { return 2; }
+    outln("raw_inline: " + intstr(total));
+    return 0;
+}
+"#;
+    run_test_stage3(
+        "slice_over_struct_vec",
+        src,
+        "slot_string: 1099 8\nslot_drop: 103 109\nraw_inline: 7\n",
+        0,
+    );
+}
+
+#[test]
+fn test_66_generic_temp_field_then_if() {
+    // `idBox<bool>(true).val` leaves a temporary generic struct that is freed after its last use. In main
+    // that use is the branch condition, so the free has to come before the `br` (LLVM rejects code after
+    // a terminator). The temporary must still be freed exactly once: 1000 rounds leave no allocation behind.
+    let src = r#"
+module main;
+><salivo.std.core::{outln};
+><salivo.std.convert::{intstr};
+><salivo.std.mem::{activeAllocations};
+
+pub struct Boxed<T> { T val; }
+
+pub func idBox<T>(x: T) -> Boxed<T> {
+    return Boxed<T> { val: x };
+}
+
+func main() -> int {
+    let before = activeAllocations();
+    let mut acc = 10;
+    let b = idBox<bool>(true).val;
+    if (b) { acc = acc + 5; }
+    let mut i = 0;
+    while (i < 1000) {
+        let c = idBox<bool>(true).val;
+        if (c) { acc = acc + 1; }
+        i = i + 1;
+    }
+    outln(intstr(acc));
+    if (activeAllocations() - before != 0) { return 1; }
+    return 0;
+}
+"#;
+    run_test("generic_temp_field_then_if", src, "1015\n", 0);
+}
+
+#[test]
+fn test_67_float_ieee_compare() {
+    // IEEE 754: `!=` is true when either side is NaN, `==` and `<` are false, and -0.0 equals 0.0.
+    let src = r#"
+module main;
+><salivo.std.core::{outln};
+><salivo.std.convert::{intstr};
+
+func divf(a: float, b: float) -> float { return a / b; }
+func bit(b: bool) -> int {
+    if (b) { return 1; }
+    return 0;
+}
+
+func main() -> int {
+    let nanv = divf(0.0, 0.0);
+    let nz = -0.0;
+    let ne = bit(nanv != nanv);
+    let eq = bit(nanv == nanv);
+    let zero = bit(nz == 0.0);
+    let lt = bit(nanv < 1.0);
+    outln(intstr(ne) + " " + intstr(eq) + " " + intstr(zero) + " " + intstr(lt));
+    return 0;
+}
+"#;
+    run_test("float_ieee_compare", src, "1 0 1 0\n", 0);
+}
+
+#[test]
+fn test_68_rust_int_min_div_neg_one() {
+    // INT_MIN / -1 and INT_MIN % -1 wrap (INT_MIN and 0) instead of reaching the undefined `sdiv`/`srem`
+    let src = r#"
+module main;
+><salivo.std.core::{outln};
+><salivo.std.convert::{intstr};
+
+func sdiv(a: int, b: int) -> int { return a / b; }
+func srem(a: int, b: int) -> int { return a % b; }
+
+func main() -> int {
+    let imin = -9223372036854775807 - 1;
+    outln(intstr(sdiv(imin, -1)) + " " + intstr(srem(imin, -1)) + " " + intstr(sdiv(-7, -1)) + " " + intstr(srem(7, -1)));
+    return 0;
+}
+"#;
+    run_test("rust_int_min_div_neg_one", src, "-9223372036854775808 0 7 0\n", 0);
+}
+
+#[test]
+fn test_69_rust_float_ieee_and_folded_branch_phi() {
+    // `!=` on floats is `une`; and a branch folded to a jump must drop the phi input of the edge it
+    // removed (`nz == 0` is always true here, the merge must see the `then` value)
+    let src = r#"
+module main;
+><salivo.std.core::{outln};
+><salivo.std.convert::{intstr};
+
+func divf(a: float, b: float) -> float { return a / b; }
+
+func main() -> int {
+    let nz = -0.0;
+    let nanv = divf(0.0, 0.0);
+    let mut flags = 0;
+    if (nanv != nanv) { flags = flags + 1; }
+    if (nz == 0.0) { flags = flags + 2; }
+    let k = 0;
+    let mut n = 0;
+    if (k == 0) { n = n + 2; }
+    outln(intstr(flags) + " " + intstr(n));
+    return 0;
+}
+"#;
+    run_test("rust_float_ieee_and_folded_branch_phi", src, "3 2\n", 0);
+}
+
+#[test]
+fn test_70_rust_mutex_guarded_global_counter() {
+    // A global read inside a loop that locks, calls and stores it is not loop-invariant: hoisting its load
+    // made each thread add 1 instead of 250
+    let src = r#"
+module main;
+><salivo.std.core::{outln};
+><salivo.std.convert::{intstr};
+><salivo.std.thread::{Thread, spawnwith, join};
+><salivo.std.sync::{Mutex, MutexGuard, mutex, lock, unlock};
+
+global let g_mtx_id = 0;
+global let g_shared = 0;
+func bump(n: int) -> int {
+    let m = Mutex { id: g_mtx_id };
+    let mut i = 0;
+    while (i < n) {
+        let g = lock(m);
+        g_shared = g_shared + 1;
+        unlock(g);
+        i = i + 1;
+    }
+    return 0;
+}
+func main() -> int {
+    g_mtx_id = mutex().id;
+    let t1 = spawnwith(bump, 250);
+    let t2 = spawnwith(bump, 250);
+    join(t1);
+    join(t2);
+    outln(intstr(g_shared));
+    return 0;
+}
+"#;
+    run_test("rust_mutex_guarded_global_counter", src, "500\n", 0);
+}
+
+#[test]
+fn test_71_rust_global_string_initializer() {
+    // `global let g = "init"` keeps its text: the literal is wrapped into the String the readers load
+    let src = r#"
+module main;
+><salivo.std.core::{outln};
+
+global let g_str = "init";
+
+func main() -> int {
+    g_str = g_str + "!!";
+    outln(g_str);
+    return 0;
+}
+"#;
+    run_test("rust_global_string_initializer", src, "init!!\n", 0);
+}
+
+#[test]
+fn test_72_rust_enum_payload_with_string_field() {
+    // A struct-variant payload holding a string literal is a { String, int } the match arm reads back
+    let src = r#"
+module main;
+><salivo.std.core::{outln};
+><salivo.std.convert::{intstr};
+
+pub enum Expr {
+    Num { int v; },
+    Tag { string name; int w; }
+}
+
+func evalExpr(e: Expr) -> int {
+    return match e {
+        Expr::Num { v } if v > 10 => v * 2,
+        Expr::Num { v } => v + 1,
+        Expr::Tag { name, w } => w + 100
+    };
+}
+
+func main() -> int {
+    outln(intstr(evalExpr(Expr::Tag { name: "ok", w: 5 })));
+    return 0;
+}
+"#;
+    run_test("rust_enum_payload_with_string_field", src, "105\n", 0);
 }

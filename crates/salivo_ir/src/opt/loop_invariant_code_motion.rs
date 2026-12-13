@@ -187,7 +187,20 @@ impl LoopInvariantCodeMotion {
                 is_operand_invariant(left) && is_operand_invariant(right)
             }
             SsaInstruction::UnaryOp { right, .. } => is_operand_invariant(right),
-            SsaInstruction::LoadGlobal { .. } => true,
+            // A global is invariant only while nothing in the loop can write it: a store to it, or a
+            // call (which may run any code, including another thread's `lock`/`unlock` protected update)
+            SsaInstruction::LoadGlobal { name, .. } => !func
+                .blocks
+                .iter()
+                .filter(|b| loop_nodes.contains(&b.id))
+                .flat_map(|b| b.instructions.iter())
+                .any(|i| match i {
+                    SsaInstruction::StoreGlobal(n, _) => n == name,
+                    SsaInstruction::Call { .. }
+                    | SsaInstruction::Await { .. }
+                    | SsaInstruction::Suspend { .. } => true,
+                    _ => false,
+                }),
             _ => false, // Calls already skipped by `has_side_effect`
         }
     }

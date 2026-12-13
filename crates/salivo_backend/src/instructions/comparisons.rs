@@ -200,7 +200,7 @@ pub fn lower_comparison<'ctx>(
         (BasicValueEnum::FloatValue(l), BasicValueEnum::FloatValue(r)) => {
             let pred = match op {
                 HirBinaryOp::Equal => FloatPredicate::OEQ,
-                HirBinaryOp::NotEqual => FloatPredicate::ONE,
+                HirBinaryOp::NotEqual => FloatPredicate::UNE,
                 HirBinaryOp::Greater => FloatPredicate::OGT,
                 HirBinaryOp::Less => FloatPredicate::OLT,
                 HirBinaryOp::GreaterEqual => FloatPredicate::OGE,

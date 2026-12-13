@@ -26,6 +26,7 @@ impl<'a, 'ctx> FunctionLowerer<'a, 'ctx> {
     /// This supports forward references between functions.
     /// Emits structured errors on duplicate function names or invalid signatures.
     pub fn declare_functions(&mut self, functions: &[SsaFunction]) -> Result<(), BackendError> {
+        self.declare_globals(functions)?;
         for (idx, func) in functions.iter().enumerate() {
             let ptr = func as *const SsaFunction as usize;
             if self.codegen_ctx.functions.get_by_ptr(ptr).is_some() {
@@ -196,6 +197,37 @@ impl<'a, 'ctx> FunctionLowerer<'a, 'ctx> {
                 .register_with_ptr(func.name.clone(), ptr, llvm_func);
         }
 
+        Ok(())
+    }
+
+    /// Creates every global at the type its readers use, before any body is lowered. A store lowered
+    /// first (an inlined `__salivo_globals_init`) would otherwise give a string global the type of the
+    /// literal being stored (a bare pointer) while its readers load a String struct.
+    fn declare_globals(&mut self, functions: &[SsaFunction]) -> Result<(), BackendError> {
+        for func in functions {
+            for block in &func.blocks {
+                for inst in &block.instructions {
+                    let salivo_ir::ssa::SsaInstruction::LoadGlobal { target, name } = inst else {
+                        continue;
+                    };
+                    let suffix = format!(".{}", name);
+                    if self.codegen_ctx.module.get_global(name).is_some()
+                        || functions
+                            .iter()
+                            .any(|f| &f.name == name || f.name.ends_with(&suffix))
+                    {
+                        continue;
+                    }
+                    let Some(var) = func.variables.iter().find(|v| v.id == *target) else {
+                        continue;
+                    };
+                    if let Some(llvm_type) = self.codegen_ctx.type_lowerer.lower_type(&var.ty)? {
+                        let g = self.codegen_ctx.module.add_global(llvm_type, None, name);
+                        g.set_initializer(&llvm_type.const_zero());
+                    }
+                }
+            }
+        }
         Ok(())
     }
 

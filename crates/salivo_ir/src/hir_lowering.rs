@@ -1408,7 +1408,7 @@ impl<'a> HirLowering<'a> {
                     || base_name == "std_mem.Slice"
                     || base_name == "salivo.std.mem.Slice"
                 {
-                    16
+                    24
                 } else if is_shell_result_base(base_name) {
                     // Frozen Stage 3 ABI (STAGE_3_MANIFEST): an Option/Result occupies 24 bytes, align 8,
                     // or its natural by-value size when a large payload needs more (both compilers agree)

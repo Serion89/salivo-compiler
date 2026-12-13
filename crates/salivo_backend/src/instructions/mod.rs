@@ -1598,6 +1598,38 @@ impl<'a, 'ctx> InstructionLowerer<'a, 'ctx> {
     /// 2. Store the discriminant tag (variant index)
     /// 3. If payload exists, bitcast the payload area and store payload fields
     /// 4. Load the result as a value
+    /// An enum payload field's value. A string literal (or a variable still holding one) is a bare
+    /// pointer, but the variant's field is a String struct that the match arm reads back.
+    fn get_payload_value(&mut self, op: &SsaOperand) -> Result<BasicValueEnum<'ctx>, BackendError> {
+        let val = self.get_operand_value(op)?;
+        if val.is_pointer_value() {
+            let is_string = match op {
+                SsaOperand::Constant(salivo_ir::mir::MirConstant::String(_)) => true,
+                SsaOperand::Variable(v) => matches!(
+                    self.get_variable_type(*v),
+                    salivo_semantic::types::SemanticType::String
+                ),
+                _ => false,
+            };
+            if is_string {
+                if let Some(string_ty) = self
+                    .codegen_ctx
+                    .type_lowerer
+                    .lower_type(&salivo_semantic::types::SemanticType::String)?
+                {
+                    return crate::values::coerce_value(
+                        &self.codegen_ctx.builder,
+                        Some(&self.codegen_ctx.module),
+                        val,
+                        string_ty,
+                        "enum payload",
+                    );
+                }
+            }
+        }
+        Ok(val)
+    }
+
     fn lower_enum(
         &mut self,
         target: salivo_ir::ssa::SsaVariableId,
@@ -1700,7 +1732,7 @@ impl<'a, 'ctx> InstructionLowerer<'a, 'ctx> {
                     salivo_ir::ssa::SsaVariantPayload::Tuple(args) => {
                         if args.len() == 1 {
                             // Single payload: cast payload_ptr to the payload type and store
-                            let mut val = self.get_operand_value(&args[0])?;
+                            let mut val = self.get_payload_value(&args[0])?;
                             let val_ty = val.get_type();
 
                             // Check if it's a recursive occurrence (same type as the enum we are constructing)
@@ -1783,7 +1815,7 @@ impl<'a, 'ctx> InstructionLowerer<'a, 'ctx> {
                             let mut vals = Vec::new();
                             let mut types = Vec::new();
                             for arg in args {
-                                let mut v = self.get_operand_value(arg)?;
+                                let mut v = self.get_payload_value(arg)?;
                                 let mut ty = v.get_type();
 
                                 if ty == struct_type.into() {
@@ -1852,7 +1884,7 @@ impl<'a, 'ctx> InstructionLowerer<'a, 'ctx> {
                         let mut vals = Vec::new();
                         let mut types = Vec::new();
                         for (_, arg) in sorted {
-                            let mut v = self.get_operand_value(arg)?;
+                            let mut v = self.get_payload_value(arg)?;
                             let mut ty = v.get_type();
 
                             if ty == struct_type.into() {
@@ -2191,10 +2223,23 @@ impl<'a, 'ctx> InstructionLowerer<'a, 'ctx> {
     }
 
     fn lower_store_global(&mut self, name: &str, value: SsaOperand) -> Result<(), BackendError> {
-        let val = self.get_operand_value(&value)?;
+        let mut val = self.get_operand_value(&value)?;
         let llvm_type = val.get_type();
 
         let global = if let Some(g) = self.codegen_ctx.module.get_global(name) {
+            // A global first read as a String is a String struct; a string literal stored into it is a
+            // pointer, which coerce_value wraps (pointer, length, capacity) like any other literal
+            if let Some(global_ty) = g.get_initializer().map(|init| init.get_type()) {
+                if global_ty != llvm_type {
+                    val = crate::values::coerce_value(
+                        &self.codegen_ctx.builder,
+                        Some(&self.codegen_ctx.module),
+                        val,
+                        global_ty,
+                        "global store",
+                    )?;
+                }
+            }
             g
         } else {
             let g = self.codegen_ctx.module.add_global(llvm_type, None, name);

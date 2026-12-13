@@ -73,13 +73,7 @@ fn run_sf_check(test_name: &str, source: &str) -> std::process::Output {
 /// Programs that use a language feature the Stage 3 compiler does not support yet. sf no longer falls
 /// back to the Rust pipeline, so these run on it explicitly until Stage 3 closes each gap;
 /// remove a name when its gap is closed.
-const STAGE3_GAPS: &[&str] = &[
-    "test_01_check",
-    "test_24_generic_trait",
-    "test_26_string_trait_unification",
-    "test_28_format_temp_ownership",
-    "test_29_format_embedded_null",
-];
+const STAGE3_GAPS: &[&str] = &[];
 
 fn run_sf_run(test_name: &str, source: &str) -> std::process::Output {
     let test_dir = create_temp_test_dir(&format!("{}_run", test_name));
@@ -148,10 +142,13 @@ pub func main() -> int {
     assertstringeq(appended, "Hello, World!", "Appended string must match");
     asserteq(len(appended), 13, "Length of Hello, World! should be 13");
 
-    let char_appended = push(hello, 33); // '!' ASCII 33
+    // pushstr consumed hello (a String moves into the call), so each later mutation starts from its own String
+    let hello_push: String = "Hello";
+    let char_appended = push(hello_push, 33); // '!' ASCII 33
     assertstringeq(char_appended, "Hello!", "Pushed char must match");
 
-    let reserved = reserve(hello, 64);
+    let hello_reserve: String = "Hello";
+    let reserved = reserve(hello_reserve, 64);
     assertstringeq(reserved, "Hello", "Reserved string content must match");
 
     let cleared = clear(appended);

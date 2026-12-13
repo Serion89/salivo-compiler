@@ -336,6 +336,7 @@ pub func isPassThroughBuiltin(raw_name: string) -> bool {
     if (name == "push" || name == "salivo_vec_push" || name == "put" || name == "salivo_map_put") { return true; }
     if (name == "pushStr" || name == "pushstr" || name == "pushByte" || name == "pushbyte" || name == "salivo_string_push") { return true; }
     if (name == "salivo_string_push_cp" || name == "salivo_string_clear" || name == "salivo_string_reserve") { return true; }
+    if (name == "salivo_fmt_app_cstr" || name == "salivo_fmt_app_hdr" || name == "salivo_fmt_app_take") { return true; }
     if (name == "salivo_vec_remove" || name == "salivo_vec_swap_remove" || name == "salivo_vec_insert") { return true; }
     if (name == "salivo_vec_truncate" || name == "salivo_vec_resize" || name == "salivo_vec_clear") { return true; }
     if (name == "salivo_deque_push_back" || name == "salivo_deque_push_front" || name == "salivo_map_delete") { return true; }
@@ -345,9 +346,22 @@ pub func isPassThroughBuiltin(raw_name: string) -> bool {
     return false;
 }
 
+/// sliceset/sliceget instances for a struct with a Drop impl (renamed by typedIntrinsics): sliceset moves the value
+/// into the slot, like Vec.set, and sliceget returns a view of the slot's object, like Vec.get
+pub func isSliceMoveSet(name: string) -> bool {
+    return len(name) > 14 && slice(name, 0, 14) == "slicesetmove__";
+}
+
+pub func isSliceViewGet(name: string) -> bool {
+    return len(name) > 14 && slice(name, 0, 14) == "slicegetview__";
+}
+
 /// Builtins that store (and therefore take ownership of) the argument at position arg_pos
 pub func isInsertionArgument(raw_name: string, arg_pos: int) -> bool {
     let name = collectionBaseName(raw_name);
+    if (isSliceMoveSet(name)) {
+        return arg_pos == 2;
+    }
     if (name == "push" || name == "salivo_vec_push") {
         return arg_pos == 1;
     }
@@ -389,6 +403,7 @@ pub func isWrapperBuiltin(name: string) -> bool {
 pub func isBorrowingBuiltin(raw_name: string) -> bool {
     let name = collectionBaseName(raw_name);
     if (name == "get" || name == "getRef" || name == "lookup" || name == "lookupOr" || name == "peek") { return true; }
+    if (isSliceViewGet(name)) { return true; }
     if (name == "salivo_map_lookup" || name == "salivo_map_lookup_or" || name == "salivo_deque_get") { return true; }
     if (name == "front" || name == "back" || name == "first" || name == "last") { return true; }
     if (name == "asStr" || name == "asstr" || name == "salivo_strslice_from_cstr") { return true; }
@@ -2580,7 +2595,7 @@ pub func lowerToMirPass(hir: HirProgram, summaries_in: HashMap<string, int>, qui
                             let mut toi = 0;
                             while (toi < veclen<int>(t_roots)) {
                                 let tr = get<int>(t_roots, toi);
-                                if (has<int, int>(temp_owned, tr) && toi != pass_k && !(callee_sum >= 200 && maskHasBit(callee_sum - 200, toi))) {
+                                if (has<int, int>(temp_owned, tr) && toi != pass_k && !(isSliceMoveSet(sub.name) && toi == 2) && !(callee_sum >= 200 && maskHasBit(callee_sum - 200, toi))) {
                                     let t_item = get<HirItem>(hir.items, tr);
                                     let mut t_ty = t_item.target_type;
                                     if (t_item.op == "struct" || t_item.item_type == "struct") { t_ty = t_item.name; }
@@ -2608,7 +2623,7 @@ pub func lowerToMirPass(hir: HirProgram, summaries_in: HashMap<string, int>, qui
                     if (!flow_dead && isHirCallLike(sub)) {
                         // Ownership: operands consumed by move(), aggregates, collection inserts, and pass-through builtins
                         let is_struct_literal = (sub.op == "struct" || sub.item_type == "struct");
-                        let consumes_any = sub.is_move || is_struct_literal || isPassThroughBuiltin(sub.name) || isWrapperBuiltin(sub.name) || sub.name == "set";
+                        let consumes_any = sub.is_move || is_struct_literal || isPassThroughBuiltin(sub.name) || isWrapperBuiltin(sub.name) || sub.name == "set" || isSliceMoveSet(sub.name);
                         let operand_roots = hirOperandRoots(hir.items, scan2, fn_lower_bound);
                         let operand_count = veclen<int>(operand_roots);
                         if (consumes_any && hirExprArity(sub) > 0 && operand_count == 0) {
@@ -2706,9 +2721,28 @@ pub func lowerToMirPass(hir: HirProgram, summaries_in: HashMap<string, int>, qui
                         let drop_idx = findOwnedLocal(owned, sub.name);
                         if (drop_idx >= 0) {
                             let drop_target = get<OwnedLocal>(owned, drop_idx);
+                            let mut view_owners = vecNew<int>();
+                            let mut value_view = false;
                             if (!drop_target.owning) {
+                                view_owners = ownersViewedBy(owned, view_of, view_owner, drop_idx);
+                                // `let v = opt.value;` then `drop(v)` takes the value out of its Option: the Option object stays
+                                // (to be destroyed without its value) and v's own destructor runs here
+                                if (veclen<int>(view_owners) == 1) {
+                                    let vo = get<OwnedLocal>(owned, get<int>(view_owners, 0));
+                                    value_view = startsWithText(vo.type_name, "Option<") && vo.dropped_fields == "";
+                                }
+                            }
+                            if (!drop_target.owning && !value_view) {
                                 reportOwnershipErrorQ(quiet, "OWN006", fn_item.name, "cannot drop borrowed binding '" + sub.name + "'");
                                 ownership_errors = ownership_errors + 1;
+                            } else if (value_view) {
+                                owned = markOwnedFieldDropped(owned, get<int>(view_owners, 0), "value");
+                                if (sub.requires_drop) {
+                                    let value_drop = makeOwnedDrop(mir_inst_id, drop_target);
+                                    cur_insts = push<MirInstruction>(cur_insts, value_drop);
+                                    mir_inst_id = mir_inst_id + 1;
+                                }
+                                owned = markOwnedExplicitDrop(owned, drop_idx);
                             } else if (!drop_target.live) {
                                 reportOwnershipErrorQ(quiet, "OWN001", fn_item.name, "'" + sub.name + "' is dropped after it was moved, dropped, or before it was initialized");
                                 ownership_errors = ownership_errors + 1;

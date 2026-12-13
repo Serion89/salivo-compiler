@@ -2111,7 +2111,7 @@ pub func emitInstruction(inst: SsaInstruction, ret_type: string, fn_base_id: int
         }
         if (is_float_cmp) {
             let mut fcmp_pred = "oeq";
-            if (op == "icmp_ne") { fcmp_pred = "one"; }
+            if (op == "icmp_ne") { fcmp_pred = "une"; }
             else if (op == "icmp_slt") { fcmp_pred = "olt"; }
             else if (op == "icmp_sgt") { fcmp_pred = "ogt"; }
             else if (op == "icmp_sle") { fcmp_pred = "ole"; }
@@ -2378,6 +2378,17 @@ pub func emitInstruction(inst: SsaInstruction, ret_type: string, fn_base_id: int
             callee_param_types = getRuntimeParamTypes(base_callee);
             if (runtimeIntrinsicPart(base_callee, 0) != "") {
                 call_target = runtimeIntrinsicPart(base_callee, 0);
+            }
+            if (base_callee == "salivo_string_from_cstr") {
+                // A String made from a fresh concatenation result takes the buffer over, so dropping it frees
+                // the bytes (the concatenation is its only holder: nothing else frees it)
+                let coerced_ids = callArgumentIds(inst);
+                let mut coerced_idx = 0 - 1;
+                if (veclen<int>(coerced_ids) > 0) { coerced_idx = findInstructionIndexById(instructions, get<int>(coerced_ids, 0)); }
+                if (coerced_idx >= 0 && get<SsaInstruction>(instructions, coerced_idx).opcode == "str_concat" &&
+                    isSoleCallUse(inst, get<int>(coerced_ids, 0), use_counts) && !has<int, string>(temp_drops, get<int>(coerced_ids, 0))) {
+                    call_target = "salivo_string_adopt_cstr";
+                }
             }
             if (inst.callee == "len" && args_str != "") {
                 let len_args = splitCallArguments(args_str);
@@ -2903,6 +2914,41 @@ pub func getRuntimeHeader(is_windows: bool, target_triple: string) -> string {
     ir = ir + "  ret i64 0\n";
     ir = ir + "}\n\n";
 
+    // isallocated(addr) for any block: a size-class block carries an 8-byte tag (its class under the tag magic, 0 once freed)
+    // that salivo_is_allocated, which only knows the 48-byte header, cannot see; a Vec's buffer is such a block
+    ir = ir + "define i64 @salivo_isalloc(i64 %a) {\n";
+    ir = ir + "entry:\n";
+    ir = ir + "  %is_low = icmp ult i64 %a, 48\n";
+    ir = ir + "  br i1 %is_low, label %no, label %tag\n";
+    ir = ir + "tag:\n";
+    ir = ir + "  %tg_int = sub i64 %a, 8\n";
+    ir = ir + "  %tg_p = inttoptr i64 %tg_int to ptr\n";
+    ir = ir + "  %tg = load i64, ptr %tg_p\n";
+    ir = ir + "  %tg_hi = and i64 %tg, -32\n";
+    ir = ir + "  %is_fl = icmp eq i64 %tg_hi, 6491925573197420096\n";
+    ir = ir + "  br i1 %is_fl, label %yes, label %hdr_chk\n";
+    ir = ir + "yes:\n";
+    ir = ir + "  ret i64 1\n";
+    // a headered block: the IR allocator's magic, or the runtime module allocator's (std/runtime/alloc.sal; same layout, other magic)
+    ir = ir + "hdr_chk:\n";
+    ir = ir + "  %p = inttoptr i64 %a to ptr\n";
+    ir = ir + "  %hdr_int = sub i64 %a, 48\n";
+    ir = ir + "  %hdr = inttoptr i64 %hdr_int to ptr\n";
+    ir = ir + "  %p_mg = getelementptr inbounds %SalivoMemHeader, ptr %hdr, i32 0, i32 4\n";
+    ir = ir + "  %mg = load i64, ptr %p_mg\n";
+    ir = ir + "  %mg_ir = icmp eq i64 %mg, 6000010996841663813\n";
+    ir = ir + "  %mg_rt = icmp eq i64 %mg, 5999160056498572613\n";
+    ir = ir + "  %mg_ok = or i1 %mg_ir, %mg_rt\n";
+    ir = ir + "  %p_usr = getelementptr inbounds %SalivoMemHeader, ptr %hdr, i32 0, i32 1\n";
+    ir = ir + "  %usr = load ptr, ptr %p_usr\n";
+    ir = ir + "  %usr_ok = icmp eq ptr %usr, %p\n";
+    ir = ir + "  %both = and i1 %mg_ok, %usr_ok\n";
+    ir = ir + "  %res = zext i1 %both to i64\n";
+    ir = ir + "  ret i64 %res\n";
+    ir = ir + "no:\n";
+    ir = ir + "  ret i64 0\n";
+    ir = ir + "}\n\n";
+
     ir = ir + "define void @salivo_deallocate(ptr %p, i64 %size, i64 %align) noinline {\n";
     ir = ir + "entry:\n";
     ir = ir + "  %p_int = ptrtoint ptr %p to i64\n";
@@ -3062,6 +3108,9 @@ pub func getRuntimeHeader(is_windows: bool, target_triple: string) -> string {
     if (len(ir) > 4096) { acc = acc + ir; ir = ""; }
 
     // Slot and `global let` accessors are IR, not C, so they inline into the caller
+    // fmtTempFreeCount(): how many format temporaries that owned a heap buffer were released (see salivo_fmt_take)
+    ir = ir + "@salivo_fmt_temp_frees = internal thread_local global i64 0\n\n";
+    ir = ir + "define i64 @fmtTempFreeCount() {\nentry:\n  %c = load i64, ptr @salivo_fmt_temp_frees\n  ret i64 %c\n}\n\n";
     ir = ir + "@salivo_global_slots = global [4096 x i64] zeroinitializer\n\n";
     ir = ir + "declare double @llvm.sqrt.f64(double)\n\n";
     ir = ir + "define void @salivo_free_str(i64 %h) {\nentry:\n  %p = inttoptr i64 %h to ptr\n  %is_null = icmp eq ptr %p, null\n  %is_empty = icmp eq ptr %p, @.str_empty\n  %skip = or i1 %is_null, %is_empty\n  br i1 %skip, label %done, label %do_free\ndo_free:\n  call void @salivo_deallocate(ptr %p, i64 0, i64 1)\n  br label %done\ndone:\n  ret void\n}\n\n";
@@ -3107,7 +3156,7 @@ pub func getRuntimeHeader(is_windows: bool, target_triple: string) -> string {
     // Vec over (shallow), a clone copies it
     ir = ir + "define i64 @rtmemreadvalvec(i64 %a, i64 %o) {\n  %b = inttoptr i64 %a to ptr\n  %p = getelementptr inbounds i8, ptr %b, i64 %o\n  %v = load i64, ptr %p\n  ret i64 %v\n}\n\n";
     ir = ir + "define i64 @rtmemclonevalvec(i64 %a, i64 %o) {\n  %b = inttoptr i64 %a to ptr\n  %p = getelementptr inbounds i8, ptr %b, i64 %o\n  %v = load i64, ptr %p\n  %c = call i64 @rtvecclone(i64 %v)\n  ret i64 %c\n}\n\n";
-    ir = ir + "define void @rtmemwritevalvec(i64 %a, i64 %o, i64 %v) {\n  %b = inttoptr i64 %a to ptr\n  %p = getelementptr inbounds i8, ptr %b, i64 %o\n  %c = call i64 @rtvecclone(i64 %v)\n  store i64 %c, ptr %p\n  ret void\n}\n\n";
+    ir = ir + "define void @rtmemwritevalvec(i64 %a, i64 %o, i64 %v) {\n  %b = inttoptr i64 %a to ptr\n  %p = getelementptr inbounds i8, ptr %b, i64 %o\n  store i64 %v, ptr %p\n  ret void\n}\n\n";
     ir = ir + "define i64 @rtmemmovevalvec(i64 %a, i64 %o) {\n  %b = inttoptr i64 %a to ptr\n  %p = getelementptr inbounds i8, ptr %b, i64 %o\n  %v = load i64, ptr %p\n  store i64 0, ptr %p\n  ret i64 %v\n}\n\n";
     ir = ir + "define double @rtmemreadvalfloat(i64 %a, i64 %o) {\n  %b = inttoptr i64 %a to ptr\n  %p = getelementptr i8, ptr %b, i64 %o\n  %v = load double, ptr %p\n  ret double %v\n}\n\n";
     ir = ir + "define double @rtmemclonevalfloat(i64 %a, i64 %o) {\n  %b = inttoptr i64 %a to ptr\n  %p = getelementptr i8, ptr %b, i64 %o\n  %v = load double, ptr %p\n  ret double %v\n}\n\n";
@@ -3524,6 +3573,31 @@ pub func getCollectionsAndStringRuntime() -> string {
     ir = ir + "  ret i64 %r\n";
     ir = ir + "}\n\n";
 
+    // A String that takes over a fresh heap C string (a concatenation result returned from a String
+    // function): the String owns the bytes (cap word = len > 0), so dropping it frees them. An empty text
+    // keeps no buffer: it is released and the String is the borrowed empty one.
+    ir = ir + "define i64 @salivo_string_adopt_cstr(i64 %cstr_int) {\n";
+    ir = ir + "entry:\n";
+    ir = ir + "  %src = inttoptr i64 %cstr_int to ptr\n";
+    ir = ir + "  %len = call i64 @strlen(ptr %src)\n";
+    ir = ir + "  %is_empty = icmp eq i64 %len, 0\n";
+    ir = ir + "  br i1 %is_empty, label %empty, label %own\n";
+    ir = ir + "empty:\n";
+    ir = ir + "  call void @salivo_deallocate(ptr %src, i64 0, i64 1)\n";
+    ir = ir + "  %e = call i64 @salivo_string_from_cstr(i64 0)\n";
+    ir = ir + "  ret i64 %e\n";
+    ir = ir + "own:\n";
+    ir = ir + "  %s = call ptr @salivo_alloc(i64 24, i64 8)\n";
+    ir = ir + "  %p_ptr = getelementptr inbounds %String, ptr %s, i32 0, i32 0\n";
+    ir = ir + "  %p_len = getelementptr inbounds %String, ptr %s, i32 0, i32 1\n";
+    ir = ir + "  %p_cap = getelementptr inbounds %String, ptr %s, i32 0, i32 2\n";
+    ir = ir + "  store ptr %src, ptr %p_ptr\n";
+    ir = ir + "  store i64 %len, ptr %p_len\n";
+    ir = ir + "  store i64 %len, ptr %p_cap\n";
+    ir = ir + "  %r = ptrtoint ptr %s to i64\n";
+    ir = ir + "  ret i64 %r\n";
+    ir = ir + "}\n\n";
+
     ir = ir + "define i64 @salivo_strslice_from_cstr(i64 %cstr_int) {\n";
     ir = ir + "entry:\n";
     ir = ir + "  %src_raw = inttoptr i64 %cstr_int to ptr\n";
@@ -3703,6 +3777,87 @@ pub func getCollectionsAndStringRuntime() -> string {
     ir = ir + "  ret i64 %s_int\n";
     ir = ir + "}\n\n";
     if (len(ir) > 4096) { acc = acc + ir; ir = ""; }
+    // Length-carrying format! (desugarFormatMacros builds `let name = format!(...)` part by part): every part is
+    // appended with its own byte count, never with strlen on a String or StrSlice, so embedded NUL bytes survive.
+    // The String keeps a zero byte after its len bytes for C-string consumers.
+    ir = ir + "define void @salivo_string_append(ptr %s, ptr %src, i64 %n) {\n";
+    ir = ir + "entry:\n";
+    ir = ir + "  %p_ptr = getelementptr inbounds %String, ptr %s, i32 0, i32 0\n";
+    ir = ir + "  %p_len = getelementptr inbounds %String, ptr %s, i32 0, i32 1\n";
+    ir = ir + "  %len = load i64, ptr %p_len\n";
+    ir = ir + "  %s_int = ptrtoint ptr %s to i64\n";
+    ir = ir + "  %cap = call i64 @salivo_string_cap(i64 %s_int)\n";
+    ir = ir + "  %total = add i64 %len, %n\n";
+    ir = ir + "  %needed = add i64 %total, 1\n";
+    ir = ir + "  %cap_n = add i64 %cap, %n\n";
+    ir = ir + "  %cap_n1 = add i64 %cap_n, 1\n";
+    ir = ir + "  %new_cap = mul i64 %cap_n1, 2\n";
+    ir = ir + "  call void @salivo_string_grow(ptr %s, i64 %needed, i64 %new_cap)\n";
+    ir = ir + "  %buf = load ptr, ptr %p_ptr\n";
+    ir = ir + "  %dst = getelementptr inbounds i8, ptr %buf, i64 %len\n";
+    ir = ir + "  call void @llvm.memcpy.p0.p0.i64(ptr %dst, ptr %src, i64 %n, i1 false)\n";
+    ir = ir + "  %term = getelementptr inbounds i8, ptr %buf, i64 %total\n";
+    ir = ir + "  store i8 0, ptr %term\n";
+    ir = ir + "  store i64 %total, ptr %p_len\n";
+    ir = ir + "  ret void\n";
+    ir = ir + "}\n\n";
+    if (len(ir) > 4096) { acc = acc + ir; ir = ""; }
+    // A C string part (literal, `string` value, converted number): its text up to the zero byte
+    ir = ir + "define i64 @salivo_fmt_app_cstr(i64 %acc, i64 %p_int) {\n";
+    ir = ir + "entry:\n";
+    ir = ir + "  %p = inttoptr i64 %p_int to ptr\n";
+    ir = ir + "  %is_null = icmp eq ptr %p, null\n";
+    ir = ir + "  br i1 %is_null, label %done, label %go\n";
+    ir = ir + "go:\n";
+    ir = ir + "  %n = call i64 @strlen(ptr %p)\n";
+    ir = ir + "  %s = inttoptr i64 %acc to ptr\n";
+    ir = ir + "  call void @salivo_string_append(ptr %s, ptr %p, i64 %n)\n";
+    ir = ir + "  br label %done\n";
+    ir = ir + "done:\n";
+    ir = ir + "  ret i64 %acc\n";
+    ir = ir + "}\n\n";
+    // A String or StrSlice part ({ptr, len, ...}): exactly len bytes
+    ir = ir + "define i64 @salivo_fmt_app_hdr(i64 %acc, i64 %h) {\n";
+    ir = ir + "entry:\n";
+    ir = ir + "  %is_null = icmp eq i64 %h, 0\n";
+    ir = ir + "  br i1 %is_null, label %done, label %go\n";
+    ir = ir + "go:\n";
+    ir = ir + "  %hp = inttoptr i64 %h to ptr\n";
+    ir = ir + "  %src = load ptr, ptr %hp\n";
+    ir = ir + "  %p_n = getelementptr inbounds i64, ptr %hp, i64 1\n";
+    ir = ir + "  %n = load i64, ptr %p_n\n";
+    ir = ir + "  %s = inttoptr i64 %acc to ptr\n";
+    ir = ir + "  call void @salivo_string_append(ptr %s, ptr %src, i64 %n)\n";
+    ir = ir + "  br label %done\n";
+    ir = ir + "done:\n";
+    ir = ir + "  ret i64 %acc\n";
+    ir = ir + "}\n\n";
+    // A String that is a fresh call result (a user display): appended, then released like salivo_fmt_take does
+    ir = ir + "define i64 @salivo_fmt_app_take(i64 %acc, i64 %h) {\n";
+    ir = ir + "entry:\n";
+    ir = ir + "  %r = call i64 @salivo_fmt_app_hdr(i64 %acc, i64 %h)\n";
+    ir = ir + "  %is_null = icmp eq i64 %h, 0\n";
+    ir = ir + "  br i1 %is_null, label %done, label %drop\n";
+    ir = ir + "drop:\n";
+    ir = ir + "  %obj = inttoptr i64 %h to ptr\n";
+    ir = ir + "  %buf = load ptr, ptr %obj\n";
+    ir = ir + "  %p_cap = getelementptr inbounds i64, ptr %obj, i64 2\n";
+    ir = ir + "  %cap = load i64, ptr %p_cap\n";
+    ir = ir + "  %owns = icmp sgt i64 %cap, 0\n";
+    ir = ir + "  br i1 %owns, label %free_buf, label %free_hdr\n";
+    ir = ir + "free_buf:\n";
+    ir = ir + "  call void @salivo_deallocate(ptr %buf, i64 %cap, i64 1)\n";
+    ir = ir + "  %fc = load i64, ptr @salivo_fmt_temp_frees\n";
+    ir = ir + "  %fc1 = add i64 %fc, 1\n";
+    ir = ir + "  store i64 %fc1, ptr @salivo_fmt_temp_frees\n";
+    ir = ir + "  br label %free_hdr\n";
+    ir = ir + "free_hdr:\n";
+    ir = ir + "  call void @salivo_deallocate(ptr %obj, i64 24, i64 8)\n";
+    ir = ir + "  br label %done\n";
+    ir = ir + "done:\n";
+    ir = ir + "  ret i64 %r\n";
+    ir = ir + "}\n\n";
+    if (len(ir) > 4096) { acc = acc + ir; ir = ""; }
     // clear / reserve on a String, in place (std.strings semantics: a borrowed String (cap 0) gets a new buffer)
     ir = ir + "define i64 @salivo_string_clear(i64 %s_int) {\n";
     ir = ir + "entry:\n";
@@ -3763,6 +3918,8 @@ pub func getCollectionsAndStringRuntime() -> string {
     // startsWith / endsWith on C strings (String/StrSlice arguments are rejected in semantic analysis)
     ir = ir + "define i64 @startsWith(i64 %s_int, i64 %p_int) {\nentry:\n  %s = inttoptr i64 %s_int to ptr\n  %p = inttoptr i64 %p_int to ptr\n  %sn = icmp eq ptr %s, null\n  %pn = icmp eq ptr %p, null\n  %nn = or i1 %sn, %pn\n  br i1 %nn, label %no, label %go\ngo:\n  %sl = call i64 @strlen(ptr %s)\n  %pl = call i64 @strlen(ptr %p)\n  %short = icmp slt i64 %sl, %pl\n  br i1 %short, label %no, label %cmp\ncmp:\n  %eq = call i1 @salivo_bytes_eq(ptr %s, ptr %p, i64 %pl)\n  %r = zext i1 %eq to i64\n  ret i64 %r\nno:\n  ret i64 0\n}\n\ndefine i64 @endsWith(i64 %s_int, i64 %p_int) {\nentry:\n  %s = inttoptr i64 %s_int to ptr\n  %p = inttoptr i64 %p_int to ptr\n  %sn = icmp eq ptr %s, null\n  %pn = icmp eq ptr %p, null\n  %nn = or i1 %sn, %pn\n  br i1 %nn, label %no, label %go\ngo:\n  %sl = call i64 @strlen(ptr %s)\n  %pl = call i64 @strlen(ptr %p)\n  %short = icmp slt i64 %sl, %pl\n  br i1 %short, label %no, label %cmp\ncmp:\n  %off = sub i64 %sl, %pl\n  %tail = getelementptr inbounds i8, ptr %s, i64 %off\n  %eq = call i1 @salivo_bytes_eq(ptr %tail, ptr %p, i64 %pl)\n  %r = zext i1 %eq to i64\n  ret i64 %r\nno:\n  ret i64 0\n}\n\n";
     ir = ir + "define i64 @salivo_vec_cap(i64 %h) {\nentry:\n  %r = call i64 @salivo_header_word(i64 %h, i64 1)\n  ret i64 %r\n}\n\n";
+    // A Vec header is [len, cap, buffer]: word 2 is the buffer's address (`v.buffer_address`)
+    ir = ir + "define i64 @salivo_vec_buf(i64 %h) {\nentry:\n  %r = call i64 @salivo_header_word(i64 %h, i64 2)\n  ret i64 %r\n}\n\n";
     ir = ir + "define i64 @salivo_string_cap(i64 %h) {\nentry:\n  %w = call i64 @salivo_header_word(i64 %h, i64 2)\n  %b = icmp slt i64 %w, 0\n  %d = sub i64 -1, %w\n  %r = select i1 %b, i64 %d, i64 %w\n  ret i64 %r\n}\n\n";
     ir = ir + "define i64 @salivo_string_len(i64 %s_int) {\n";
     ir = ir + "entry:\n";
@@ -4430,7 +4587,12 @@ pub func getCoreAndIoRuntime(is_windows: bool) -> string {
     ir = ir + "define i64 @salivo_fmt_float(i64 %bits) {\nentry:\n  %buf = call ptr @salivo_str_alloc(i64 48)\n  %p = ptrtoint ptr %buf to i64\n  %n = call i64 @salivo_fmt_f64_into(i64 %p, i64 48, i64 %bits)\n  %big = icmp sge i64 %n, 48\n  br i1 %big, label %again, label %done\nagain:\n  call void @salivo_deallocate(ptr %buf, i64 48, i64 1)\n  %sz = add i64 %n, 1\n  %buf2 = call ptr @salivo_str_alloc(i64 %sz)\n  %p2 = ptrtoint ptr %buf2 to i64\n  call i64 @salivo_fmt_f64_into(i64 %p2, i64 %sz, i64 %bits)\n  ret i64 %p2\ndone:\n  ret i64 %p\n}\n\n";
     ir = ir + "define i64 @salivo_fmt_bool(i64 %v) {\nentry:\n  %is_true = icmp ne i64 %v, 0\n  %p = select i1 %is_true, ptr @.str_salivo_true, ptr @.str_salivo_false\n  %res = ptrtoint ptr %p to i64\n  ret i64 %res\n}\n\n";
     if (len(ir) > 4096) { acc = acc + ir; ir = ""; }
-    ir = ir + "define i64 @salivo_fmt_view(i64 %h) {\nentry:\n  %is_null = icmp eq i64 %h, 0\n  br i1 %is_null, label %empty, label %copy\nempty:\n  %e = ptrtoint ptr @.str_salivo_empty to i64\n  ret i64 %e\ncopy:\n  %obj = inttoptr i64 %h to ptr\n  %data = load ptr, ptr %obj\n  %p_len = getelementptr inbounds i64, ptr %obj, i64 1\n  %n = load i64, ptr %p_len\n  %sz = add i64 %n, 1\n  %buf = call ptr @salivo_str_alloc(i64 %sz)\n  call void @llvm.memcpy.p0.p0.i64(ptr %buf, ptr %data, i64 %n, i1 false)\n  %end = getelementptr inbounds i8, ptr %buf, i64 %n\n  store i8 0, ptr %end\n  %res = ptrtoint ptr %buf to i64\n  ret i64 %res\n}\n\n";
+    // A String's text as a fresh C string the caller owns (a concat frees it as an operand it consumed): even
+    // for a null handle the result is a heap block, never the shared empty constant
+    ir = ir + "define i64 @salivo_fmt_view(i64 %h) {\nentry:\n  %is_null = icmp eq i64 %h, 0\n  br i1 %is_null, label %empty, label %copy\nempty:\n  %eb = call ptr @salivo_str_alloc(i64 1)\n  store i8 0, ptr %eb\n  %e = ptrtoint ptr %eb to i64\n  ret i64 %e\ncopy:\n  %obj = inttoptr i64 %h to ptr\n  %data = load ptr, ptr %obj\n  %p_len = getelementptr inbounds i64, ptr %obj, i64 1\n  %n = load i64, ptr %p_len\n  %sz = add i64 %n, 1\n  %buf = call ptr @salivo_str_alloc(i64 %sz)\n  call void @llvm.memcpy.p0.p0.i64(ptr %buf, ptr %data, i64 %n, i1 false)\n  %end = getelementptr inbounds i8, ptr %buf, i64 %n\n  store i8 0, ptr %end\n  %res = ptrtoint ptr %buf to i64\n  ret i64 %res\n}\n\n";
+    // Like salivo_fmt_view for a String that is a fresh call result (a user display/debug): the String is
+    // released once its text is copied out, so the temporary does not outlive the conversion
+    ir = ir + "define i64 @salivo_fmt_take(i64 %h) {\nentry:\n  %r = call i64 @salivo_fmt_view(i64 %h)\n  %is_null = icmp eq i64 %h, 0\n  br i1 %is_null, label %done, label %drop\ndrop:\n  %obj = inttoptr i64 %h to ptr\n  %buf = load ptr, ptr %obj\n  %p_cap = getelementptr inbounds i64, ptr %obj, i64 2\n  %cap = load i64, ptr %p_cap\n  %owns = icmp sgt i64 %cap, 0\n  br i1 %owns, label %free_buf, label %free_hdr\nfree_buf:\n  call void @salivo_deallocate(ptr %buf, i64 %cap, i64 1)\n  %fc = load i64, ptr @salivo_fmt_temp_frees\n  %fc1 = add i64 %fc, 1\n  store i64 %fc1, ptr @salivo_fmt_temp_frees\n  br label %free_hdr\nfree_hdr:\n  call void @salivo_deallocate(ptr %obj, i64 24, i64 8)\n  br label %done\ndone:\n  ret i64 %r\n}\n\n";
     ir = ir + "define i64 @strconcat(i64 %p1_int, i64 %p2_int) {\nentry:\n  %r = call i64 @strConcat(i64 %p1_int, i64 %p2_int)\n  ret i64 %r\n}\n\n";
 
 
@@ -4931,6 +5093,11 @@ pub func emitDropDestructor(plan: DropPlan, drop_types: HashMap<string, int>, st
     ir = ir + "done:\n";
     ir = ir + "  ret void\n";
     ir = ir + "}\n\n";
+    if (plan.kind == DropKind::OwnedStruct && plan.excluded_fields == "" && plan.user_drop_fn == "") {
+        // rtdestroy__S: std.mem's sliceset destroys the struct it copied into inline memory (typedIntrinsics)
+        ir = ir + "define void @rtdestroy__" + mangleTypeForSymbol(plan.type_name) + "(i64 %h) {\nentry:\n  %p = inttoptr i64 %h to ptr\n  call void @" +
+            plan.destructor_name + "(ptr %p)\n  ret void\n}\n\n";
+    }
     return ir;
 }
 
@@ -4981,6 +5148,10 @@ pub func emitRuntimeIntrinsicDeclares(ssa: SsaProgram) -> string {
             if (inst.opcode == "call") {
                 sym = runtimeIntrinsicPart(base, 0);
                 marker = runtimeIntrinsicPart(base, 3);
+            }
+            // the nested-struct free helper behind rtnfree__S is defined in this module (emitNestedStructHelpers)
+            if (len(sym) > 15 && slice(sym, 0, 15) == "__salivo_nfree_") {
+                marker = "ir";
             }
             if (inst.opcode == "call" && sym != "" && marker != "ir" && !has<string, int>(declared, sym) && len(marker) > 2 && slice(marker, 0, 2) == "x:") {
                 declared = put<string, int>(declared, sym, 1);
@@ -5389,8 +5560,14 @@ pub func emitLlvmIrToFile(ssa_in: SsaProgram, struct_defs: Vec<StructDef>, drop_
                 reportBackendError("BE019", "cannot emit instruction " + intToStr(inst.id) + " (" + inst.opcode + ") in main");
                 backend_errors = backend_errors + 1;
             }
-            inst_ir = appendIr(inst_ir, piece);
-            inst_ir = appendIr(inst_ir, emitPlainTempFrees(main_plain, inst.id, struct_defs, drop_types));
+            if (inst.opcode == "ret" || inst.opcode == "br" || inst.opcode == "cond_br") {
+                // a terminator ends the block: its temporaries are freed before it, as in other functions
+                inst_ir = appendIr(inst_ir, emitPlainTempFrees(main_plain, inst.id, struct_defs, drop_types));
+                inst_ir = appendIr(inst_ir, piece);
+            } else {
+                inst_ir = appendIr(inst_ir, piece);
+                inst_ir = appendIr(inst_ir, emitPlainTempFrees(main_plain, inst.id, struct_defs, drop_types));
+            }
             inst_ir = appendIr(inst_ir, emitOwnedAfterStore(inst, main_insts, main_owned));
             main_ir = appendIr(main_ir, dbgTag(mdst, inst_ir));
         }
@@ -6596,7 +6773,15 @@ pub func concatFreesOwnOperand(insts: Vec<SsaInstruction>, fresh_idx: HashMap<in
     if (pi < 0) { return true; }
     let prod = get<SsaInstruction>(insts, pi);
     if (prod.opcode == "str_concat") { return true; }
-    return prod.opcode == "call" && (prod.callee == "salivo_fmt_int" || prod.callee == "salivo_fmt_float");
+    return prod.opcode == "call" && (prod.callee == "salivo_fmt_int" || prod.callee == "salivo_fmt_float" || prod.callee == "salivo_fmt_view" || prod.callee == "salivo_fmt_take");
+}
+
+/// True when `call` is the only reader of value `id`. buildValueUseCounts counts a call's first argument twice
+/// (once as op1, once in its argument text), so a sole use reads 2 when op1 is that argument and 1 otherwise.
+pub func isSoleCallUse(call: SsaInstruction, id: int, use_counts: HashMap<int, int>) -> bool {
+    let uses = lookupOr<int, int>(use_counts, id, 0);
+    if (call.op1 == id) { return uses == 2; }
+    return uses == 1;
 }
 
 /// Frees a temporary string (formatted number or intermediate concat) whose only use is this concat in the
@@ -7519,7 +7704,7 @@ pub func isStringReadingBuiltin(callee: string) -> bool {
     return callee == "outln" || callee == "out" || callee == "len" || callee == "find" || callee == "slice" || callee == "strConcat" || callee == "startsWith" || callee == "endsWith" || callee == "contains" ||
         // String/StrSlice field reads, and pushStr, which copies the bytes of its StrSlice
         callee == "salivo_string_ptr" || callee == "salivo_string_len" || callee == "salivo_string_cap" || callee == "salivo_strslice_len" ||
-        callee == "pushStr" || callee == "pushstr" ||
+        callee == "pushStr" || callee == "pushstr" || callee == "salivo_fmt_app_cstr" || callee == "salivo_fmt_app_hdr" ||
         callee == "rtcharat" ||
         // the assert builtins only compare and print their arguments
         callee == "assert" || callee == "assertEq" || callee == "asserteq" || callee == "assertStrEq" || callee == "assertstreq" ||
@@ -8679,6 +8864,8 @@ pub func freeConsumedConcatOperand(consumer: SsaInstruction, op_id: int, instruc
     let mut size = "";
     if (prod.opcode == "call" && prod.callee == "salivo_fmt_int") { size = "i64 32"; }
     if (prod.opcode == "call" && prod.callee == "salivo_fmt_float") { size = "i64 48"; }
+    // copies made by a String conversion are ordinary heap blocks: the size class comes from the header
+    if (prod.opcode == "call" && (prod.callee == "salivo_fmt_view" || prod.callee == "salivo_fmt_take")) { size = "i64 0"; }
     let mut ir = "  " + reg + "_p = inttoptr i64 %v_" + intToStr(op_id) + " to ptr\n";
     // salivo_deallocate takes the size class from the block header: a concat result needs no strlen
     if (prod.opcode == "str_concat") { size = "i64 0"; }

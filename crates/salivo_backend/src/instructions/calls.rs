@@ -3374,7 +3374,7 @@ fn compute_semantic_type_size(
                 || base_name == "std_mem.Slice"
                 || base_name == "salivo.std.mem.Slice"
             {
-                16
+                24
             } else if base_name == "Option"
                 || base_name == "std_core.Option"
                 || base_name == "salivo.std.core.Option"

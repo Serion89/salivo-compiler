@@ -37,6 +37,9 @@ Software.
 EXTRA = [('SQLite (public domain)', 'SQLite 3.45.2 amalgamation (crates/salivo_backend/src/sqlite3.c, sqlite3.h), built into the sqlite runtime.\nSQLite is in the public domain. The author disclaims copyright; the source carries this blessing:\n\n   *   May you do good and not evil.\n   *   May you find forgiveness for yourself and forgive others.\n   *   May you share freely, never taking more than you give.'), ('stb single-file libraries (public domain / MIT)', 'stb_image.h and stb_truetype.h (crates/salivo_backend/src), by Sean Barrett and contributors.\nPublic domain or MIT, at your choice; the license block of each header is kept in the header itself.\nUsed by the desktop game runtime (PNG/JPEG/GIF decoding, TrueType fonts).'), ("musl libc (MIT, linked from the user's sysroot)", "musl libc, Copyright (c) 2005-2020 Rich Felker, et al., MIT license (https://musl.libc.org).\nNot part of this repository or the SDK. The Linux backend links the program statically against the musl objects of\nthe sysroot the user provides (SALIVO_SYSROOT or the host clang's). A binary built that way contains musl code, so\nwhoever redistributes it must keep the musl copyright and MIT notice.")]
 
 
+EXTRA = [('SQLite (public domain)', 'SQLite 3.45.2 amalgamation (crates/salivo_backend/src/sqlite3.c, sqlite3.h), built into the sqlite runtime.\nSQLite is in the public domain. The author disclaims copyright; the source carries this blessing:\n\n   *   May you do good and not evil.\n   *   May you find forgiveness for yourself and forgive others.\n   *   May you share freely, never taking more than you give.'), ('stb single-file libraries (public domain / MIT)', 'stb_image.h and stb_truetype.h (crates/salivo_backend/src), by Sean Barrett and contributors.\nPublic domain or MIT, at your choice; the license block of each header is kept in the header itself.\nUsed by the desktop game runtime (PNG/JPEG/GIF decoding, TrueType fonts).'), ("musl libc (MIT, linked from the user's sysroot)", "musl libc, Copyright (c) 2005-2020 Rich Felker, et al., MIT license (https://musl.libc.org).\nNot part of this repository or the SDK. The Linux backend links the program statically against the musl objects of\nthe sysroot the user provides (SALIVO_SYSROOT or the host clang's). A binary built that way contains musl code, so\nwhoever redistributes it must keep the musl copyright and MIT notice.")]
+
+
 def read(path):
     with open(path, encoding="utf-8", errors="replace") as f:
         return f.read().strip()
@@ -83,6 +86,9 @@ def main():
     for title, body in EXTRA:
         out.append(section(title, body))
 
+    for title, body in EXTRA:
+        out.append(section(title, body))
+
     # Rust crates ---------------------------------------------------------------------------
     lines = []
     for c in crates:
@@ -100,6 +106,10 @@ def main():
 
     with open(os.path.join(ROOT, "THIRD_PARTY_NOTICES.txt"), "w", encoding="utf-8", newline="\n") as f:
         f.write("".join(out))
+
+    if not os.path.isdir(os.path.join(ROOT, 'editors', 'vscode', 'node_modules')):
+        print('crates:', len(crates), '(extension notices skipped: no node_modules)')
+        return
 
     if not os.path.isdir(os.path.join(ROOT, 'editors', 'vscode', 'node_modules')):
         print('crates:', len(crates), '(extension notices skipped: no node_modules)')

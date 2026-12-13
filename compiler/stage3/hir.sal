@@ -5,7 +5,7 @@ module compiler.stage3.hir;
 ><salivo.std.collections::{Vec, vecNew, veccap, push, get, veclen, HashMap, mapNew, put, lookup, lookupOr, has};
 ><compiler.stage3.ast::{AstNode, AstNodeKind, createAstNodeFull};
 ><compiler.stage3.tokens::{intToStr};
-><compiler.stage3.semantic::{SemanticModel, inferExprType, isDropType, FieldDef, StructDef, findStructDef, findFieldDefIndex, makeFunctionSymbolKey, resolveNodeExprType, resolveMemberAccessType, resolveCollectionCallee, collectionDropSuffix, isCollectionBuiltinCall, findSubtreeStartIndex, extractBaseType, getPrimitiveTypeSize, getPrimitiveTypeAlign, lowerBuiltinFields, StructLayout, builtinStructDefs, splitGenericArgs};
+><compiler.stage3.semantic::{SemanticModel, isCStringAssertion, inferExprType, isDropType, dropFlagUserImpl, dropFlagOwnsFields, FieldDef, StructDef, findStructDef, findFieldDefIndex, makeFunctionSymbolKey, resolveNodeExprType, resolveMemberAccessType, resolveCollectionCallee, collectionDropSuffix, isCollectionBuiltinCall, findSubtreeStartIndex, extractBaseType, getPrimitiveTypeSize, getPrimitiveTypeAlign, lowerBuiltinFields, StructLayout, builtinStructDefs, splitGenericArgs};
 
 /// HIR Item classification enum
 pub enum HirItemKind {
@@ -257,6 +257,29 @@ pub func concatConversionCallee(ty: string) -> string {
     return "";
 }
 
+/// Conversion a part of a length-carrying format! (`fmtAppend(acc, part)`) needs before it is appended, or "":
+/// a String or StrSlice part is appended as it is, with its stored length
+pub func hirFmtPartConversion(model: SemanticModel, ty: string) -> string {
+    let base = extractBaseType(ty);
+    if (base == "String" || base == "StrSlice" || ty == "string" || ty == "str") { return ""; }
+    let conv = concatConversionCallee(ty);
+    if (conv != "") { return conv; }
+    if (has<string, string>(model.func_ret_types, ty + ".display")) { return ty + ".display"; }
+    return "";
+}
+
+/// Runtime function appending the part rooted at `root` to a format! String (see hirFmtPartConversion)
+pub func hirFmtAppendCallee(model: SemanticModel, nodes: Vec<AstNode>, root: int) -> string {
+    let ty = resolveOperandType(model, nodes, root);
+    let base = extractBaseType(ty);
+    if (base == "String" || base == "StrSlice") { return "salivo_fmt_app_hdr"; }
+    if (ty != "string" && ty != "str" && concatConversionCallee(ty) == "" && has<string, string>(model.func_ret_types, ty + ".display")) {
+        // a user `display` returning a String: its temporary String is appended, then released
+        if (extractBaseType(lookupOr<string, string>(model.func_ret_types, ty + ".display", "")) != "string") { return "salivo_fmt_app_take"; }
+    }
+    return "salivo_fmt_app_cstr";
+}
+
 /// Static type of an operand subtree; field accesses resolve through the struct definitions
 pub func resolveOperandType(model: SemanticModel, nodes: Vec<AstNode>, root: int) -> string {
     if (get<AstNode>(nodes, root).kind == AstNodeKind::MemberAccessExpr) {
@@ -266,6 +289,39 @@ pub func resolveOperandType(model: SemanticModel, nodes: Vec<AstNode>, root: int
         }
     }
     return resolveNodeExprType(nodes, root, model.symbol_types, model.func_ret_types);
+}
+
+/// Desugared call of a conversion function on the value just produced (string `+` operands, format arguments)
+func hirConvItem(node: AstNode, fn_id: int, operand_id: int, callee: string) -> HirItem {
+    return HirItem {
+        id: node.id,
+        kind: HirItemKind::Expression,
+        name: callee,
+        item_type: "call",
+        is_desugared: true,
+        parent_fn_id: fn_id,
+        op: "call",
+        int_val: 1,
+        str_val: "",
+        left_id: operand_id,
+        right_id: 0,
+        target_type: "string",
+        is_lvalue: false,
+        is_move: false,
+        is_borrow: false,
+        requires_drop: false,
+        line: node.line,
+    };
+}
+
+/// Index of the first `|` in text, or -1
+func hirBarIndex(text: string) -> int {
+    let mut i = 0;
+    while (i < len(text)) {
+        if (slice(text, i, i + 1) == "|") { return i; }
+        i = i + 1;
+    }
+    return 0 - 1;
 }
 
 /// AST index of each operand root of string `+` that needs a conversion, mapped to the conversion callee
@@ -285,6 +341,26 @@ pub func collectConcatConversions(model: SemanticModel, nodes: Vec<AstNode>) -> 
                 cur = findSubtreeStartIndex(nodes, cur - 1) - 1;
             }
         }
+        if (node.kind == AstNodeKind::CallExpr && node.child_count > 0 && len(node.name) > 0 && slice(node.name, 0, 1) != ".") {
+            // A String/StrSlice argument for a `string` parameter: the callee reads a C string, so it gets the data pointer
+            // (the type check accepts the pair, but the header's own address would read as garbage text)
+            let mut arg_root = idx - 1;
+            let mut arg_k = node.child_count - 1;
+            while (arg_k >= 0 && arg_root >= 0) {
+                if (isCStringAssertion(node.name) || has<string, string>(model.func_ret_types, node.name + "#cstr" + intToStr(arg_k))) {
+                    let arg_ty = extractBaseType(resolveOperandType(model, nodes, arg_root));
+                    if (arg_ty == "String" || arg_ty == "StrSlice") {
+                        conversions = put<int, string>(conversions, arg_root, "salivo_string_ptr");
+                    }
+                }
+                arg_root = findSubtreeStartIndex(nodes, arg_root) - 1;
+                arg_k = arg_k - 1;
+            }
+        }
+        if (node.kind == AstNodeKind::CallExpr && node.name == "fmtAppend" && node.child_count == 2 && idx >= 2) {
+            let part_conv = hirFmtPartConversion(model, resolveOperandType(model, nodes, idx - 1));
+            if (part_conv != "") { conversions = put<int, string>(conversions, idx - 1, part_conv); }
+        }
         if (node.kind == AstNodeKind::BinaryExpr && node.op == "+") {
             let right_root = idx - 1;
             let left_root = findSubtreeStartIndex(nodes, right_root) - 1;
@@ -295,12 +371,23 @@ pub func collectConcatConversions(model: SemanticModel, nodes: Vec<AstNode>) -> 
                 let right_text = (right_ty == "string" || right_ty == "String" || right_ty == "StrSlice");
                 if (left_text || right_text) {
                     let mut left_conv = concatConversionCallee(left_ty);
-                    if (left_conv == "" && has<string, string>(model.func_ret_types, left_ty + ".display")) { left_conv = left_ty + ".display"; }
+                    // a C string operand is concatenated as it is: routing it through `string.display` would copy it and leak the original
+                    if (left_conv == "" && left_ty != "string" && has<string, string>(model.func_ret_types, left_ty + ".display")) {
+                        left_conv = left_ty + ".display";
+                        // a String result is a header, not the C string the concatenation reads: the conversion copies the
+                        // text out and releases that temporary String
+                        if (extractBaseType(lookupOr<string, string>(model.func_ret_types, left_ty + ".display", "")) != "string") { left_conv = left_conv + "|salivo_fmt_take"; }
+                    }
                     if (left_conv != "") {
                         conversions = put<int, string>(conversions, left_root, left_conv);
                     }
                     let mut right_conv = concatConversionCallee(right_ty);
-                    if (right_conv == "" && has<string, string>(model.func_ret_types, right_ty + ".display")) { right_conv = right_ty + ".display"; }
+                    if (right_conv == "" && right_ty != "string" && has<string, string>(model.func_ret_types, right_ty + ".display")) {
+                        right_conv = right_ty + ".display";
+                        // a String result is a header, not the C string the concatenation reads: the conversion copies the
+                        // text out and releases that temporary String
+                        if (extractBaseType(lookupOr<string, string>(model.func_ret_types, right_ty + ".display", "")) != "string") { right_conv = right_conv + "|salivo_fmt_take"; }
+                    }
                     if (right_conv != "") {
                         conversions = put<int, string>(conversions, right_root, right_conv);
                     }
@@ -387,6 +474,12 @@ func hirNaturalLayout(model: SemanticModel, ty: string) -> StructLayout {
     }
     // an empty struct still occupies one byte
     if (off == 0) { off = 1; }
+    // raw memory holds a struct with a Drop impl as the handle of its object (rawIoStruct): one 8-byte word at least
+    let drop_flags = lookupOr<string, int>(model.drop_types, base, 0);
+    if (drop_flags == dropFlagUserImpl() || drop_flags == dropFlagUserImpl() + dropFlagOwnsFields()) {
+        if (off < 8) { off = 8; }
+        if (al < 8) { al = 8; }
+    }
     let r = off % al;
     if (r != 0) { off = off + al - r; }
     return StructLayout { size_bytes: off, align_bytes: al };
@@ -731,6 +824,10 @@ pub func lowerToHir(model: SemanticModel, source_nodes: Vec<AstNode>) -> HirProg
                 let view_ty = resolveOperandType(model, nodes, i - 1);
                 if (view_ty == "string" || view_ty == "str") { call_name = "salivo_strslice_from_cstr"; }
             }
+            if (node.name == "fmtOpen" && node.child_count == 0) { call_name = "salivo_string_new"; }
+            if (node.name == "fmtAppend" && node.child_count == 2 && i >= 2) {
+                call_name = hirFmtAppendCallee(model, nodes, i - 1);
+            }
             if (node.name == "fmtDebugArg" && node.child_count == 1 && i > 0) {
                 // `{:?}` in format!: Debug text by the argument's static type (scalars read as their Display text)
                 let dbg_ty = resolveOperandType(model, nodes, i - 1);
@@ -772,6 +869,12 @@ pub func lowerToHir(model: SemanticModel, source_nodes: Vec<AstNode>) -> HirProg
             };
             items = push<HirItem>(items, item);
             last_expr_id = node.id;
+            if (node.name == "fmtDebugArg" && len(call_name) > 6 && slice(call_name, len(call_name) - 6, len(call_name)) == ".debug" &&
+                extractBaseType(lookupOr<string, string>(model.func_ret_types, call_name, "")) != "string") {
+                // a user `debug` returning a String: the format text reads its bytes, not the header
+                items = push<HirItem>(items, hirConvItem(node, current_fn_id, last_expr_id, "salivo_fmt_take"));
+                desugared = desugared + 1;
+            }
         } else if (k == AstNodeKind::UnaryExpr) {
             let item = HirItem {
                 id: node.id,
@@ -849,27 +952,22 @@ pub func lowerToHir(model: SemanticModel, source_nodes: Vec<AstNode>) -> HirProg
         if (has<int, string>(concat_conversions, i)) {
             // A non-string operand of string `+` is converted by its static type
             let conv = lookup<int, string>(concat_conversions, i);
-            let conv_item = HirItem {
-                id: node.id,
-                kind: HirItemKind::Expression,
-                name: conv.value,
-                item_type: "call",
-                is_desugared: true,
-                parent_fn_id: current_fn_id,
-                op: "call",
-                int_val: 1,
-                str_val: "",
-                left_id: last_expr_id,
-                right_id: 0,
-                target_type: "string",
-                is_lvalue: false,
-                is_move: false,
-                is_borrow: false,
-                requires_drop: false,
-                line: node.line,
-            };
-            items = push<HirItem>(items, conv_item);
-            desugared = desugared + 1;
+            // "a|b" is two conversions in sequence (a user `display` returning a String, then that String's text)
+            let bar = hirBarIndex(conv.value);
+            let mut conv_names = vecNew<string>();
+            if (bar >= 0) {
+                conv_names = push<string>(conv_names, slice(conv.value, 0, bar));
+                conv_names = push<string>(conv_names, slice(conv.value, bar + 1, len(conv.value)));
+            } else {
+                conv_names = push<string>(conv_names, conv.value);
+            }
+            let mut cn = 0;
+            while (cn < veclen<string>(conv_names)) {
+                let conv_item = hirConvItem(node, current_fn_id, last_expr_id, get<string>(conv_names, cn));
+                items = push<HirItem>(items, conv_item);
+                desugared = desugared + 1;
+                cn = cn + 1;
+            }
         }
 
         i = i + 1;

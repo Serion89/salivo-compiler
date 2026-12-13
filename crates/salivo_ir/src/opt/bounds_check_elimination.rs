@@ -80,7 +80,8 @@ impl BoundsCheckElimination {
         }
 
         // Examine branch conditions for bounds checks
-        for block in &mut func.blocks {
+        let mut folded = Vec::new();
+        for block in &func.blocks {
             if let SsaTerminator::Branch {
                 condition: SsaOperand::Variable(cond_var),
                 then_block,
@@ -90,13 +91,12 @@ impl BoundsCheckElimination {
                 // Check if condition variable was computed from a known comparison
                 if let Some(cond_val) = const_map.get(&cond_var.0) {
                     stats.branches_simplified += 1;
-                    if *cond_val != 0 {
-                        block.terminator = SsaTerminator::Jump(*then_block);
-                    } else {
-                        block.terminator = SsaTerminator::Jump(*else_block);
-                    }
+                    folded.push((block.id, *then_block, *else_block, *cond_val != 0));
                 }
             }
+        }
+        for (id, then_block, else_block, take_then) in folded {
+            Self::branch_to_jump(func, id, then_block, else_block, take_then);
         }
 
         // Step 2: Predecessor-based conditional assertion propagation for loop bodies
@@ -138,7 +138,8 @@ impl BoundsCheckElimination {
             }
         }
 
-        for block in &mut func.blocks {
+        let mut folded = Vec::new();
+        for block in &func.blocks {
             if let Some((known_var, known_bool)) = known_block_conditions.get(&block.id) {
                 if let SsaTerminator::Branch {
                     condition: SsaOperand::Variable(cond_var),
@@ -148,14 +149,38 @@ impl BoundsCheckElimination {
                 {
                     if cond_var.0 == *known_var {
                         stats.branches_simplified += 1;
-                        if *known_bool {
-                            block.terminator = SsaTerminator::Jump(*then_block);
-                        } else {
-                            block.terminator = SsaTerminator::Jump(*else_block);
-                        }
+                        folded.push((block.id, *then_block, *else_block, *known_bool));
                     }
                 }
             }
+        }
+        for (id, then_block, else_block, take_then) in folded {
+            Self::branch_to_jump(func, id, then_block, else_block, take_then);
+        }
+    }
+
+    /// Replaces a branch with a jump to the taken side. The other side loses this block as a
+    /// predecessor, so its phi nodes drop the incoming value from it (otherwise a later pass that
+    /// merges blocks would pick the stale value).
+    fn branch_to_jump(
+        func: &mut SsaFunction,
+        id: crate::mir::BasicBlockId,
+        then_block: crate::mir::BasicBlockId,
+        else_block: crate::mir::BasicBlockId,
+        take_then: bool,
+    ) {
+        let (taken, dead) = if take_then {
+            (then_block, else_block)
+        } else {
+            (else_block, then_block)
+        };
+        if let Some(block) = func.blocks.iter_mut().find(|b| b.id == id) {
+            block.terminator = SsaTerminator::Jump(taken);
+        }
+        if dead != taken {
+            crate::opt::cfg_simplification::CfgSimplification::remove_incoming_phi_edge(
+                func, dead, id,
+            );
         }
     }
 }

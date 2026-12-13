@@ -224,7 +224,7 @@ impl SemanticType {
                 if base_name == "Vec" || base_name == "salivo.std.collections.Vec" {
                     24
                 } else if base_name == "Slice" || base_name == "salivo.std.mem.Slice" {
-                    16
+                    24
                 } else if base_name == "Option" || base_name == "salivo.std.core.Option" {
                     let inner_size = type_args.first().map(|t| t.stride_in_bytes()).unwrap_or(8);
                     8 + inner_size

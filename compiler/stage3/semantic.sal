@@ -444,6 +444,7 @@ pub func builtinFieldCallee(base_ty: string, field: string) -> string {
     if (b == "Vec") {
         if (field == "len") { return "veclen"; }
         if (field == "cap" || field == "capacity") { return "salivo_vec_cap"; }
+        if (field == "buffer_address") { return "salivo_vec_buf"; }
     }
     if (b == "HashMap" && field == "len") { return "maplen"; }
     return "";
@@ -518,6 +519,23 @@ pub func lowerBuiltinFields(nodes: Vec<AstNode>, model: SemanticModel) -> Vec<As
             if (mc != "") {
                 let ret = lookupOr<string, string>(model.func_ret_types, mc, "");
                 set<AstNode>(out, i, createAstNodeFull(nd.id, AstNodeKind::CallExpr, mc, nd.line, nd.column, nd.child_count, ret, "", nd.parent_id, "call", nd.child_count, mc));
+            }
+        }
+        // get(v, i) without type arguments reads v's element type: otherwise a Vec<float> element is typed
+        // int, and float arithmetic would convert its bit pattern by value
+        if (nd.kind == AstNodeKind::CallExpr && (nd.name == "get" || nd.name == "getRef") && nd.type_name == "call" && nd.child_count >= 1 && i > 0) {
+            let mut arg0 = i - 1;
+            let mut back = nd.child_count - 1;
+            while (back > 0 && arg0 >= 0) {
+                arg0 = findSubtreeStartIndex(out, arg0) - 1;
+                back = back - 1;
+            }
+            if (arg0 >= 0) {
+                let vty = resolveNodeExprType(out, arg0, model.symbol_types, model.func_ret_types);
+                if (len(vty) > 5 && slice(vty, 0, 4) == "Vec<" && slice(vty, len(vty) - 1, len(vty)) == ">") {
+                    let elem = slice(vty, 4, len(vty) - 1);
+                    set<AstNode>(out, i, createAstNodeFull(nd.id, AstNodeKind::CallExpr, nd.name, nd.line, nd.column, nd.child_count, elem, elem, nd.parent_id, "call", nd.child_count, nd.name));
+                }
             }
         }
         // push(String, codepoint) appends UTF-8 (the builtin push is Vec's); clear/reserve on a String
@@ -655,11 +673,25 @@ pub func isPlainElementType(ty: string, struct_defs: Vec<StructDef>, drop_types:
     return idx >= 0 && !get<StructDef>(struct_defs, idx).has_drop;
 }
 
+/// True for the std assertions implemented in the runtime IR, whose parameters are all C strings
+pub func isCStringAssertion(name: string) -> bool {
+    return name == "assertStrEq" || name == "assertstreq" || name == "assertStrNe" || name == "assertstrne";
+}
+
 /// An element type whose value is exactly its 8-byte container slot and whose stride is 8, so the slot's
 /// address can be read as that type (`getRef`, `toslice`). Anything else is rejected rather than read
 /// wrongly: structs and text have another stride, smaller scalars another width, and `Any` could be either.
 pub func isWordSlotElement(ty: string) -> bool {
+    // A Vec element is the handle of its Vec object: exactly the word the raw-memory Vec accessors
+    // (rtmemreadvalvec / rtmemwritevalvec) read and write at stride 8
+    if (len(ty) > 4 && slice(ty, 0, 4) == "Vec<") { return true; }
     return ty == "int" || ty == "i64" || ty == "float" || ty == "double" || ty == "f64";
+}
+
+/// A struct element a container holds as an 8-byte slot pointing at the struct, so the slot's address reads as a
+/// Slice<S> element at stride 8 (std.mem's slice accessors read and write that slot's handle).
+pub func isSlotStructElement(ty: string, struct_defs: Vec<StructDef>) -> bool {
+    return findStructDef(struct_defs, ty) >= 0;
 }
 
 /// A C string type: a container, Option/Result or struct field holding one owns a private copy
@@ -833,11 +865,11 @@ pub func isKnownBuiltin(name: string) -> bool {
     if (name == "sha256Hex" || name == "sha256hex" || name == "secSeed" || name == "secseed" || name == "randBytes" || name == "randbytes") { return true; }
     if (name == "system" || name == "env" || name == "readByte" || name == "readbyte" || name == "writeByte" || name == "writebyte") { return true; }
     if (name == "arenaMark" || name == "arenaReset" || name == "splitIrModule" || name == "runParallel" || name == "scratchCacheClear" || name == "scratchCacheGet" || name == "scratchCachePut") { return true; }
-    if (name == "activeAllocations" || name == "activeallocations" || name == "size_of" || name == "align_of" || name == "stride_of" || name == "field_offset") { return true; }
+    if (name == "fmtTempFreeCount" || name == "activeAllocations" || name == "activeallocations" || name == "size_of" || name == "align_of" || name == "stride_of" || name == "field_offset") { return true; }
     if (name == "call" || name == "try" || name == "binop" || name == "unary") { return true; }
     if (name == "ident" || name == "int" || name == "string" || name == "bool") { return true; }
     if (name == "float" || name == "void" || name == "drop" || name == "move" || name == "self") { return true; }
-    if (name == "intstr" || name == "fmtDebugArg") { return true; }
+    if (name == "intstr" || name == "fmtDebugArg" || name == "fmtOpen" || name == "fmtAppend") { return true; }
     if (name == "intToStr" || name == "strConcat" || name == "escapeLlvmString" || name == "removeFile") { return true; }
     return false;
 }
@@ -1388,6 +1420,8 @@ pub func inferExprType(node: AstNode, symbols: HashMap<string, string>, func_ret
         if (node.name == "string" || node.type_name == "string") { return "string"; }
         if (node.name == "bool" || node.type_name == "bool" || node.value_text == "true" || node.value_text == "false") { return "bool"; }
         if (node.name == "float" || node.type_name == "float") { return "float"; }
+        // an enum variant literal: an integer constant typed by its enum (parser sets type_name)
+        if (node.name == "int" && node.op == "" && node.type_name != "" && node.type_name != "int") { return node.type_name; }
         if (node.name == "int" || node.type_name == "int") { return "int"; }
         return "int";
     }
@@ -1450,11 +1484,11 @@ pub func inferExprType(node: AstNode, symbols: HashMap<string, string>, func_ret
                 return node.type_name;
             }
         }
-        if (node.name == "len" || node.name == "veclen" || node.name == "salivo_vec_cap" || node.name == "salivo_string_len" || node.name == "salivo_strslice_len" || node.name == "salivo_string_ptr" || node.name == "salivo_string_cap" || node.name == "rtstrtoptr" || node.name == "maplen" || node.name == "size_of" || node.name == "align_of" ||
+        if (node.name == "len" || node.name == "veclen" || node.name == "salivo_vec_cap" || node.name == "salivo_vec_buf" || node.name == "salivo_string_len" || node.name == "salivo_strslice_len" || node.name == "salivo_string_ptr" || node.name == "salivo_string_cap" || node.name == "rtstrtoptr" || node.name == "maplen" || node.name == "size_of" || node.name == "align_of" ||
             node.name == "open" || node.name == "close" || node.name == "flush" || node.name == "system" ||
             node.name == "read" || node.name == "write" || node.name == "readByte" || node.name == "readbyte" ||
             node.name == "writeByte" || node.name == "writebyte" || node.name == "stride_of" || node.name == "field_offset" ||
-            node.name == "activeAllocations" || node.name == "activeallocations" || node.name == "arenaMark" || node.name == "arenaReset" || node.name == "splitIrModule" || node.name == "runParallel" || node.name == "scratchCacheClear" || node.name == "scratchCachePut" || node.name == "abs" || node.name == "min" ||
+            node.name == "fmtTempFreeCount" || node.name == "activeAllocations" || node.name == "activeallocations" || node.name == "arenaMark" || node.name == "arenaReset" || node.name == "splitIrModule" || node.name == "runParallel" || node.name == "scratchCacheClear" || node.name == "scratchCachePut" || node.name == "abs" || node.name == "min" ||
             node.name == "max" || node.name == "clamp" || node.name == "pow" || node.name == "sqrt" || node.name == "epoch" ||
             node.name == "alloc" || node.name == "dealloc") { return "int"; }
         if (node.name == "pathExists" || node.name == "pathexists" || node.name == "dirExists" || node.name == "direxists" ||
@@ -1463,6 +1497,8 @@ pub func inferExprType(node: AstNode, symbols: HashMap<string, string>, func_ret
         if (node.name == "stringNew" || node.name == "stringnew" || node.name == "stringWithCap" || node.name == "stringwithcap" || node.name == "salivo_string_make" ||
             node.name == "pushStr" || node.name == "pushstr" || node.name == "pushByte" || node.name == "pushbyte" || node.name == "concat" ||
             node.name == "fromStr" || node.name == "fromstr" || node.name == "fromCString" || node.name == "fromcstring") { return "String"; }
+        // format! parts built into a String (desugarFormatMacros), and the runtime calls HIR lowers them to
+        if (node.name == "fmtOpen" || node.name == "fmtAppend" || node.name == "salivo_string_new" || node.name == "salivo_fmt_app_cstr" || node.name == "salivo_fmt_app_hdr" || node.name == "salivo_fmt_app_take") { return "String"; }
         if (node.name == "salivo_strslice_make") { return "StrSlice"; }
         if (node.name == "salivo_string_push_cp" || node.name == "salivo_string_clear" || node.name == "salivo_string_reserve") { return "String"; }
         // Generic constructors carry their full type-argument list in value_text (e.g. "string,int")
@@ -1875,6 +1911,10 @@ pub func analyzeSemantics(nodes: Vec<AstNode>) -> SemanticModel {
                 while (pj < n_len && get<AstNode>(nodes, pj).kind == AstNodeKind::Parameter) {
                     let pnode = get<AstNode>(nodes, pj);
                     func_param_types = put<string, string>(func_param_types, node.name + "#" + intToStr(pnode.int_val), pnode.type_name);
+                    // A C string parameter: a String or StrSlice argument is passed as its data pointer (collectConcatConversions)
+                    if (pnode.type_name == "string" || pnode.type_name == "str") {
+                        func_ret_types = put<string, string>(func_ret_types, node.name + "#cstr" + intToStr(pnode.int_val), "1");
+                    }
                     // An erased generic returning its type parameter: remember the first parameter of that type
                     if (ret_ty == "Any" && pnode.type_name == "Any" && !has<string, string>(func_ret_types, node.name + "#anyparam")) {
                         func_ret_types = put<string, string>(func_ret_types, node.name + "#anyparam", intToStr(pnode.int_val));
@@ -2316,7 +2356,8 @@ pub func analyzeSemantics(nodes: Vec<AstNode>) -> SemanticModel {
                 is_known = true;
             } else if (isCollectionBuiltinCall(node.name, node.value_text)) {
                 is_known = true;
-                if ((node.name == "getRef" || node.name == "deqGetRef" || node.name == "lookupRef") && !isWordSlotElement(lastGenericArg(node.value_text))) {
+                if ((node.name == "getRef" || node.name == "deqGetRef" || node.name == "lookupRef") && !isWordSlotElement(lastGenericArg(node.value_text)) &&
+                    !isSlotStructElement(lastGenericArg(node.value_text), struct_defs)) {
                     error_count = error_count + 1;
                     reportSemanticError("SEM022", node.name + " cannot address a " + lastGenericArg(node.value_text) + " element: Stage 3 containers hold every element in an 8-byte slot, not inline");
                 }
@@ -2327,7 +2368,7 @@ pub func analyzeSemantics(nodes: Vec<AstNode>) -> SemanticModel {
             } else if (node.name == "get" || node.name == "getRef" ||
                        node.name == "lookup" || node.name == "peek" || node.name == "slice" ||
                        node.name == "maplen" || node.name == "readByte" || node.name == "writeByte" ||
-                       node.name == "intToStr" || node.name == "intstr" || node.name == "fmtDebugArg" || node.name == "strConcat" || node.name == "escapeLlvmString") {
+                       node.name == "intToStr" || node.name == "intstr" || node.name == "fmtDebugArg" || node.name == "fmtOpen" || node.name == "fmtAppend" || node.name == "strConcat" || node.name == "escapeLlvmString") {
                 is_known = true;
             } else if (stringMutatorCallee(nodes, i, symbol_types, func_ret_types) != "") {
                 is_known = true;
@@ -2571,6 +2612,10 @@ pub func runtimeIntrinsic(name: string) -> string {
     if (len(name) > 4 && slice(name, 0, 4) == "rtdb") { return abiDefIntrinsic(name, "salivo_db_abi.def", "stage36.db.def"); }
     if (len(name) > 4 && slice(name, 0, 4) == "rtbr") { return abiDefIntrinsic(name, "salivo_browser_abi.def", "stage37.br.def"); }
     if (len(name) > 5 && slice(name, 0, 5) == "rtsys") { return abiDefIntrinsic(name, "salivo_sys_abi.def", "stage38.sys.def"); }
+    // frees the plain struct object a slice slot held (the helper emitNestedStructHelpers defines for a plain struct S)
+    // destroys a value of an owning struct (its destructor, defined with it by emitDropDestructor)
+    if (len(name) > 11 && slice(name, 0, 11) == "rtdestroy__") { return name + "|void|Any|ir"; }
+    if (len(name) > 9 && slice(name, 0, 9) == "rtnfree__") { return "__salivo_nfree_" + slice(name, 9, len(name)) + "|void|int"; }
     if (name == "rtactiveallocations") { return "salivo_crt_salivo_get_active_allocations|int|"; }
     if (name == "rtalloc") { return "salivo_crt_salivo_alloc|int|int,int"; }
     if (name == "rtalloczeroed") { return "salivo_crt_salivo_alloc_zeroed|int|int,int"; }
@@ -2709,7 +2754,7 @@ pub func runtimeIntrinsic(name: string) -> string {
     if (name == "rtrs256sign") { return "salivo_rs256_sign_str|string|string,string"; }
     if (name == "rtcallfn2") { return "rtcallptr2|int|int,int,int|ir"; }
     if (name == "rtintstr") { return "rtintstr|string|int"; }
-    if (name == "rtisallocated") { return "salivo_crt_salivo_is_allocated|int|int"; }
+    if (name == "rtisallocated") { return "salivo_isalloc|int|int|ir"; }
     if (name == "rtlower") { return "rtlower|string|string"; }
     if (name == "rtmemcloneval") { return "rtmemcloneval|int|int,int|ir"; }
     if (name == "rtmemclonevalfloat") { return "rtmemclonevalfloat|float|int,int|ir"; }

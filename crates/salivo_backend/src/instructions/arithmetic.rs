@@ -6,6 +6,9 @@ use inkwell::values::{BasicValueEnum, IntValue};
 use salivo_ir::hir::{HirBinaryOp, HirUnaryOp};
 
 /// Lowers a signed integer division or modulo operation with runtime zero-check guarding.
+/// `x / -1` and `x % -1` never reach `sdiv`/`srem` with a -1 divisor (INT_MIN / -1 is undefined in LLVM):
+/// the result is `0 - x` and `0`, so INT_MIN wraps as in Stage 3. With SALIVO_OVERFLOW_CHECKS=1 at
+/// compile time INT_MIN / -1 and INT_MIN % -1 panic like Stage 3.
 pub fn build_safe_int_div_rem<'ctx>(
     codegen_ctx: &mut SalivoCodegenContext<'ctx>,
     op: HirBinaryOp,
@@ -18,7 +21,7 @@ pub fn build_safe_int_div_rem<'ctx>(
     // Skip the redundant check, panic block, and branch jump entirely.
     if r.is_const() {
         if let Some(val) = r.get_sign_extended_constant() {
-            if val != 0 {
+            if val != 0 && val != -1 {
                 let result = if op == HirBinaryOp::Div {
                     codegen_ctx.builder.build_int_signed_div(l, r, name)?
                 } else {
@@ -83,11 +86,71 @@ pub fn build_safe_int_div_rem<'ctx>(
         .block_cache
         .update_current_block(current_bb, ok_block);
 
-    let result = if op == HirBinaryOp::Div {
-        codegen_ctx.builder.build_int_signed_div(l, r, name)?
+    let ty = r.get_type();
+    let is_m1 = codegen_ctx.builder.build_int_compare(
+        inkwell::IntPredicate::EQ,
+        r,
+        ty.const_all_ones(),
+        "is_div_m1",
+    )?;
+
+    if std::env::var("SALIVO_OVERFLOW_CHECKS").as_deref() == Ok("1") {
+        let min = ty.const_int(1u64 << (ty.get_bit_width() - 1), false);
+        let is_min = codegen_ctx.builder.build_int_compare(
+            inkwell::IntPredicate::EQ,
+            l,
+            min,
+            "is_div_min",
+        )?;
+        let ovf = codegen_ctx.builder.build_and(is_m1, is_min, "div_ovf")?;
+        let ovf_block = codegen_ctx
+            .context
+            .append_basic_block(current_fn, "div_overflow");
+        let go_block = codegen_ctx.context.append_basic_block(current_fn, "div_go");
+        codegen_ctx
+            .builder
+            .build_conditional_branch(ovf, ovf_block, go_block)?;
+        codegen_ctx.builder.position_at_end(ovf_block);
+        let ovf_msg = if op == HirBinaryOp::Div {
+            "integer overflow in division\0"
+        } else {
+            "integer overflow in remainder\0"
+        };
+        let ovf_ptr = codegen_ctx
+            .builder
+            .build_global_string_ptr(ovf_msg, "divovf_msg")?;
+        codegen_ctx.builder.build_call(
+            panic_fn,
+            &[ovf_ptr.as_pointer_value().into()],
+            "panic_call",
+        )?;
+        codegen_ctx.builder.build_unreachable()?;
+        codegen_ctx.builder.position_at_end(go_block);
+        codegen_ctx
+            .block_cache
+            .update_current_block(ok_block, go_block);
+    }
+
+    // a -1 divisor is replaced by 1 for the instruction, then the wrapped result is selected
+    let safe_r = codegen_ctx
+        .builder
+        .build_select(is_m1, ty.const_int(1, false), r, "safe_div_r")?
+        .into_int_value();
+    let (quot, wrapped) = if op == HirBinaryOp::Div {
+        (
+            codegen_ctx.builder.build_int_signed_div(l, safe_r, "div_q")?,
+            codegen_ctx.builder.build_int_neg(l, "div_neg")?,
+        )
     } else {
-        codegen_ctx.builder.build_int_signed_rem(l, r, name)?
+        (
+            codegen_ctx.builder.build_int_signed_rem(l, safe_r, "rem_q")?,
+            ty.const_zero(),
+        )
     };
+    let result = codegen_ctx
+        .builder
+        .build_select(is_m1, wrapped, quot, name)?
+        .into_int_value();
 
     Ok(result)
 }
