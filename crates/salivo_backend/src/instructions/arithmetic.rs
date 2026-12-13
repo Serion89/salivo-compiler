@@ -138,12 +138,16 @@ pub fn build_safe_int_div_rem<'ctx>(
         .into_int_value();
     let (quot, wrapped) = if op == HirBinaryOp::Div {
         (
-            codegen_ctx.builder.build_int_signed_div(l, safe_r, "div_q")?,
+            codegen_ctx
+                .builder
+                .build_int_signed_div(l, safe_r, "div_q")?,
             codegen_ctx.builder.build_int_neg(l, "div_neg")?,
         )
     } else {
         (
-            codegen_ctx.builder.build_int_signed_rem(l, safe_r, "rem_q")?,
+            codegen_ctx
+                .builder
+                .build_int_signed_rem(l, safe_r, "rem_q")?,
             ty.const_zero(),
         )
     };

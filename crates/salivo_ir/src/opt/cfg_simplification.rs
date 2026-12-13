@@ -107,7 +107,11 @@ impl CfgSimplification {
         succs
     }
 
-    pub(crate) fn remove_incoming_phi_edge(func: &mut SsaFunction, target: BasicBlockId, from: BasicBlockId) {
+    pub(crate) fn remove_incoming_phi_edge(
+        func: &mut SsaFunction,
+        target: BasicBlockId,
+        from: BasicBlockId,
+    ) {
         if let Some(block) = func.blocks.iter_mut().find(|b| b.id == target) {
             let mut i = 0;
             while i < block.phi_nodes.len() {

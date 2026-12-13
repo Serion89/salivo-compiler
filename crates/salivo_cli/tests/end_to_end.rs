@@ -37,7 +37,13 @@ fn run_test(test_name: &str, source: &str, expected_stdout: &str, expected_exit_
 /// A program the Rust pipeline cannot take (`impl Drop`): only the Stage 3 compiler runs it, so the
 /// Rust diagnostic commands are skipped
 fn run_test_stage3(test_name: &str, source: &str, expected_stdout: &str, expected_exit_code: i32) {
-    run_test_with(test_name, source, expected_stdout, expected_exit_code, false);
+    run_test_with(
+        test_name,
+        source,
+        expected_stdout,
+        expected_exit_code,
+        false,
+    );
 }
 
 fn run_test_with(
@@ -96,7 +102,6 @@ fn run_test_with(
             .unwrap();
         println!("IR:\n{}", String::from_utf8_lossy(&output.stdout));
         println!("ERR:\n{}", String::from_utf8_lossy(&output.stderr));
-
     }
 
     // Test run command
@@ -2125,7 +2130,12 @@ func main() -> int {
     return 0;
 }
 "#;
-    run_test("rust_int_min_div_neg_one", src, "-9223372036854775808 0 7 0\n", 0);
+    run_test(
+        "rust_int_min_div_neg_one",
+        src,
+        "-9223372036854775808 0 7 0\n",
+        0,
+    );
 }
 
 #[test]
