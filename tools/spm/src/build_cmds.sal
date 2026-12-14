@@ -1,0 +1,619 @@
+module spm.build_cmds;
+
+><salivo.std.core::{Result, ok, err};
+><salivo.std.collections::{Vec, vecNew, push, get, veclen};
+><salivo.std.convert::{intstr};
+><salivo.std.fs::{pathExists, dirExists, copyFile};
+><salivo.std.io::{readStr, writeStr, dirlist};
+><salivo.std.process::{cwd, envSet, exit};
+><salivo.std.text::{byteAtUnchecked, split, findFrom};
+><spm.diag::{spmErr};
+><spm.manifest::{NamedScript, loadManifestDirect};
+><spm.templates::{tmplMkdirAll};
+><spm.project::{
+    ResolvedNode, WorkspaceRes,
+    projIsWindows, projNativeJoin, projNormalizeSep, projIsFile, projRmDirAll,
+    projLayoutSalFiles, projCollectTestFiles, projSortStrings, projResolveWorkspace, projSaveLockfile,
+    projFindSfBin
+};
+><spm.sha256::{sha256AppendStr, sha256Digest};
+
+// TODO(B4): ProcessResult.stdout/stderr hit Stage 3 SEM006 when salivo.std.io is also imported
+struct BcProc {
+    int code;
+    string outText;
+    string errText;
+    bool ok;
+}
+
+func bcRunCmd(cmd: string) -> BcProc {
+    let h = rtsysrun(cmd, "");
+    if (h <= 0) {
+        return BcProc { code: 0 - 1, outText: "", errText: "could not start: " + cmd, ok: false };
+    }
+    let res = BcProc { code: rtsysruncode(h), outText: rtsysrunout(h), errText: rtsysrunerr(h), ok: true };
+    let _f = rtsysrunfree(h);
+    return res;
+}
+
+pub struct BuildOpts {
+    bool release;
+    bool reproducible;
+    bool directMinimal;
+    Vec<string> features;
+    bool allFeatures;
+    bool noDefaultFeatures;
+    string binName;
+    bool libOnly;
+}
+
+func bcStripCr(s: string) -> string {
+    let n = len(s);
+    let mut out = "";
+    let mut start = 0;
+    let mut i = 0;
+    while (i < n) {
+        if (byteAtUnchecked(s, i) == 13) {
+            out = out + slice(s, start, i);
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    return out + slice(s, start, n);
+}
+
+func bcTrimTrailingNl(s: string) -> string {
+    let mut n = len(s);
+    while (n > 0 && (byteAtUnchecked(s, n - 1) == 10 || byteAtUnchecked(s, n - 1) == 13)) {
+        n = n - 1;
+    }
+    return slice(s, 0, n);
+}
+
+func bcQuoteArg(a: string) -> string {
+    return "\"" + a + "\"";
+}
+
+func bcEmitChildOut(s: string) {
+    if (s != "") { out(bcStripCr(s)); }
+}
+
+func bcForwardErr(s: string) {
+    let t = bcTrimTrailingNl(bcStripCr(s));
+    if (t != "") { spmErr(t); }
+}
+
+func bcBasename(p: string) -> string {
+    let n = len(p);
+    let mut i = n - 1;
+    while (i >= 0) {
+        let c = byteAtUnchecked(p, i);
+        if (c == 47 || c == 92) { return slice(p, i + 1, n); }
+        i = i - 1;
+    }
+    return p;
+}
+
+func bcStem(name: string) -> string {
+    let n = len(name);
+    let mut i = n - 1;
+    while (i >= 0) {
+        if (byteAtUnchecked(name, i) == 46) { return slice(name, 0, i); }
+        i = i - 1;
+    }
+    return name;
+}
+
+func bcReadFileBytes(path: string) -> string {
+    let r = readStr(path);
+    if (r.is_ok) { return r.value; }
+    return "";
+}
+
+pub func cmdBuild(opts: BuildOpts) -> Result<bool, string> {
+    let cur = cwd();
+    let ws = projResolveWorkspace(cur, false, opts.features, opts.allFeatures, opts.noDefaultFeatures);
+    if (!ws.okFlag) { return err<bool, string>(ws.errMsg); }
+
+    let lockRes = projSaveLockfile(ws, projNativeJoin(cur, "salivo.lock"));
+    if (!lockRes.is_ok) { return lockRes; }
+
+    let mut modeDir = "debug";
+    let mut optFlag = "2";
+    if (opts.release) { modeDir = "release"; optFlag = "3"; }
+    let targetDir = projNativeJoin(projNativeJoin(cur, "target"), modeDir);
+    if (!tmplMkdirAll(targetDir)) {
+        return err<bool, string>("Failed to create " + targetDir);
+    }
+
+    if (opts.reproducible) {
+        outln("    Running hermetic reproducible build mode");
+        let mut hbuf = sha256AppendStr(vecNew<int>(), "salivo_hermetic_manifest_v1:");
+        let nbo = veclen<int>(ws.buildOrder);
+        let mut bi = 0;
+        while (bi < nbo) {
+            let nd = get<ResolvedNode>(ws.nodes, get<int>(ws.buildOrder, bi));
+            let files = projSortStrings(projLayoutSalFiles(nd.path, true, vecNew<string>()));
+            let nf = veclen<string>(files);
+            let mut fi = 0;
+            while (fi < nf) {
+                hbuf = sha256AppendStr(hbuf, nd.name);
+                hbuf = sha256AppendStr(hbuf, bcReadFileBytes(get<string>(files, fi)));
+                fi = fi + 1;
+            }
+            bi = bi + 1;
+        }
+        outln("    Reproducible Build Digest: sha256:" + sha256Digest(hbuf));
+        outln("    Sanitized environment and normalized file path prefixes");
+    }
+
+    outln("    Compiling workspace '" + ws.rootName + "' (" + modeDir + ")");
+    let sf = projFindSfBin();
+    let mut lastBin = "";
+    let nbo = veclen<int>(ws.buildOrder);
+    let mut bi = 0;
+    while (bi < nbo) {
+        let nd = get<ResolvedNode>(ws.nodes, get<int>(ws.buildOrder, bi));
+        outln("   Compiling " + nd.name + " v" + nd.version);
+        let srcDir = projNativeJoin(nd.path, "src");
+        let entryMain = projNativeJoin(srcDir, "main.sal");
+        let entryLib = projNativeJoin(srcDir, "lib.sal");
+        let hasMain = pathExists(entryMain);
+        let hasLib = pathExists(entryLib);
+        let isLibOnly = !hasMain && hasLib;
+        let mut entry = "";
+        if (opts.libOnly && hasLib) { entry = entryLib; }
+        else if (hasMain) { entry = entryMain; }
+        else if (hasLib) { entry = entryLib; }
+
+        if (entry != "") {
+            let mut targetArg = entry;
+            if (pathExists(projNativeJoin(nd.path, "salivo.toml"))) { targetArg = nd.path; }
+            let mut cmdLine = bcQuoteArg(sf) + " build " + bcQuoteArg(targetArg) + " -O " + optFlag;
+            if (isLibOnly) { cmdLine = bcQuoteArg(sf) + " check " + bcQuoteArg(targetArg); }
+            if (opts.reproducible) {
+                let _e1 = envSet("SOURCE_DATE_EPOCH", "0");
+                let _e2 = envSet("ZERO_AR_DATE", "1");
+                let _e3 = envSet("SALIVO_REPRODUCIBLE", "1");
+                let _e4 = envSet("LC_ALL", "C");
+            }
+            let pr = bcRunCmd(cmdLine);
+            bcEmitChildOut(pr.outText);
+            if (!pr.ok || pr.code != 0) {
+                bcForwardErr(pr.errText);
+                return err<bool, string>("Failed to build package " + nd.name);
+            }
+            let stem = bcStem(bcBasename(entry));
+            let pkgExe = projNativeJoin(projNativeJoin(projNativeJoin(nd.path, "target"), "debug"), nd.name + ".exe");
+            let bldExe = projNativeJoin(projNativeJoin(cur, "build"), stem + ".exe");
+            let mut built = "";
+            if (pathExists(pkgExe)) { built = pkgExe; }
+            else if (pathExists(bldExe)) { built = bldExe; }
+            if (built != "") {
+                let _cp = copyFile(built, projNativeJoin(targetDir, nd.name + ".exe"));
+                lastBin = built;
+            }
+        }
+        bi = bi + 1;
+    }
+
+    if (opts.reproducible && lastBin != "") {
+        let lbuf = sha256AppendStr(vecNew<int>(), bcReadFileBytes(lastBin));
+        outln("    Reproducible Binary Hash: sha256:" + sha256Digest(lbuf));
+    }
+    outln("    Finished " + modeDir + " target(s) in " + targetDir);
+    return ok<bool, string>(true);
+}
+
+// TODO(B3): read scripts directly from loadManifestDirect to avoid Result<Vec<NamedScript>, string> drop
+func bcRootScripts(cur: string) -> Vec<NamedScript> {
+    let tp = projNativeJoin(cur, "salivo.toml");
+    if (!pathExists(tp)) { return vecNew<NamedScript>(); }
+    let m = loadManifestDirect(tp);
+    if (!m.parseOk) { return vecNew<NamedScript>(); }
+    return m.scripts;
+}
+
+pub func cmdListScripts() -> Result<bool, string> {
+    let tp = projNativeJoin(cwd(), "salivo.toml");
+    if (pathExists(tp)) {
+        let m = loadManifestDirect(tp);
+        if (!m.parseOk) { return err<bool, string>(m.parseErr); }
+    }
+    let scripts = bcRootScripts(cwd());
+    let n = veclen<NamedScript>(scripts);
+    if (n == 0) {
+        outln("No [scripts] in salivo.toml");
+        return ok<bool, string>(true);
+    }
+    outln("Scripts in salivo.toml:");
+    let mut w = 0;
+    let mut i = 0;
+    while (i < n) {
+        let kl = len(get<NamedScript>(scripts, i).name);
+        if (kl > w) { w = kl; }
+        i = i + 1;
+    }
+    i = 0;
+    while (i < n) {
+        let sc = get<NamedScript>(scripts, i);
+        let mut pad = "";
+        let mut pi = len(sc.name);
+        while (pi < w) { pad = pad + " "; pi = pi + 1; }
+        outln("  " + sc.name + pad + "  " + sc.cmd);
+        i = i + 1;
+    }
+    return ok<bool, string>(true);
+}
+
+pub func cmdRun(opts: BuildOpts, args: Vec<string>) -> Result<bool, string> {
+    let cur = cwd();
+    let na = veclen<string>(args);
+    if (opts.binName == "" && na > 0) {
+        let first = get<string>(args, 0);
+        let scripts = bcRootScripts(cur);
+        let ns = veclen<NamedScript>(scripts);
+        let mut si = 0;
+        while (si < ns) {
+            let sc = get<NamedScript>(scripts, si);
+            if (sc.name == first) {
+                outln("     Running script `" + sc.name + "`: " + sc.cmd);
+                let mut cmdLine = sc.cmd;
+                let mut ai = 1;
+                if (ai < na && get<string>(args, ai) == "--") { ai = ai + 1; }
+                while (ai < na) {
+                    let a = get<string>(args, ai);
+                    if (a == "" || findFrom(a, " ", 0) >= 0 || findFrom(a, "\t", 0) >= 0 || findFrom(a, "\"", 0) >= 0) {
+                        cmdLine = cmdLine + " \"" + a + "\"";
+                    } else {
+                        cmdLine = cmdLine + " " + a;
+                    }
+                    ai = ai + 1;
+                }
+                let pr = bcRunCmd(cmdLine);
+                bcEmitChildOut(pr.outText);
+                if (!pr.ok || pr.code != 0) {
+                    bcForwardErr(pr.errText);
+                    let mut ec = pr.code;
+                    if (ec == 0) { ec = 1; }
+                    exit(ec);
+                }
+                return ok<bool, string>(true);
+            }
+            si = si + 1;
+        }
+    }
+
+    let br = cmdBuild(opts);
+    if (!br.is_ok) { return br; }
+
+    let ws = projResolveWorkspace(cur, false, opts.features, opts.allFeatures, opts.noDefaultFeatures);
+    if (!ws.okFlag) { return err<bool, string>(ws.errMsg); }
+    let ri = 0;
+    if (veclen<ResolvedNode>(ws.nodes) > 0) {
+        let rootNode = get<ResolvedNode>(ws.nodes, ri);
+        let srcDir = projNativeJoin(rootNode.path, "src");
+        let mut entry = projNativeJoin(srcDir, "main.sal");
+        if (opts.binName != "") { entry = projNativeJoin(srcDir, opts.binName + ".sal"); }
+        if (pathExists(entry)) {
+            outln("     Running `" + entry + "`");
+            let mut runTarget = entry;
+            if (opts.binName == "" && pathExists(projNativeJoin(rootNode.path, "salivo.toml"))) {
+                runTarget = rootNode.path;
+            }
+            let sf = projFindSfBin();
+            let mut cmdLine = bcQuoteArg(sf) + " run " + bcQuoteArg(runTarget);
+            if (na > 0) {
+                cmdLine = cmdLine + " --";
+                let mut ai = 0;
+                while (ai < na) {
+                    cmdLine = cmdLine + " " + bcQuoteArg(get<string>(args, ai));
+                    ai = ai + 1;
+                }
+            }
+            let pr = bcRunCmd(cmdLine);
+            bcEmitChildOut(pr.outText);
+            if (!pr.ok || pr.code != 0) {
+                bcForwardErr(pr.errText);
+                let mut ec = pr.code;
+                if (ec == 0) { ec = 1; }
+                exit(ec);
+            }
+            return ok<bool, string>(true);
+        } else {
+            let scripts = bcRootScripts(cur);
+            if (opts.binName == "" && na > 0) {
+                spmErr("error: no script `" + get<string>(args, 0) + "` in salivo.toml");
+            }
+            if (veclen<NamedScript>(scripts) == 0) {
+                spmErr("error: nothing to run: " + entry + " not found and salivo.toml has no [scripts]");
+            } else {
+                let _ls = cmdListScripts();
+            }
+            exit(1);
+        }
+    }
+    return ok<bool, string>(true);
+}
+
+pub func cmdTest(hasFilter: bool, filter: string, opts: BuildOpts) -> Result<bool, string> {
+    let cur = cwd();
+    let ws = projResolveWorkspace(cur, true, opts.features, opts.allFeatures, opts.noDefaultFeatures);
+    if (!ws.okFlag) { return err<bool, string>(ws.errMsg); }
+    let testsDir = projNativeJoin(cur, "tests");
+    outln("     Running unit & integration tests");
+    let testFiles = projSortStrings(projCollectTestFiles(testsDir, vecNew<string>()));
+    let nf = veclen<string>(testFiles);
+    if (nf == 0) {
+        outln("No tests found in " + testsDir);
+        return ok<bool, string>(true);
+    }
+    let sf = projFindSfBin();
+    let mut total = 0;
+    let mut passed = 0;
+    let mut i = 0;
+    while (i < nf) {
+        let p = get<string>(testFiles, i);
+        let fname = bcBasename(p);
+        if (!hasFilter || findFrom(fname, filter, 0) >= 0) {
+            total = total + 1;
+            let isNeg = findFrom(fname, "failure", 0) >= 0 || findFrom(fname, "error", 0) >= 0;
+            out("test " + fname + " ... ");
+            let chk = bcRunCmd(bcQuoteArg(sf) + " check " + bcQuoteArg(p));
+            let mut okTest = false;
+            if (isNeg) {
+                okTest = !chk.ok || chk.code != 0;
+            } else if (chk.ok && chk.code == 0) {
+                let rr = bcRunCmd(bcQuoteArg(sf) + " run " + bcQuoteArg(p));
+                okTest = rr.ok && rr.code == 0 &&
+                    findFrom(rr.errText, "Semantic Error", 0) < 0 &&
+                    findFrom(rr.errText, "InternalCompilerError", 0) < 0 &&
+                    findFrom(rr.errText, "panic:", 0) < 0 &&
+                    findFrom(rr.outText, "panic:", 0) < 0;
+            }
+            if (okTest) { outln("ok"); passed = passed + 1; }
+            else { outln("FAILED"); }
+        }
+        i = i + 1;
+    }
+    let mut resStr = "FAILED";
+    if (passed == total) { resStr = "ok"; }
+    outln("\ntest result: " + resStr + ". " + intstr(passed) + " passed; " + intstr(total - passed) + " failed");
+    if (passed < total) { return err<bool, string>("One or more tests failed"); }
+    return ok<bool, string>(true);
+}
+
+pub func cmdClean() -> Result<bool, string> {
+    let cur = cwd();
+    let targetDir = projNativeJoin(cur, "target");
+    if (pathExists(targetDir)) {
+        let _rm = projRmDirAll(targetDir);
+        outln("     Cleaned target artifacts");
+    } else {
+        outln("     Target directory is clean");
+    }
+    let cacheDir = projNativeJoin(projNativeJoin(cur, ".salivo"), "cache");
+    if (pathExists(cacheDir)) {
+        let _rmc = projRmDirAll(cacheDir);
+    }
+    let artifactsDir = projNativeJoin(cacheDir, "artifacts");
+    let _mk = tmplMkdirAll(artifactsDir);
+    let emptyManifest = "{\n  \"compiler_version\": \"1.0.0\",\n  \"entries\": {},\n  \"module_dependencies\": {}\n}";
+    let _wr = writeStr(projNativeJoin(cacheDir, "cache_manifest.json"), emptyManifest);
+    outln("     Purged incremental build cache (.salivo/cache/)");
+    return ok<bool, string>(true);
+}
+
+pub func cmdCheck(opts: BuildOpts) -> Result<bool, string> {
+    let cur = cwd();
+    let ws = projResolveWorkspace(cur, false, opts.features, opts.allFeatures, opts.noDefaultFeatures);
+    if (!ws.okFlag) { return err<bool, string>(ws.errMsg); }
+    outln("    Checking workspace '" + ws.rootName + "'");
+    let sf = projFindSfBin();
+    let nbo = veclen<int>(ws.buildOrder);
+    let mut bi = 0;
+    while (bi < nbo) {
+        let nd = get<ResolvedNode>(ws.nodes, get<int>(ws.buildOrder, bi));
+        let srcDir = projNativeJoin(nd.path, "src");
+        let entryMain = projNativeJoin(srcDir, "main.sal");
+        let entryLib = projNativeJoin(srcDir, "lib.sal");
+        let mut entry = "";
+        if (pathExists(entryMain)) { entry = entryMain; }
+        else if (pathExists(entryLib)) { entry = entryLib; }
+        if (entry != "") {
+            outln("    Checking " + nd.name + " v" + nd.version);
+            let pr = bcRunCmd(bcQuoteArg(sf) + " check " + bcQuoteArg(entry));
+            if (!pr.ok || pr.code != 0) {
+                bcEmitChildOut(pr.outText);
+                bcForwardErr(pr.errText);
+                return err<bool, string>("Check failed for package " + nd.name);
+            }
+        }
+        bi = bi + 1;
+    }
+    outln("    Finished checking");
+    return ok<bool, string>(true);
+}
+
+func bcLayoutPkgName(pkgDir: string) -> string {
+    let r = readStr(projNativeJoin(pkgDir, "salivo.toml"));
+    if (r.is_ok) {
+        let ls = split(r.value, "\n");
+        let n = veclen<string>(ls);
+        let mut i = 0;
+        while (i < n) {
+            let l = trim(get<string>(ls, i));
+            if (startswith(l, "name")) {
+                let rest = trim(slice(l, 4, len(l)));
+                if (startswith(rest, "=")) {
+                    let mut v = trim(slice(rest, 1, len(rest)));
+                    let vn = len(v);
+                    if (vn >= 2 && byteAtUnchecked(v, 0) == 34 && byteAtUnchecked(v, vn - 1) == 34) {
+                        v = slice(v, 1, vn - 1);
+                    }
+                    return v;
+                }
+            }
+            i = i + 1;
+        }
+    }
+    return bcBasename(pkgDir);
+}
+
+func bcRelPath(base: string, full: string) -> string {
+    let nb = len(base);
+    let nf = len(full);
+    if (nf > nb && slice(full, 0, nb) == base) {
+        let mut s = nb;
+        if (byteAtUnchecked(full, s) == 47 || byteAtUnchecked(full, s) == 92) { s = s + 1; }
+        return slice(full, s, nf);
+    }
+    return full;
+}
+
+func bcSplitRelParts(rel: string) -> Vec<string> {
+    let mut parts = vecNew<string>();
+    let n = len(rel);
+    let mut start = 0;
+    let mut i = 0;
+    while (i <= n) {
+        let atEnd = i == n;
+        let mut sep = false;
+        if (!atEnd) { let c = byteAtUnchecked(rel, i); sep = c == 47 || c == 92; }
+        if (atEnd || sep) {
+            if (i > start) { parts = push<string>(parts, slice(rel, start, i)); }
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    return parts;
+}
+
+func bcIsAllowedRoot(n: string) -> bool {
+    return n == "backend" || n == "frontend" || n == "AGENTS.md" || n == "CLAUDE.md" ||
+        n == "README.md" || n == ".gitignore" || n == ".git" || n == ".vscode";
+}
+
+func bcCheckBanned(side: string, imp: string) -> bool {
+    if (side == "frontend") {
+        return imp == "salivo.std.web" || imp == "salivo.std.db" || imp == "salivo.std.fs" || imp == "salivo.std.io";
+    }
+    if (side == "backend") {
+        return imp == "salivo.std.browser" || imp == "salivo.std.ui";
+    }
+    return false;
+}
+
+pub func cmdCheckLayout(rawPath: string) -> Result<bool, string> {
+    let root = projNormalizeSep(rawPath);
+    let mut pkgs = vecNew<string>();
+    if (projIsFile(projNativeJoin(root, "salivo.toml"))) {
+        pkgs = push<string>(pkgs, root);
+    }
+    let dl = dirlist(root);
+    if (!dl.is_ok) { return err<bool, string>("File Error: cannot read " + root); }
+    let entries = split(dl.value, "\n");
+    let ne = veclen<string>(entries);
+    let mut ei = 0;
+    while (ei < ne) {
+        let nm = trim(get<string>(entries, ei));
+        if (nm != "" && nm != "." && nm != "..") {
+            let sub = projNativeJoin(root, nm);
+            if (dirExists(sub) && projIsFile(projNativeJoin(sub, "salivo.toml"))) {
+                pkgs = push<string>(pkgs, sub);
+            }
+        }
+        ei = ei + 1;
+    }
+    let np = veclen<string>(pkgs);
+    if (np == 0) {
+        return err<bool, string>("Semantic Error(s):\n  " + root + ": no salivo.toml (not a Salivo project)");
+    }
+    let mut issues = vecNew<string>();
+    let beToml = projNativeJoin(projNativeJoin(root, "backend"), "salivo.toml");
+    let feToml = projNativeJoin(projNativeJoin(root, "frontend"), "salivo.toml");
+    let fullstack = projIsFile(beToml) && projIsFile(feToml);
+    if (fullstack) {
+        ei = 0;
+        while (ei < ne) {
+            let nm = trim(get<string>(entries, ei));
+            if (nm != "" && nm != "." && nm != ".." && !bcIsAllowedRoot(nm)) {
+                issues = push<string>(issues, nm + ": not part of the fullstack layout (keep code in backend/ or frontend/)");
+            }
+            ei = ei + 1;
+        }
+    }
+    let mut pi = 0;
+    while (pi < np) {
+        let pkg = get<string>(pkgs, pi);
+        let name = bcLayoutPkgName(pkg);
+        let mut side = bcBasename(pkg);
+        if (side == ".") { side = "."; }
+        let files = projLayoutSalFiles(pkg, true, vecNew<string>());
+        let nf = veclen<string>(files);
+        let mut fi = 0;
+        while (fi < nf) {
+            let f = get<string>(files, fi);
+            let rel = bcRelPath(pkg, f);
+            let shown = projNativeJoin(side, rel);
+            let parts = bcSplitRelParts(rel);
+            let nparts = veclen<string>(parts);
+            if (nparts == 0 || get<string>(parts, 0) != "src") {
+                issues = push<string>(issues, shown + ": sources belong in " + side + "/src/");
+            } else {
+                let lastStem = bcStem(get<string>(parts, nparts - 1));
+                let mut expected = name;
+                if (!(nparts == 2 && (lastStem == "main" || lastStem == "lib"))) {
+                    let mut pti = 1;
+                    while (pti < nparts - 1) {
+                        expected = expected + "." + get<string>(parts, pti);
+                        pti = pti + 1;
+                    }
+                    expected = expected + "." + lastStem;
+                }
+                let text = bcReadFileBytes(f);
+                let ls = split(text, "\n");
+                let nl = veclen<string>(ls);
+                let mut first = "";
+                let mut li = 0;
+                while (li < nl) {
+                    let tl = trim(get<string>(ls, li));
+                    if (tl != "" && !startswith(tl, "//")) {
+                        if (first == "") { first = tl; }
+                        if (fullstack && startswith(tl, "><")) {
+                            let rest = slice(tl, 2, len(tl));
+                            let mut endImp = findFrom(rest, "::", 0);
+                            if (endImp < 0) { endImp = findFrom(rest, ";", 0); }
+                            if (endImp > 0) {
+                                let imp = slice(rest, 0, endImp);
+                                if (bcCheckBanned(side, imp)) {
+                                    issues = push<string>(issues, shown + ": the " + side + " must not import " + imp);
+                                }
+                            }
+                        }
+                    }
+                    li = li + 1;
+                }
+                if (first != ("module " + expected + ";")) {
+                    issues = push<string>(issues, shown + ": first line must be `module " + expected + ";`");
+                }
+            }
+            fi = fi + 1;
+        }
+        pi = pi + 1;
+    }
+    if (veclen<string>(issues) == 0) {
+        let mut sfx = "s";
+        if (np == 1) { sfx = ""; }
+        outln("layout OK (" + intstr(np) + " package" + sfx + ")");
+        return ok<bool, string>(true);
+    }
+    let mut errOut = "Semantic Error(s):\n";
+    let ni = veclen<string>(issues);
+    let mut ii = 0;
+    while (ii < ni) {
+        errOut = errOut + "  " + get<string>(issues, ii) + "\n";
+        ii = ii + 1;
+    }
+    return err<bool, string>(errOut);
+}

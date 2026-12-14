@@ -1,0 +1,309 @@
+module p7b_test;
+
+><salivo.std.core::{assert, assertEq, assertStrEq};
+><salivo.std.collections::{Vec, vecNew, push, get, set, veclen};
+><salivo.std.convert::{intstr};
+><spm.binio::{binReadBytes, binAppendStr, binBytesToStr};
+><salivo.std.process::{envSet};
+><salivo.std.text::{findFrom};
+><spm.project::{projRmDirAll};
+><spm.ed25519::{edGenerateSeed, edPublicFromSeed, edHexEncode, edHexDecode};
+><spm.deprecation::{
+    DEP_REASON_SECURITY, MIGRATION_MAJOR, MIGRATION_MINOR, MIGRATION_PATCH, MIGRATION_UNKNOWN,
+    SEV_WARNING, SEV_FUTURE_INCOMPATIBLE, SEV_ERROR,
+    PackageDeprecation, depDefault, depClassifySemverMigration, depBuildMigrationDiagnostic,
+    depFormatCompilerWarning, depToJson, depFromJson
+};
+><spm.supply_chain::{
+    KEY_TRUST_CURRENT, KEY_TRUST_HISTORICAL,
+    Provenance, Attestation,
+    scProvenanceDefault, scArtifactDigest, scKeyId,
+    scIsCanonicalName, scIsCanonicalVersion, scAttestAddDep, scSigningPayload,
+    scAttestSign, scSignedClone, scAttestToJson, scAttestFromJson,
+    scPolicyDefault, scPolicyAddKey, scPolicyRotate, scPolicyRevoke, scPolicyVerify,
+    scPolicySave, scVerifyChain, scCheckRegistryAgreement, scVerifyCached,
+    scAdvisoryApplies, scEnforceInstall
+};
+><spm.api_stability::{
+    API_EXPERIMENTAL, API_STABLE, API_COMPAT_IDENTICAL, API_COMPAT_COMPATIBLE, API_COMPAT_BREAKING,
+    ApiItem, apiGenerateFromSource, apiDiff, apiSnapshotToJson, apiSnapshotFromJson, apiSnapshotSaveFile, apiSnapshotLoadFile
+};
+><spm.abi_check::{
+    ABI_COMPATIBLE, ABI_BREAKING, ABI_UNKNOWN,
+    AbiSymbol, AbiTypeLayout, AbiMetadata,
+    abiLayoutOffsets, abiLayoutOffsetsJson, abiToJson, abiFromJson, abiVerifyCompatibility
+};
+
+func mustSeed(h: string) -> Vec<int> {
+    let r = edHexDecode(h, 32, "seed");
+    assert(r.is_ok, "valid seed hex");
+    return r.value;
+}
+
+func makeAtt(digest: string) -> Attestation {
+    return Attestation {
+        name: "@acme/http",
+        version: "1.2.3",
+        publisher: "acme",
+        keyId: "",
+        algorithm: "",
+        target: "any",
+        artifactKind: "package",
+        artifactDigest: digest,
+        registry: "https://registry.salivo.dev",
+        provenance: Provenance {
+            sourceRepo: "https://git.example/acme/http",
+            sourceRev: "abc123",
+            builder: "spm 1.0",
+            buildCommand: "spm build",
+            reproducible: false,
+        },
+        depNames: vecNew<string>(),
+        depDigests: vecNew<string>(),
+    };
+}
+
+func testSupplyChain() {
+    let seed1 = mustSeed("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60");
+    let pk1 = edPublicFromSeed(seed1);
+    let seed2 = mustSeed("4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb");
+    let pk2 = edPublicFromSeed(seed2);
+    let seed3 = mustSeed("c5aa8df43f9f837bedb7442f31dcb7b166d38535076f094b85ce3a2e0b4458f7");
+    let pk3 = edPublicFromSeed(seed3);
+
+    let mut pol = scPolicyAddKey(scPolicyDefault(), "acme", pk1);
+    let bytes = binAppendStr(vecNew<int>(), "artifact bytes");
+    let dig = scArtifactDigest(bytes);
+    let s = scAttestSign(makeAtt(dig), seed1);
+    assert(s.parseOk, "sign valid");
+
+    // 1. accepts_valid
+    let vr = scPolicyVerify(pol, s, "@acme/http", "1.2.3", dig, true, "any");
+    assert(vr.is_ok && vr.value == KEY_TRUST_CURRENT, "accepts valid");
+
+    // 2. tampered_artifact_bytes_rejected
+    let badBytes = binAppendStr(vecNew<int>(), "xartifact bytes");
+    let badDig = scArtifactDigest(badBytes);
+    let vrTamper = scPolicyVerify(pol, s, "@acme/http", "1.2.3", badDig, true, "any");
+    assert(!vrTamper.is_ok && findFrom(vrTamper.error, "artifact digest mismatch", 0) >= 0, "tampered bytes rejected");
+    assert(!scVerifyCached(s, badBytes).is_ok, "verify_cached rejects tampered");
+    assert(scVerifyCached(s, bytes).is_ok, "verify_cached accepts valid");
+
+    // 3. signature_binds_every_security_field
+    let mut t1 = scSignedClone(s); t1.attestation.name = "@acme/https";
+    assert(!scPolicyVerify(pol, t1, "@acme/https", "1.2.3", dig, false, "").is_ok, "binds name");
+    let mut t2 = scSignedClone(s); t2.attestation.version = "1.2.4";
+    assert(!scPolicyVerify(pol, t2, "@acme/http", "1.2.4", dig, false, "").is_ok, "binds version");
+    let mut t3 = scSignedClone(s); t3.attestation.target = "wasm32";
+    assert(!scPolicyVerify(pol, t3, "@acme/http", "1.2.3", dig, false, "").is_ok, "binds target");
+    let mut t4 = scSignedClone(s); t4.attestation.registry = "https://evil.example";
+    assert(!scPolicyVerify(pol, t4, "@acme/http", "1.2.3", dig, false, "").is_ok, "binds registry");
+    let mut t5 = scSignedClone(s); t5.attestation.provenance.reproducible = true;
+    assert(!scPolicyVerify(pol, t5, "@acme/http", "1.2.3", dig, false, "").is_ok, "binds reproducible");
+    assert(!scPolicyVerify(pol, s, "@acme/other", "1.2.3", dig, false, "").is_ok, "expected name mismatch");
+    assert(!scPolicyVerify(pol, s, "@acme/http", "9.9.9", dig, false, "").is_ok, "expected version mismatch");
+    assert(!scPolicyVerify(pol, s, "@acme/http", "1.2.3", dig, true, "wasm32").is_ok, "expected target mismatch");
+
+    // 4. publisher_substitution_rejected
+    let mut tPub = scSignedClone(s); tPub.attestation.publisher = "mallory";
+    let vrPub = scPolicyVerify(pol, tPub, "@acme/http", "1.2.3", dig, false, "");
+    assert(!vrPub.is_ok && findFrom(vrPub.error, "belongs to publisher 'acme'", 0) >= 0, "publisher mismatch");
+    let polMallory = scPolicyAddKey(pol, "mallory", pk2);
+    let forged = scAttestSign(makeAtt(dig), seed2);
+    assert(!scPolicyVerify(polMallory, forged, "@acme/http", "1.2.3", dig, false, "").is_ok, "forged pub rejected");
+
+    // 5. key_policy (unknown, rotation, acceptRetired=false, revocation, mismatched pk hex)
+    let unk = scAttestSign(makeAtt(dig), seed3);
+    let vrUnk = scPolicyVerify(pol, unk, "@acme/http", "1.2.3", dig, false, "");
+    assert(!vrUnk.is_ok && findFrom(vrUnk.error, "not in the trust policy", 0) >= 0, "unknown key rejected");
+
+    let mut polRot = scPolicyRotate(pol, scKeyId(pk1), pk2);
+    assert(polRot.parseOk, "rotate succeeds");
+    let vrHist = scPolicyVerify(polRot, s, "@acme/http", "1.2.3", dig, false, "");
+    assert(vrHist.is_ok && vrHist.value == KEY_TRUST_HISTORICAL, "retired key historical");
+    let sNext = scAttestSign(makeAtt(dig), seed2);
+    let vrCurr = scPolicyVerify(polRot, sNext, "@acme/http", "1.2.3", dig, false, "");
+    assert(vrCurr.is_ok && vrCurr.value == KEY_TRUST_CURRENT, "new key current");
+
+    polRot.acceptRetiredKeys = false;
+    let vrNoRet = scPolicyVerify(polRot, s, "@acme/http", "1.2.3", dig, false, "");
+    assert(!vrNoRet.is_ok && findFrom(vrNoRet.error, "retired", 0) >= 0, "retired rejected when disallowed");
+
+    polRot = scPolicyRevoke(polRot, scKeyId(pk2));
+    let vrRev = scPolicyVerify(polRot, sNext, "@acme/http", "1.2.3", dig, false, "");
+    assert(!vrRev.is_ok && findFrom(vrRev.error, "revoked", 0) >= 0, "revoked rejected");
+    let badRot = scPolicyRotate(polRot, scKeyId(pk2), pk1);
+    assert(!badRot.parseOk, "cannot rotate revoked key");
+
+    // 6. algorithm_policy_and_signature_shape
+    let mut badAlg = scSignedClone(s); badAlg.attestation.algorithm = "rsa-sha1";
+    assert(!scPolicyVerify(pol, badAlg, "@acme/http", "1.2.3", dig, false, "").is_ok, "disallowed alg");
+    let mut badSig = scSignedClone(s); badSig.signature = "00";
+    assert(!scPolicyVerify(pol, badSig, "@acme/http", "1.2.3", dig, false, "").is_ok, "short sig rejected");
+
+    // 7. canonicalization + dep order + length prefix + JSON roundtrip
+    assert(scIsCanonicalName("@acme/http") && scIsCanonicalName("http") && scIsCanonicalName("a-b_c9"), "valid names");
+    assert(!scIsCanonicalName("Http") && !scIsCanonicalName("@acme/") && !scIsCanonicalName("a/b") && !scIsCanonicalName(""), "invalid names");
+    assert(scIsCanonicalVersion("0.0.0") && scIsCanonicalVersion("1.2.3") && scIsCanonicalVersion("10.20.30-rc.1"), "valid vers");
+    assert(!scIsCanonicalVersion("01.2.3") && !scIsCanonicalVersion("1.2") && !scIsCanonicalVersion("1.2.3+build") && !scIsCanonicalVersion("1.2.3-"), "invalid vers");
+
+    let mut x = makeAtt(dig);
+    x = scAttestAddDep(x, "b", dig); x = scAttestAddDep(x, "a", dig);
+    let mut y = makeAtt(dig);
+    y = scAttestAddDep(y, "a", dig); y = scAttestAddDep(y, "b", dig);
+    assertStrEq(edHexEncode(scSigningPayload(x)), edHexEncode(scSigningPayload(y)), "dep order canonical");
+
+    let mut p = makeAtt(dig); p.provenance.sourceRepo = "ab"; p.provenance.sourceRev = "c";
+    let mut q = makeAtt(dig); q.provenance.sourceRepo = "a"; q.provenance.sourceRev = "bc";
+    assert(edHexEncode(scSigningPayload(p)) != edHexEncode(scSigningPayload(q)), "len-prefixed boundaries");
+
+    let rtJson = scAttestToJson(s);
+    let rtBack = scAttestFromJson(rtJson);
+    assert(rtBack.parseOk, "attest json parseOk");
+    assertStrEq(edHexEncode(scSigningPayload(rtBack.attestation)), edHexEncode(scSigningPayload(s.attestation)), "json rt payload");
+
+    // 8. provenance & registry policy
+    let mut polProv = scPolicyAddKey(scPolicyDefault(), "acme", pk1);
+    polProv.requireProvenance = true;
+    let mut aNoRev = makeAtt(dig); aNoRev.provenance.sourceRev = "";
+    assert(!scPolicyVerify(polProv, scAttestSign(aNoRev, seed1), "@acme/http", "1.2.3", dig, false, "").is_ok, "missing provenance rejected");
+    let mut polReg = scPolicyAddKey(scPolicyDefault(), "acme", pk1);
+    polReg.trustedRegistries = push<string>(polReg.trustedRegistries, "https://mirror.example");
+    assert(!scPolicyVerify(polReg, s, "@acme/http", "1.2.3", dig, false, "").is_ok, "untrusted registry rejected");
+
+    // 9. transitive_chain
+    let dC = scArtifactDigest(binAppendStr(vecNew<int>(), "C"));
+    let dB = scArtifactDigest(binAppendStr(vecNew<int>(), "B"));
+    let dA = scArtifactDigest(binAppendStr(vecNew<int>(), "A"));
+    let mut attC = makeAtt(dC); attC.name = "c";
+    let mut attB = makeAtt(dB); attB.name = "b"; attB = scAttestAddDep(attB, "c", dC);
+    let mut attA = makeAtt(dA); attA.name = "a"; attA = scAttestAddDep(attA, "b", dB);
+    let jC = scAttestToJson(scAttestSign(attC, seed1));
+    let jB = scAttestToJson(scAttestSign(attB, seed1));
+    let jA = scAttestToJson(scAttestSign(attA, seed1));
+
+    let mut js = vecNew<string>(); js = push<string>(js, jA); js = push<string>(js, jB); js = push<string>(js, jC);
+    let mut ds = vecNew<string>(); ds = push<string>(ds, dA); ds = push<string>(ds, dB); ds = push<string>(ds, dC);
+    assert(scVerifyChain(pol, js, ds).is_ok, "valid chain");
+    let dC2 = scArtifactDigest(binAppendStr(vecNew<int>(), "C2"));
+    let mut attC2 = makeAtt(dC2); attC2.name = "c";
+    let mut js2 = vecNew<string>(); js2 = push<string>(js2, jA); js2 = push<string>(js2, jB); js2 = push<string>(js2, scAttestToJson(scAttestSign(attC2, seed1)));
+    let mut ds2 = vecNew<string>(); ds2 = push<string>(ds2, dA); ds2 = push<string>(ds2, dB); ds2 = push<string>(ds2, dC2);
+    assert(!scVerifyChain(pol, js2, ds2).is_ok, "mismatched dep digest in chain fails");
+
+    // 10. registry_conflict & advisory
+    let mut regs = vecNew<string>(); regs = push<string>(regs, "r1"); regs = push<string>(regs, "r2");
+    let mut rdSame = vecNew<string>(); rdSame = push<string>(rdSame, dA); rdSame = push<string>(rdSame, dA);
+    assert(scCheckRegistryAgreement("x@1.0.0", regs, rdSame).is_ok, "registry agreement ok");
+    let mut rdDiff = vecNew<string>(); rdDiff = push<string>(rdDiff, dA); rdDiff = push<string>(rdDiff, dB);
+    assert(!scCheckRegistryAgreement("x@1.0.0", regs, rdDiff).is_ok, "registry conflict rejected");
+    let mut aff = vecNew<string>(); aff = push<string>(aff, "1.2.3");
+    assert(scAdvisoryApplies("acme", "@acme/http", aff, s.attestation), "advisory matches");
+    assert(!scAdvisoryApplies("mallory", "@acme/http", aff, s.attestation), "advisory publisher isolated");
+
+    // 11. install_gate_offline_and_audit
+    let tdir = "target/tmp_p7b_sc";
+    let _rm = projRmDirAll(tdir);
+    let polP = tdir + "/policy.json";
+    let logP = tdir + "/audit.log";
+    let _e1 = envSet("SALIVO_TRUST_POLICY", polP);
+    let _e2 = envSet("SALIVO_SECURITY_AUDIT_LOG", logP);
+    assert(scPolicySave(pol, polP).is_ok, "save policy");
+    assert(scEnforceInstall("@acme/http", "1.2.3", dig, true, rtJson).is_ok, "enforce valid");
+    assert(!scEnforceInstall("@acme/http", "1.2.3", dig, false, "").is_ok, "enforce missing att fails");
+    let logR = binReadBytes(logP);
+    assert(logR.is_ok, "audit log written");
+    let logTxt = binBytesToStr(logR.value, 0, veclen<int>(logR.value));
+    assert(findFrom(logTxt, "verify_ok", 0) >= 0 && findFrom(logTxt, "verify_fail", 0) >= 0, "audit events logged");
+    assert(findFrom(logTxt, s.signature, 0) < 0, "signature omitted from audit log");
+    let _u1 = envSet("SALIVO_TRUST_POLICY", "");
+    let _u2 = envSet("SALIVO_SECURITY_AUDIT_LOG", "");
+    let _rm2 = projRmDirAll(tdir);
+}
+
+func testDeprecation() {
+    assertEq(depClassifySemverMigration("1.0.0", "2.0.0"), MIGRATION_MAJOR, "major delta");
+    assertEq(depClassifySemverMigration("1.0.0", "1.2.0"), MIGRATION_MINOR, "minor delta");
+    assertEq(depClassifySemverMigration("1.0.0", "1.0.3"), MIGRATION_PATCH, "patch delta");
+    assertEq(depClassifySemverMigration("1.0.0", "1.0.0"), MIGRATION_UNKNOWN, "same ver unknown");
+
+    let mut d = depDefault();
+    d.reason = DEP_REASON_SECURITY;
+    d.hasReplacement = true; d.replacement = "newpkg@2.0.0";
+    d.hasSince = true; d.deprecatedSince = "1.2.0";
+    d.hasRemoval = true; d.removalVersion = "1.5.0";
+    let mut ch = vecNew<string>();
+    ch = push<string>(ch, "app"); ch = push<string>(ch, "mid"); ch = push<string>(ch, "oldpkg");
+    let diagUnl = depBuildMigrationDiagnostic("oldpkg", "1.5.0", d, ch, false);
+    assertEq(diagUnl.severity, SEV_ERROR, "past removal unlocked is error");
+    assert(findFrom(diagUnl.formattedMessage, "app -> mid -> oldpkg", 0) >= 0, "chain formatted");
+    assert(findFrom(diagUnl.formattedMessage, "EXCEEDED declared removal version '1.5.0'", 0) >= 0, "removal boundary");
+
+    let diagLck = depBuildMigrationDiagnostic("oldpkg", "1.5.0", d, ch, true);
+    assertEq(diagLck.severity, SEV_WARNING, "past removal locked stays warning");
+
+    let diagFut = depBuildMigrationDiagnostic("oldpkg", "1.4.0", d, ch, false);
+    assertEq(diagFut.severity, SEV_FUTURE_INCOMPATIBLE, "before removal future-incompatible");
+
+    let w = depFormatCompilerWarning("function", "oldFn", true, "1.1.0", true, "newFn", true, "2.0.0", true, "upgrade");
+    assert(findFrom(w, "warning: function 'oldFn' is deprecated", 0) >= 0, "compiler warning fmt");
+    let dj = depFromJson(depToJson(d));
+    assert(dj.isDeprecated && dj.reason == DEP_REASON_SECURITY && dj.removalVersion == "1.5.0", "dep json rt");
+}
+
+func mkAbi(ver: string, tgt: string, sz: int) -> AbiMetadata {
+    let mut syms = vecNew<AbiSymbol>();
+    syms = push<AbiSymbol>(syms, AbiSymbol { name: "foo", mangledSymbol: "_sal_foo", signature: "(i64)->i64", callingConvention: "C" });
+    let mut fNames = vecNew<string>(); fNames = push<string>(fNames, "x"); fNames = push<string>(fNames, "y");
+    let mut fOffs = vecNew<int>(); fOffs = push<int>(fOffs, 0); fOffs = push<int>(fOffs, 8);
+    let mut lays = vecNew<AbiTypeLayout>();
+    lays = push<AbiTypeLayout>(lays, AbiTypeLayout {
+        typeName: "Point", sizeBytes: sz, alignBytes: 8,
+        offsetsText: abiLayoutOffsets(fNames, fOffs), offsetsJson: abiLayoutOffsetsJson(fNames, fOffs),
+    });
+    return AbiMetadata { parseOk: true, parseErr: "", abiVersion: ver, targetTriple: tgt, exportedSymbols: syms, typeLayouts: lays };
+}
+
+func testApiAndAbi() {
+    let srcV1 = "module demo;\npub const MAX_N: int = 10;\npub type Id = int;\npub enum Mode { Fast, Slow(int) }\npub trait Show { func show(self) -> string; }\npub struct Box<T> { val: T }\nimpl Box {\n    pub func getVal(self) -> int { return 0; }\n}\npub func greet(name: string) -> string { return name; }\n";
+    let srcV2Compat = srcV1 + "\npub async func fetch() -> int { return 1; }\n";
+    let srcV2Break = "module demo;\npub const MAX_N: int = 10;\npub enum Mode { Fast, Slow(int) }\npub struct Box<T> { val: T }\npub func greet(name: string, polite: bool) -> string { return name; }\n";
+
+    let s1 = apiGenerateFromSource(srcV1, "demo", "1.0.0", API_STABLE);
+    assert(s1.parseOk && veclen<ApiItem>(s1.items) == 6, "6 public items parsed");
+    let dSame = apiDiff(s1, s1);
+    assertEq(dSame.compatibility, API_COMPAT_IDENTICAL, "identical diff");
+
+    let s2c = apiGenerateFromSource(srcV2Compat, "demo", "1.1.0", API_STABLE);
+    let dCompat = apiDiff(s1, s2c);
+    assertEq(dCompat.compatibility, API_COMPAT_COMPATIBLE, "addition compatible");
+
+    let s2b = apiGenerateFromSource(srcV2Break, "demo", "2.0.0", API_STABLE);
+    let dBreak = apiDiff(s1, s2b);
+    assertEq(dBreak.compatibility, API_COMPAT_BREAKING, "removed+modified breaking on stable");
+    assert(veclen<string>(dBreak.breakingReasons) >= 3, "breaking reasons populated");
+
+    let jSnap = apiSnapshotFromJson(apiSnapshotToJson(s1), "mem");
+    assert(jSnap.parseOk && apiDiff(s1, jSnap).compatibility == API_COMPAT_IDENTICAL, "snapshot json rt");
+
+    let sExp = apiGenerateFromSource(srcV1, "demo", "0.1.0", API_EXPERIMENTAL);
+    let sExpMod = apiGenerateFromSource(srcV2Break, "demo", "0.2.0", API_EXPERIMENTAL);
+    assertEq(apiDiff(sExp, sExpMod).compatibility, API_COMPAT_COMPATIBLE, "experimental change not breaking");
+
+    // ABI checks
+    let abi1 = mkAbi("1", "x86_64-pc-windows-msvc", 16);
+    let abiRt = abiFromJson(abiToJson(abi1), "mem");
+    assert(abiRt.parseOk && abiVerifyCompatibility(mkAbi("1", "x86_64-pc-windows-msvc", 16), abiRt).kind == ABI_COMPATIBLE, "abi json rt compatible");
+
+    assertEq(abiVerifyCompatibility(mkAbi("1", "x86_64-pc-windows-msvc", 16), mkAbi("1", "x86_64-unknown-linux-gnu", 16)).kind, ABI_UNKNOWN, "target mismatch unknown");
+    assertEq(abiVerifyCompatibility(mkAbi("1", "x86_64-pc-windows-msvc", 16), mkAbi("2", "x86_64-pc-windows-msvc", 16)).kind, ABI_BREAKING, "abi version bump breaking");
+    assertEq(abiVerifyCompatibility(mkAbi("1", "x86_64-pc-windows-msvc", 16), mkAbi("1", "x86_64-pc-windows-msvc", 24)).kind, ABI_BREAKING, "layout size change breaking");
+}
+
+func main() -> int {
+    testSupplyChain();
+    testDeprecation();
+    testApiAndAbi();
+    outln("p7b_test: all passed");
+    return 0;
+}

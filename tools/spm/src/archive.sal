@@ -1,0 +1,238 @@
+module spm.archive;
+
+><salivo.std.core::{Result, ok, err};
+><salivo.std.collections::{Vec, vecNew, push, get, set, veclen};
+><salivo.std.fs::{pathExists, dirExists};
+><salivo.std.io::{dirlist};
+><salivo.std.text::{byteAtUnchecked, split, findFrom};
+><spm.manifest::{loadManifestDirect};
+><spm.project::{projNativeJoin, projIsFile, projSortStrings};
+><spm.templates::{tmplMkdirAll};
+><spm.sha256::{sha256AppendBe64, sha256AppendStr, sha256Digest};
+><spm.binio::{binReadBytes, binWriteBytes, binAppendStr};
+><spm.tar::{TarArchive, tarNew, tarAdd, tarCount, tarPath, tarBytes, tarGzBuild, tarGzParse};
+
+// TODO(B3): flat pools avoid struct-Vec drop aliasing
+pub struct PackageArchive {
+    string name;
+    string version;
+    string checksum;
+    Vec<string> paths;
+    Vec<int> starts;
+    Vec<int> lens;
+    Vec<int> data;
+}
+
+pub func archFileCount(a: PackageArchive) -> int { return veclen<string>(a.paths); }
+pub func archFilePath(a: PackageArchive, i: int) -> string { return get<string>(a.paths, i); }
+
+pub func archFileBytes(a: PackageArchive, i: int) -> Vec<int> {
+    let st = get<int>(a.starts, i);
+    let ln = get<int>(a.lens, i);
+    let mut out = vecNew<int>();
+    for (let mut k = 0; k < ln; k = k + 1) { out = push<int>(out, get<int>(a.data, st + k)); }
+    return out;
+}
+
+func archStrLt(a: string, b: string) -> bool {
+    let na = len(a);
+    let nb = len(b);
+    let mut m = na;
+    if (nb < m) { m = nb; }
+    for (let mut i = 0; i < m; i = i + 1) {
+        let ca = byteAtUnchecked(a, i);
+        let cb = byteAtUnchecked(b, i);
+        if (ca < cb) { return true; }
+        if (ca > cb) { return false; }
+    }
+    return na < nb;
+}
+
+func archCollectRelRec(dir: string, relPrefix: string, rels: Vec<string>) -> Vec<string> {
+    if (!dirExists(dir)) { return rels; }
+    let dl = dirlist(dir);
+    if (!dl.is_ok) { return rels; }
+    let mut names = vecNew<string>();
+    let raw = split(dl.value, "\n");
+    for (let mut i = 0; i < veclen<string>(raw); i = i + 1) {
+        let nm = trim(get<string>(raw, i));
+        if (nm != "" && nm != "." && nm != "..") { names = push<string>(names, nm); }
+    }
+    names = projSortStrings(names);
+    for (let mut i = 0; i < veclen<string>(names); i = i + 1) {
+        let nm = get<string>(names, i);
+        let full = projNativeJoin(dir, nm);
+        let mut rel = nm;
+        if (relPrefix != "") { rel = relPrefix + "/" + nm; }
+        if (dirExists(full)) {
+            rels = archCollectRelRec(full, rel, rels);
+        } else {
+            rels = push<string>(rels, rel);
+        }
+    }
+    return rels;
+}
+
+func archBuildChecksum(paths: Vec<string>, starts: Vec<int>, lens: Vec<int>, data: Vec<int>) -> string {
+    let mut buf = vecNew<int>();
+    let nf = veclen<string>(paths);
+    for (let mut i = 0; i < nf; i = i + 1) {
+        let p = get<string>(paths, i);
+        let st = get<int>(starts, i);
+        let ln = get<int>(lens, i);
+        buf = sha256AppendBe64(buf, len(p));
+        buf = sha256AppendStr(buf, p);
+        buf = sha256AppendBe64(buf, ln);
+        for (let mut k = 0; k < ln; k = k + 1) {
+            buf = push<int>(buf, get<int>(data, st + k));
+        }
+    }
+    return "sha256:" + sha256Digest(buf);
+}
+
+pub func archCreateFromDir(pkgDir: string) -> Result<PackageArchive, string> {
+    let tomlPath = projNativeJoin(pkgDir, "salivo.toml");
+    if (!pathExists(tomlPath)) {
+        return err<PackageArchive, string>("salivo.toml missing in " + pkgDir);
+    }
+    let m = loadManifestDirect(tomlPath);
+    if (!m.parseOk) { return err<PackageArchive, string>("Invalid salivo.toml: " + m.parseErr); }
+    if (!m.hasPackage) { return err<PackageArchive, string>("Package manifest missing [package] section"); }
+
+    let mut rels = vecNew<string>();
+    rels = push<string>(rels, "salivo.toml");
+    rels = archCollectRelRec(projNativeJoin(pkgDir, "src"), "src", rels);
+    rels = archCollectRelRec(projNativeJoin(pkgDir, "docs"), "docs", rels);
+    rels = archCollectRelRec(projNativeJoin(pkgDir, "examples"), "examples", rels);
+    rels = archCollectRelRec(projNativeJoin(pkgDir, "assets"), "assets", rels);
+
+    let mut roots = vecNew<string>();
+    roots = push<string>(roots, "README.md"); roots = push<string>(roots, "README");
+    roots = push<string>(roots, "README.txt"); roots = push<string>(roots, "LICENSE");
+    roots = push<string>(roots, "LICENSE.md"); roots = push<string>(roots, "LICENSE-MIT");
+    roots = push<string>(roots, "LICENSE-APACHE"); roots = push<string>(roots, "CHANGELOG.md");
+    roots = push<string>(roots, "CHANGELOG");
+    for (let mut i = 0; i < veclen<string>(roots); i = i + 1) {
+        let rf = get<string>(roots, i);
+        if (projIsFile(projNativeJoin(pkgDir, rf))) { rels = push<string>(rels, rf); }
+    }
+    rels = projSortStrings(rels);
+
+    let mut starts = vecNew<int>();
+    let mut lens = vecNew<int>();
+    let mut data = vecNew<int>();
+    let mut validRels = vecNew<string>();
+    for (let mut i = 0; i < veclen<string>(rels); i = i + 1) {
+        let rel = get<string>(rels, i);
+        let rr = binReadBytes(projNativeJoin(pkgDir, rel));
+        if (!rr.is_ok) { return err<PackageArchive, string>(rr.error); }
+        let bs = rr.value;
+        let nb = veclen<int>(bs);
+        validRels = push<string>(validRels, rel);
+        starts = push<int>(starts, veclen<int>(data));
+        lens = push<int>(lens, nb);
+        for (let mut k = 0; k < nb; k = k + 1) { data = push<int>(data, get<int>(bs, k)); }
+    }
+    let csum = archBuildChecksum(validRels, starts, lens, data);
+    return ok<PackageArchive, string>(PackageArchive {
+        name: m.package.name,
+        version: m.package.version,
+        checksum: csum,
+        paths: validRels,
+        starts: starts,
+        lens: lens,
+        data: data,
+    });
+}
+
+func archHasParentDir(p: string) -> bool {
+    let n = len(p);
+    for (let mut i = n - 1; i >= 0; i = i - 1) {
+        let c = byteAtUnchecked(p, i);
+        if (c == 47 || c == 92) { return true; }
+    }
+    return false;
+}
+
+func archParentDir(p: string) -> string {
+    let n = len(p);
+    for (let mut i = n - 1; i >= 0; i = i - 1) {
+        let c = byteAtUnchecked(p, i);
+        if (c == 47 || c == 92) { return slice(p, 0, i); }
+    }
+    return "";
+}
+
+pub func archExtractTo(a: PackageArchive, destDir: string) -> Result<bool, string> {
+    let nf = archFileCount(a);
+    for (let mut i = 0; i < nf; i = i + 1) {
+        let rel = archFilePath(a, i);
+        if (findFrom(rel, "..", 0) >= 0 || findFrom(rel, ":", 0) >= 0 ||
+            startswith(rel, "/") || startswith(rel, "\\")) {
+            return err<bool, string>("Security violation: Path traversal or absolute path in archive file: '" + rel + "'");
+        }
+        let target = projNativeJoin(destDir, rel);
+        if (archHasParentDir(target)) {
+            let par = archParentDir(target);
+            if (par != "") { let _mk = tmplMkdirAll(par); }
+        }
+        let wr = binWriteBytes(target, archFileBytes(a, i));
+        if (!wr.is_ok) { return wr; }
+    }
+    return ok<bool, string>(true);
+}
+
+pub func archToTarGz(a: PackageArchive) -> Result<Vec<int>, string> {
+    let mut ta = tarNew();
+    let nf = archFileCount(a);
+    for (let mut i = 0; i < nf; i = i + 1) {
+        ta = tarAdd(ta, archFilePath(a, i), 420, archFileBytes(a, i));
+    }
+    return tarGzBuild(ta);
+}
+
+pub func archFromTarGz(name: string, version: string, gz: Vec<int>, maxBytes: int) -> Result<PackageArchive, string> {
+    let pr = tarGzParse(gz, maxBytes);
+    if (!pr.is_ok) { return err<PackageArchive, string>(pr.error); }
+    let ta = pr.value;
+    let nf = tarCount(ta);
+    let mut paths = vecNew<string>();
+    let mut order = vecNew<int>();
+    for (let mut i = 0; i < nf; i = i + 1) {
+        paths = push<string>(paths, tarPath(ta, i));
+        order = push<int>(order, i);
+    }
+    for (let mut i = 1; i < nf; i = i + 1) {
+        let key = get<int>(order, i);
+        let keyP = get<string>(paths, key);
+        let mut j = i - 1;
+        while (j >= 0 && archStrLt(keyP, get<string>(paths, get<int>(order, j)))) {
+            set<int>(order, j + 1, get<int>(order, j));
+            j = j - 1;
+        }
+        set<int>(order, j + 1, key);
+    }
+    let mut sortedPaths = vecNew<string>();
+    let mut starts = vecNew<int>();
+    let mut lens = vecNew<int>();
+    let mut data = vecNew<int>();
+    for (let mut i = 0; i < nf; i = i + 1) {
+        let idx = get<int>(order, i);
+        let bs = tarBytes(ta, idx);
+        let nb = veclen<int>(bs);
+        sortedPaths = push<string>(sortedPaths, get<string>(paths, idx));
+        starts = push<int>(starts, veclen<int>(data));
+        lens = push<int>(lens, nb);
+        for (let mut k = 0; k < nb; k = k + 1) { data = push<int>(data, get<int>(bs, k)); }
+    }
+    let csum = archBuildChecksum(sortedPaths, starts, lens, data);
+    return ok<PackageArchive, string>(PackageArchive {
+        name: name,
+        version: version,
+        checksum: csum,
+        paths: sortedPaths,
+        starts: starts,
+        lens: lens,
+        data: data,
+    });
+}

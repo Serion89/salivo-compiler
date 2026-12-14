@@ -1,0 +1,476 @@
+module spm.registry_cmds;
+
+><salivo.std.core::{Result, ok, err};
+><salivo.std.collections::{Vec, vecNew, push, get, set, veclen};
+><salivo.std.convert::{intstr};
+><salivo.std.json::{Json, jsonParse, jsonGet, jsonHas, jsonStr, jsonInt, jsonBool, jsonItems, jsonKeys, JSON_OBJECT, JSON_ARRAY, JSON_STRING, JSON_BOOL, JSON_NUMBER};
+><spm.http_client::{httpRequest, urlEncodeQuery};
+><spm.registry_cfg::{regConfigLoad, regCredsLoad};
+><spm.semver::{semverParse, semverCmp};
+
+struct RegPkgMeta {
+    string name;
+    string version;
+    string description;
+    Vec<string> authors;
+    string license;
+    string checksum;
+    string publisherPubkeyHex;
+    string publisherIdentity;
+    bool isYanked;
+    string apiStability;
+    bool hasDeprecation;
+    bool depIsDeprecated;
+    string depReason;
+    string depMessage;
+    bool hasReplacement;
+    string depReplacement;
+    bool hasSince;
+    string depSince;
+    bool hasRemoval;
+    string depRemoval;
+    Vec<string> depNames;
+    Vec<string> depReqs;
+}
+
+func jsonOptStr(j: Json, key: string, fallback: string) -> string {
+    let v = jsonGet(j, key);
+    if (v.kind == JSON_STRING) { return jsonStr(v); }
+    return fallback;
+}
+
+func jsonOptInt(j: Json, key: string, fallback: int) -> int {
+    let v = jsonGet(j, key);
+    if (v.kind == JSON_NUMBER) { return jsonInt(v); }
+    return fallback;
+}
+
+func jsonOptBool(j: Json, key: string, fallback: bool) -> bool {
+    let v = jsonGet(j, key);
+    if (v.kind == JSON_BOOL) { return jsonBool(v); }
+    return fallback;
+}
+
+func jsonStrArray(j: Json, key: string) -> Vec<string> {
+    let mut out = vecNew<string>();
+    let arr = jsonGet(j, key);
+    if (arr.kind != JSON_ARRAY) { return out; }
+    let items = jsonItems(arr);
+    let n = veclen<Json>(items);
+    for (let mut i = 0; i < n; i = i + 1) {
+        let el = get<Json>(items, i);
+        if (el.kind == JSON_STRING) {
+            out = push<string>(out, jsonStr(el));
+        }
+    }
+    return out;
+}
+
+func joinStrings(items: Vec<string>, sep: string) -> string {
+    let n = veclen<string>(items);
+    let mut out = "";
+    for (let mut i = 0; i < n; i = i + 1) {
+        if (i > 0) { out = out + sep; }
+        out = out + get<string>(items, i);
+    }
+    return out;
+}
+
+func depReasonDisplay(code: string) -> string {
+    if (code == "security") { return "security vulnerability or risk"; }
+    if (code == "superseded") { return "superseded by newer package or architecture"; }
+    if (code == "unsupported") { return "platform or feature no longer supported"; }
+    if (code == "apireplacement") { return "replaced by modernized API contract"; }
+    if (code == "maintenanceended") { return "end of life / maintenance discontinued"; }
+    return "deprecated";
+}
+
+func parsePkgMetaJson(j: Json) -> RegPkgMeta {
+    let mut stab = jsonOptStr(j, "api_stability", "experimental");
+    if (stab == "") { stab = "experimental"; }
+
+    let mut hasDep = false;
+    let mut depIsDep = false;
+    let mut depReason = "deprecated";
+    let mut depMsg = "";
+    let mut hasRepl = false;
+    let mut depRepl = "";
+    let mut hasSince = false;
+    let mut depSince = "";
+    let mut hasRem = false;
+    let mut depRem = "";
+
+    let dj = jsonGet(j, "deprecation");
+    if (dj.kind == JSON_OBJECT) {
+        hasDep = true;
+        depIsDep = jsonOptBool(dj, "is_deprecated", true);
+        depReason = jsonOptStr(dj, "reason", "deprecated");
+        depMsg = jsonOptStr(dj, "message", "");
+        let rj = jsonGet(dj, "replacement");
+        if (rj.kind == JSON_STRING) { hasRepl = true; depRepl = jsonStr(rj); }
+        let sj = jsonGet(dj, "deprecated_since");
+        if (sj.kind == JSON_STRING) { hasSince = true; depSince = jsonStr(sj); }
+        let mj = jsonGet(dj, "removal_version");
+        if (mj.kind == JSON_STRING) { hasRem = true; depRem = jsonStr(mj); }
+    }
+
+    let mut depNames = vecNew<string>();
+    let mut depReqs = vecNew<string>();
+    let depsJ = jsonGet(j, "dependencies");
+    if (depsJ.kind == JSON_OBJECT) {
+        let keys = jsonKeys(depsJ);
+        let nk = veclen<string>(keys);
+        for (let mut i = 0; i < nk; i = i + 1) {
+            let dk = get<string>(keys, i);
+            let dv = jsonGet(depsJ, dk);
+            if (dv.kind == JSON_STRING) {
+                depNames = push<string>(depNames, dk);
+                depReqs = push<string>(depReqs, jsonStr(dv));
+            }
+        }
+    }
+
+    return RegPkgMeta {
+        name: jsonOptStr(j, "name", ""),
+        version: jsonOptStr(j, "version", ""),
+        description: jsonOptStr(j, "description", ""),
+        authors: jsonStrArray(j, "authors"),
+        license: jsonOptStr(j, "license", ""),
+        checksum: jsonOptStr(j, "checksum", ""),
+        publisherPubkeyHex: jsonOptStr(j, "publisher_pubkey_hex", ""),
+        publisherIdentity: jsonOptStr(j, "publisher_identity", ""),
+        isYanked: jsonOptBool(j, "is_yanked", false),
+        apiStability: stab,
+        hasDeprecation: hasDep,
+        depIsDeprecated: depIsDep,
+        depReason: depReason,
+        depMessage: depMsg,
+        hasReplacement: hasRepl,
+        depReplacement: depRepl,
+        hasSince: hasSince,
+        depSince: depSince,
+        hasRemoval: hasRem,
+        depRemoval: depRem,
+        depNames: depNames,
+        depReqs: depReqs,
+    };
+}
+
+func cmpVersionStrs(a: string, b: string) -> int {
+    let va = semverParse(a);
+    let vb = semverParse(b);
+    if (va.is_ok && vb.is_ok) {
+        return semverCmp(va.value, vb.value);
+    }
+    if (a < b) { return 0 - 1; }
+    if (a > b) { return 1; }
+    return 0;
+}
+
+func sortPkgVersions(items: Vec<RegPkgMeta>) -> Vec<RegPkgMeta> {
+    let n = veclen<RegPkgMeta>(items);
+    let mut idxs = vecNew<int>();
+    for (let mut i = 0; i < n; i = i + 1) {
+        idxs = push<int>(idxs, i);
+    }
+    for (let mut i = 1; i < n; i = i + 1) {
+        let keyIdx = get<int>(idxs, i);
+        let keyVer = get<RegPkgMeta>(items, keyIdx).version;
+        let mut j = i - 1;
+        while (j >= 0) {
+            let cmpIdx = get<int>(idxs, j);
+            let cmpVer = get<RegPkgMeta>(items, cmpIdx).version;
+            if (cmpVersionStrs(cmpVer, keyVer) > 0) {
+                set<int>(idxs, j + 1, cmpIdx);
+                j = j - 1;
+            } else {
+                break;
+            }
+        }
+        set<int>(idxs, j + 1, keyIdx);
+    }
+    let mut out = vecNew<RegPkgMeta>();
+    for (let mut i = 0; i < n; i = i + 1) {
+        out = push<RegPkgMeta>(out, get<RegPkgMeta>(items, get<int>(idxs, i)));
+    }
+    return out;
+}
+
+func fetchPackageVersions(regUrl: string, name: string) -> Result<Vec<RegPkgMeta>, string> {
+    let path = "/api/v1/packages/" + name;
+    let rr = httpRequest("GET", regUrl, path, false, "", "");
+    if (!rr.is_ok) { return err<Vec<RegPkgMeta>, string>(rr.error); }
+    let resp = rr.value;
+    if (resp.statusCode != 200) {
+        return err<Vec<RegPkgMeta>, string>("Package '" + name + "' not found on registry (" + resp.statusText + ")");
+    }
+    let pr = jsonParse(resp.body);
+    if (!pr.is_ok || pr.value.kind != JSON_OBJECT) {
+        return err<Vec<RegPkgMeta>, string>("Invalid package index JSON");
+    }
+    let vj = jsonGet(pr.value, "versions");
+    if (vj.kind != JSON_ARRAY) {
+        return err<Vec<RegPkgMeta>, string>("Invalid package index JSON: missing versions");
+    }
+    let arr = jsonItems(vj);
+    let n = veclen<Json>(arr);
+    let mut out = vecNew<RegPkgMeta>();
+    for (let mut i = 0; i < n; i = i + 1) {
+        let el = get<Json>(arr, i);
+        if (el.kind == JSON_OBJECT) {
+            out = push<RegPkgMeta>(out, parsePkgMetaJson(el));
+        }
+    }
+    return ok<Vec<RegPkgMeta>, string>(out);
+}
+
+func pickLatestVersion(sorted: Vec<RegPkgMeta>) -> string {
+    let n = veclen<RegPkgMeta>(sorted);
+    if (n == 0) { return ""; }
+    let mut i = n - 1;
+    while (i >= 0) {
+        let m = get<RegPkgMeta>(sorted, i);
+        if (!m.isYanked) { return m.version; }
+        i = i - 1;
+    }
+    return get<RegPkgMeta>(sorted, n - 1).version;
+}
+
+pub func cmdWhoami() -> Result<bool, string> {
+    let _cfg = regConfigLoad();
+    let creds = regCredsLoad();
+    if (creds.is_some) {
+        outln("   Authenticated as: " + creds.value.username);
+        outln("   Registry URL:    " + creds.value.registry);
+    } else {
+        outln("   Not logged in to any registry");
+    }
+    return ok<bool, string>(true);
+}
+
+pub func cmdHealth() -> Result<bool, string> {
+    let cfg = regConfigLoad();
+    let rr = httpRequest("GET", cfg.defaultRegistry, "/health", false, "", "");
+    if (!rr.is_ok) { return err<bool, string>(rr.error); }
+    let resp = rr.value;
+    if (resp.statusCode != 200) {
+        return err<bool, string>("Health check failed (" + resp.statusText + "): " + resp.body);
+    }
+    let pr = jsonParse(resp.body);
+    if (!pr.is_ok || pr.value.kind != JSON_OBJECT) {
+        return err<bool, string>("Invalid health response");
+    }
+    let j = pr.value;
+    outln("Registry Health Status (" + cfg.defaultRegistry + "):");
+    outln("  Status:       " + jsonOptStr(j, "status", ""));
+    outln("  Database:     " + jsonOptStr(j, "database", ""));
+    outln("  Redis:        " + jsonOptStr(j, "redis", ""));
+    outln("  Storage:      " + jsonOptStr(j, "storage", ""));
+    outln("  Worker Queue: " + jsonOptStr(j, "worker_queue", ""));
+    outln("  Uptime:       " + intstr(jsonOptInt(j, "uptime_seconds", 0)) + "s");
+    return ok<bool, string>(true);
+}
+
+pub func cmdStats() -> Result<bool, string> {
+    let cfg = regConfigLoad();
+    let rr = httpRequest("GET", cfg.defaultRegistry, "/stats", false, "", "");
+    if (!rr.is_ok) { return err<bool, string>(rr.error); }
+    let resp = rr.value;
+    if (resp.statusCode != 200) {
+        return err<bool, string>("Stats check failed (" + resp.statusText + "): " + resp.body);
+    }
+    let pr = jsonParse(resp.body);
+    if (!pr.is_ok || pr.value.kind != JSON_OBJECT) {
+        return err<bool, string>("Invalid stats response");
+    }
+    let j = pr.value;
+    outln("Registry Platform Statistics (" + cfg.defaultRegistry + "):");
+    outln("  Total Packages:    " + intstr(jsonOptInt(j, "total_packages", 0)));
+    outln("  Total Versions:    " + intstr(jsonOptInt(j, "total_versions", 0)));
+    outln("  Total Downloads:   " + intstr(jsonOptInt(j, "total_downloads", 0)));
+    outln("  Active Publishers: " + intstr(jsonOptInt(j, "active_publishers", 0)));
+    return ok<bool, string>(true);
+}
+
+pub func cmdSearch(query: string, pageNum: int, limitNum: int) -> Result<bool, string> {
+    let cfg = regConfigLoad();
+    let path = "/api/v1/search?q=" + urlEncodeQuery(query) + "&page=" + intstr(pageNum) + "&limit=" + intstr(limitNum);
+    let rr = httpRequest("GET", cfg.defaultRegistry, path, false, "", "");
+    if (!rr.is_ok) { return err<bool, string>(rr.error); }
+    let resp = rr.value;
+    if (resp.statusCode != 200) {
+        return err<bool, string>("Search failed: " + resp.statusText);
+    }
+    let pr = jsonParse(resp.body);
+    if (!pr.is_ok || pr.value.kind != JSON_OBJECT) {
+        return err<bool, string>("Invalid search response");
+    }
+    let j = pr.value;
+    let pg = jsonOptInt(j, "page", pageNum);
+    let totalPages = jsonOptInt(j, "total_pages", 1);
+    let total = jsonOptInt(j, "total", 0);
+    outln("Search results for '" + query + "' (Page " + intstr(pg) + "/" + intstr(totalPages) + ", Total: " + intstr(total) + "):");
+
+    let resJ = jsonGet(j, "results");
+    if (resJ.kind != JSON_ARRAY) {
+        outln("  (no matching packages found)");
+        return ok<bool, string>(true);
+    }
+    let items = jsonItems(resJ);
+    let n = veclen<Json>(items);
+    if (n == 0) {
+        outln("  (no matching packages found)");
+        return ok<bool, string>(true);
+    }
+    for (let mut i = 0; i < n; i = i + 1) {
+        let it = get<Json>(items, i);
+        let authors = jsonStrArray(it, "authors");
+        let publisher = jsonOptStr(it, "publisher", "");
+        let mut authStr = "unknown";
+        if (veclen<string>(authors) > 0) {
+            authStr = joinStrings(authors, ", ");
+        } else if (publisher != "") {
+            authStr = publisher;
+        }
+        let nm = jsonOptStr(it, "name", "");
+        let lv = jsonOptStr(it, "latest_version", "");
+        let lic = jsonOptStr(it, "license", "");
+        let desc = jsonOptStr(it, "description", "");
+        outln("  - " + nm + " v" + lv + " (by: " + authStr + ") [" + lic + "]");
+        outln("    Description: " + desc);
+    }
+    return ok<bool, string>(true);
+}
+
+pub func cmdVersions(name: string) -> Result<bool, string> {
+    let cfg = regConfigLoad();
+    let vr = fetchPackageVersions(cfg.defaultRegistry, name);
+    if (!vr.is_ok) { return err<bool, string>(vr.error); }
+    if (veclen<RegPkgMeta>(vr.value) == 0) {
+        return err<bool, string>("No versions found for package '" + name + "'");
+    }
+    let sorted = sortPkgVersions(vr.value);
+    let latestVer = pickLatestVersion(sorted);
+    let n = veclen<RegPkgMeta>(sorted);
+    outln("Available versions for '" + name + "':");
+    for (let mut i = 0; i < n; i = i + 1) {
+        let v = get<RegPkgMeta>(sorted, i);
+        let mut tags = vecNew<string>();
+        if (v.isYanked) { tags = push<string>(tags, "YANKED"); }
+        if (v.version == latestVer) { tags = push<string>(tags, "LATEST"); }
+        let mut tagStr = "";
+        if (veclen<string>(tags) > 0) {
+            tagStr = " [" + joinStrings(tags, ", ") + "]";
+        }
+        outln("  - v" + v.version + tagStr);
+        outln("    Publisher: " + v.publisherIdentity);
+        outln("    License:   " + v.license);
+    }
+    return ok<bool, string>(true);
+}
+
+pub func cmdInfo(name: string, hasVer: bool, verOpt: string, showDoc: bool) -> Result<bool, string> {
+    let cfg = regConfigLoad();
+    let vr = fetchPackageVersions(cfg.defaultRegistry, name);
+    if (!vr.is_ok) { return err<bool, string>(vr.error); }
+    if (veclen<RegPkgMeta>(vr.value) == 0) {
+        return err<bool, string>("No versions found for package '" + name + "'");
+    }
+    let sorted = sortPkgVersions(vr.value);
+    let mut targetVersion = "";
+    if (hasVer) {
+        targetVersion = verOpt;
+    } else {
+        targetVersion = pickLatestVersion(sorted);
+    }
+
+    let metaPath = "/api/v1/packages/" + name + "/" + targetVersion;
+    let mr = httpRequest("GET", cfg.defaultRegistry, metaPath, false, "", "");
+    if (!mr.is_ok) { return err<bool, string>(mr.error); }
+    let mresp = mr.value;
+    if (mresp.statusCode != 200) {
+        return err<bool, string>("Package '" + name + "' v" + targetVersion + " not found on registry (" + mresp.statusText + ")");
+    }
+    let mp = jsonParse(mresp.body);
+    if (!mp.is_ok || mp.value.kind != JSON_OBJECT) {
+        return err<bool, string>("Invalid metadata JSON");
+    }
+    let meta = parsePkgMetaJson(mp.value);
+
+    outln("Package Metadata for " + meta.name + " v" + meta.version + ":");
+    outln("  Description:  " + meta.description);
+    outln("  Authors:      " + joinStrings(meta.authors, ", "));
+    outln("  License:      " + meta.license);
+    outln("  Publisher:    " + meta.publisherIdentity);
+    outln("  Checksum:     " + meta.checksum);
+    outln("  Pubkey (hex): " + meta.publisherPubkeyHex);
+    outln("  Stability:    " + meta.apiStability);
+
+    if (meta.hasDeprecation) {
+        if (meta.depIsDeprecated) {
+            outln("  Status:       DEPRECATED");
+            outln("  Reason:       " + depReasonDisplay(meta.depReason));
+            if (meta.hasReplacement) {
+                outln("  Replacement:  " + meta.depReplacement);
+            }
+            if (meta.hasSince) {
+                outln("  Deprecated:   since " + meta.depSince);
+            }
+            if (meta.hasRemoval) {
+                outln("  Removal:      planned for " + meta.depRemoval);
+            }
+            if (meta.depMessage != "") {
+                outln("  Note:         " + meta.depMessage);
+            }
+        } else {
+            outln("  Status:       ACTIVE");
+        }
+    } else if (meta.isYanked) {
+        outln("  Status:       YANKED");
+    } else {
+        outln("  Status:       ACTIVE");
+    }
+
+    let mut yankedWord = "no";
+    if (meta.isYanked) { yankedWord = "yes"; }
+    outln("  Yanked:       " + yankedWord);
+
+    let nv = veclen<RegPkgMeta>(sorted);
+    let mut verList = vecNew<string>();
+    for (let mut i = 0; i < nv; i = i + 1) {
+        let vm = get<RegPkgMeta>(sorted, i);
+        if (vm.isYanked) {
+            verList = push<string>(verList, vm.version + " (yanked)");
+        } else {
+            verList = push<string>(verList, vm.version);
+        }
+    }
+    outln("  Versions:     " + joinStrings(verList, ", "));
+
+    let nd = veclen<string>(meta.depNames);
+    if (nd > 0) {
+        outln("  Dependencies:");
+        for (let mut i = 0; i < nd; i = i + 1) {
+            outln("    - " + get<string>(meta.depNames, i) + " = \"" + get<string>(meta.depReqs, i) + "\"");
+        }
+    }
+
+    if (showDoc) {
+        let docPath = "/api/v1/packages/" + name + "/" + targetVersion + "/readme";
+        let dr = httpRequest("GET", cfg.defaultRegistry, docPath, false, "", "");
+        if (dr.is_ok && dr.value.statusCode == 200) {
+            let dp = jsonParse(dr.value.body);
+            if (dp.is_ok && dp.value.kind == JSON_OBJECT) {
+                let fnm = jsonOptStr(dp.value, "filename", "README.md");
+                let content = jsonOptStr(dp.value, "content", "");
+                outln("\n--- Documentation (" + fnm + ") ---");
+                outln(content);
+            } else {
+                outln("\n  Documentation: (no README or documentation available for this version)");
+            }
+        } else {
+            outln("\n  Documentation: (no README or documentation available for this version)");
+        }
+    }
+    return ok<bool, string>(true);
+}

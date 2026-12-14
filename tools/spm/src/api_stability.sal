@@ -1,0 +1,753 @@
+module spm.api_stability;
+
+><salivo.std.core::{Result, ok, err};
+><salivo.std.collections::{Vec, vecNew, push, get, set, veclen};
+><salivo.std.convert::{intstr, strint};
+><salivo.std.fs::{pathExists, parent};
+><salivo.std.json::{
+    Json, JSON_OBJECT, JSON_ARRAY, JSON_STRING, JSON_BOOL,
+    jsonParse, jsonGet, jsonKeys, jsonStr, jsonBool, jsonItems, jsonString, jsonStringArray, jsonPretty
+};
+><salivo.std.text::{byteAtUnchecked, findFrom};
+><spm.project::{projSortStrings};
+><spm.templates::{tmplMkdirAll};
+><spm.binio::{binReadBytes, binWriteBytes, binAppendStr, binBytesToStr};
+
+pub const API_EXPERIMENTAL = 0;
+pub const API_STABLE = 1;
+pub const API_DEPRECATED = 2;
+pub const API_INTERNAL = 3;
+
+pub const API_COMPAT_IDENTICAL = 0;
+pub const API_COMPAT_COMPATIBLE = 1;
+pub const API_COMPAT_BREAKING = 2;
+
+pub const API_CHG_ADDED = 0;
+pub const API_CHG_REMOVED = 1;
+pub const API_CHG_MODIFIED = 2;
+pub const API_CHG_STABILITY = 3;
+
+// TODO(B3): scalar-only structs inside Vecs avoid struct-Vec drop aliasing
+pub struct ApiItem {
+    string kind;
+    string name;
+    string sig;
+    string jsonText;
+}
+
+pub struct ApiChange {
+    string itemKind;
+    string itemName;
+    int changeKind;
+    string oldVal;
+    string newVal;
+    bool isBreaking;
+}
+
+pub struct ApiSnapshot {
+    bool parseOk;
+    string parseErr;
+    string packageName;
+    string version;
+    int stability;
+    Vec<ApiItem> items;
+}
+
+pub struct ApiDiff {
+    string packageName;
+    string oldVersion;
+    string newVersion;
+    Vec<ApiChange> changes;
+    int compatibility;
+    Vec<string> breakingReasons;
+}
+
+pub func apiStabilityStr(s: int) -> string {
+    if (s == API_STABLE) { return "stable"; }
+    if (s == API_DEPRECATED) { return "deprecated"; }
+    if (s == API_INTERNAL) { return "internal"; }
+    return "experimental";
+}
+
+pub func apiStabilityFromStr(s: string) -> int {
+    let t = trim(s);
+    if (t == "stable" || t == "Stable") { return API_STABLE; }
+    if (t == "deprecated" || t == "Deprecated") { return API_DEPRECATED; }
+    if (t == "internal" || t == "Internal") { return API_INTERNAL; }
+    return API_EXPERIMENTAL;
+}
+
+func apiJoin(v: Vec<string>, sep: string) -> string {
+    let mut s = "";
+    for (let mut i = 0; i < veclen<string>(v); i = i + 1) {
+        if (i > 0) { s = s + sep; }
+        s = s + get<string>(v, i);
+    }
+    return s;
+}
+
+func apiLexTokens(src: string) -> Vec<string> {
+    let mut toks = vecNew<string>();
+    let n = len(src);
+    let mut i = 0;
+    while (i < n) {
+        let c = byteAtUnchecked(src, i);
+        if (c == 32 || c == 9 || c == 10 || c == 13) {
+            i = i + 1;
+        } else if (c == 47 && i + 1 < n && byteAtUnchecked(src, i + 1) == 47) {
+            i = i + 2;
+            while (i < n && byteAtUnchecked(src, i) != 10) { i = i + 1; }
+        } else if (c == 47 && i + 1 < n && byteAtUnchecked(src, i + 1) == 42) {
+            i = i + 2;
+            while (i + 1 < n && !(byteAtUnchecked(src, i) == 42 && byteAtUnchecked(src, i + 1) == 47)) { i = i + 1; }
+            i = i + 2;
+        } else if (c == 34 || c == 39) {
+            let q = c;
+            let st = i;
+            i = i + 1;
+            while (i < n && byteAtUnchecked(src, i) != q) {
+                if (byteAtUnchecked(src, i) == 92 && i + 1 < n) { i = i + 2; }
+                else { i = i + 1; }
+            }
+            if (i < n) { i = i + 1; }
+            toks = push<string>(toks, slice(src, st, i));
+        } else if ((c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 || (c >= 48 && c <= 57)) {
+            let st = i;
+            i = i + 1;
+            while (i < n) {
+                let d = byteAtUnchecked(src, i);
+                if ((d >= 65 && d <= 90) || (d >= 97 && d <= 122) || (d >= 48 && d <= 57) || d == 95) { i = i + 1; }
+                else { break; }
+            }
+            toks = push<string>(toks, slice(src, st, i));
+        } else if (c == 58 && i + 1 < n && byteAtUnchecked(src, i + 1) == 58) {
+            toks = push<string>(toks, "::"); i = i + 2;
+        } else if (c == 45 && i + 1 < n && byteAtUnchecked(src, i + 1) == 62) {
+            toks = push<string>(toks, "->"); i = i + 2;
+        } else {
+            toks = push<string>(toks, slice(src, i, i + 1));
+            i = i + 1;
+        }
+    }
+    return toks;
+}
+
+func apiReadType(toks: Vec<string>, nt: int, idx: int) -> Vec<string> {
+    let mut s = "";
+    let mut i = idx;
+    let mut depth = 0;
+    while (i < nt) {
+        let t = get<string>(toks, i);
+        if (depth == 0 && (t == "," || t == ")" || t == "{" || t == ";" || t == "=")) { break; }
+        if (t == "<") { depth = depth + 1; s = s + "<"; }
+        else if (t == ">") {
+            if (depth == 0) { break; }
+            depth = depth - 1;
+            s = s + ">";
+        } else if (t == ",") {
+            s = s + ", ";
+        } else {
+            s = s + t;
+        }
+        i = i + 1;
+    }
+    let mut res = vecNew<string>();
+    res = push<string>(res, s);
+    res = push<string>(res, intstr(i));
+    return res;
+}
+
+func apiSkipBalanced(toks: Vec<string>, nt: int, idx: int, openCh: string, closeCh: string) -> int {
+    let mut i = idx;
+    if (i >= nt || get<string>(toks, i) != openCh) { return i; }
+    let mut d = 1;
+    i = i + 1;
+    while (i < nt && d > 0) {
+        let t = get<string>(toks, i);
+        if (t == openCh) { d = d + 1; }
+        else if (t == closeCh) { d = d - 1; }
+        i = i + 1;
+    }
+    return i;
+}
+
+func apiReadTypeParams(toks: Vec<string>, nt: int, idx: int) -> Vec<string> {
+    // Returns [countStr, nextIdxStr, tp0, tp1, ...]
+    let mut tps = vecNew<string>();
+    let mut i = idx;
+    if (i < nt && get<string>(toks, i) == "<") {
+        i = i + 1;
+        while (i < nt && get<string>(toks, i) != ">") {
+            let tk = get<string>(toks, i);
+            if (tk != ",") { tps = push<string>(tps, tk); }
+            i = i + 1;
+        }
+        if (i < nt && get<string>(toks, i) == ">") { i = i + 1; }
+    }
+    let mut out = vecNew<string>();
+    out = push<string>(out, intstr(veclen<string>(tps)));
+    out = push<string>(out, intstr(i));
+    for (let mut k = 0; k < veclen<string>(tps); k = k + 1) { out = push<string>(out, get<string>(tps, k)); }
+    return out;
+}
+
+func apiParseParams(toks: Vec<string>, nt: int, idx: int) -> Vec<string> {
+    // Returns [nextIdxStr, p0, p1, ...]; supports both `name: Type` and `Type name` plus `self`
+    let mut params = vecNew<string>();
+    let mut i = idx;
+    if (i < nt && get<string>(toks, i) == "(") {
+        i = i + 1;
+        while (i < nt && get<string>(toks, i) != ")") {
+            if (get<string>(toks, i) == ",") { i = i + 1; continue; }
+            if (get<string>(toks, i) == "self") {
+                params = push<string>(params, "self");
+                i = i + 1;
+                continue;
+            }
+            if (i + 1 < nt && get<string>(toks, i + 1) == ":") {
+                let pName = get<string>(toks, i);
+                let tr = apiReadType(toks, nt, i + 2);
+                params = push<string>(params, pName + ": " + get<string>(tr, 0));
+                i = strint(get<string>(tr, 1));
+            } else {
+                let tr = apiReadType(toks, nt, i);
+                let ni = strint(get<string>(tr, 1));
+                params = push<string>(params, get<string>(tr, 0));
+                i = ni;
+            }
+        }
+        if (i < nt && get<string>(toks, i) == ")") { i = i + 1; }
+    }
+    let mut out = vecNew<string>();
+    out = push<string>(out, intstr(i));
+    for (let mut k = 0; k < veclen<string>(params); k = k + 1) { out = push<string>(out, get<string>(params, k)); }
+    return out;
+}
+
+func apiMakeFuncItem(name: string, isAsync: bool, tps: Vec<string>, params: Vec<string>, hasRet: bool, retTy: string) -> ApiItem {
+    let mut asyncStr = "";
+    if (isAsync) { asyncStr = "async "; }
+    let mut tpStr = "";
+    if (veclen<string>(tps) > 0) { tpStr = "<" + apiJoin(tps, ", ") + ">"; }
+    let mut retStr = "";
+    let mut retJson = "null";
+    if (hasRet) { retStr = " -> " + retTy; retJson = jsonString(retTy); }
+    let sig = asyncStr + "pub fn " + name + tpStr + "(" + apiJoin(params, ", ") + ")" + retStr;
+    let mut asBool = "false";
+    if (isAsync) { asBool = "true"; }
+    let jt = "{\"Function\":{\"name\":" + jsonString(name) +
+        ",\"is_async\":" + asBool +
+        ",\"type_params\":" + jsonStringArray(tps) +
+        ",\"params\":" + jsonStringArray(params) +
+        ",\"return_type\":" + retJson + "}}";
+    return ApiItem { kind: "function", name: name, sig: sig, jsonText: jt };
+}
+
+func apiMakeStructItem(name: string, tps: Vec<string>, fields: Vec<string>, methods: Vec<string>) -> ApiItem {
+    let mut tpStr = "";
+    if (veclen<string>(tps) > 0) { tpStr = "<" + apiJoin(tps, ", ") + ">"; }
+    let sig = "pub struct " + name + tpStr + " { fields: [" + apiJoin(fields, ", ") + "], methods: [" + apiJoin(methods, ", ") + "] }";
+    let jt = "{\"Struct\":{\"name\":" + jsonString(name) +
+        ",\"type_params\":" + jsonStringArray(tps) +
+        ",\"fields\":" + jsonStringArray(fields) +
+        ",\"methods\":" + jsonStringArray(methods) + "}}";
+    return ApiItem { kind: "struct", name: name, sig: sig, jsonText: jt };
+}
+
+func apiKindRank(k: string) -> int {
+    if (k == "function") { return 0; }
+    if (k == "struct") { return 1; }
+    if (k == "enum") { return 2; }
+    if (k == "trait") { return 3; }
+    if (k == "type_alias") { return 4; }
+    return 5;
+}
+
+func apiItemLess(a: ApiItem, b: ApiItem) -> bool {
+    let ra = apiKindRank(a.kind);
+    let rb = apiKindRank(b.kind);
+    if (ra != rb) { return ra < rb; }
+    if (a.name != b.name) { return a.name < b.name; }
+    return a.sig < b.sig;
+}
+
+pub func apiGenerateFromSource(source: string, packageName: string, version: string, stability: int) -> ApiSnapshot {
+    let toks = apiLexTokens(source);
+    let nt = veclen<string>(toks);
+    let mut items = vecNew<ApiItem>();
+    let mut structTps = vecNew<string>();
+    let mut structFields = vecNew<string>();
+    let mut structNames = vecNew<string>();
+    let mut implTargets = vecNew<string>();
+    let mut implSigs = vecNew<string>();
+
+    let mut i = 0;
+    while (i < nt) {
+        let tk = get<string>(toks, i);
+        let mut isPub = false;
+        let mut cur = i;
+        if (tk == "pub") { isPub = true; cur = i + 1; }
+        let kw = get<string>(toks, cur);
+        let mut isAsync = false;
+        if (kw == "async" && cur + 1 < nt && (get<string>(toks, cur + 1) == "func" || get<string>(toks, cur + 1) == "fn")) {
+            isAsync = true;
+            cur = cur + 1;
+        }
+        let k2 = get<string>(toks, cur);
+        if (isPub && (k2 == "func" || k2 == "fn")) {
+            let fnName = get<string>(toks, cur + 1);
+            let tpRes = apiReadTypeParams(toks, nt, cur + 2);
+            let ntp = strint(get<string>(tpRes, 0));
+            let mut tps = vecNew<string>();
+            for (let mut ti = 0; ti < ntp; ti = ti + 1) { tps = push<string>(tps, get<string>(tpRes, 2 + ti)); }
+            let pr = apiParseParams(toks, nt, strint(get<string>(tpRes, 1)));
+            let mut nextI = strint(get<string>(pr, 0));
+            let mut params = vecNew<string>();
+            for (let mut pi = 1; pi < veclen<string>(pr); pi = pi + 1) { params = push<string>(params, get<string>(pr, pi)); }
+            let mut hasRet = false;
+            let mut retTy = "";
+            if (nextI < nt && get<string>(toks, nextI) == "->") {
+                hasRet = true;
+                let tr = apiReadType(toks, nt, nextI + 1);
+                retTy = get<string>(tr, 0);
+                nextI = strint(get<string>(tr, 1));
+            }
+            items = push<ApiItem>(items, apiMakeFuncItem(fnName, isAsync, tps, params, hasRet, retTy));
+            if (nextI < nt && get<string>(toks, nextI) == "{") { i = apiSkipBalanced(toks, nt, nextI, "{", "}"); }
+            else { i = nextI + 1; }
+        } else if (isPub && k2 == "struct") {
+            let stName = get<string>(toks, cur + 1);
+            let tpRes = apiReadTypeParams(toks, nt, cur + 2);
+            let ntp = strint(get<string>(tpRes, 0));
+            let mut tps = vecNew<string>();
+            for (let mut ti = 0; ti < ntp; ti = ti + 1) { tps = push<string>(tps, get<string>(tpRes, 2 + ti)); }
+            let mut nextI = strint(get<string>(tpRes, 1));
+            let mut flds = vecNew<string>();
+            if (nextI < nt && get<string>(toks, nextI) == "{") {
+                nextI = nextI + 1;
+                while (nextI < nt && get<string>(toks, nextI) != "}") {
+                    let t0 = get<string>(toks, nextI);
+                    if (t0 == ";" || t0 == ",") { nextI = nextI + 1; continue; }
+                    if (nextI + 1 < nt && get<string>(toks, nextI + 1) == ":") {
+                        let tr = apiReadType(toks, nt, nextI + 2);
+                        flds = push<string>(flds, t0 + ": " + get<string>(tr, 0));
+                        nextI = strint(get<string>(tr, 1));
+                    } else {
+                        let tr = apiReadType(toks, nt, nextI);
+                        let afterT = strint(get<string>(tr, 1));
+                        if (afterT < nt) {
+                            let fName = get<string>(toks, afterT);
+                            flds = push<string>(flds, fName + ": " + get<string>(tr, 0));
+                            nextI = afterT + 1;
+                        } else { nextI = afterT + 1; }
+                    }
+                }
+                if (nextI < nt && get<string>(toks, nextI) == "}") { nextI = nextI + 1; }
+            }
+            structNames = push<string>(structNames, stName);
+            structTps = push<string>(structTps, apiJoin(tps, "|"));
+            structFields = push<string>(structFields, apiJoin(flds, "|"));
+            i = nextI;
+        } else if (isPub && k2 == "enum") {
+            let enName = get<string>(toks, cur + 1);
+            let mut nextI = cur + 2;
+            let mut vars = vecNew<string>();
+            if (nextI < nt && get<string>(toks, nextI) == "{") {
+                nextI = nextI + 1;
+                while (nextI < nt && get<string>(toks, nextI) != "}") {
+                    let vn = get<string>(toks, nextI);
+                    if (vn == ",") { nextI = nextI + 1; continue; }
+                    nextI = nextI + 1;
+                    if (nextI < nt && get<string>(toks, nextI) == "(") {
+                        nextI = nextI + 1;
+                        let mut ts = vecNew<string>();
+                        while (nextI < nt && get<string>(toks, nextI) != ")") {
+                            if (get<string>(toks, nextI) == ",") { nextI = nextI + 1; continue; }
+                            let tr = apiReadType(toks, nt, nextI);
+                            ts = push<string>(ts, get<string>(tr, 0));
+                            nextI = strint(get<string>(tr, 1));
+                        }
+                        if (nextI < nt && get<string>(toks, nextI) == ")") { nextI = nextI + 1; }
+                        vars = push<string>(vars, vn + "(" + apiJoin(ts, ", ") + ")");
+                    } else if (nextI < nt && get<string>(toks, nextI) == "{") {
+                        nextI = nextI + 1;
+                        let mut fs = vecNew<string>();
+                        while (nextI < nt && get<string>(toks, nextI) != "}") {
+                            let fnm = get<string>(toks, nextI);
+                            if (fnm == "," || fnm == ";") { nextI = nextI + 1; continue; }
+                            if (nextI + 1 < nt && get<string>(toks, nextI + 1) == ":") {
+                                let tr = apiReadType(toks, nt, nextI + 2);
+                                fs = push<string>(fs, fnm + ": " + get<string>(tr, 0));
+                                nextI = strint(get<string>(tr, 1));
+                            } else { nextI = nextI + 1; }
+                        }
+                        if (nextI < nt && get<string>(toks, nextI) == "}") { nextI = nextI + 1; }
+                        vars = push<string>(vars, vn + " { " + apiJoin(fs, ", ") + " }");
+                    } else {
+                        vars = push<string>(vars, vn);
+                    }
+                }
+                if (nextI < nt && get<string>(toks, nextI) == "}") { nextI = nextI + 1; }
+            }
+            let sig = "pub enum " + enName + " { " + apiJoin(vars, ", ") + " }";
+            let jt = "{\"Enum\":{\"name\":" + jsonString(enName) + ",\"variants\":" + jsonStringArray(vars) + "}}";
+            items = push<ApiItem>(items, ApiItem { kind: "enum", name: enName, sig: sig, jsonText: jt });
+            i = nextI;
+        } else if (isPub && k2 == "trait") {
+            let trName = get<string>(toks, cur + 1);
+            let mut nextI = cur + 2;
+            let mut ms = vecNew<string>();
+            if (nextI < nt && get<string>(toks, nextI) == "{") {
+                nextI = nextI + 1;
+                while (nextI < nt && get<string>(toks, nextI) != "}") {
+                    let mt = get<string>(toks, nextI);
+                    if (mt == "func" || mt == "fn") {
+                        let mn = get<string>(toks, nextI + 1);
+                        let pr = apiParseParams(toks, nt, nextI + 2);
+                        let mut mi = strint(get<string>(pr, 0));
+                        let mut ps = vecNew<string>();
+                        for (let mut pi = 1; pi < veclen<string>(pr); pi = pi + 1) { ps = push<string>(ps, get<string>(pr, pi)); }
+                        let mut retStr = "";
+                        if (mi < nt && get<string>(toks, mi) == "->") {
+                            let tr = apiReadType(toks, nt, mi + 1);
+                            retStr = " -> " + get<string>(tr, 0);
+                            mi = strint(get<string>(tr, 1));
+                        }
+                        ms = push<string>(ms, "fn " + mn + "(" + apiJoin(ps, ", ") + ")" + retStr);
+                        if (mi < nt && get<string>(toks, mi) == "{") { nextI = apiSkipBalanced(toks, nt, mi, "{", "}"); }
+                        else { nextI = mi + 1; }
+                    } else { nextI = nextI + 1; }
+                }
+                if (nextI < nt && get<string>(toks, nextI) == "}") { nextI = nextI + 1; }
+            }
+            let sig = "pub trait " + trName + " { " + apiJoin(ms, "; ") + " }";
+            let jt = "{\"Trait\":{\"name\":" + jsonString(trName) + ",\"methods\":" + jsonStringArray(ms) + "}}";
+            items = push<ApiItem>(items, ApiItem { kind: "trait", name: trName, sig: sig, jsonText: jt });
+            i = nextI;
+        } else if (!isPub && tk == "impl") {
+            let firstId = get<string>(toks, i + 1);
+            let mut traitPfx = "";
+            let mut tgtName = firstId;
+            let mut nextI = i + 2;
+            if (nextI < nt && get<string>(toks, nextI) == "for") {
+                traitPfx = "/* " + firstId + " */ ";
+                tgtName = get<string>(toks, nextI + 1);
+                nextI = nextI + 2;
+            }
+            if (nextI < nt && get<string>(toks, nextI) == "<") {
+                let tpRes = apiReadTypeParams(toks, nt, nextI);
+                nextI = strint(get<string>(tpRes, 1));
+            }
+            if (nextI < nt && get<string>(toks, nextI) == "{") {
+                nextI = nextI + 1;
+                while (nextI < nt && get<string>(toks, nextI) != "}") {
+                    let mut mCur = nextI;
+                    if (get<string>(toks, mCur) == "pub") { mCur = mCur + 1; }
+                    let mut mAsync = false;
+                    if (get<string>(toks, mCur) == "async") { mAsync = true; mCur = mCur + 1; }
+                    let mk = get<string>(toks, mCur);
+                    if (mk == "func" || mk == "fn") {
+                        let mn = get<string>(toks, mCur + 1);
+                        let pr = apiParseParams(toks, nt, mCur + 2);
+                        let mut mi = strint(get<string>(pr, 0));
+                        let mut ps = vecNew<string>();
+                        for (let mut pi = 1; pi < veclen<string>(pr); pi = pi + 1) { ps = push<string>(ps, get<string>(pr, pi)); }
+                        let mut retStr = "";
+                        if (mi < nt && get<string>(toks, mi) == "->") {
+                            let tr = apiReadType(toks, nt, mi + 1);
+                            retStr = " -> " + get<string>(tr, 0);
+                            mi = strint(get<string>(tr, 1));
+                        }
+                        let mut ma = "";
+                        if (mAsync) { ma = "async "; }
+                        implTargets = push<string>(implTargets, tgtName);
+                        implSigs = push<string>(implSigs, traitPfx + ma + "fn " + mn + "(" + apiJoin(ps, ", ") + ")" + retStr);
+                        if (mi < nt && get<string>(toks, mi) == "{") { nextI = apiSkipBalanced(toks, nt, mi, "{", "}"); }
+                        else { nextI = mi + 1; }
+                    } else { nextI = nextI + 1; }
+                }
+                if (nextI < nt && get<string>(toks, nextI) == "}") { nextI = nextI + 1; }
+            }
+            i = nextI;
+        } else if (isPub && k2 == "type") {
+            let tn = get<string>(toks, cur + 1);
+            let mut nextI = cur + 2;
+            let mut targetTy = "";
+            if (nextI < nt && get<string>(toks, nextI) == "=") {
+                let tr = apiReadType(toks, nt, nextI + 1);
+                targetTy = get<string>(tr, 0);
+                nextI = strint(get<string>(tr, 1));
+            }
+            let sig = "pub type " + tn + " = " + targetTy;
+            let jt = "{\"TypeAlias\":{\"name\":" + jsonString(tn) + ",\"target\":" + jsonString(targetTy) + "}}";
+            items = push<ApiItem>(items, ApiItem { kind: "type_alias", name: tn, sig: sig, jsonText: jt });
+            i = nextI + 1;
+        } else if (isPub && k2 == "const") {
+            let cn = get<string>(toks, cur + 1);
+            let mut nextI = cur + 2;
+            let mut hasTy = false;
+            let mut tyStr = "";
+            if (nextI < nt && get<string>(toks, nextI) == ":") {
+                hasTy = true;
+                let tr = apiReadType(toks, nt, nextI + 1);
+                tyStr = get<string>(tr, 0);
+                nextI = strint(get<string>(tr, 1));
+            }
+            let mut sig = "pub const " + cn;
+            let mut tyJson = "null";
+            if (hasTy) { sig = sig + ": " + tyStr; tyJson = jsonString(tyStr); }
+            let jt = "{\"Constant\":{\"name\":" + jsonString(cn) + ",\"ty\":" + tyJson + "}}";
+            items = push<ApiItem>(items, ApiItem { kind: "constant", name: cn, sig: sig, jsonText: jt });
+            while (nextI < nt && get<string>(toks, nextI) != ";") { nextI = nextI + 1; }
+            i = nextI + 1;
+        } else if (tk == "{") {
+            i = apiSkipBalanced(toks, nt, i, "{", "}");
+        } else {
+            i = i + 1;
+        }
+    }
+
+    for (let mut si = 0; si < veclen<string>(structNames); si = si + 1) {
+        let sn = get<string>(structNames, si);
+        let tpRaw = get<string>(structTps, si);
+        let flRaw = get<string>(structFields, si);
+        let mut tps = vecNew<string>();
+        if (tpRaw != "") { tps = apiSplitPipe(tpRaw); }
+        let mut flds = vecNew<string>();
+        if (flRaw != "") { flds = apiSplitPipe(flRaw); }
+        let mut ms = vecNew<string>();
+        for (let mut mi = 0; mi < veclen<string>(implTargets); mi = mi + 1) {
+            if (get<string>(implTargets, mi) == sn) {
+                let mSig = get<string>(implSigs, mi);
+                let mut dup = false;
+                for (let mut k = 0; k < veclen<string>(ms); k = k + 1) { if (get<string>(ms, k) == mSig) { dup = true; } }
+                if (!dup) { ms = push<string>(ms, mSig); }
+            }
+        }
+        ms = projSortStrings(ms);
+        items = push<ApiItem>(items, apiMakeStructItem(sn, tps, flds, ms));
+    }
+
+    let nItems = veclen<ApiItem>(items);
+    for (let mut a = 1; a < nItems; a = a + 1) {
+        let key = get<ApiItem>(items, a);
+        let mut b = a - 1;
+        while (b >= 0 && apiItemLess(key, get<ApiItem>(items, b))) {
+            set<ApiItem>(items, b + 1, get<ApiItem>(items, b));
+            b = b - 1;
+        }
+        set<ApiItem>(items, b + 1, key);
+    }
+
+    return ApiSnapshot {
+        parseOk: true, parseErr: "",
+        packageName: packageName, version: version, stability: stability, items: items,
+    };
+}
+
+func apiSplitPipe(s: string) -> Vec<string> {
+    let mut out = vecNew<string>();
+    let n = len(s);
+    let mut st = 0;
+    for (let mut i = 0; i < n; i = i + 1) {
+        if (byteAtUnchecked(s, i) == 124) {
+            out = push<string>(out, slice(s, st, i));
+            st = i + 1;
+        }
+    }
+    out = push<string>(out, slice(s, st, n));
+    return out;
+}
+
+pub func apiDiff(old: ApiSnapshot, cur: ApiSnapshot) -> ApiDiff {
+    let mut changes = vecNew<ApiChange>();
+    let mut reasons = vecNew<string>();
+
+    if (old.stability == API_STABLE && cur.stability != API_STABLE) {
+        let r = "Package API stability regressed from '" + apiStabilityStr(old.stability) + "' to '" + apiStabilityStr(cur.stability) + "'";
+        reasons = push<string>(reasons, r);
+        changes = push<ApiChange>(changes, ApiChange {
+            itemKind: "package", itemName: old.packageName, changeKind: API_CHG_STABILITY,
+            oldVal: apiStabilityStr(old.stability), newVal: apiStabilityStr(cur.stability), isBreaking: true,
+        });
+    } else if (old.stability != cur.stability) {
+        changes = push<ApiChange>(changes, ApiChange {
+            itemKind: "package", itemName: old.packageName, changeKind: API_CHG_STABILITY,
+            oldVal: apiStabilityStr(old.stability), newVal: apiStabilityStr(cur.stability), isBreaking: false,
+        });
+    }
+
+    let nOld = veclen<ApiItem>(old.items);
+    let nCur = veclen<ApiItem>(cur.items);
+    for (let mut i = 0; i < nOld; i = i + 1) {
+        let oi = get<ApiItem>(old.items, i);
+        let mut found = false;
+        for (let mut j = 0; j < nCur; j = j + 1) {
+            let ci = get<ApiItem>(cur.items, j);
+            if (ci.kind == oi.kind && ci.name == oi.name) {
+                found = true;
+                if (oi.sig != ci.sig) {
+                    let brk = old.stability == API_STABLE;
+                    if (brk) {
+                        reasons = push<string>(reasons, "Modified public " + oi.kind + " '" + oi.name + "': was `" + oi.sig + "` but changed to `" + ci.sig + "`");
+                    }
+                    changes = push<ApiChange>(changes, ApiChange {
+                        itemKind: oi.kind, itemName: oi.name, changeKind: API_CHG_MODIFIED,
+                        oldVal: oi.sig, newVal: ci.sig, isBreaking: brk,
+                    });
+                }
+            }
+        }
+        if (!found) {
+            let brk = old.stability == API_STABLE;
+            if (brk) { reasons = push<string>(reasons, "Removed public " + oi.kind + " '" + oi.name + "'"); }
+            changes = push<ApiChange>(changes, ApiChange {
+                itemKind: oi.kind, itemName: oi.name, changeKind: API_CHG_REMOVED,
+                oldVal: "", newVal: "", isBreaking: brk,
+            });
+        }
+    }
+
+    for (let mut j = 0; j < nCur; j = j + 1) {
+        let ci = get<ApiItem>(cur.items, j);
+        let mut found = false;
+        for (let mut i = 0; i < nOld; i = i + 1) {
+            let oi = get<ApiItem>(old.items, i);
+            if (oi.kind == ci.kind && oi.name == ci.name) { found = true; }
+        }
+        if (!found) {
+            changes = push<ApiChange>(changes, ApiChange {
+                itemKind: ci.kind, itemName: ci.name, changeKind: API_CHG_ADDED,
+                oldVal: "", newVal: "", isBreaking: false,
+            });
+        }
+    }
+
+    let mut compat = API_COMPAT_IDENTICAL;
+    if (veclen<string>(reasons) > 0) { compat = API_COMPAT_BREAKING; }
+    else if (veclen<ApiChange>(changes) > 0) { compat = API_COMPAT_COMPATIBLE; }
+
+    return ApiDiff {
+        packageName: cur.packageName, oldVersion: old.version, newVersion: cur.version,
+        changes: changes, compatibility: compat, breakingReasons: reasons,
+    };
+}
+
+pub func apiSnapshotToJson(s: ApiSnapshot) -> string {
+    let mut arr = "[";
+    for (let mut i = 0; i < veclen<ApiItem>(s.items); i = i + 1) {
+        if (i > 0) { arr = arr + ","; }
+        arr = arr + get<ApiItem>(s.items, i).jsonText;
+    }
+    arr = arr + "]";
+    return jsonPretty(
+        "{\"package_name\":" + jsonString(s.packageName) +
+        ",\"version\":" + jsonString(s.version) +
+        ",\"stability\":" + jsonString(apiStabilityStr(s.stability)) +
+        ",\"items\":" + arr + "}",
+        2
+    );
+}
+
+func apiJsonVecStr(j: Json, key: string) -> Vec<string> {
+    let mut out = vecNew<string>();
+    let a = jsonGet(j, key);
+    if (a.kind != JSON_ARRAY) { return out; }
+    let items = jsonItems(a);
+    for (let mut i = 0; i < veclen<Json>(items); i = i + 1) {
+        out = push<string>(out, jsonStr(get<Json>(items, i)));
+    }
+    return out;
+}
+
+pub func apiSnapshotFromJson(text: string, pathLabel: string) -> ApiSnapshot {
+    let pr = jsonParse(text);
+    if (!pr.is_ok || pr.value.kind != JSON_OBJECT) {
+        return ApiSnapshot { parseOk: false, parseErr: "Corrupted API snapshot at '" + pathLabel + "'", packageName: "", version: "", stability: API_EXPERIMENTAL, items: vecNew<ApiItem>() };
+    }
+    let j = pr.value;
+    let pn = jsonGet(j, "package_name");
+    let vr = jsonGet(j, "version");
+    if (pn.kind != JSON_STRING || vr.kind != JSON_STRING) {
+        return ApiSnapshot { parseOk: false, parseErr: "Corrupted API snapshot at '" + pathLabel + "'", packageName: "", version: "", stability: API_EXPERIMENTAL, items: vecNew<ApiItem>() };
+    }
+    let mut items = vecNew<ApiItem>();
+    let ij = jsonGet(j, "items");
+    if (ij.kind == JSON_ARRAY) {
+        let els = jsonItems(ij);
+        for (let mut i = 0; i < veclen<Json>(els); i = i + 1) {
+            let el = get<Json>(els, i);
+            let ks = jsonKeys(el);
+            if (veclen<string>(ks) == 0) { continue; }
+            let tag = get<string>(ks, 0);
+            let inner = jsonGet(el, tag);
+            if (tag == "Function") {
+                let rt = jsonGet(inner, "return_type");
+                items = push<ApiItem>(items, apiMakeFuncItem(
+                    jsonStr(jsonGet(inner, "name")),
+                    jsonBool(jsonGet(inner, "is_async")),
+                    apiJsonVecStr(inner, "type_params"),
+                    apiJsonVecStr(inner, "params"),
+                    rt.kind == JSON_STRING,
+                    jsonStr(rt)
+                ));
+            } else if (tag == "Struct") {
+                items = push<ApiItem>(items, apiMakeStructItem(
+                    jsonStr(jsonGet(inner, "name")),
+                    apiJsonVecStr(inner, "type_params"),
+                    apiJsonVecStr(inner, "fields"),
+                    apiJsonVecStr(inner, "methods")
+                ));
+            } else if (tag == "Enum") {
+                let nm = jsonStr(jsonGet(inner, "name"));
+                let vs = apiJsonVecStr(inner, "variants");
+                let sig = "pub enum " + nm + " { " + apiJoin(vs, ", ") + " }";
+                let jt = "{\"Enum\":{\"name\":" + jsonString(nm) + ",\"variants\":" + jsonStringArray(vs) + "}}";
+                items = push<ApiItem>(items, ApiItem { kind: "enum", name: nm, sig: sig, jsonText: jt });
+            } else if (tag == "Trait") {
+                let nm = jsonStr(jsonGet(inner, "name"));
+                let ms = apiJsonVecStr(inner, "methods");
+                let sig = "pub trait " + nm + " { " + apiJoin(ms, "; ") + " }";
+                let jt = "{\"Trait\":{\"name\":" + jsonString(nm) + ",\"methods\":" + jsonStringArray(ms) + "}}";
+                items = push<ApiItem>(items, ApiItem { kind: "trait", name: nm, sig: sig, jsonText: jt });
+            } else if (tag == "TypeAlias") {
+                let nm = jsonStr(jsonGet(inner, "name"));
+                let tg = jsonStr(jsonGet(inner, "target"));
+                let sig = "pub type " + nm + " = " + tg;
+                let jt = "{\"TypeAlias\":{\"name\":" + jsonString(nm) + ",\"target\":" + jsonString(tg) + "}}";
+                items = push<ApiItem>(items, ApiItem { kind: "type_alias", name: nm, sig: sig, jsonText: jt });
+            } else if (tag == "Constant") {
+                let nm = jsonStr(jsonGet(inner, "name"));
+                let tyJ = jsonGet(inner, "ty");
+                let mut sig = "pub const " + nm;
+                let mut tyJson = "null";
+                if (tyJ.kind == JSON_STRING) { let t = jsonStr(tyJ); sig = sig + ": " + t; tyJson = jsonString(t); }
+                let jt = "{\"Constant\":{\"name\":" + jsonString(nm) + ",\"ty\":" + tyJson + "}}";
+                items = push<ApiItem>(items, ApiItem { kind: "constant", name: nm, sig: sig, jsonText: jt });
+            }
+        }
+    }
+    return ApiSnapshot {
+        parseOk: true, parseErr: "",
+        packageName: jsonStr(pn), version: jsonStr(vr),
+        stability: apiStabilityFromStr(jsonStr(jsonGet(j, "stability"))), items: items,
+    };
+}
+
+pub func apiSnapshotSaveFile(s: ApiSnapshot, path: string) -> Result<bool, string> {
+    let par = parent(path);
+    if (par != "" && par != "/") { let _mk = tmplMkdirAll(par); }
+    return binWriteBytes(path, binAppendStr(vecNew<int>(), apiSnapshotToJson(s)));
+}
+
+pub func apiSnapshotLoadFile(path: string) -> ApiSnapshot {
+    if (!pathExists(path)) {
+        return ApiSnapshot { parseOk: false, parseErr: "File Error: cannot open " + path, packageName: "", version: "", stability: API_EXPERIMENTAL, items: vecNew<ApiItem>() };
+    }
+    let rr = binReadBytes(path);
+    if (!rr.is_ok) {
+        return ApiSnapshot { parseOk: false, parseErr: rr.error, packageName: "", version: "", stability: API_EXPERIMENTAL, items: vecNew<ApiItem>() };
+    }
+    return apiSnapshotFromJson(binBytesToStr(rr.value, 0, veclen<int>(rr.value)), path);
+}
+

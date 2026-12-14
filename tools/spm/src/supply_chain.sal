@@ -1,0 +1,816 @@
+module spm.supply_chain;
+
+><salivo.std.core::{Result, ok, err};
+><salivo.std.collections::{Vec, vecNew, push, get, set, veclen};
+><salivo.std.convert::{intstr};
+><salivo.std.fs::{pathExists, parent};
+><salivo.std.json::{
+    Json, JSON_OBJECT, JSON_ARRAY, JSON_STRING, JSON_BOOL,
+    jsonParse, jsonGet, jsonKeys, jsonStr, jsonBool, jsonItems, jsonString, jsonPretty
+};
+><salivo.std.time::{epoch};
+><salivo.std.text::{byteAtUnchecked, split, findFrom};
+><spm.project::{projNativeJoin, projSortStrings};
+><spm.templates::{tmplMkdirAll};
+><spm.sha256::{sha256Digest};
+><spm.ed25519::{edPublicFromSeed, edSign, edVerifyStrict, edHexEncode, edHexDecode};
+><spm.binio::{binReadBytes, binWriteBytes, binAppendStr, binBytesToStr};
+
+pub const ALG_ED25519 = "ed25519";
+pub const SC_KEY_ACTIVE = 0;
+pub const SC_KEY_RETIRED = 1;
+pub const SC_KEY_REVOKED = 2;
+pub const KEY_TRUST_CURRENT = 0;
+pub const KEY_TRUST_HISTORICAL = 1;
+
+pub struct Provenance {
+    string sourceRepo;
+    string sourceRev;
+    string builder;
+    string buildCommand;
+    bool reproducible;
+}
+
+pub struct Attestation {
+    string name;
+    string version;
+    string publisher;
+    string keyId;
+    string algorithm;
+    string target;
+    string artifactKind;
+    string artifactDigest;
+    string registry;
+    Provenance provenance;
+    Vec<string> depNames;
+    Vec<string> depDigests;
+}
+
+// TODO(B3): parseOk/parseErr directly on SignedAttestation and TrustPolicy avoids unwrapping Vecs from Result<StructWithVec>
+pub struct SignedAttestation {
+    bool parseOk;
+    string parseErr;
+    Attestation attestation;
+    string signature;
+}
+
+// TODO(B3): TrustedKey is scalar-only for Vec<TrustedKey>
+pub struct TrustedKey {
+    string keyId;
+    string publisher;
+    string algorithm;
+    string publicKeyHex;
+    int state;
+}
+
+pub struct TrustPolicy {
+    bool parseOk;
+    string parseErr;
+    Vec<string> allowedAlgorithms;
+    Vec<TrustedKey> keys;
+    Vec<string> trustedRegistries;
+    bool requireProvenance;
+    bool acceptRetiredKeys;
+}
+
+pub func scProvenanceDefault() -> Provenance {
+    return Provenance { sourceRepo: "", sourceRev: "", builder: "", buildCommand: "", reproducible: false };
+}
+
+pub func scArtifactDigest(bytes: Vec<int>) -> string {
+    return "sha256:" + sha256Digest(bytes);
+}
+
+pub func scKeyId(pubkeyBytes: Vec<int>) -> string {
+    return ALG_ED25519 + ":" + sha256Digest(pubkeyBytes);
+}
+
+func isLowerAlnumDashUnderscore(c: int) -> bool {
+    return (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 45 || c == 95;
+}
+
+func isLowerAlnum(c: int) -> bool {
+    return (c >= 97 && c <= 122) || (c >= 48 && c <= 57);
+}
+
+func scIsIdent(s: string) -> bool {
+    let n = len(s);
+    if (n == 0 || n > 128) { return false; }
+    if (!isLowerAlnum(byteAtUnchecked(s, 0))) { return false; }
+    for (let mut i = 0; i < n; i = i + 1) {
+        if (!isLowerAlnumDashUnderscore(byteAtUnchecked(s, i))) { return false; }
+    }
+    return true;
+}
+
+pub func scIsCanonicalName(s: string) -> bool {
+    if (startswith(s, "@")) {
+        let rest = slice(s, 1, len(s));
+        let slash = findFrom(rest, "/", 0);
+        if (slash < 0) { return false; }
+        let scope = slice(rest, 0, slash);
+        let nm = slice(rest, slash + 1, len(rest));
+        return scIsIdent(scope) && scIsIdent(nm);
+    }
+    return scIsIdent(s);
+}
+
+func isDigitsOnly(s: string) -> bool {
+    let n = len(s);
+    if (n == 0) { return false; }
+    for (let mut i = 0; i < n; i = i + 1) {
+        let c = byteAtUnchecked(s, i);
+        if (c < 48 || c > 57) { return false; }
+    }
+    return true;
+}
+
+pub func scIsCanonicalVersion(s: string) -> bool {
+    let dash = findFrom(s, "-", 0);
+    let mut core = s;
+    let mut hasPre = false;
+    let mut pre = "";
+    if (dash >= 0) {
+        core = slice(s, 0, dash);
+        hasPre = true;
+        pre = slice(s, dash + 1, len(s));
+    }
+    let nums = split(core, ".");
+    if (veclen<string>(nums) != 3) { return false; }
+    for (let mut i = 0; i < 3; i = i + 1) {
+        let part = get<string>(nums, i);
+        if (!isDigitsOnly(part)) { return false; }
+        if (len(part) > 1 && startswith(part, "0")) { return false; }
+    }
+    if (hasPre) {
+        let segs = split(pre, ".");
+        for (let mut i = 0; i < veclen<string>(segs); i = i + 1) {
+            let sg = get<string>(segs, i);
+            let ns = len(sg);
+            if (ns == 0) { return false; }
+            for (let mut j = 0; j < ns; j = j + 1) {
+                let c = byteAtUnchecked(sg, j);
+                let okc = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 45;
+                if (!okc) { return false; }
+            }
+        }
+    }
+    return true;
+}
+
+func scIsDigest(s: string) -> bool {
+    if (!startswith(s, "sha256:")) { return false; }
+    let h = slice(s, 7, len(s));
+    if (len(h) != 64) { return false; }
+    for (let mut i = 0; i < 64; i = i + 1) {
+        let c = byteAtUnchecked(h, i);
+        if (!((c >= 48 && c <= 57) || (c >= 97 && c <= 102))) { return false; }
+    }
+    return true;
+}
+
+func scPrintable(s: string) -> bool {
+    let n = len(s);
+    for (let mut i = 0; i < n; i = i + 1) {
+        let c = byteAtUnchecked(s, i);
+        if (c < 0x20 || c >= 0x7f) { return false; }
+    }
+    return true;
+}
+
+func scReplaceDotUnderscore(s: string) -> string {
+    let n = len(s);
+    let mut out = "";
+    for (let mut i = 0; i < n; i = i + 1) {
+        let c = byteAtUnchecked(s, i);
+        if (c == 46) { out = out + "_"; }
+        else { out = out + slice(s, i, i + 1); }
+    }
+    return out;
+}
+
+pub func scAttestCanonicalId(a: Attestation) -> string {
+    return a.publisher + "/" + a.name + "@" + a.version;
+}
+
+pub func scAttestAddDep(a: Attestation, name: string, digest: string) -> Attestation {
+    let n = veclen<string>(a.depNames);
+    for (let mut i = 0; i < n; i = i + 1) {
+        if (get<string>(a.depNames, i) == name) {
+            set<string>(a.depDigests, i, digest);
+            return a;
+        }
+    }
+    a.depNames = push<string>(a.depNames, name);
+    a.depDigests = push<string>(a.depDigests, digest);
+    return a;
+}
+
+pub func scAttestValidate(a: Attestation) -> Result<bool, string> {
+    if (!scIsCanonicalName(a.name)) { return err<bool, string>("non-canonical attestation: package name"); }
+    if (!scIsCanonicalVersion(a.version)) { return err<bool, string>("non-canonical attestation: version"); }
+    if (!scIsIdent(scReplaceDotUnderscore(a.publisher))) { return err<bool, string>("non-canonical attestation: publisher"); }
+    if (!scIsDigest(a.artifactDigest)) { return err<bool, string>("non-canonical attestation: artifact digest"); }
+    if (!scIsIdent(a.target)) { return err<bool, string>("non-canonical attestation: target"); }
+    if (a.artifactKind != "package" && a.artifactKind != "wasm-module" && a.artifactKind != "native-executable") {
+        return err<bool, string>("non-canonical attestation: artifact kind");
+    }
+    if (!scPrintable(a.keyId) || !scPrintable(a.algorithm) || !scPrintable(a.registry)) {
+        return err<bool, string>("non-canonical attestation: key id, algorithm or registry");
+    }
+    let p = a.provenance;
+    if (!scPrintable(p.sourceRepo) || !scPrintable(p.sourceRev) || !scPrintable(p.builder) || !scPrintable(p.buildCommand)) {
+        return err<bool, string>("non-canonical attestation: provenance");
+    }
+    let nd = veclen<string>(a.depNames);
+    for (let mut i = 0; i < nd; i = i + 1) {
+        if (!scIsCanonicalName(get<string>(a.depNames, i)) || !scIsDigest(get<string>(a.depDigests, i))) {
+            return err<bool, string>("non-canonical attestation: dependency lock");
+        }
+    }
+    return ok<bool, string>(true);
+}
+
+func scPutStr(buf: Vec<int>, s: string) -> Vec<int> {
+    let n = len(s);
+    buf = push<int>(buf, (n >> 24) & 255);
+    buf = push<int>(buf, (n >> 16) & 255);
+    buf = push<int>(buf, (n >> 8) & 255);
+    buf = push<int>(buf, n & 255);
+    return binAppendStr(buf, s);
+}
+
+pub func scSigningPayload(a: Attestation) -> Vec<int> {
+    let mut out = binAppendStr(vecNew<int>(), "salivo.attestation.v1");
+    out = push<int>(out, 0);
+    out = scPutStr(out, a.name);
+    out = scPutStr(out, a.version);
+    out = scPutStr(out, a.publisher);
+    out = scPutStr(out, a.keyId);
+    out = scPutStr(out, a.algorithm);
+    out = scPutStr(out, a.target);
+    out = scPutStr(out, a.artifactKind);
+    out = scPutStr(out, a.artifactDigest);
+    out = scPutStr(out, a.registry);
+    let p = a.provenance;
+    out = scPutStr(out, p.sourceRepo);
+    out = scPutStr(out, p.sourceRev);
+    out = scPutStr(out, p.builder);
+    out = scPutStr(out, p.buildCommand);
+    let mut rep = "0";
+    if (p.reproducible) { rep = "1"; }
+    out = scPutStr(out, rep);
+
+    let nd = veclen<string>(a.depNames);
+    out = scPutStr(out, intstr(nd));
+    let mut sortedNames = vecNew<string>();
+    for (let mut i = 0; i < nd; i = i + 1) { sortedNames = push<string>(sortedNames, get<string>(a.depNames, i)); }
+    sortedNames = projSortStrings(sortedNames);
+    for (let mut si = 0; si < nd; si = si + 1) {
+        let nm = get<string>(sortedNames, si);
+        let mut dg = "";
+        for (let mut k = 0; k < nd; k = k + 1) {
+            if (get<string>(a.depNames, k) == nm) { dg = get<string>(a.depDigests, k); }
+        }
+        out = scPutStr(out, nm);
+        out = scPutStr(out, dg);
+    }
+    return out;
+}
+
+func scSignedFail(msg: string) -> SignedAttestation {
+    return SignedAttestation {
+        parseOk: false,
+        parseErr: msg,
+        attestation: Attestation {
+            name: "", version: "", publisher: "", keyId: "", algorithm: "",
+            target: "", artifactKind: "", artifactDigest: "", registry: "",
+            provenance: scProvenanceDefault(), depNames: vecNew<string>(), depDigests: vecNew<string>(),
+        },
+        signature: "",
+    };
+}
+
+pub func scSignedClone(s: SignedAttestation) -> SignedAttestation {
+    let a = s.attestation;
+    let p = a.provenance;
+    let mut dn = vecNew<string>();
+    let mut dd = vecNew<string>();
+    for (let mut i = 0; i < veclen<string>(a.depNames); i = i + 1) {
+        dn = push<string>(dn, get<string>(a.depNames, i));
+        dd = push<string>(dd, get<string>(a.depDigests, i));
+    }
+    return SignedAttestation {
+        parseOk: s.parseOk,
+        parseErr: s.parseErr,
+        attestation: Attestation {
+            name: a.name, version: a.version, publisher: a.publisher,
+            keyId: a.keyId, algorithm: a.algorithm, target: a.target,
+            artifactKind: a.artifactKind, artifactDigest: a.artifactDigest, registry: a.registry,
+            provenance: Provenance {
+                sourceRepo: p.sourceRepo, sourceRev: p.sourceRev, builder: p.builder,
+                buildCommand: p.buildCommand, reproducible: p.reproducible,
+            },
+            depNames: dn, depDigests: dd,
+        },
+        signature: s.signature,
+    };
+}
+
+pub func scAttestSign(a: Attestation, seed: Vec<int>) -> SignedAttestation {
+    let pk = edPublicFromSeed(seed);
+    a.keyId = scKeyId(pk);
+    a.algorithm = ALG_ED25519;
+    let vr = scAttestValidate(a);
+    if (!vr.is_ok) { return scSignedFail(vr.error); }
+    let sigHex = edHexEncode(edSign(seed, pk, scSigningPayload(a)));
+    return SignedAttestation { parseOk: true, parseErr: "", attestation: a, signature: sigHex };
+}
+
+pub func scPolicyDefault() -> TrustPolicy {
+    let mut algs = vecNew<string>();
+    algs = push<string>(algs, ALG_ED25519);
+    return TrustPolicy {
+        parseOk: true,
+        parseErr: "",
+        allowedAlgorithms: algs,
+        keys: vecNew<TrustedKey>(),
+        trustedRegistries: vecNew<string>(),
+        requireProvenance: false,
+        acceptRetiredKeys: true,
+    };
+}
+
+pub func scPolicyAddKey(pol: TrustPolicy, publisher: string, pkBytes: Vec<int>) -> TrustPolicy {
+    let id = scKeyId(pkBytes);
+    let mut nextKeys = vecNew<TrustedKey>();
+    for (let mut i = 0; i < veclen<TrustedKey>(pol.keys); i = i + 1) {
+        let k = get<TrustedKey>(pol.keys, i);
+        if (k.keyId != id) {
+            nextKeys = push<TrustedKey>(nextKeys, TrustedKey {
+                keyId: k.keyId, publisher: k.publisher, algorithm: k.algorithm,
+                publicKeyHex: k.publicKeyHex, state: k.state,
+            });
+        }
+    }
+    nextKeys = push<TrustedKey>(nextKeys, TrustedKey {
+        keyId: id, publisher: publisher, algorithm: ALG_ED25519,
+        publicKeyHex: edHexEncode(pkBytes), state: SC_KEY_ACTIVE,
+    });
+    let mut nextAlgs = vecNew<string>();
+    for (let mut i = 0; i < veclen<string>(pol.allowedAlgorithms); i = i + 1) {
+        nextAlgs = push<string>(nextAlgs, get<string>(pol.allowedAlgorithms, i));
+    }
+    let mut nextRegs = vecNew<string>();
+    for (let mut i = 0; i < veclen<string>(pol.trustedRegistries); i = i + 1) {
+        nextRegs = push<string>(nextRegs, get<string>(pol.trustedRegistries, i));
+    }
+    return TrustPolicy {
+        parseOk: true,
+        parseErr: "",
+        allowedAlgorithms: nextAlgs,
+        keys: nextKeys,
+        trustedRegistries: nextRegs,
+        requireProvenance: pol.requireProvenance,
+        acceptRetiredKeys: pol.acceptRetiredKeys,
+    };
+}
+
+pub func scPolicyRotate(pol: TrustPolicy, oldKeyId: string, successorPk: Vec<int>) -> TrustPolicy {
+    let nk = veclen<TrustedKey>(pol.keys);
+    let mut idx = 0 - 1;
+    for (let mut i = 0; i < nk; i = i + 1) {
+        if (get<TrustedKey>(pol.keys, i).keyId == oldKeyId) { idx = i; }
+    }
+    if (idx < 0) {
+        pol.parseOk = false;
+        pol.parseErr = "signing key " + oldKeyId + " is not in the trust policy";
+        return pol;
+    }
+    let k0 = get<TrustedKey>(pol.keys, idx);
+    if (k0.state == SC_KEY_REVOKED) {
+        pol.parseOk = false;
+        pol.parseErr = "signing key " + oldKeyId + " is revoked";
+        return pol;
+    }
+    let pubName = k0.publisher;
+    let mut nextKeys = vecNew<TrustedKey>();
+    for (let mut i = 0; i < nk; i = i + 1) {
+        let ki = get<TrustedKey>(pol.keys, i);
+        let mut st = ki.state;
+        if (i == idx) { st = SC_KEY_RETIRED; }
+        nextKeys = push<TrustedKey>(nextKeys, TrustedKey {
+            keyId: ki.keyId, publisher: ki.publisher, algorithm: ki.algorithm,
+            publicKeyHex: ki.publicKeyHex, state: st,
+        });
+    }
+    let mut tmpPol = TrustPolicy {
+        parseOk: true, parseErr: "",
+        allowedAlgorithms: pol.allowedAlgorithms, keys: nextKeys,
+        trustedRegistries: pol.trustedRegistries,
+        requireProvenance: pol.requireProvenance, acceptRetiredKeys: pol.acceptRetiredKeys,
+    };
+    return scPolicyAddKey(tmpPol, pubName, successorPk);
+}
+
+pub func scPolicyRevoke(pol: TrustPolicy, keyIdStr: string) -> TrustPolicy {
+    let nk = veclen<TrustedKey>(pol.keys);
+    for (let mut i = 0; i < nk; i = i + 1) {
+        let mut k = get<TrustedKey>(pol.keys, i);
+        if (k.keyId == keyIdStr) {
+            k.state = SC_KEY_REVOKED;
+            set<TrustedKey>(pol.keys, i, k);
+        }
+    }
+    return pol;
+}
+
+pub func scPolicyVerify(
+    pol: TrustPolicy, s: SignedAttestation,
+    expName: string, expVer: string, expDigest: string,
+    hasTarget: bool, expTarget: string
+) -> Result<int, string> {
+    let a = s.attestation;
+    let vr = scAttestValidate(a);
+    if (!vr.is_ok) { return err<int, string>(vr.error); }
+
+    let mut algOk = false;
+    for (let mut i = 0; i < veclen<string>(pol.allowedAlgorithms); i = i + 1) {
+        if (get<string>(pol.allowedAlgorithms, i) == a.algorithm) { algOk = true; }
+    }
+    if (!algOk) {
+        return err<int, string>("signature algorithm '" + a.algorithm + "' is not allowed by trust policy");
+    }
+
+    let mut kIdx = 0 - 1;
+    for (let mut i = 0; i < veclen<TrustedKey>(pol.keys); i = i + 1) {
+        if (get<TrustedKey>(pol.keys, i).keyId == a.keyId) { kIdx = i; }
+    }
+    if (kIdx < 0) { return err<int, string>("signing key " + a.keyId + " is not in the trust policy"); }
+    let key = get<TrustedKey>(pol.keys, kIdx);
+    if (key.algorithm != a.algorithm) {
+        return err<int, string>("key " + key.keyId + " is " + key.algorithm + " but attestation claims " + a.algorithm);
+    }
+    if (key.publisher != a.publisher) {
+        return err<int, string>("key belongs to publisher '" + key.publisher + "' but attestation claims '" + a.publisher + "'");
+    }
+    let mut trust = KEY_TRUST_CURRENT;
+    if (key.state == SC_KEY_RETIRED) {
+        if (!pol.acceptRetiredKeys) {
+            return err<int, string>("signing key " + key.keyId + " is retired and policy rejects retired keys");
+        }
+        trust = KEY_TRUST_HISTORICAL;
+    } else if (key.state == SC_KEY_REVOKED) {
+        return err<int, string>("signing key " + key.keyId + " is revoked");
+    }
+
+    let pkr = edHexDecode(key.publicKeyHex, 32, "bad pk");
+    if (!pkr.is_ok) { return err<int, string>("signing key " + key.keyId + " is not in the trust policy"); }
+    if (scKeyId(pkr.value) != key.keyId) {
+        return err<int, string>("signing key " + key.keyId + " is not in the trust policy");
+    }
+
+    if (len(s.signature) != 128) {
+        return err<int, string>("signature is not 64 bytes of hex");
+    }
+    let sigr = edHexDecode(s.signature, 64, "bad sig");
+    if (!sigr.is_ok) { return err<int, string>("signature is not 64 bytes of hex"); }
+    if (!edVerifyStrict(pkr.value, scSigningPayload(a), sigr.value)) {
+        return err<int, string>("signature does not verify over the canonical attestation");
+    }
+
+    if (expName != a.name) {
+        return err<int, string>("package name mismatch: expected '" + expName + "', observed '" + a.name + "'");
+    }
+    if (expVer != a.version) {
+        return err<int, string>("version mismatch: expected '" + expVer + "', observed '" + a.version + "'");
+    }
+    if (expDigest != a.artifactDigest) {
+        return err<int, string>("artifact digest mismatch: expected '" + expDigest + "', observed '" + a.artifactDigest + "'");
+    }
+    if (hasTarget && expTarget != a.target) {
+        return err<int, string>("target mismatch: expected '" + expTarget + "', observed '" + a.target + "'");
+    }
+
+    let ntr = veclen<string>(pol.trustedRegistries);
+    if (ntr > 0) {
+        let mut rOk = false;
+        for (let mut i = 0; i < ntr; i = i + 1) {
+            if (get<string>(pol.trustedRegistries, i) == a.registry) { rOk = true; }
+        }
+        if (!rOk) { return err<int, string>("registry '" + a.registry + "' is not trusted"); }
+    }
+    let p = a.provenance;
+    if (pol.requireProvenance && (p.sourceRepo == "" || p.sourceRev == "" || p.builder == "")) {
+        return err<int, string>("invalid provenance: " + scAttestCanonicalId(a) + " lacks source repository, revision or builder");
+    }
+    return ok<int, string>(trust);
+}
+
+pub func scVerifyChain(pol: TrustPolicy, attJsons: Vec<string>, digests: Vec<string>) -> Result<bool, string> {
+    let n = veclen<string>(attJsons);
+    let mut resolvedNames = vecNew<string>();
+    let mut resolvedDigests = vecNew<string>();
+    for (let mut i = 0; i < n; i = i + 1) {
+        let s = scAttestFromJson(get<string>(attJsons, i));
+        if (!s.parseOk) { return err<bool, string>(s.parseErr); }
+        let dg = get<string>(digests, i);
+        let vr = scPolicyVerify(pol, s, s.attestation.name, s.attestation.version, dg, false, "");
+        if (!vr.is_ok) { return err<bool, string>(vr.error); }
+        resolvedNames = push<string>(resolvedNames, s.attestation.name);
+        resolvedDigests = push<string>(resolvedDigests, dg);
+    }
+    for (let mut i = 0; i < n; i = i + 1) {
+        let s = scAttestFromJson(get<string>(attJsons, i));
+        let nd = veclen<string>(s.attestation.depNames);
+        for (let mut di = 0; di < nd; di = di + 1) {
+            let dName = get<string>(s.attestation.depNames, di);
+            let want = get<string>(s.attestation.depDigests, di);
+            let mut found = false;
+            let mut got = "";
+            for (let mut ri = 0; ri < veclen<string>(resolvedNames); ri = ri + 1) {
+                if (get<string>(resolvedNames, ri) == dName) { found = true; got = get<string>(resolvedDigests, ri); }
+            }
+            if (!found) { return err<bool, string>("package " + dName + " has no signed attestation"); }
+            if (got != want) {
+                return err<bool, string>("dependency digest mismatch: expected '" + want + "', observed '" + got + "'");
+            }
+        }
+    }
+    return ok<bool, string>(true);
+}
+
+pub func scCheckRegistryAgreement(pkg: string, registries: Vec<string>, digests: Vec<string>) -> Result<bool, string> {
+    let n = veclen<string>(registries);
+    if (n <= 1) { return ok<bool, string>(true); }
+    let r0 = get<string>(registries, 0);
+    let d0 = get<string>(digests, 0);
+    for (let mut i = 1; i < n; i = i + 1) {
+        let di = get<string>(digests, i);
+        if (di != d0) {
+            return err<bool, string>("registry conflict: " + pkg + ": " + r0 + " serves " + d0 + " but " + get<string>(registries, i) + " serves " + di);
+        }
+    }
+    return ok<bool, string>(true);
+}
+
+pub func scVerifyCached(s: SignedAttestation, cachedBytes: Vec<int>) -> Result<bool, string> {
+    let got = scArtifactDigest(cachedBytes);
+    if (got != s.attestation.artifactDigest) {
+        return err<bool, string>("cache entry digest " + got + " does not match attested " + s.attestation.artifactDigest);
+    }
+    return ok<bool, string>(true);
+}
+
+pub func scAdvisoryApplies(advPub: string, advName: string, affected: Vec<string>, a: Attestation) -> bool {
+    if (advPub != a.publisher || advName != a.name) { return false; }
+    for (let mut i = 0; i < veclen<string>(affected); i = i + 1) {
+        if (get<string>(affected, i) == a.version) { return true; }
+    }
+    return false;
+}
+
+pub func scAttestToJson(s: SignedAttestation) -> string {
+    let a = s.attestation;
+    let p = a.provenance;
+    let mut rep = "false";
+    if (p.reproducible) { rep = "true"; }
+    let mut deps = "{";
+    let nd = veclen<string>(a.depNames);
+    for (let mut i = 0; i < nd; i = i + 1) {
+        if (i > 0) { deps = deps + ","; }
+        deps = deps + jsonString(get<string>(a.depNames, i)) + ":" + jsonString(get<string>(a.depDigests, i));
+    }
+    deps = deps + "}";
+    let prov = "{\"source_repo\":" + jsonString(p.sourceRepo) +
+        ",\"source_rev\":" + jsonString(p.sourceRev) +
+        ",\"builder\":" + jsonString(p.builder) +
+        ",\"build_command\":" + jsonString(p.buildCommand) +
+        ",\"reproducible\":" + rep + "}";
+    let att = "{\"name\":" + jsonString(a.name) +
+        ",\"version\":" + jsonString(a.version) +
+        ",\"publisher\":" + jsonString(a.publisher) +
+        ",\"key_id\":" + jsonString(a.keyId) +
+        ",\"algorithm\":" + jsonString(a.algorithm) +
+        ",\"target\":" + jsonString(a.target) +
+        ",\"artifact_kind\":" + jsonString(a.artifactKind) +
+        ",\"artifact_digest\":" + jsonString(a.artifactDigest) +
+        ",\"registry\":" + jsonString(a.registry) +
+        ",\"provenance\":" + prov +
+        ",\"dependencies\":" + deps + "}";
+    return jsonPretty("{\"attestation\":" + att + ",\"signature\":" + jsonString(s.signature) + "}", 2);
+}
+
+pub func scAttestFromJson(text: string) -> SignedAttestation {
+    let pr = jsonParse(text);
+    if (!pr.is_ok || pr.value.kind != JSON_OBJECT) { return scSignedFail("invalid attestation json"); }
+    let root = pr.value;
+    let aj = jsonGet(root, "attestation");
+    if (aj.kind != JSON_OBJECT) { return scSignedFail("missing attestation object"); }
+    let pj = jsonGet(aj, "provenance");
+    let prov = Provenance {
+        sourceRepo: jsonStr(jsonGet(pj, "source_repo")),
+        sourceRev: jsonStr(jsonGet(pj, "source_rev")),
+        builder: jsonStr(jsonGet(pj, "builder")),
+        buildCommand: jsonStr(jsonGet(pj, "build_command")),
+        reproducible: jsonBool(jsonGet(pj, "reproducible")),
+    };
+    let dj = jsonGet(aj, "dependencies");
+    let dKeys = jsonKeys(dj);
+    let mut dNames = vecNew<string>();
+    let mut dDigests = vecNew<string>();
+    for (let mut i = 0; i < veclen<string>(dKeys); i = i + 1) {
+        let dk = get<string>(dKeys, i);
+        dNames = push<string>(dNames, dk);
+        dDigests = push<string>(dDigests, jsonStr(jsonGet(dj, dk)));
+    }
+    let a = Attestation {
+        name: jsonStr(jsonGet(aj, "name")),
+        version: jsonStr(jsonGet(aj, "version")),
+        publisher: jsonStr(jsonGet(aj, "publisher")),
+        keyId: jsonStr(jsonGet(aj, "key_id")),
+        algorithm: jsonStr(jsonGet(aj, "algorithm")),
+        target: jsonStr(jsonGet(aj, "target")),
+        artifactKind: jsonStr(jsonGet(aj, "artifact_kind")),
+        artifactDigest: jsonStr(jsonGet(aj, "artifact_digest")),
+        registry: jsonStr(jsonGet(aj, "registry")),
+        provenance: prov,
+        depNames: dNames,
+        depDigests: dDigests,
+    };
+    return SignedAttestation { parseOk: true, parseErr: "", attestation: a, signature: jsonStr(jsonGet(root, "signature")) };
+}
+
+pub func scPolicyToJson(pol: TrustPolicy) -> string {
+    let mut algs = "[";
+    for (let mut i = 0; i < veclen<string>(pol.allowedAlgorithms); i = i + 1) {
+        if (i > 0) { algs = algs + ","; }
+        algs = algs + jsonString(get<string>(pol.allowedAlgorithms, i));
+    }
+    algs = algs + "]";
+    let mut ks = "[";
+    for (let mut i = 0; i < veclen<TrustedKey>(pol.keys); i = i + 1) {
+        let k = get<TrustedKey>(pol.keys, i);
+        if (i > 0) { ks = ks + ","; }
+        let mut st = "\"active\"";
+        if (k.state == SC_KEY_RETIRED) { st = "\"retired\""; }
+        else if (k.state == SC_KEY_REVOKED) { st = "\"revoked\""; }
+        ks = ks + "{\"key_id\":" + jsonString(k.keyId) +
+            ",\"publisher\":" + jsonString(k.publisher) +
+            ",\"algorithm\":" + jsonString(k.algorithm) +
+            ",\"public_key_hex\":" + jsonString(k.publicKeyHex) +
+            ",\"state\":" + st + "}";
+    }
+    ks = ks + "]";
+    let mut regs = "[";
+    for (let mut i = 0; i < veclen<string>(pol.trustedRegistries); i = i + 1) {
+        if (i > 0) { regs = regs + ","; }
+        regs = regs + jsonString(get<string>(pol.trustedRegistries, i));
+    }
+    regs = regs + "]";
+    let mut rp = "false";
+    if (pol.requireProvenance) { rp = "true"; }
+    let mut ar = "false";
+    if (pol.acceptRetiredKeys) { ar = "true"; }
+    return jsonPretty(
+        "{\"allowed_algorithms\":" + algs + ",\"keys\":" + ks +
+        ",\"trusted_registries\":" + regs + ",\"require_provenance\":" + rp +
+        ",\"accept_retired_keys\":" + ar + "}",
+        2
+    );
+}
+
+pub func scPolicyFromJson(text: string) -> TrustPolicy {
+    let mut pol = scPolicyDefault();
+    let pr = jsonParse(text);
+    if (!pr.is_ok || pr.value.kind != JSON_OBJECT) {
+        pol.parseOk = false;
+        pol.parseErr = "invalid trust policy json";
+        return pol;
+    }
+    let j = pr.value;
+    let aj = jsonGet(j, "allowed_algorithms");
+    if (aj.kind == JSON_ARRAY) {
+        let mut algs = vecNew<string>();
+        let items = jsonItems(aj);
+        for (let mut i = 0; i < veclen<Json>(items); i = i + 1) { algs = push<string>(algs, jsonStr(get<Json>(items, i))); }
+        pol.allowedAlgorithms = algs;
+    }
+    let kj = jsonGet(j, "keys");
+    if (kj.kind == JSON_ARRAY) {
+        let items = jsonItems(kj);
+        for (let mut i = 0; i < veclen<Json>(items); i = i + 1) {
+            let kjItem = get<Json>(items, i);
+            let ss = jsonStr(jsonGet(kjItem, "state"));
+            let mut st = SC_KEY_ACTIVE;
+            if (ss == "retired") { st = SC_KEY_RETIRED; }
+            else if (ss == "revoked") { st = SC_KEY_REVOKED; }
+            pol.keys = push<TrustedKey>(pol.keys, TrustedKey {
+                keyId: jsonStr(jsonGet(kjItem, "key_id")),
+                publisher: jsonStr(jsonGet(kjItem, "publisher")),
+                algorithm: jsonStr(jsonGet(kjItem, "algorithm")),
+                publicKeyHex: jsonStr(jsonGet(kjItem, "public_key_hex")),
+                state: st,
+            });
+        }
+    }
+    let rj = jsonGet(j, "trusted_registries");
+    if (rj.kind == JSON_ARRAY) {
+        let items = jsonItems(rj);
+        for (let mut i = 0; i < veclen<Json>(items); i = i + 1) {
+            pol.trustedRegistries = push<string>(pol.trustedRegistries, jsonStr(get<Json>(items, i)));
+        }
+    }
+    pol.requireProvenance = jsonBool(jsonGet(j, "require_provenance"));
+    let ar = jsonGet(j, "accept_retired_keys");
+    if (ar.kind == JSON_BOOL) { pol.acceptRetiredKeys = jsonBool(ar); }
+    return pol;
+}
+
+pub func scPolicyPath() -> string {
+    let ep = env("SALIVO_TRUST_POLICY", "");
+    if (ep != "") { return ep; }
+    let mut home = env("USERPROFILE", "");
+    if (home == "") { home = env("HOME", ""); }
+    if (home == "") { home = "."; }
+    return projNativeJoin(projNativeJoin(home, ".salivo"), "trust_policy.json");
+}
+
+pub func scPolicySave(pol: TrustPolicy, path: string) -> Result<bool, string> {
+    let par = parent(path);
+    if (par != "" && par != "/") { let _mk = tmplMkdirAll(par); }
+    return binWriteBytes(path, binAppendStr(vecNew<int>(), scPolicyToJson(pol)));
+}
+
+pub func scPolicyLoadConfigured() -> TrustPolicy {
+    let p = scPolicyPath();
+    if (!pathExists(p)) {
+        let mut pol = scPolicyDefault();
+        pol.parseOk = false;
+        pol.parseErr = "NO_POLICY";
+        return pol;
+    }
+    let rr = binReadBytes(p);
+    if (!rr.is_ok) {
+        let mut pol = scPolicyDefault();
+        pol.parseOk = false;
+        pol.parseErr = rr.error;
+        return pol;
+    }
+    let txt = binBytesToStr(rr.value, 0, veclen<int>(rr.value));
+    return scPolicyFromJson(txt);
+}
+
+pub func scAudit(event: string, subject: string, detail: string) {
+    let mut path = env("SALIVO_SECURITY_AUDIT_LOG", "");
+    if (path == "") {
+        let par = parent(scPolicyPath());
+        path = projNativeJoin(par, "security_audit.log");
+    }
+    let dir = parent(path);
+    if (dir != "" && dir != "/") { let _mk = tmplMkdirAll(dir); }
+    let ts = epoch() / 1000;
+    let line = "{\"ts\":" + intstr(ts) + ",\"event\":" + jsonString(event) +
+        ",\"subject\":" + jsonString(subject) + ",\"detail\":" + jsonString(detail) + "}\n";
+    let mut existing = vecNew<int>();
+    if (pathExists(path)) {
+        let rr = binReadBytes(path);
+        if (rr.is_ok) { existing = rr.value; }
+    }
+    existing = binAppendStr(existing, line);
+    let _wr = binWriteBytes(path, existing);
+}
+
+pub func scEnforceInstall(
+    name: string, version: string, digest: string,
+    hasAtt: bool, attJson: string
+) -> Result<bool, string> {
+    let subject = name + "@" + version;
+    let pol = scPolicyLoadConfigured();
+    if (!pol.parseOk) {
+        if (pol.parseErr == "NO_POLICY") {
+            scAudit("install_without_policy", subject, digest);
+            return ok<bool, string>(true);
+        }
+        return err<bool, string>(pol.parseErr);
+    }
+    if (!hasAtt) {
+        let msg = "package " + subject + " has no signed attestation";
+        scAudit("verify_fail", subject, msg);
+        return err<bool, string>(msg);
+    }
+    let s = scAttestFromJson(attJson);
+    if (!s.parseOk) {
+        scAudit("verify_fail", subject, s.parseErr);
+        return err<bool, string>(s.parseErr);
+    }
+    let vr = scPolicyVerify(pol, s, name, version, digest, false, "");
+    if (!vr.is_ok) {
+        scAudit("verify_fail", subject, vr.error);
+        return err<bool, string>(vr.error);
+    }
+    let mut tTag = "Current";
+    if (vr.value == KEY_TRUST_HISTORICAL) { tTag = "Historical"; }
+    scAudit("verify_ok", subject, tTag + " " + s.attestation.keyId);
+    return ok<bool, string>(true);
+}

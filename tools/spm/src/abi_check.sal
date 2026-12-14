@@ -1,0 +1,242 @@
+module spm.abi_check;
+
+><salivo.std.core::{Result, ok, err};
+><salivo.std.collections::{Vec, vecNew, push, get, veclen};
+><salivo.std.convert::{intstr};
+><salivo.std.fs::{pathExists, parent};
+><salivo.std.json::{
+    Json, JSON_OBJECT, JSON_ARRAY, JSON_STRING,
+    jsonParse, jsonGet, jsonStr, jsonInt, jsonItems, jsonString, jsonPretty
+};
+><salivo.std.text::{findFrom};
+><spm.templates::{tmplMkdirAll};
+><spm.binio::{binReadBytes, binWriteBytes, binAppendStr, binBytesToStr};
+
+pub const ABI_COMPATIBLE = 0;
+pub const ABI_BREAKING = 1;
+pub const ABI_UNKNOWN = 2;
+
+// TODO(B3): scalar-only structs inside Vecs avoid struct-Vec drop aliasing
+pub struct AbiSymbol {
+    string name;
+    string mangledSymbol;
+    string signature;
+    string callingConvention;
+}
+
+pub struct AbiTypeLayout {
+    string typeName;
+    int sizeBytes;
+    int alignBytes;
+    string offsetsText;
+    string offsetsJson;
+}
+
+pub struct AbiMetadata {
+    bool parseOk;
+    string parseErr;
+    string abiVersion;
+    string targetTriple;
+    Vec<AbiSymbol> exportedSymbols;
+    Vec<AbiTypeLayout> typeLayouts;
+}
+
+pub struct AbiCompatibility {
+    int kind;
+    Vec<string> reasons;
+}
+
+pub func abiLayoutOffsets(fields: Vec<string>, offsets: Vec<int>) -> string {
+    let mut s = "";
+    let n = veclen<string>(fields);
+    for (let mut i = 0; i < n; i = i + 1) {
+        if (i > 0) { s = s + ";"; }
+        s = s + get<string>(fields, i) + ":" + intstr(get<int>(offsets, i));
+    }
+    return s;
+}
+
+pub func abiLayoutOffsetsJson(fields: Vec<string>, offsets: Vec<int>) -> string {
+    let mut s = "[";
+    let n = veclen<string>(fields);
+    for (let mut i = 0; i < n; i = i + 1) {
+        if (i > 0) { s = s + ","; }
+        s = s + "[" + jsonString(get<string>(fields, i)) + "," + intstr(get<int>(offsets, i)) + "]";
+    }
+    return s + "]";
+}
+
+pub func abiToJson(m: AbiMetadata) -> string {
+    let mut syms = "[";
+    for (let mut i = 0; i < veclen<AbiSymbol>(m.exportedSymbols); i = i + 1) {
+        let s = get<AbiSymbol>(m.exportedSymbols, i);
+        if (i > 0) { syms = syms + ","; }
+        syms = syms + "{\"name\":" + jsonString(s.name) +
+            ",\"mangled_symbol\":" + jsonString(s.mangledSymbol) +
+            ",\"signature\":" + jsonString(s.signature) +
+            ",\"calling_convention\":" + jsonString(s.callingConvention) + "}";
+    }
+    syms = syms + "]";
+    let mut lays = "[";
+    for (let mut i = 0; i < veclen<AbiTypeLayout>(m.typeLayouts); i = i + 1) {
+        let l = get<AbiTypeLayout>(m.typeLayouts, i);
+        if (i > 0) { lays = lays + ","; }
+        let mut oj = l.offsetsJson;
+        if (oj == "") { oj = "[]"; }
+        lays = lays + "{\"type_name\":" + jsonString(l.typeName) +
+            ",\"size_bytes\":" + intstr(l.sizeBytes) +
+            ",\"align_bytes\":" + intstr(l.alignBytes) +
+            ",\"field_offsets\":" + oj + "}";
+    }
+    lays = lays + "]";
+    return jsonPretty(
+        "{\"abi_version\":" + jsonString(m.abiVersion) +
+        ",\"target_triple\":" + jsonString(m.targetTriple) +
+        ",\"exported_symbols\":" + syms +
+        ",\"type_layouts\":" + lays + "}",
+        2
+    );
+}
+
+func abiFail(msg: string) -> AbiMetadata {
+    return AbiMetadata {
+        parseOk: false, parseErr: msg,
+        abiVersion: "", targetTriple: "",
+        exportedSymbols: vecNew<AbiSymbol>(), typeLayouts: vecNew<AbiTypeLayout>(),
+    };
+}
+
+pub func abiFromJson(text: string, pathLabel: string) -> AbiMetadata {
+    let pr = jsonParse(text);
+    if (!pr.is_ok || pr.value.kind != JSON_OBJECT) {
+        return abiFail("Corrupted ABI metadata at '" + pathLabel + "'");
+    }
+    let j = pr.value;
+    let verJ = jsonGet(j, "abi_version");
+    let tgtJ = jsonGet(j, "target_triple");
+    if (verJ.kind != JSON_STRING || tgtJ.kind != JSON_STRING) {
+        return abiFail("Corrupted ABI metadata at '" + pathLabel + "'");
+    }
+    let mut syms = vecNew<AbiSymbol>();
+    let sj = jsonGet(j, "exported_symbols");
+    if (sj.kind == JSON_ARRAY) {
+        let items = jsonItems(sj);
+        for (let mut i = 0; i < veclen<Json>(items); i = i + 1) {
+            let it = get<Json>(items, i);
+            syms = push<AbiSymbol>(syms, AbiSymbol {
+                name: jsonStr(jsonGet(it, "name")),
+                mangledSymbol: jsonStr(jsonGet(it, "mangled_symbol")),
+                signature: jsonStr(jsonGet(it, "signature")),
+                callingConvention: jsonStr(jsonGet(it, "calling_convention")),
+            });
+        }
+    }
+    let mut lays = vecNew<AbiTypeLayout>();
+    let lj = jsonGet(j, "type_layouts");
+    if (lj.kind == JSON_ARRAY) {
+        let items = jsonItems(lj);
+        for (let mut i = 0; i < veclen<Json>(items); i = i + 1) {
+            let it = get<Json>(items, i);
+            let foj = jsonGet(it, "field_offsets");
+            let mut fnm = vecNew<string>();
+            let mut foff = vecNew<int>();
+            if (foj.kind == JSON_ARRAY) {
+                let pairs = jsonItems(foj);
+                for (let mut pi = 0; pi < veclen<Json>(pairs); pi = pi + 1) {
+                    let pair = jsonItems(get<Json>(pairs, pi));
+                    if (veclen<Json>(pair) >= 2) {
+                        fnm = push<string>(fnm, jsonStr(get<Json>(pair, 0)));
+                        foff = push<int>(foff, jsonInt(get<Json>(pair, 1)));
+                    }
+                }
+            }
+            lays = push<AbiTypeLayout>(lays, AbiTypeLayout {
+                typeName: jsonStr(jsonGet(it, "type_name")),
+                sizeBytes: jsonInt(jsonGet(it, "size_bytes")),
+                alignBytes: jsonInt(jsonGet(it, "align_bytes")),
+                offsetsText: abiLayoutOffsets(fnm, foff),
+                offsetsJson: abiLayoutOffsetsJson(fnm, foff),
+            });
+        }
+    }
+    return AbiMetadata {
+        parseOk: true, parseErr: "",
+        abiVersion: jsonStr(verJ), targetTriple: jsonStr(tgtJ),
+        exportedSymbols: syms, typeLayouts: lays,
+    };
+}
+
+pub func abiSaveToFile(m: AbiMetadata, path: string) -> Result<bool, string> {
+    let par = parent(path);
+    if (par != "" && par != "/") { let _mk = tmplMkdirAll(par); }
+    return binWriteBytes(path, binAppendStr(vecNew<int>(), abiToJson(m)));
+}
+
+pub func abiLoadFromFile(path: string) -> AbiMetadata {
+    if (!pathExists(path)) { return abiFail("File Error: cannot open " + path); }
+    let rr = binReadBytes(path);
+    if (!rr.is_ok) { return abiFail(rr.error); }
+    return abiFromJson(binBytesToStr(rr.value, 0, veclen<int>(rr.value)), path);
+}
+
+pub func abiVerifyCompatibility(old: AbiMetadata, cur: AbiMetadata) -> AbiCompatibility {
+    if (old.targetTriple != cur.targetTriple) {
+        let mut rs = vecNew<string>();
+        rs = push<string>(rs, "Target triple mismatch: '" + old.targetTriple + "' vs '" + cur.targetTriple + "'");
+        return AbiCompatibility { kind: ABI_UNKNOWN, reasons: rs };
+    }
+    if (old.abiVersion != cur.abiVersion) {
+        let mut rs = vecNew<string>();
+        rs = push<string>(rs, "Incompatible ABI version bump from '" + old.abiVersion + "' to '" + cur.abiVersion + "'");
+        return AbiCompatibility { kind: ABI_BREAKING, reasons: rs };
+    }
+    let mut reasons = vecNew<string>();
+    let nOldS = veclen<AbiSymbol>(old.exportedSymbols);
+    let nCurS = veclen<AbiSymbol>(cur.exportedSymbols);
+    for (let mut i = 0; i < nOldS; i = i + 1) {
+        let os = get<AbiSymbol>(old.exportedSymbols, i);
+        let mut found = false;
+        for (let mut j = 0; j < nCurS; j = j + 1) {
+            let cs = get<AbiSymbol>(cur.exportedSymbols, j);
+            if (cs.name == os.name) {
+                found = true;
+                if (os.mangledSymbol != cs.mangledSymbol) {
+                    reasons = push<string>(reasons, "Mangled symbol name for '" + os.name + "' changed from '" + os.mangledSymbol + "' to '" + cs.mangledSymbol + "'");
+                }
+                if (os.callingConvention != cs.callingConvention) {
+                    reasons = push<string>(reasons, "Calling convention for symbol '" + os.name + "' changed from '" + os.callingConvention + "' to '" + cs.callingConvention + "'");
+                }
+                if (os.signature != cs.signature) {
+                    reasons = push<string>(reasons, "Signature for symbol '" + os.name + "' changed from '" + os.signature + "' to '" + cs.signature + "'");
+                }
+            }
+        }
+        if (!found) { reasons = push<string>(reasons, "Exported ABI symbol '" + os.name + "' was removed"); }
+    }
+    let nOldL = veclen<AbiTypeLayout>(old.typeLayouts);
+    let nCurL = veclen<AbiTypeLayout>(cur.typeLayouts);
+    for (let mut i = 0; i < nOldL; i = i + 1) {
+        let ol = get<AbiTypeLayout>(old.typeLayouts, i);
+        let mut found = false;
+        for (let mut j = 0; j < nCurL; j = j + 1) {
+            let cl = get<AbiTypeLayout>(cur.typeLayouts, j);
+            if (cl.typeName == ol.typeName) {
+                found = true;
+                if (ol.sizeBytes != cl.sizeBytes) {
+                    reasons = push<string>(reasons, "Layout size for type '" + ol.typeName + "' changed from " + intstr(ol.sizeBytes) + " to " + intstr(cl.sizeBytes) + " bytes");
+                }
+                if (ol.alignBytes != cl.alignBytes) {
+                    reasons = push<string>(reasons, "Layout alignment for type '" + ol.typeName + "' changed from " + intstr(ol.alignBytes) + " to " + intstr(cl.alignBytes) + " bytes");
+                }
+                if (ol.offsetsText != cl.offsetsText) {
+                    reasons = push<string>(reasons, "Field offsets for type '" + ol.typeName + "' were modified");
+                }
+            }
+        }
+        if (!found) { reasons = push<string>(reasons, "ABI type layout for '" + ol.typeName + "' was removed"); }
+    }
+    if (veclen<string>(reasons) > 0) {
+        return AbiCompatibility { kind: ABI_BREAKING, reasons: reasons };
+    }
+    return AbiCompatibility { kind: ABI_COMPATIBLE, reasons: vecNew<string>() };
+}

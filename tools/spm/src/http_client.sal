@@ -1,0 +1,279 @@
+module spm.http_client;
+
+><salivo.std.core::{Result, ok, err};
+><salivo.std.convert::{intstr};
+><salivo.std.net::{TcpStream, tcpconnecthost, tcpsendstr, tcprecvstr, shutdown, resolve, platform};
+><salivo.std.text::{byteAtUnchecked, findFrom, isDigit, chr};
+
+pub struct HttpUrlParts {
+    string host;
+    int port;
+}
+
+pub struct HttpResponse {
+    int statusCode;
+    string statusText;
+    string body;
+}
+
+func httpParseInt(s: string) -> Result<int, string> {
+    let t = trim(s);
+    let n = len(t);
+    if (n == 0) { return err<int, string>("empty int"); }
+    let mut acc = 0;
+    for (let mut i = 0; i < n; i = i + 1) {
+        let ch = byteAtUnchecked(t, i);
+        if (!isDigit(ch)) { return err<int, string>("invalid int"); }
+        acc = acc * 10 + (ch - 48);
+    }
+    return ok<int, string>(acc);
+}
+
+func httpIsIpv4Digits(host: string) -> bool {
+    let n = len(host);
+    if (n == 0) { return false; }
+    for (let mut i = 0; i < n; i = i + 1) {
+        let ch = byteAtUnchecked(host, i);
+        if (!isDigit(ch) && ch != 46) { return false; }
+    }
+    return true;
+}
+
+pub func parseRegistryUrl(url: string) -> Result<HttpUrlParts, string> {
+    let mut clean = trim(url);
+    if (startswith(clean, "http://")) {
+        clean = slice(clean, 7, len(clean));
+    } else if (startswith(clean, "https://")) {
+        clean = slice(clean, 8, len(clean));
+    }
+    while (len(clean) > 0 && endswith(clean, "/")) {
+        clean = slice(clean, 0, len(clean) - 1);
+    }
+    let slashIdx = findFrom(clean, "/", 0);
+    if (slashIdx >= 0) {
+        clean = slice(clean, 0, slashIdx);
+    }
+    let colonIdx = findFrom(clean, ":", 0);
+    if (colonIdx >= 0) {
+        let host = slice(clean, 0, colonIdx);
+        let portStr = slice(clean, colonIdx + 1, len(clean));
+        let pr = httpParseInt(portStr);
+        let mut port = 80;
+        if (pr.is_ok && pr.value > 0) { port = pr.value; }
+        return ok<HttpUrlParts, string>(HttpUrlParts { host: host, port: port });
+    }
+    return ok<HttpUrlParts, string>(HttpUrlParts { host: clean, port: 80 });
+}
+
+func httpParseHexInt(s: string) -> int {
+    let n = len(s);
+    let mut acc = 0;
+    for (let mut i = 0; i < n; i = i + 1) {
+        let ch = byteAtUnchecked(s, i);
+        let mut d = 0 - 1;
+        if (ch >= 48 && ch <= 57) { d = ch - 48; }
+        else if (ch >= 97 && ch <= 102) { d = ch - 87; }
+        else if (ch >= 65 && ch <= 70) { d = ch - 55; }
+        else if (ch == 59) { break; }
+        else { return 0 - 1; }
+        acc = acc * 16 + d;
+    }
+    return acc;
+}
+
+func httpDecodeChunked(raw: string) -> string {
+    let n = len(raw);
+    let mut pos = 0;
+    let mut out = "";
+    while (pos < n) {
+        let lineEnd = findFrom(raw, "\r\n", pos);
+        if (lineEnd < 0) { break; }
+        let szStr = trim(slice(raw, pos, lineEnd));
+        let sz = httpParseHexInt(szStr);
+        if (sz <= 0) { break; }
+        pos = lineEnd + 2;
+        if (pos + sz > n) {
+            out = out + slice(raw, pos, n);
+            break;
+        }
+        out = out + slice(raw, pos, pos + sz);
+        pos = pos + sz;
+        if (pos + 2 <= n && slice(raw, pos, pos + 2) == "\r\n") {
+            pos = pos + 2;
+        }
+    }
+    return out;
+}
+
+func httpAsciiLower(s: string) -> string {
+    let n = len(s);
+    let mut out = "";
+    for (let mut i = 0; i < n; i = i + 1) {
+        let ch = byteAtUnchecked(s, i);
+        if (ch >= 65 && ch <= 90) {
+            out = out + chr(ch + 32);
+        } else {
+            out = out + slice(s, i, i + 1);
+        }
+    }
+    return out;
+}
+
+func httpExtractContentLength(headerText: string) -> int {
+    let lower = httpAsciiLower(headerText);
+    let key = "content-length:";
+    let idx = findFrom(lower, key, 0);
+    if (idx < 0) { return 0 - 1; }
+    let start = idx + len(key);
+    let eol = findFrom(lower, "\n", start);
+    let mut endPos = len(lower);
+    if (eol >= 0) { endPos = eol; }
+    let valStr = trim(slice(headerText, start, endPos));
+    let pr = httpParseInt(valStr);
+    if (pr.is_ok) { return pr.value; }
+    return 0 - 1;
+}
+
+pub func urlEncodeQuery(s: string) -> string {
+    let n = len(s);
+    let mut out = "";
+    for (let mut i = 0; i < n; i = i + 1) {
+        let ch = byteAtUnchecked(s, i);
+        if (ch == 32) { out = out + "%20"; }
+        else if (ch == 38) { out = out + "%26"; }
+        else if (ch == 61) { out = out + "%3D"; }
+        else if (ch == 35) { out = out + "%23"; }
+        else if (ch == 37) { out = out + "%25"; }
+        else { out = out + slice(s, i, i + 1); }
+    }
+    return out;
+}
+
+func httpConnectHostPort(host: string, port: int) -> Result<TcpStream, string> {
+    let r = tcpconnecthost(host, port);
+    if (r.is_ok) { return ok<TcpStream, string>(r.value); }
+    if (!httpIsIpv4Digits(host)) {
+        let rr = resolve(host, platform(true, 1));
+        if (rr.is_ok) {
+            let ip = rr.value;
+            let ipStr = intstr(ip.octet1) + "." + intstr(ip.octet2) + "." + intstr(ip.octet3) + "." + intstr(ip.octet4);
+            let r2 = tcpconnecthost(ipStr, port);
+            if (r2.is_ok) { return ok<TcpStream, string>(r2.value); }
+        }
+    }
+    return err<TcpStream, string>("Failed to connect to registry at " + host + ":" + intstr(port) + ": " + r.error.message);
+}
+
+pub func httpRequest(
+    method: string,
+    registryUrl: string,
+    path: string,
+    hasToken: bool,
+    token: string,
+    body: string
+) -> Result<HttpResponse, string> {
+    let ur = parseRegistryUrl(registryUrl);
+    if (!ur.is_ok) { return err<HttpResponse, string>(ur.error); }
+    let host = ur.value.host;
+    let port = ur.value.port;
+
+    let cr = httpConnectHostPort(host, port);
+    if (!cr.is_ok) { return err<HttpResponse, string>(cr.error); }
+    let stream = cr.value;
+
+    let bodyLen = len(body);
+    let mut req = method + " " + path + " HTTP/1.1\r\nHost: " + host + "\r\nContent-Type: application/json\r\nContent-Length: " + intstr(bodyLen) + "\r\nConnection: close\r\n";
+    if (hasToken) {
+        req = req + "Authorization: Bearer " + token + "\r\n";
+    }
+    req = req + "\r\n";
+    if (bodyLen > 0) {
+        req = req + body;
+    }
+
+    let mut sent = 0;
+    let totalReq = len(req);
+    while (sent < totalReq) {
+        let chunk = slice(req, sent, totalReq);
+        let sr = tcpsendstr(stream, chunk);
+        if (!sr.is_ok || sr.value <= 0) {
+            let _c = shutdown(stream);
+            return err<HttpResponse, string>("Failed to send HTTP request to " + host + ":" + intstr(port));
+        }
+        sent = sent + sr.value;
+    }
+
+    let mut buf = "";
+    let mut hdrEnd = 0 - 1;
+    let mut contentLen = 0 - 1;
+    while (true) {
+        let rr = tcprecvstr(stream, 8192);
+        if (!rr.is_ok) {
+            let _c = shutdown(stream);
+            return err<HttpResponse, string>(rr.error.message);
+        }
+        let piece = rr.value;
+        if (piece == "") { break; }
+        buf = buf + piece;
+        if (hdrEnd < 0) {
+            let sep = findFrom(buf, "\r\n\r\n", 0);
+            if (sep >= 0) {
+                hdrEnd = sep + 4;
+                contentLen = httpExtractContentLength(slice(buf, 0, sep));
+            }
+        }
+        if (hdrEnd >= 0 && contentLen >= 0) {
+            if (len(buf) >= hdrEnd + contentLen) { break; }
+        }
+    }
+    let _c = shutdown(stream);
+
+    let bufLen = len(buf);
+    if (bufLen == 0) {
+        return err<HttpResponse, string>("Empty response from registry server");
+    }
+
+    let mut hEnd = hdrEnd;
+    if (hEnd < 0) { hEnd = bufLen; }
+    let headerText = slice(buf, 0, hEnd);
+    let eol = findFrom(headerText, "\n", 0);
+    let mut statusLine = headerText;
+    if (eol >= 0) { statusLine = trim(slice(headerText, 0, eol)); }
+
+    // Parse "HTTP/1.1 200 OK"
+    let sp1 = findFrom(statusLine, " ", 0);
+    let mut code = 500;
+    let mut statusText = "500 Internal Error";
+    if (sp1 >= 0) {
+        let rest = trim(slice(statusLine, sp1 + 1, len(statusLine)));
+        let sp2 = findFrom(rest, " ", 0);
+        if (sp2 >= 0) {
+            let cp = httpParseInt(slice(rest, 0, sp2));
+            if (cp.is_ok) { code = cp.value; }
+            statusText = trim(slice(rest, 0, len(rest)));
+        } else {
+            let cp = httpParseInt(rest);
+            if (cp.is_ok) { code = cp.value; }
+            statusText = rest + " ";
+        }
+    }
+
+    let mut respBody = "";
+    if (hEnd < bufLen) {
+        if (contentLen >= 0 && hEnd + contentLen <= bufLen) {
+            respBody = slice(buf, hEnd, hEnd + contentLen);
+        } else {
+            respBody = slice(buf, hEnd, bufLen);
+        }
+    }
+    let lowerHdr = httpAsciiLower(headerText);
+    if (findFrom(lowerHdr, "transfer-encoding: chunked", 0) >= 0) {
+        respBody = httpDecodeChunked(respBody);
+    }
+
+    return ok<HttpResponse, string>(HttpResponse {
+        statusCode: code,
+        statusText: statusText,
+        body: respBody,
+    });
+}
