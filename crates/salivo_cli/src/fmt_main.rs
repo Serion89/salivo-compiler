@@ -68,7 +68,8 @@ fn main() {
         io::stdin()
             .read_to_string(&mut source)
             .expect("Failed to read from stdin");
-        match formatter::Formatter::format_source(&source, config) {
+        match formatter::Formatter::format_source(salivo_common::source::strip_bom(&source), config)
+        {
             Ok(formatted) => print!("{}", formatted),
             Err(e) => {
                 eprintln!("salivofmt error: {}", e);
@@ -125,7 +126,7 @@ fn process_file(
     diff: bool,
     write: bool,
 ) -> bool {
-    let source = match fs::read_to_string(path) {
+    let source = match salivo_common::source::read_source(path) {
         Ok(s) => s,
         Err(e) => {
             eprintln!("salivofmt: cannot read {}: {}", path.display(), e);

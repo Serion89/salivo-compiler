@@ -65,7 +65,11 @@ fn main() {
         io::stdin()
             .read_to_string(&mut source)
             .expect("Failed to read from stdin");
-        let diagnostics = lint_source("<stdin>", &source, &config);
+        let diagnostics = lint_source(
+            "<stdin>",
+            salivo_common::source::strip_bom(&source),
+            &config,
+        );
         output_diagnostics("<stdin>", &diagnostics, cli.json, cli.deny);
         return;
     }
@@ -130,7 +134,7 @@ fn lint_file(
     config: &linter::LinterConfig,
     out_diags: &mut Vec<linter::LintDiagnostic>,
 ) {
-    let source = match fs::read_to_string(path) {
+    let source = match salivo_common::source::read_source(path) {
         Ok(s) => s,
         Err(e) => {
             eprintln!("salivolint: cannot read {}: {}", path.display(), e);

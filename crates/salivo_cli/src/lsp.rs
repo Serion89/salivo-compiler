@@ -180,7 +180,7 @@ impl CompilerService {
             DocumentCache {
                 uri: uri.to_string(),
                 version,
-                text: text.to_string(),
+                text: salivo_common::source::strip_bom(text).to_string(),
                 program: None,
                 semantic_model: None,
                 parse_error: None,

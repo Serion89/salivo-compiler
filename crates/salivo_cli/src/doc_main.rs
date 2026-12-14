@@ -111,7 +111,7 @@ fn main() {
 }
 
 fn document_file(path: &Path, generator: &doc_generator::DocGenerator, out_dir: &Path) {
-    let source = match fs::read_to_string(path) {
+    let source = match salivo_common::source::read_source(path) {
         Ok(s) => s,
         Err(e) => {
             eprintln!("salivodoc: cannot read {}: {}", path.display(), e);

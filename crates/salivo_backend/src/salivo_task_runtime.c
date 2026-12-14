@@ -2372,6 +2372,12 @@ long long salivo_c_file_read(long long handle, char* buf, long long max_bytes) {
 }
 
 long long salivo_c_file_write(long long handle, const char* buf, long long count_bytes) {
+    if (handle == -2) { /* standard error: never in the file table */
+        if (!buf || count_bytes <= 0) return 0;
+        size_t err_written = fwrite(buf, 1, (size_t)count_bytes, stderr);
+        fflush(stderr);
+        return (long long)err_written;
+    }
     if (handle < 1 || handle > MAX_FILES || !g_file_table[handle].is_active || !g_file_table[handle].fp) {
         return -1;
     }

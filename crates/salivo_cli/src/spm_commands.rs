@@ -424,7 +424,7 @@ pub fn build_package_in_dir(dir: &Path, opts: &BuildOptions) -> Result<(), Compi
         for node_name in &graph.build_order {
             if let Some(node) = graph.nodes.get(node_name) {
                 let mut files = Vec::new();
-                collect_sal_files(&node.path, &mut files);
+                layout_sal_files(&node.path, &mut files);
                 files.sort();
                 for f in files {
                     if let Ok(content) = fs::read(&f) {
@@ -751,16 +751,13 @@ pub fn run_package_with_options(opts: &BuildOptions, args: &[String]) -> Result<
     Ok(())
 }
 
+/// The test programs of a package: the `.sal` files directly in `tests/`. Subfolders hold
+/// fixtures and helpers, not tests (the cargo rule).
 fn collect_sal_files(dir: &Path, files: &mut Vec<PathBuf>) {
     if let Ok(entries) = fs::read_dir(dir) {
         for entry in entries.flatten() {
             let p = entry.path();
-            if p.is_dir() {
-                if p.file_name().and_then(|n| n.to_str()) == Some("scratch") {
-                    continue;
-                }
-                collect_sal_files(&p, files);
-            } else if p.is_file() && p.extension().is_some_and(|ext| ext == "sal") {
+            if p.is_file() && p.extension().is_some_and(|ext| ext == "sal") {
                 files.push(p);
             }
         }
@@ -3081,6 +3078,10 @@ fn layout_package_name(pkg: &Path) -> String {
 }
 
 fn layout_sal_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    layout_sal_files_at(dir, out, true);
+}
+
+fn layout_sal_files_at(dir: &Path, out: &mut Vec<PathBuf>, at_root: bool) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
@@ -3088,8 +3089,8 @@ fn layout_sal_files(dir: &Path, out: &mut Vec<PathBuf>) {
         let p = e.path();
         let name = e.file_name().to_string_lossy().into_owned();
         if p.is_dir() {
-            if !matches!(name.as_str(), "target" | "build" | ".git" | "node_modules") {
-                layout_sal_files(&p, out);
+            if !salivo_common::source::is_non_source_dir(&name, at_root) && name != "node_modules" {
+                layout_sal_files_at(&p, out, false);
             }
         } else if name.ends_with(".sal") {
             out.push(p);

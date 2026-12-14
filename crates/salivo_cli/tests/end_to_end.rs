@@ -31,7 +31,14 @@ const STAGE3_GAPS: &[&str] = &[];
 // A test named `rust_*` runs on the Rust pipeline (`--compiler rust`), which Salivo developers still use
 
 fn run_test(test_name: &str, source: &str, expected_stdout: &str, expected_exit_code: i32) {
-    run_test_with(test_name, source, expected_stdout, expected_exit_code, true);
+    run_test_with(
+        test_name,
+        source,
+        expected_stdout,
+        expected_exit_code,
+        true,
+        None,
+    );
 }
 
 /// A program the Rust pipeline cannot take (`impl Drop`): only the Stage 3 compiler runs it, so the
@@ -43,6 +50,25 @@ fn run_test_stage3(test_name: &str, source: &str, expected_stdout: &str, expecte
         expected_stdout,
         expected_exit_code,
         false,
+        None,
+    );
+}
+
+/// Stage 3 program that must behave the same on the default LLVM backend and on Kiln (`SALIVO_BACKEND=kiln`)
+fn run_test_stage3_both_backends(
+    test_name: &str,
+    source: &str,
+    expected_stdout: &str,
+    expected_exit_code: i32,
+) {
+    run_test_stage3(test_name, source, expected_stdout, expected_exit_code);
+    run_test_with(
+        &format!("{}_kiln", test_name),
+        source,
+        expected_stdout,
+        expected_exit_code,
+        false,
+        Some("kiln"),
     );
 }
 
@@ -52,6 +78,7 @@ fn run_test_with(
     expected_stdout: &str,
     expected_exit_code: i32,
     rust_front_end: bool,
+    backend: Option<&str>,
 ) {
     let test_dir = std::env::temp_dir().join(format!(
         "salivo_test_dir_{}_{}",
@@ -117,6 +144,9 @@ fn run_test_with(
         )
         .arg("run")
         .arg(&test_file);
+    if let Some(backend) = backend {
+        cmd.env("SALIVO_BACKEND", backend);
+    }
 
     let output = cmd.output().expect("Failed to execute sf run");
 
@@ -2247,4 +2277,371 @@ func main() -> int {
 }
 "#;
     run_test("rust_enum_payload_with_string_field", src, "105\n", 0);
+}
+
+#[test]
+fn test_73_scope_exit_drop_after_if_chain_with_returning_arms() {
+    // A local declared in a loop body is dropped at the end of the body. The `else if` chain whose last two
+    // arms return leaves a dead merge block behind: it must not hide `r` from the live merge that follows
+    let src = r#"
+module main;
+><salivo.std.core::{Result, ok, err, outln};
+struct Pair { string s; int n; }
+func step(n: int) -> Result<Pair, string> { return ok<Pair, string>(Pair { s: "a", n: n + 1 }); }
+func loopFn(limit: int) -> Result<int, string> {
+    let mut i = 0;
+    while (true) {
+        if (i >= limit) { return ok<int, string>(i); }
+        let r = step(i);
+        if (!r.is_ok) { return err<int, string>(r.error); }
+        i = r.value.n;
+        if (i == 2) { i = i + 1; }
+        else if (i == 5) { return ok<int, string>(i); }
+        else { return err<int, string>("bad"); }
+    }
+    return ok<int, string>(i);
+}
+func main() -> int {
+    let x = loopFn(3);
+    if (x.is_ok) { outln("ok"); } else { outln(x.error); }
+    let y = loopFn(0);
+    if (y.is_ok) { outln("ok"); } else { outln(y.error); }
+    return 0;
+}
+"#;
+    run_test_stage3_both_backends(
+        "drop_after_if_chain_with_returning_arms",
+        src,
+        "bad\nok\n",
+        0,
+    );
+}
+
+#[test]
+fn test_74_file_builtin_error_is_an_io_error() {
+    // readStr / writeStr / appendStr return std.io's Result<_, IoError>: `.error.message` and `.error.kind`
+    // resolve against IoError (not Result<string,string>) and the messages match the Rust pipeline
+    let src = r#"
+module main;
+><salivo.std.core::{Result, ok, err, outln};
+><salivo.std.convert::{intstr};
+><salivo.std.io::{readStr, writeStr, appendStr, IoErrorKind};
+><salivo.std.mem::{activeAllocations};
+
+func helper(s: string) -> Result<string, string> {
+    return ok<string, string>(s);
+}
+func load(p: string) -> Result<string, string> {
+    let h = helper(p);
+    if (!h.is_ok) { return err<string, string>(h.error); }
+    let rf = readStr(p);
+    if (!rf.is_ok) { return err<string, string>(rf.error.message); }
+    return ok<string, string>(rf.value);
+}
+func kindOf(p: string) -> int {
+    let rf = readStr(p);
+    if (rf.is_ok) { return 99; }
+    let e = rf.error;
+    if (e.kind == IoErrorKind::NotFound) { return 1; }
+    return 2;
+}
+func writeMsg() -> string {
+    let w = writeStr("no_such_dir_xyz/a.txt", "x");
+    if (w.is_ok) { return "ok"; }
+    return w.error.message;
+}
+func appendMsg() -> string {
+    let w = appendStr("no_such_dir_xyz/a.txt", "x");
+    if (w.is_ok) { return "ok"; }
+    return w.error.message;
+}
+func main() -> int {
+    let r = load("no_such_file.txt");
+    if (!r.is_ok) { outln(r.error); }
+    outln(intstr(kindOf("no_such_file.txt")));
+    outln(writeMsg());
+    outln(appendMsg());
+    // the first round settles the runtime's one-off allocations; the second must not allocate anything that stays
+    let mut round = 0;
+    let mut before = 0;
+    while (round < 2) {
+        before = activeAllocations();
+        let mut i = 0;
+        while (i < 1000) {
+            let a = load("no_such_file.txt");
+            let b = writeMsg();
+            let c = kindOf("no_such_file.txt");
+            i = i + 1;
+        }
+        round = round + 1;
+    }
+    if (activeAllocations() - before != 0) { outln("leak"); return 1; }
+    return 0;
+}
+"#;
+    run_test_stage3_both_backends(
+        "file_builtin_error_is_an_io_error",
+        src,
+        "Failed to open file\n1\nFailed to create file\nFailed to open file for appending\n",
+        0,
+    );
+}
+
+#[test]
+fn test_75_field_moved_out_of_a_result_payload_is_not_freed_with_it() {
+    // `Outer { xs: r.value.xs }` in a returned result moves the Vec out of `r`: the destructor of `r` must
+    // skip it (no use after free) and still free the rest (no leak): the same for an Option payload, a
+    // nested struct, a string field and a field returned directly
+    let src = r#"
+module main;
+><salivo.std.core::{Result, Option, ok, err, some, none, outln};
+><salivo.std.convert::{intstr};
+><salivo.std.mem::{activeAllocations};
+><salivo.std.collections::{Vec, vecNew, push, get};
+
+struct Inner { Vec<string> xs; }
+struct Outer { Vec<string> xs; }
+struct Deep { Inner inner; string name; }
+struct Named { string name; Vec<string> xs; }
+
+func makeInner() -> Result<Inner, string> {
+    let mut v = vecNew<string>();
+    v = push<string>(v, "hello");
+    return ok<Inner, string>(Inner { xs: v });
+}
+func makeOpt() -> Option<Inner> {
+    let mut v = vecNew<string>();
+    v = push<string>(v, "opt");
+    return some<Inner>(Inner { xs: v });
+}
+func makeDeep() -> Result<Deep, string> {
+    let mut v = vecNew<string>();
+    v = push<string>(v, "deep");
+    return ok<Deep, string>(Deep { inner: Inner { xs: v }, name: "nm" });
+}
+func shapeResult() -> Result<Outer, string> {
+    let r = makeInner();
+    if (!r.is_ok) { return err<Outer, string>(r.error); }
+    return ok<Outer, string>(Outer { xs: r.value.xs });
+}
+func shapeOption() -> Option<Outer> {
+    let r = makeOpt();
+    if (!r.is_some) { return none<Outer>(); }
+    return some<Outer>(Outer { xs: r.value.xs });
+}
+func shapeNested() -> Result<Outer, string> {
+    let r = makeDeep();
+    if (!r.is_ok) { return err<Outer, string>(r.error); }
+    return ok<Outer, string>(Outer { xs: r.value.inner.xs });
+}
+func shapeString() -> Result<string, string> {
+    let r = makeDeep();
+    if (!r.is_ok) { return err<string, string>(r.error); }
+    return ok<string, string>(r.value.name);
+}
+func shapeNamed() -> Result<Named, string> {
+    let r = makeDeep();
+    if (!r.is_ok) { return err<Named, string>(r.error); }
+    return ok<Named, string>(Named { name: r.value.name, xs: r.value.inner.xs });
+}
+func shapeVec() -> Result<Vec<string>, string> {
+    let r = makeInner();
+    if (!r.is_ok) { return err<Vec<string>, string>(r.error); }
+    return ok<Vec<string>, string>(r.value.xs);
+}
+
+func main() -> int {
+    let o = shapeResult();
+    if (o.is_ok) { outln(get<string>(o.value.xs, 0)); }
+    let mut bad = 0;
+    let mut i = 0;
+    let before = activeAllocations();
+    while (i < 1000) {
+        let a = shapeResult();
+        if (a.is_ok) { if (get<string>(a.value.xs, 0) != "hello") { bad = bad + 1; } }
+        let b = shapeOption();
+        if (b.is_some) { if (get<string>(b.value.xs, 0) != "opt") { bad = bad + 1; } }
+        let c = shapeNested();
+        if (c.is_ok) { if (get<string>(c.value.xs, 0) != "deep") { bad = bad + 1; } }
+        let d = shapeString();
+        if (d.is_ok) { if (d.value != "nm") { bad = bad + 1; } }
+        let e = shapeNamed();
+        if (e.is_ok) { if (e.value.name != "nm" || get<string>(e.value.xs, 0) != "deep") { bad = bad + 1; } }
+        let f = shapeVec();
+        if (f.is_ok) { if (get<string>(f.value, 0) != "hello") { bad = bad + 1; } }
+        i = i + 1;
+    }
+    outln("bad " + intstr(bad));
+    if (activeAllocations() - before != 0) { outln("leak"); return 1; }
+    return 0;
+}
+"#;
+    run_test_stage3_both_backends(
+        "field_moved_out_of_result_payload",
+        src,
+        "hello\nbad 0\n",
+        0,
+    );
+}
+
+#[test]
+fn test_76_struct_field_named_like_a_library_function() {
+    // std.io declares `stdout()`: the renaming that keeps std functions apart from C library symbols must not
+    // rename the `stdout` field of std.process's ProcessResult (its accesses keep their text), nor a field of
+    // the program's own struct named like a function it declares
+    let src = r#"
+module main;
+><salivo.std.core::{outln};
+><salivo.std.io::{readStr};
+><salivo.std.process::{ProcessResult, run};
+
+struct Capture { int code; string stdout; }
+func stdout() -> int { return 3; }
+
+func main() -> int {
+    let pr = run("echo hi");
+    if (len(pr.stdout) > 0) { outln("captured"); }
+    let c = Capture { code: stdout(), stdout: "own" };
+    outln(c.stdout);
+    return c.code - 3;
+}
+"#;
+    run_test_stage3_both_backends(
+        "struct_field_named_like_a_library_function",
+        src,
+        "captured\nown\n",
+        0,
+    );
+}
+
+#[test]
+fn test_77_field_moves_in_any_block_arm_loop_or_let() {
+    // A field read out of an owning local that is consumed as a value moves wherever the read is: in a block
+    // other than the return, in one arm of an if, in a loop body, or bound by a let first. The holder's
+    // destructor skips the cleared slot; the receiver owns it: no use after free, no leak (second round)
+    let src = r#"module main;
+><salivo.std.core::{Result, Option, ok, err, some, none, outln};
+><salivo.std.convert::{intstr};
+><salivo.std.mem::{activeAllocations};
+><salivo.std.collections::{Vec, vecNew, push, get};
+
+struct Inner { Vec<string> xs; }
+struct Outer { Vec<string> xs; }
+struct Deep { Inner inner; string name; }
+
+func makeInner() -> Result<Inner, string> {
+    let mut v = vecNew<string>();
+    v = push<string>(v, "hello");
+    return ok<Inner, string>(Inner { xs: v });
+}
+
+// move in a block other than the return
+func otherBlock(flag: int) -> Result<Outer, string> {
+    let r = makeInner();
+    if (!r.is_ok) { return err<Outer, string>(r.error); }
+    let mut keep = 0;
+    if (flag > 0) { keep = 1; }
+    let o = Outer { xs: r.value.xs };
+    if (keep == 1) { return ok<Outer, string>(o); }
+    return ok<Outer, string>(o);
+}
+// one arm moves, the other does not
+func oneArm(flag: int) -> Result<Outer, string> {
+    let r = makeInner();
+    if (!r.is_ok) { return err<Outer, string>(r.error); }
+    if (flag > 0) {
+        return ok<Outer, string>(Outer { xs: r.value.xs });
+    } else {
+        return err<Outer, string>("none");
+    }
+}
+// move inside a loop body (owner declared inside the loop)
+func inLoop(n: int) -> int {
+    let mut total = 0;
+    let mut i = 0;
+    while (i < n) {
+        let r = makeInner();
+        if (r.is_ok) {
+            let o = Outer { xs: r.value.xs };
+            total = total + len(get<string>(o.xs, 0));
+        }
+        i = i + 1;
+    }
+    return total;
+}
+// let x = r.value.xs; use x; return it
+func viaLet() -> Result<Vec<string>, string> {
+    let r = makeInner();
+    if (!r.is_ok) { return err<Vec<string>, string>(r.error); }
+    let x = r.value.xs;
+    let first = get<string>(x, 0);
+    if (len(first) == 0) { return err<Vec<string>, string>("empty"); }
+    return ok<Vec<string>, string>(x);
+}
+// let x = r.value.xs; use x; not returned (x owned, freed at scope end; r skips it)
+func viaLetLocal() -> int {
+    let r = makeInner();
+    if (!r.is_ok) { return 0; }
+    let x = r.value.xs;
+    return len(get<string>(x, 0));
+}
+func main() -> int {
+    let mut bad = 0;
+    let mut round = 0;
+    let mut b0 = 0;
+    while (round < 2) {
+        b0 = activeAllocations();
+        let mut i = 0;
+        while (i < 1000) {
+            let a = otherBlock(1);
+            if (a.is_ok) { if (get<string>(a.value.xs, 0) != "hello") { bad = bad + 1; } }
+            let b = oneArm(1);
+            if (b.is_ok) { if (get<string>(b.value.xs, 0) != "hello") { bad = bad + 1; } }
+            let c = oneArm(0);
+            if (c.is_ok) { bad = bad + 1; }
+            if (inLoop(3) != 15) { bad = bad + 1; }
+            let d = viaLet();
+            if (d.is_ok) { if (get<string>(d.value, 0) != "hello") { bad = bad + 1; } }
+            if (viaLetLocal() != 5) { bad = bad + 1; }
+            i = i + 1;
+        }
+        round = round + 1;
+    }
+    outln("bad " + intstr(bad));
+    if (activeAllocations() - b0 != 0) { outln("leak"); return 1; }
+    return 0;
+}
+"#;
+    run_test_stage3_both_backends(
+        "field_moves_in_any_block_arm_loop_or_let",
+        src,
+        "bad 0\n",
+        0,
+    );
+}
+
+#[test]
+fn test_78_selective_import_picks_its_module_among_same_named_std_functions() {
+    // std.fs and std.io both declare `open` and `File`: the name a program imports from std.io is the one
+    // it calls, whatever other std module it also imports
+    let src = r#"
+module main;
+><salivo.std.core::{outln, Result};
+><salivo.std.fs::{pathExists};
+><salivo.std.io::{open, IoError};
+
+func main() -> int {
+    let f = open("nonexistent_file_for_test_78");
+    if (f.is_ok) { outln("opened"); return 1; }
+    outln(f.error.message);
+    if (pathExists("nonexistent_file_for_test_78")) { return 2; }
+    return 0;
+}
+"#;
+    run_test_stage3_both_backends(
+        "selective_import_picks_its_module",
+        src,
+        "Failed to open file\n",
+        0,
+    );
 }

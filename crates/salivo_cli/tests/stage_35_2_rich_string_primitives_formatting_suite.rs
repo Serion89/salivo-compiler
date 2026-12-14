@@ -1652,7 +1652,7 @@ fn test_20_zero_underscore_compliance_audit() {
                 let content = fs::read_to_string(&entry).unwrap();
                 let is_std = dir_name == "std";
                 // std/runtime implements the C runtime ABI in Salivo, so it legitimately declares and
-                // exports salivo_* symbols (CLAUDE.md, rule 2.3 boundary); public std modules may not.
+                // exports salivo_* symbols (the internal-prefix boundary rule); public std modules may not.
                 let is_runtime = entry.starts_with(repo_root.join("std").join("runtime"));
 
                 for banned in &banned_identifiers {

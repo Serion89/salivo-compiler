@@ -638,10 +638,13 @@ pub fn resolve_workspace_dependencies_with_options(
                 format!("registry+{}", reg_url)
             } else if is_root {
                 "local+root".to_string()
-            } else if let Ok(rel) = node.path.strip_prefix(root_dir) {
-                format!("local+{}", rel.to_string_lossy().replace('\\', "/"))
             } else {
-                format!("local+{}", node.path.display())
+                // Relative to the root package, also for a sibling (`../liba`), so the lock file is
+                // the same on every machine; an absolute path only across drives.
+                match relative_path(&node.path, root_dir) {
+                    Some(rel) => format!("local+{}", rel.replace('\\', "/")),
+                    None => format!("local+{}", strip_verbatim(&node.path)),
+                }
             };
             locked_packages.push(LockedPackage {
                 name: node.name.clone(),
@@ -902,4 +905,53 @@ pub fn check_graph_deprecations(
 
     diagnostics.sort_by(|a, b| a.package_name.cmp(&b.package_name));
     diagnostics
+}
+
+/// `path` relative to `base` (both may be canonical `\\?\` paths), or None when they share no root.
+fn relative_path(path: &Path, base: &Path) -> Option<String> {
+    let p: Vec<String> = Path::new(&strip_verbatim(path))
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        .collect();
+    let b: Vec<String> = Path::new(&strip_verbatim(base))
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        .collect();
+    if p.is_empty() || b.is_empty() || !p[0].eq_ignore_ascii_case(&b[0]) {
+        return None;
+    }
+    let common = p
+        .iter()
+        .zip(b.iter())
+        .take_while(|(x, y)| x.eq_ignore_ascii_case(y))
+        .count();
+    let mut parts: Vec<String> = vec!["..".to_string(); b.len() - common];
+    parts.extend(p[common..].iter().cloned());
+    Some(parts.join("/"))
+}
+
+/// A path without the Windows verbatim prefix `\\?\` that `canonicalize` adds.
+fn strip_verbatim(path: &Path) -> String {
+    let s = path.to_string_lossy();
+    s.strip_prefix(r"\\?\").unwrap_or(&s).to_string()
+}
+
+#[cfg(test)]
+mod lock_path_tests {
+    use super::relative_path;
+    use std::path::Path;
+
+    #[test]
+    fn lock_paths_are_relative_to_the_root_package() {
+        let root = Path::new(r"\\?\C:\work\app");
+        assert_eq!(
+            relative_path(Path::new(r"\\?\C:\work\app\libs\a"), root).as_deref(),
+            Some("libs/a")
+        );
+        assert_eq!(
+            relative_path(Path::new(r"\\?\C:\work\liba"), root).as_deref(),
+            Some("../liba")
+        );
+        assert_eq!(relative_path(Path::new(r"\\?\D:\liba"), root), None);
+    }
 }

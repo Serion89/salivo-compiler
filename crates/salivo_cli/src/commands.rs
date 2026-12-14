@@ -87,7 +87,12 @@ pub(crate) fn find_std_dir() -> PathBuf {
     PathBuf::from("std")
 }
 
+/// The `.sal` files of a package rooted at `dir` (see `is_non_source_dir`).
 fn discover_project_files(dir: &Path) -> Result<Vec<PathBuf>, std::io::Error> {
+    discover_sal_files(dir, true)
+}
+
+fn discover_sal_files(dir: &Path, at_root: bool) -> Result<Vec<PathBuf>, std::io::Error> {
     let mut files = Vec::new();
     if dir.is_dir() {
         let mut entries: Vec<_> = fs::read_dir(dir)?.collect::<Result<_, _>>()?;
@@ -96,10 +101,10 @@ fn discover_project_files(dir: &Path) -> Result<Vec<PathBuf>, std::io::Error> {
             let path = entry.path();
             if path.is_dir() {
                 let name = entry.file_name().to_string_lossy().to_string();
-                if name == "packages" || name == "target" || name.starts_with('.') {
+                if salivo_common::source::is_non_source_dir(&name, at_root) {
                     continue;
                 }
-                files.extend(discover_project_files(&path)?);
+                files.extend(discover_sal_files(&path, false)?);
             } else if path.extension().and_then(|s| s.to_str()) == Some("sal") {
                 files.push(path);
             }
@@ -430,12 +435,13 @@ fn resolve_on_demand_headers(
                         }
                     }
 
-                    if let Ok(pkg_files) = discover_project_files(&src_dir) {
+                    if let Ok(pkg_files) = discover_sal_files(&src_dir, false) {
                         for pf in pkg_files {
                             if pf.file_name().and_then(|n| n.to_str()) == Some("main.sal") {
                                 continue;
                             }
-                            let content = fs::read_to_string(&pf).map_err(CompilerError::from)?;
+                            let content = salivo_common::source::read_source(&pf)
+                                .map_err(CompilerError::from)?;
                             let nested = extract_header_imports(&content);
                             resolve_on_demand_headers(
                                 &nested,
@@ -469,10 +475,83 @@ fn resolve_on_demand_headers(
     Ok(())
 }
 
+/// The package that owns `file` (nearest `salivo.toml` with a `[package]` name) and its `src/`
+fn own_package(file: &Path) -> Option<(String, PathBuf)> {
+    let mut dir = file.parent()?.to_path_buf();
+    loop {
+        if let Ok(text) = fs::read_to_string(dir.join("salivo.toml")) {
+            let name = toml::from_str::<toml::Value>(&text).ok().and_then(|v| {
+                let n = v.get("package")?.get("name")?.as_str()?;
+                Some(n.to_string())
+            });
+            if let Some(name) = name {
+                return Some((name, dir.join("src")));
+            }
+        }
+        if !dir.pop() {
+            return None;
+        }
+    }
+}
+
+/// The modules of its own package that `file` imports, dependencies first, each as source with its
+/// `module` line: `><name.a.b` is `src/a/b.sal` (the layout rule); `name` alone is `src/main.sal`,
+/// which is never imported. A missing file is left for the front end to report as unresolved.
+fn own_package_modules(
+    file: &Path,
+    headers: &[String],
+    desugar: bool,
+) -> Result<Vec<String>, CompilerError> {
+    let mut out = Vec::new();
+    if let Some((name, src)) = own_package(file) {
+        let mut seen = HashSet::new();
+        collect_own_modules(&name, &src, headers, desugar, &mut seen, &mut out)?;
+    }
+    Ok(out)
+}
+
+fn collect_own_modules(
+    name: &str,
+    src: &Path,
+    headers: &[String],
+    desugar: bool,
+    seen: &mut HashSet<String>,
+    out: &mut Vec<String>,
+) -> Result<(), CompilerError> {
+    for h in headers {
+        let Some(rest) = h.strip_prefix(name).and_then(|r| r.strip_prefix('.')) else {
+            continue;
+        };
+        let path = src.join(format!("{}.sal", rest.replace('.', "/")));
+        if rest == "main" || !path.is_file() || !seen.insert(h.clone()) {
+            continue;
+        }
+        let content = if desugar {
+            read_desugared(&path)?
+        } else {
+            salivo_common::source::read_source(&path).map_err(CompilerError::from)?
+        };
+        collect_own_modules(
+            name,
+            src,
+            &extract_header_imports(&content),
+            desugar,
+            seen,
+            out,
+        )?;
+        out.push(if has_module_declaration(&content) {
+            content
+        } else {
+            format!("module {};\n{}", h, content)
+        });
+    }
+    Ok(())
+}
+
 /// Reads a project source file with async syntax desugared (salivo_frontend::desugar), so the
 /// imports it adds are resolved like the file's own.
 fn read_desugared(file: &Path) -> Result<String, CompilerError> {
-    let content = fs::read_to_string(file).map_err(CompilerError::from)?;
+    let content = salivo_common::source::read_source(file).map_err(CompilerError::from)?;
     salivo_frontend::desugar::desugar_async(&content)
         .map_err(|e| CompilerError::ParseError(vec![format!("{}: {}", file.display(), e)]))
 }
@@ -491,7 +570,7 @@ fn package_source(pkg: &Package, desugar: bool) -> Result<String, CompilerError>
         let content = if desugar {
             read_desugared(&file)?
         } else {
-            fs::read_to_string(&file).map_err(CompilerError::from)?
+            salivo_common::source::read_source(&file).map_err(CompilerError::from)?
         };
         let stem = file.file_stem().unwrap().to_str().unwrap();
         if !has_module_declaration(&content) {
@@ -565,6 +644,16 @@ fn get_legacy_source(file_path: &str) -> Result<(String, usize), CompilerError> 
         project_file_contents.push((file.clone(), content));
     }
 
+    // The package's own modules a single file imports (a test in tests/ imports src/ modules)
+    let own_modules = if entry_path.is_file() {
+        own_package_modules(&entry_path, &all_headers, true)?
+    } else {
+        Vec::new()
+    };
+    for m in &own_modules {
+        all_headers.extend(extract_header_imports(m));
+    }
+
     resolve_on_demand_headers(
         &all_headers,
         &std_dir,
@@ -572,6 +661,10 @@ fn get_legacy_source(file_path: &str) -> Result<(String, usize), CompilerError> 
         &mut loaded_modules,
         &mut combined,
     )?;
+    for m in &own_modules {
+        combined.push_str(m);
+        combined.push_str("\n\n");
+    }
 
     // 3. Append project files
     let header_lines = combined.lines().count();
@@ -762,7 +855,7 @@ pub fn build(
     let is_dir = p.is_dir();
 
     let entry_src = if p.is_file() {
-        fs::read_to_string(p).ok()
+        salivo_common::source::read_source(p).ok()
     } else {
         None
     };
@@ -819,16 +912,41 @@ pub fn build(
                 require_main(src, file)?;
             }
             let out_path = get_out_path(p);
-            match crate::stage3_driver::compile(
+            // A file that imports its own package's modules is compiled joined with them, as a
+            // package build does
+            let entry_abs = fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+            let own_modules = match entry_src.as_deref() {
+                Some(src) => own_package_modules(&entry_abs, &extract_header_imports(src), false)?,
+                None => Vec::new(),
+            };
+            let joined = if own_modules.is_empty() {
+                None
+            } else {
+                let mut src = own_modules.join("\n\n");
+                src.push_str("\n\n");
+                let entry = entry_src.as_deref().unwrap_or_default();
+                if !has_module_declaration(entry) {
+                    src.push_str("module main;\n");
+                }
+                src.push_str(entry);
+                let path = out_path.with_extension("stage3.sal");
+                fs::write(&path, &src).map_err(CompilerError::IoError)?;
+                Some(path)
+            };
+            let outcome = crate::stage3_driver::compile(
                 &tools,
-                p,
+                joined.as_deref().unwrap_or(p),
                 &out_path,
                 &find_std_dir(),
                 opt_level,
                 native_cpu,
                 keep_temp,
                 verbose,
-            )? {
+            );
+            if let (Some(path), false) = (&joined, keep_temp) {
+                let _ = fs::remove_file(path);
+            }
+            match outcome? {
                 Stage3Outcome::Built => return Ok(()),
                 Stage3Outcome::Unsupported(reason) => {
                     return Err(CompilerError::BackendError(format!(
@@ -1480,5 +1598,94 @@ fn browser_api_use(src: &str) -> Option<&'static str> {
         Some("a browser intrinsic (rtbr*)")
     } else {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("salivo_cmd_{}_{}", name, std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn touch(path: &Path, text: &str) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+
+    #[test]
+    fn discover_skips_scaffold_folders_only_at_the_package_root() {
+        let root = scratch("discover");
+        for keep in [
+            "src/build/gen.sal",
+            "src/main.sal",
+            "src/net/http.sal",
+            "src/tests/deep.sal",
+        ] {
+            touch(&root.join(keep), "");
+        }
+        for skip in [
+            "tests/a_test.sal",
+            "examples/ex.sal",
+            "bench/b.sal",
+            "benches/b.sal",
+            "build/gen.sal",
+            "src/target/t.sal",
+            "target/t.sal",
+            "packages/p.sal",
+            ".hidden/h.sal",
+        ] {
+            touch(&root.join(skip), "");
+        }
+        let found: Vec<String> = discover_project_files(&root)
+            .unwrap()
+            .iter()
+            .map(|p| {
+                p.strip_prefix(&root)
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/")
+            })
+            .collect();
+        assert_eq!(
+            found,
+            [
+                "src/build/gen.sal",
+                "src/main.sal",
+                "src/net/http.sal",
+                "src/tests/deep.sal"
+            ]
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_package_test_imports_its_own_modules() {
+        let root = scratch("ownmods");
+        touch(&root.join("salivo.toml"), "[package]\nname = \"demo\"\n");
+        touch(&root.join("src/main.sal"), "module demo;\n");
+        touch(
+            &root.join("src/util.sal"),
+            "module demo.util;\n><demo.deep.leaf::{leaf};\n",
+        );
+        touch(&root.join("src/deep/leaf.sal"), "module demo.deep.leaf;\n");
+        let test = root.join("tests/u_test.sal");
+        touch(&test, "");
+        let headers = |names: &[&str]| names.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let mods = own_package_modules(
+            &test,
+            &headers(&["demo.util", "demo", "demo.main", "demo.gone", "other.util"]),
+            false,
+        )
+        .unwrap();
+        // dependencies first; `demo` and `demo.main` (src/main.sal) and other packages are not imported
+        assert_eq!(mods.len(), 2);
+        assert!(mods[0].starts_with("module demo.deep.leaf;"));
+        assert!(mods[1].starts_with("module demo.util;"));
+        let _ = fs::remove_dir_all(&root);
     }
 }

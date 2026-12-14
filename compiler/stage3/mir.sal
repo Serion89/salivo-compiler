@@ -696,6 +696,8 @@ pub func classifyProducer(items: Vec<HirItem>, root_idx: int, lower_bound: int, 
         return producerIdentifier();
     }
     if (root.op == "get_field") {
+        // a moved read hands over what it read; any other field read aliases the holder's storage
+        if (isMovedFieldRead(root)) { return producerOwned(); }
         return producerBorrowed();
     }
     let roots = hirOperandRoots(items, root_idx, lower_bound);
@@ -748,6 +750,16 @@ pub func classifyProducer(items: Vec<HirItem>, root_idx: int, lower_bound: int, 
         return producerOwned();
     }
     if (isWrapperBuiltin(root.name)) {
+        // some/ok/err own what they wrap: a payload borrowed from other storage makes the wrapper borrowed too
+        // (the shell is destroyed with its payload, so owning a borrowed payload frees it twice)
+        let mut wi = 0;
+        while (wi < r_len) {
+            let payload_root = get<int>(roots, wi);
+            if (hirMayCarryHandle(get<HirItem>(items, payload_root)) && !operandIsOwned(items, payload_root, lower_bound, locals, fresh)) {
+                return producerBorrowed();
+            }
+            wi = wi + 1;
+        }
         return producerOwned();
     }
     if (isFreshResultBuiltin(root.name) || (lookupOr<string, int>(fresh, root.name, 0) == 1 && isConcreteOwningType(root.target_type))) {
@@ -785,6 +797,9 @@ pub func hirExprEscapable(items: Vec<HirItem>, root_idx: int, lower_bound: int, 
             return !loc.live;
         }
         return loc.escapable;
+    }
+    if (isMovedFieldRead(item)) {
+        return true;
     }
     if (item.op == "get_field" || item.op == "?" || isHirCallLike(item)) {
         let roots = hirOperandRoots(items, root_idx, lower_bound);
@@ -970,6 +985,115 @@ pub func collectShellOwners(items: Vec<HirItem>, root_idx: int, lower_bound: int
     return collectAliasedOwners(items, get<int>(roots, 0), lower_bound, locals, view_of, view_owner);
 }
 
+/// Root identifier of a field chain (`r.value.xs` -> `r`), or -1
+pub func fieldChainRoot(items: Vec<HirItem>, idx: int, lower_bound: int) -> int {
+    let mut cur = idx;
+    let mut hops = 0;
+    while (hops < 64) {
+        if (cur < lower_bound) { return 0 - 1; }
+        let item = get<HirItem>(items, cur);
+        if (isHirBareIdentifier(item)) { return cur; }
+        if (item.kind != HirItemKind::Expression || item.op != "get_field") { return 0 - 1; }
+        let roots = hirOperandRoots(items, cur, lower_bound);
+        if (veclen<int>(roots) == 0) { return 0 - 1; }
+        cur = get<int>(roots, 0);
+        hops = hops + 1;
+    }
+    return 0 - 1;
+}
+
+/// True for a field read that moves its value out of the holder (see fieldReadMovable): the reader clears the
+/// field, the value is owned by whatever receives it, and the holder's destructor skips it
+pub func isMovedFieldRead(item: HirItem) -> bool {
+    return item.kind == HirItemKind::Expression && item.op == "get_field" && item.is_desugared;
+}
+
+/// Consumer of the value at idx: the let (`let x = v`) or return that follows it directly, or the nearest later
+/// struct literal / some / ok / err taking it as an operand; -1 when it is consumed otherwise (a call that
+/// only borrows it, an operator, a further field access)
+pub func movingConsumerOf(items: Vec<HirItem>, idx: int, lower_bound: int) -> int {
+    let n = veclen<HirItem>(items);
+    if (idx + 1 >= n) { return 0 - 1; }
+    let next = get<HirItem>(items, idx + 1);
+    if (isHirLetBinding(next) && next.op == "=") { return idx + 1; }
+    if ((next.op == "return" || next.name == "return") && next.right_id > 0) { return idx + 1; }
+    let mut j = idx + 1;
+    while (j < n && j < idx + 400) {
+        let cand = get<HirItem>(items, j);
+        if (cand.kind == HirItemKind::Function) { return 0 - 1; }
+        if (cand.kind == HirItemKind::Expression && isHirCallLike(cand) && hirExprArity(cand) > 0) {
+            let roots = hirOperandRoots(items, j, lower_bound);
+            let mut ri = 0;
+            while (ri < veclen<int>(roots)) {
+                if (get<int>(roots, ri) == idx) {
+                    if (cand.op == "struct" || cand.item_type == "struct" || isWrapperBuiltin(cand.name)) { return j; }
+                    return 0 - 1;
+                }
+                ri = ri + 1;
+            }
+        }
+        j = j + 1;
+    }
+    return 0 - 1;
+}
+
+/// Field names from the identifier at `root` outward along the get_field chain that consumes it ("value.xs")
+pub func fieldPathFrom(items: Vec<HirItem>, root: int, lower_bound: int) -> string {
+    let n = veclen<HirItem>(items);
+    let mut path = "";
+    let mut cur = root;
+    while (cur + 1 < n) {
+        let nxt = get<HirItem>(items, cur + 1);
+        if (nxt.kind != HirItemKind::Expression || nxt.op != "get_field") { return path; }
+        let roots = hirOperandRoots(items, cur + 1, lower_bound);
+        if (veclen<int>(roots) == 0 || get<int>(roots, 0) != cur) { return path; }
+        path = path + "." + nxt.name;
+        cur = cur + 1;
+    }
+    return path;
+}
+
+/// True when the field read at idx may move its value out of its holder: it is a field of an owning local read
+/// as the whole initializer of a let, a returned value, or an operand of a struct literal / some / ok / err; the
+/// field owns resources; no later code in the function touches that field (or a part or the whole of the local
+/// through it) and no loop can run the read again for the same local.
+pub func fieldReadMovable(items: Vec<HirItem>, idx: int, lower_bound: int, locals: Vec<OwnedLocal>, loop_body_depth: int) -> bool {
+    let item = get<HirItem>(items, idx);
+    if (item.kind != HirItemKind::Expression || item.op != "get_field" || !item.requires_drop) { return false; }
+    let n = veclen<HirItem>(items);
+    // only the outermost field of a chain is read as a value
+    if (idx + 1 < n) {
+        let up = get<HirItem>(items, idx + 1);
+        if (up.kind == HirItemKind::Expression && up.op == "get_field") {
+            let up_roots = hirOperandRoots(items, idx + 1, lower_bound);
+            if (veclen<int>(up_roots) > 0 && get<int>(up_roots, 0) == idx) { return false; }
+        }
+    }
+    let base = fieldChainRoot(items, idx, lower_bound);
+    if (base < 0) { return false; }
+    let base_item = get<HirItem>(items, base);
+    let src = findOwnedLocal(locals, base_item.name);
+    if (src < 0) { return false; }
+    let loc = get<OwnedLocal>(locals, src);
+    if (!loc.owning || !loc.live || loc.dropped_fields != "") { return false; }
+    if (loop_body_depth > 0 && loc.depth < loop_body_depth) { return false; }
+    if (movingConsumerOf(items, idx, lower_bound) < 0) { return false; }
+    let my_path = fieldPathFrom(items, base, lower_bound);
+    let mut j = idx + 1;
+    while (j < n) {
+        let it = get<HirItem>(items, j);
+        if (it.kind == HirItemKind::Function) { return true; }
+        if (isHirBareIdentifier(it) && it.name == base_item.name) {
+            let other = fieldPathFrom(items, j, lower_bound);
+            let a = my_path + ".";
+            let b = other + ".";
+            if (startsWithText(a, b) || startsWithText(b, a)) { return false; }
+        }
+        j = j + 1;
+    }
+    return true;
+}
+
 pub func collectAliasedOwners(items: Vec<HirItem>, root_idx: int, lower_bound: int, locals: Vec<OwnedLocal>, view_of: Vec<int>, view_owner: Vec<int>) -> Vec<int> {
     let mut sources = vecNew<int>();
     if (root_idx < lower_bound) {
@@ -977,6 +1101,9 @@ pub func collectAliasedOwners(items: Vec<HirItem>, root_idx: int, lower_bound: i
     }
     let item = get<HirItem>(items, root_idx);
     if (item.kind != HirItemKind::Expression) {
+        return sources;
+    }
+    if (isMovedFieldRead(item)) {
         return sources;
     }
     if (isHirBareIdentifier(item)) {
@@ -1398,6 +1525,7 @@ pub func returnsOwnedValue(items: Vec<HirItem>, idx: int, lower_bound: int, loca
     if (idx < lower_bound) { return false; }
     let item = get<HirItem>(items, idx);
     if (item.kind != HirItemKind::Expression) { return false; }
+    if (isMovedFieldRead(item)) { return true; }
     if (item.op == "get_field" || item.op == "?") { return false; }
     if (isHirBareIdentifier(item)) {
         let src = findOwnedLocal(locals, item.name);
@@ -2559,6 +2687,36 @@ pub func lowerToMirPass(hir: HirProgram, summaries_in: HashMap<string, int>, qui
                     } else if (sub.op == "!" || sub.name == "!" || sub.op == "unary" || sub.item_type == "unary") {
                         e_kind = MirInstructionKind::UnaryOp;
                     }
+                    let mut moves_field = false;
+                    if (e_kind == MirInstructionKind::Load && !flow_dead && sub.requires_drop) {
+                        let mut loop_body_depth = 0;
+                        if (veclen<OwnershipLoopFrame>(loop_frames) > 0) {
+                            loop_body_depth = get<OwnershipLoopFrame>(loop_frames, veclen<OwnershipLoopFrame>(loop_frames) - 1).body_depth;
+                        }
+                        if (fieldReadMovable(hir.items, scan2, fn_lower_bound, owned, loop_body_depth)) {
+                            // the read takes the field out of its holder: the holder's destructor must skip it
+                            moves_field = true;
+                            set<HirItem>(hir.items, scan2, HirItem {
+                                id: sub.id,
+                                kind: sub.kind,
+                                name: sub.name,
+                                item_type: sub.item_type,
+                                is_desugared: true,
+                                parent_fn_id: sub.parent_fn_id,
+                                op: sub.op,
+                                int_val: sub.int_val,
+                                str_val: sub.str_val,
+                                left_id: sub.left_id,
+                                right_id: sub.right_id,
+                                target_type: sub.target_type,
+                                is_lvalue: sub.is_lvalue,
+                                is_move: sub.is_move,
+                                is_borrow: sub.is_borrow,
+                                requires_drop: sub.requires_drop,
+                                line: sub.line,
+                            });
+                        }
+                    }
                     let mut call_str = sub.name;
                     if (sub.item_type == "string" || sub.name == "string" || sub.op == "string") {
                         call_str = sub.str_val;
@@ -2664,6 +2822,9 @@ pub func lowerToMirPass(hir: HirProgram, summaries_in: HashMap<string, int>, qui
                     let mut e_op = sub.op;
                     if (tmp_marker != "") {
                         e_op = "tmp:" + tmp_marker;
+                    }
+                    if (moves_field) {
+                        e_op = "get_field:move";
                     }
                     let e_inst = MirInstruction {
                         id: mir_inst_id,
