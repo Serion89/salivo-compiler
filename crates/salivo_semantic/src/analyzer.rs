@@ -6170,7 +6170,11 @@ impl<'a> SemanticAnalyzer<'a> {
                 break;
             }
             if !i.trait_name.is_empty() && other.trait_name == i.trait_name {
+                // `other` may be in a module whose types this one does not import: not an error here,
+                // its own visit reports a type that really is unknown
+                let reported = self.errors.len();
                 let other_ty = self.resolve_type(&other.target_type);
+                self.errors.truncate(reported);
                 if other_ty == target_ty {
                     self.report_error(
                         SemanticErrorKind::ConflictingImplementations {

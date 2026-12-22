@@ -1,7 +1,7 @@
 module compiler.stage3.backend;
 // SPDX-License-Identifier: FSL-1.1-ALv2
 
-><compiler.stage3.native.kiln::{kilnBuildExe, kilnBuildElfObject, kilnMuslDirs, kilnLinkElf, kilnBuildMachoObject, kilnMacosArch, kilnMacosTbdPaths, kilnLinkMacho};
+><compiler.stage3.native.kiln::{kilnBuildExe, kilnBuildElfObject, kilnMuslDirs, kilnGlibcDirs, kilnLinkElf, kilnBuildMachoObject, kilnMacosArch, kilnMacosTbdPaths, kilnLinkMacho};
 ><salivo.std.core::{Option, some, none, outln, panic};
 ><salivo.std.fs::{pathExists, pathJoin, removeFile};
 ><salivo.std.io::{readStr, writeStr, appendStr};
@@ -11,7 +11,7 @@ module compiler.stage3.backend;
 ><salivo.std.mem::{readi64, activeAllocations, arenaMark, arenaReset, scratchCacheClear, scratchCacheGet, scratchCachePut};
 ><compiler.stage3.ssa::{SsaProgram, SsaInstruction, SsaFunction, findInstructionIndexById, isWrappingFunction};
 ><compiler.stage3.tokens::{intToStr, strConcat};
-><compiler.stage3.semantic::{isOwnedTextType, getPrimitiveTypeSize, getPrimitiveTypeAlign, StructLayout, FieldDef, StructDef, findStructDef, findFieldDefIndex, DropPlan, DropKind, resolveDropPlan, getDropFunctionName, getPartialDropFunctionName, canonicalTypeName, splitGenericArgs, runtimeIntrinsicPart, rtmField, rtmRegistryEntry, rtmExtKey, isDropType, mangleTypeForSymbol, lastGenericArg, strToIntSimple};
+><compiler.stage3.semantic::{isScalarCloneType, isOwnedTextType, getPrimitiveTypeSize, getPrimitiveTypeAlign, StructLayout, FieldDef, StructDef, findStructDef, findFieldDefIndex, DropPlan, DropKind, resolveDropPlan, getDropFunctionName, getPartialDropFunctionName, canonicalTypeName, splitGenericArgs, runtimeIntrinsicPart, rtmField, rtmRegistryEntry, rtmExtKey, isDropType, mangleTypeForSymbol, lastGenericArg, strToIntSimple};
 
 /// Backend Artifact produced by native emission
 pub struct BackendArtifact {
@@ -1073,11 +1073,6 @@ pub func resolveStructTypeForInstruction(
             return target_inst.callee;
         }
     }
-    if (target_inst.type_name != "" && target_inst.type_name != "expr" && target_inst.type_name != "stmt" && target_inst.type_name != "var" && target_inst.type_name != "int" && target_inst.type_name != "i64" && target_inst.type_name != "void") {
-        if (findStructDef(struct_defs, target_inst.type_name) >= 0) {
-            return target_inst.type_name;
-        }
-    }
     let base_id = target_inst.dest_var;
     if (base_id > 0) {
         let n = veclen<SsaInstruction>(instructions);
@@ -1142,6 +1137,11 @@ pub func resolveStructTypeForInstruction(
         }
     }
     if (target_inst.str_val != "") {
+        // The access's own type is the type of the field, not of the object: it only decides when the object is unknown
+        let own_def = findStructDef(struct_defs, target_inst.type_name);
+        if (own_def >= 0 && findFieldDefIndex(get<StructDef>(struct_defs, own_def), target_inst.str_val) >= 0) {
+            return target_inst.type_name;
+        }
         let mut match_name = "";
         let mut match_count = 0;
         let s_len = veclen<StructDef>(struct_defs);
@@ -2316,6 +2316,22 @@ pub func emitInstruction(inst: SsaInstruction, ret_type: string, fn_base_id: int
         let sf_ir = coerce_ir + prefix_ir +
             "  %sf_p_" + id_str + " = inttoptr i64 %v_" + dest_str + " to ptr\n" +
             "  %sf_" + id_str + " = getelementptr inbounds i8, ptr %sf_p_" + id_str + ", i64 " + off_str + "\n";
+        if (inst.op3 == 0 - 4 && f_llvm_ty == "i64" && !isValueElemType(fdef.type_name, struct_defs, drop_types)) {
+            // An owned value replaces the one in the field: the old one is destroyed after the store unless it is the same handle
+            // (a destructor ignores 0)
+            let old_s = "%sf_old_" + id_str;
+            let vp = findInstructionIndexById(instructions, inst.op2);
+            if (vp >= 0 && get<SsaInstruction>(instructions, vp).opcode == "call" && startsWithType(get<SsaInstruction>(instructions, vp).callee, "rtnclone__")) {
+                // the new value carries an owner of its own, even when it is the same shared object: the old owner always ends
+                return sf_ir + "  " + old_s + " = load i64, ptr %sf_" + id_str + "\n" +
+                    "  store i64 " + val_s + ", ptr %sf_" + id_str + "\n" + emitHandleDestroy(old_s, fdef.type_name, "sf_dd_" + id_str);
+            }
+            return sf_ir + "  " + old_s + " = load i64, ptr %sf_" + id_str + "\n" +
+                "  store i64 " + val_s + ", ptr %sf_" + id_str + "\n" +
+                "  %sf_same_" + id_str + " = icmp eq i64 " + old_s + ", " + val_s + "\n" +
+                "  %sf_sel_" + id_str + " = select i1 %sf_same_" + id_str + ", i64 0, i64 " + old_s + "\n" +
+                emitHandleDestroy("%sf_sel_" + id_str, fdef.type_name, "sf_dd_" + id_str);
+        }
         if (inst.op3 < 0) {
             // A nested struct field owns its object: store a copy (or take over a fresh one), and an
             // assignment frees the object it replaces (markNestedFieldOps; literals have field indexes)
@@ -2460,6 +2476,23 @@ pub func emitInstruction(inst: SsaInstruction, ret_type: string, fn_base_id: int
             discard_after = emitDiscardDrops(inst, instructions, base_callee, args_str, false);
         }
         let temp_after = emitTempArgDrops(temp_drops, inst.id);
+        let mix_mask = mixMarkerMask(inst.nest_ty);
+        if (mix_mask > 0) {
+            // A MIX call the caller owns: the result is the callee's new value or one of the arguments in the mask,
+            // replaced right here, before the call's owned temporaries are destroyed, by a second owner of it
+            let mix_ty = mixMarkerType(inst.nest_ty);
+            if (llvm_call_ret != "i64" || inst.nest != 0 || !isSharableType(mix_ty, struct_defs, drop_types)) {
+                reportBackendError("BE027", "MIX result of '" + inst.callee + "' (" + mix_ty + ") cannot be copied or shared");
+                return "";
+            }
+            let mix_ir = emitMixResultCopy(inst.id, mix_mask, mix_ty, args_str);
+            if (mix_ir == "") {
+                reportBackendError("BE027", "MIX result of '" + inst.callee + "' cannot be compared with its arguments");
+                return "";
+            }
+            return coerce_prefix + prefix_call + discard_before + "  %mxr_" + intToStr(inst.id) + " = call i64 @" + call_target + "(" + args_str + ")\n" +
+                mix_ir + discard_after + coerce_suffix + temp_after;
+        }
         if (llvm_call_ret == "void") {
             return coerce_prefix + prefix_call + nest_prefix + discard_before + "  call void @" + call_target + "(" + args_str + ")\n" + discard_after + coerce_suffix + temp_after;
         }
@@ -2485,6 +2518,16 @@ pub func emitInstruction(inst: SsaInstruction, ret_type: string, fn_base_id: int
             return "";
         }
         let d_id = intToStr(inst.id);
+        if (inst.op2 > 0) {
+            // `x = f(x)` with a MIX f: the old value is destroyed only when the new one (op2) is another object;
+            // the destructor takes null as nothing to destroy
+            return "  ; drop " + inst.str_val + ": " + inst.type_name + " unless kept\n" +
+                "  %dh_" + d_id + " = load i64, ptr %slot_" + inst.str_val + "\n" +
+                "  %dk_" + d_id + " = icmp eq i64 %dh_" + d_id + ", %v_" + intToStr(inst.op2) + "\n" +
+                "  %dq_" + d_id + " = select i1 %dk_" + d_id + ", i64 0, i64 %dh_" + d_id + "\n" +
+                "  %dp_" + d_id + " = inttoptr i64 %dq_" + d_id + " to ptr\n" +
+                "  call void @" + inst.callee + "(ptr %dp_" + d_id + ")\n";
+        }
         return "  ; drop " + inst.str_val + ": " + inst.type_name + "\n" +
             "  %dh_" + d_id + " = load i64, ptr %slot_" + inst.str_val + "\n" +
             "  %dp_" + d_id + " = inttoptr i64 %dh_" + d_id + " to ptr\n" +
@@ -2930,8 +2973,9 @@ pub func getRuntimeHeader(is_windows: bool, target_triple: string) -> string {
     ir = ir + "  %tg_int = sub i64 %a, 8\n";
     ir = ir + "  %tg_p = inttoptr i64 %tg_int to ptr\n";
     ir = ir + "  %tg = load i64, ptr %tg_p\n";
-    ir = ir + "  %tg_hi = and i64 %tg, -32\n";
-    ir = ir + "  %is_fl = icmp eq i64 %tg_hi, 6491925573197420096\n";
+    // bits 5..31 count the extra owners of a shared object (emitShareHelpers)
+    ir = ir + "  %tg_hi = and i64 %tg, -4294967296\n";
+    ir = ir + "  %is_fl = icmp eq i64 %tg_hi, 6491925569930788864\n";
     ir = ir + "  br i1 %is_fl, label %yes, label %hdr_chk\n";
     ir = ir + "yes:\n";
     ir = ir + "  ret i64 1\n";
@@ -2963,20 +3007,38 @@ pub func getRuntimeHeader(is_windows: bool, target_triple: string) -> string {
     ir = ir + "check_hdr:\n";
     ir = ir + "  %tg_p = getelementptr i8, ptr %p, i64 -8\n";
     ir = ir + "  %tg = load i64, ptr %tg_p\n";
-    ir = ir + "  %tg_hi = and i64 %tg, -32\n";
-    ir = ir + "  %is_fl = icmp eq i64 %tg_hi, 6491925573197420096\n";
-    ir = ir + "  br i1 %is_fl, label %fl_free, label %hdr_path\n";
+    // bits 5..31 count the extra owners of a shared object (emitShareHelpers)
+    ir = ir + "  %tg_hi = and i64 %tg, -4294967296\n";
+    ir = ir + "  %is_fl = icmp eq i64 %tg_hi, 6491925569930788864\n";
+    // SALIVO_HEAP_CHECK=1 while compiling: a freed block is filled with 0xDD and never reused, and
+    // freeing it again stops the program. SALIVO_HEAP_CHECK=keep: a freed block keeps its contents and is
+    // never reused (what the program prints without any effect of its frees; scripts/fuzz_owners.py)
+    let heap_check = env("SALIVO_HEAP_CHECK", "") != "" && !wasm;
+    let heap_poison = env("SALIVO_HEAP_CHECK", "") == "1" && !wasm;
+    if (heap_poison) {
+        ir = ir + "  br i1 %is_fl, label %fl_free, label %dead_chk\n";
+        ir = ir + "dead_chk:\n  %is_dead = icmp eq i64 %tg, 1311768467463790320\n  br i1 %is_dead, label %dead, label %hdr_path\n";
+        ir = ir + "dead:\n  %dead_msg = ptrtoint ptr @.str_salivo_freed_twice to i64\n  %dead_r = call i64 @panic(i64 %dead_msg)\n  unreachable\n";
+    } else {
+        ir = ir + "  br i1 %is_fl, label %fl_free, label %hdr_path\n";
+    }
     ir = ir + "fl_free:\n";
-    ir = ir + "  store i64 0, ptr %tg_p\n";
+    if (heap_poison) { ir = ir + "  store i64 1311768467463790320, ptr %tg_p\n"; } else { ir = ir + "  store i64 0, ptr %tg_p\n"; }
     ir = ir + "  %fk = and i64 %tg, 31\n";
     // Counter first, in the block that touches the free list (one thread-local base, no merged tail)
     ir = ir + "  %fc = load atomic i64, ptr @salivo_ac_local monotonic, align 8\n";
     ir = ir + "  %fn = sub i64 %fc, 1\n";
     ir = ir + "  store atomic i64 %fn, ptr @salivo_ac_local monotonic, align 8\n";
-    ir = ir + "  %fslot = getelementptr [32 x ptr], ptr @salivo_fl, i64 0, i64 %fk\n";
-    ir = ir + "  %fhead = load ptr, ptr %fslot\n";
-    ir = ir + "  store ptr %fhead, ptr %p\n";
-    ir = ir + "  store ptr %p, ptr %fslot\n";
+    if (heap_check) {
+        // the size of class k, the inverse of the class computation in salivo_str_alloc
+        ir = ir + "  %hk = add i64 %fk, 5\n  %he = lshr i64 %hk, 1\n  %hh = and i64 %hk, 1\n  %he1 = sub i64 %he, 1\n  %hm = add i64 %hh, 3\n  %hcap = shl i64 %hm, %he1\n";
+        if (heap_poison) { ir = ir + "  call void @llvm.memset.p0.i64(ptr %p, i8 -35, i64 %hcap, i1 false)\n"; }
+    } else {
+        ir = ir + "  %fslot = getelementptr [32 x ptr], ptr @salivo_fl, i64 0, i64 %fk\n";
+        ir = ir + "  %fhead = load ptr, ptr %fslot\n";
+        ir = ir + "  store ptr %fhead, ptr %p\n";
+        ir = ir + "  store ptr %p, ptr %fslot\n";
+    }
     ir = ir + "  ret void\n";
     ir = ir + "hdr_path:\n";
     ir = ir + "  %hdr_int = sub i64 %p_int, 48\n";
@@ -3153,6 +3215,12 @@ pub func getRuntimeHeader(is_windows: bool, target_triple: string) -> string {
     // A new Vec with the same 8-byte element slots (elements that own nothing: numbers, bools, strings)
     // A String's deep copy (raw-memory struct I/O): a new header and a NUL-terminated copy of its bytes
     ir = ir + "define i64 @rtstringclone(i64 %s) {\nentry:\n  %is_null = icmp eq i64 %s, 0\n  br i1 %is_null, label %sc_null, label %sc_copy\nsc_null:\n  ret i64 0\nsc_copy:\n  %p = inttoptr i64 %s to ptr\n  %buf = load ptr, ptr %p\n  %lp = getelementptr inbounds i64, ptr %p, i64 1\n  %len = load i64, ptr %lp\n  %cap = add i64 %len, 1\n  %nb = call ptr @salivo_alloc(i64 %cap, i64 1)\n  call void @llvm.memcpy.p0.p0.i64(ptr %nb, ptr %buf, i64 %len, i1 false)\n  %end = getelementptr inbounds i8, ptr %nb, i64 %len\n  store i8 0, ptr %end\n  %nbi = ptrtoint ptr %nb to i64\n  %h = call i64 @salivo_string_make(i64 %nbi, i64 %len, i64 %cap)\n  ret i64 %h\n}\n\n";
+    // the borrowed form of a slot struct copy (markNestedFieldOps): the value itself
+    ir = ir + "define i64 @rtnown(i64 %v) alwaysinline {\n  ret i64 %v\n}\n\n";
+    // what own.X holds after X's value moved out (nothing when X held it), and after `x = f(x)` (the same as before
+    // when f returned x's old value, else the new one)
+    ir = ir + "define i64 @rtnkeep(i64 %x, i64 %own) alwaysinline {\n  %e = icmp eq i64 %x, %own\n  %r = select i1 %e, i64 0, i64 %own\n  ret i64 %r\n}\n\n";
+    ir = ir + "define i64 @rtnpick(i64 %new, i64 %old, i64 %own) alwaysinline {\n  %e = icmp eq i64 %new, %old\n  %r = select i1 %e, i64 %own, i64 %new\n  ret i64 %r\n}\n\n";
     ir = ir + "define i64 @rtvecclone(i64 %vec) {\nentry:\n  %is_null = icmp eq i64 %vec, 0\n  br i1 %is_null, label %vc_null, label %vc_copy\nvc_null:\n  ret i64 0\nvc_copy:\n  %len = call i64 @veclen(i64 %vec)\n  %new = call i64 @vecCap(i64 %len)\n  br label %vc_loop\nvc_loop:\n  %i = phi i64 [ 0, %vc_copy ], [ %i2, %vc_body ]\n  %r = phi i64 [ %new, %vc_copy ], [ %r2, %vc_body ]\n  %more = icmp slt i64 %i, %len\n  br i1 %more, label %vc_body, label %vc_done\nvc_body:\n  %e = call i64 @salivo_vec_get(i64 %vec, i64 %i)\n  %r2 = call i64 @push(i64 %r, i64 %e)\n  %i2 = add i64 %i, 1\n  br label %vc_loop\nvc_done:\n  ret i64 %r\n}\n\n";
     // string elements: 8-byte handles (a string stored anywhere has escaped and is never freed)
     ir = ir + "define i64 @rtmemreadvalstr(i64 %a, i64 %o) {\n  %b = inttoptr i64 %a to ptr\n  %p = getelementptr inbounds i8, ptr %b, i64 %o\n  %v = load i64, ptr %p\n  ret i64 %v\n}\n\n";
@@ -4622,6 +4690,7 @@ pub func getCoreAndIoRuntime(is_windows: bool) -> string {
 /// The OS page layer itself (salivo_os_*) is std/runtime/os*.sal.
 pub func getRuntimeModuleGlobalsIr() -> string {
     let mut ir = "@.str_salivo_oom = private unnamed_addr constant [14 x i8] c\"out of memory\\00\"\n";
+    ir = ir + "@.str_salivo_freed_twice = private unnamed_addr constant [25 x i8] c\"heap check: freed twice\\0A\\00\"\n";
     let reg = env("SALIVO_RT_TLS", "");
     let n = len(reg);
     let mut i = 0;
@@ -4706,7 +4775,7 @@ pub func collectRequiredDropPlans(ssa: SsaProgram, drop_types: HashMap<string, i
         let n = veclen<SsaInstruction>(ssa_fn.instructions);
         let mut i = 0;
         while (i < n) {
-            if (get<SsaInstruction>(ssa_fn.instructions, i).opcode == "call" || get<SsaInstruction>(ssa_fn.instructions, i).opcode == "drop_glue" || get<SsaInstruction>(ssa_fn.instructions, i).opcode == "drop_field") {
+            if (get<SsaInstruction>(ssa_fn.instructions, i).opcode == "call" || get<SsaInstruction>(ssa_fn.instructions, i).opcode == "drop_glue" || get<SsaInstruction>(ssa_fn.instructions, i).opcode == "drop_field" || get<SsaInstruction>(ssa_fn.instructions, i).opcode == "set_field") {
                 let inst = get<SsaInstruction>(ssa_fn.instructions, i);
                 if (inst.opcode == "call" && dropSuffixOf(inst.callee) != "") {
                     let discarded = discardedElementTypes(inst, ssa_fn.instructions);
@@ -4717,6 +4786,19 @@ pub func collectRequiredDropPlans(ssa: SsaProgram, drop_types: HashMap<string, i
                         queue_roots = push<int>(queue_roots, 0);
                         queue_exclusions = push<string>(queue_exclusions, "");
                         di = di + 1;
+                    }
+                }
+                if (inst.opcode == "set_field" && inst.op3 == 0 - 4) {
+                    let sf_struct = resolveStructTypeForInstruction(ssa_fn.instructions, ssa.functions, ssa_fn.param_names, ssa_fn.param_types, struct_defs, inst, fn_index);
+                    let sf_idx = findStructDef(struct_defs, sf_struct);
+                    if (sf_idx >= 0) {
+                        let sf_def = get<StructDef>(struct_defs, sf_idx);
+                        let sf_fi = findFieldDefIndex(sf_def, inst.str_val);
+                        if (sf_fi >= 0) {
+                            queue = push<string>(queue, canonicalTypeName(get<FieldDef>(sf_def.fields, sf_fi).type_name));
+                            queue_roots = push<int>(queue_roots, 1);
+                            queue_exclusions = push<string>(queue_exclusions, "");
+                        }
                     }
                 }
                 if (inst.opcode == "drop_glue" || inst.opcode == "drop_field") {
@@ -4731,7 +4813,7 @@ pub func collectRequiredDropPlans(ssa: SsaProgram, drop_types: HashMap<string, i
             }
             i = i + 1;
         }
-        let temp_drops = collectTempArgDrops(ssa_fn.instructions, ssa.functions, drop_types, fn_index);
+        let temp_drops = collectTempArgDrops(ssa_fn.instructions);
         let mut ti = 0;
         while (ti < n) {
             let entry = lookupOr<int, string>(temp_drops, get<SsaInstruction>(ssa_fn.instructions, ti).id, "");
@@ -4881,7 +4963,9 @@ func childNeedsDrop(child_type: string, drop_types: HashMap<string, int>, struct
 /// Generates the LLVM definition of one typed destructor. Every destructor takes the object pointer
 /// (`ptr %value`), destroys exactly the resources its concrete type owns, then releases the object.
 /// A null handle denotes an empty value and owns nothing.
-pub func emitDropDestructor(plan: DropPlan, drop_types: HashMap<string, int>, struct_defs: Vec<StructDef>) -> string {
+/// `shared`: the types whose objects may have several owners (collectSharedTypes); their destructor only gives up
+/// one owner while others remain.
+pub func emitDropDestructor(plan: DropPlan, drop_types: HashMap<string, int>, struct_defs: Vec<StructDef>, shared: HashMap<string, int>) -> string {
     let mut ir = "; Destructor for " + plan.type_name + "\n";
     if (plan.excluded_fields != "") {
         ir = "; Destructor for " + plan.type_name + " without fields already dropped: " + plan.excluded_fields + "\n";
@@ -4889,7 +4973,15 @@ pub func emitDropDestructor(plan: DropPlan, drop_types: HashMap<string, int>, st
     ir = ir + "define void @" + plan.destructor_name + "(ptr %value) {\n";
     ir = ir + "entry:\n";
     ir = ir + "  %is_empty = icmp eq ptr %value, null\n";
-    ir = ir + "  br i1 %is_empty, label %done, label %destroy\n";
+    if (has<string, int>(shared, plan.type_name)) {
+        ir = ir + "  br i1 %is_empty, label %done, label %owners\n";
+        ir = ir + "owners:\n";
+        ir = ir + "  %others = call i64 @__salivo_unshare(ptr %value)\n";
+        ir = ir + "  %has_others = icmp ne i64 %others, 0\n";
+        ir = ir + "  br i1 %has_others, label %done, label %destroy\n";
+    } else {
+        ir = ir + "  br i1 %is_empty, label %done, label %destroy\n";
+    }
     ir = ir + "destroy:\n";
 
     if (plan.kind == DropKind::OwnedString) {
@@ -5368,6 +5460,7 @@ pub func emitLlvmIrToFile(ssa_in: SsaProgram, struct_defs: Vec<StructDef>, drop_
     let plain_facts = computePlainEscapeFacts(ssa.functions, struct_defs, drop_types);
     let borrow_params = planBorrowOnlyParams(ssa.functions);
     let drop_plans = collectRequiredDropPlans(ssa, drop_types, struct_defs, plain_facts.fn_index);
+    let shared_types = collectSharedTypes(ssa.functions, struct_defs, drop_types);
     let plan_count = veclen<DropPlan>(drop_plans);
     let mut dp_idx = 0;
     while (dp_idx < plan_count) {
@@ -5377,13 +5470,14 @@ pub func emitLlvmIrToFile(ssa_in: SsaProgram, struct_defs: Vec<StructDef>, drop_
             backend_errors = backend_errors + 1;
         } else {
             let dp_arena = arenaMark();
-            beIrOut(llf, emitDropDestructor(plan, drop_types, struct_defs));
+            beIrOut(llf, emitDropDestructor(plan, drop_types, struct_defs, shared_types));
             arenaReset(dp_arena);
         }
         dp_idx = dp_idx + 1;
     }
     let nested_arena = arenaMark();
     beIrOut(llf, emitNestedStructHelpers(struct_defs, drop_types));
+    beIrOut(llf, emitSlotCloneHelpers(ssa_prog.functions, struct_defs, drop_types));
     arenaReset(nested_arena);
     // Release unified instruction list now that string literals and drop plans are resolved
     ssa_prog = SsaProgram {
@@ -5426,10 +5520,10 @@ pub func emitLlvmIrToFile(ssa_in: SsaProgram, struct_defs: Vec<StructDef>, drop_
             let mut dst = dbgStart(dbg_on, ssa_fn.name, fn_insts, dbg_next);
             let mut fn_ir = dbgHeader(dst, fn_header);
             let fn_use_counts = buildValueUseCounts(fn_insts);
-            let fn_temp_drops = collectTempArgDrops(fn_insts, ssa_prog.functions, drop_types, plain_facts.fn_index);
+            let fn_temp_drops = collectTempArgDrops(fn_insts);
             let fn_plain = planPlainFrees(ssa_fn, fn_insts, plain_facts, ssa_prog.functions, struct_defs, drop_types);
             let fn_owned = planOwnedStringBindings(fn_insts, borrow_params, plainFreedNames(fn_plain, fn_insts), fn_plain.ret_clones);
-            fn_ir = strConcat(fn_ir, dbgTag(dst, emitOwnedFlags(fn_insts, fn_owned)));
+            fn_ir = strConcat(fn_ir, dbgTag(dst, emitOwnedFlags(fn_insts, fn_owned) + emitOwnSlots(fn_plain)));
             let f_inst_len = veclen<SsaInstruction>(fn_insts);
             let mut fn_base_id = 0;
             if (f_inst_len > 0) {
@@ -5462,16 +5556,25 @@ pub func emitLlvmIrToFile(ssa_in: SsaProgram, struct_defs: Vec<StructDef>, drop_
                     let ret_clone = inst.opcode == "ret" && has<int, int>(fn_plain.ret_clones, inst.id);
                     if (ret_clone) {
                         // copied before any free below can release what it borrows from
-                        inst_ir = "  %rcl_" + intToStr(inst.id) + " = call i64 @salivo_str_clone(i64 %v_" + intToStr(inst.op1) + ")\n";
+                        inst_ir = "  %rcl_" + intToStr(inst.id) + " = call i64 @" + nestedCloneName(canonicalTypeName(ssa_fn.return_type)) + "(i64 %v_" + intToStr(inst.op1) + ")\n";
                     }
                     if (inst.opcode == "ret") {
                         inst_ir = appendIr(inst_ir, emitOwnedBeforeReturn(intToStr(inst.id), fn_owned, fn_insts));
                     }
                     inst_ir = appendIr(inst_ir, emitOwnedBeforeStore(inst, fn_owned));
+                    if (inst.opcode == "ret") {
+                        inst_ir = appendIr(inst_ir, emitOwnSlotReturn(fn_plain, inst, intToStr(inst.id), struct_defs, drop_types));
+                    }
+                    inst_ir = appendIr(inst_ir, emitOwnSlotStore(fn_plain, inst, struct_defs, drop_types));
                     inst_ir = appendIr(inst_ir, emitPlainFreesBefore(fn_plain, inst, true, struct_defs, drop_types));
                     let mut piece = emitInstruction(inst, ssa_fn.return_type, fn_base_id, ssa_prog.functions, fn_insts, ssa_fn.param_names, ssa_fn.param_types, struct_defs, fn_use_counts, fn_temp_drops, plain_facts.fn_index, drop_types);
                     if (ret_clone) {
                         piece = replaceFirstText(piece, "ret i64 %v_" + intToStr(inst.op1) + "\n", "ret i64 %rcl_" + intToStr(inst.id) + "\n");
+                    } else if (inst.opcode == "ret" && fn_plain.returns_fresh && has<int, string>(fn_plain.ret_take, inst.id)) {
+                        piece = replaceFirstText(piece, "ret i64 %v_" + intToStr(inst.op1) + "\n", "ret i64 %rto_" + intToStr(inst.id) + "\n");
+                    }
+                    if (lookupOr<int, int>(fn_plain.own_store, inst.id, 0) == 2) {
+                        piece = replaceFirstText(piece, "store i64 %v_" + intToStr(inst.op1) + ",", "store i64 %ocp_" + intToStr(inst.id) + ",");
                     }
                     if (piece == "") {
                         reportBackendError("BE019", "cannot emit instruction " + intToStr(inst.id) + " (" + inst.opcode + ") in " + ssa_fn.name);
@@ -5484,6 +5587,11 @@ pub func emitLlvmIrToFile(ssa_in: SsaProgram, struct_defs: Vec<StructDef>, drop_
                         inst_ir = appendIr(inst_ir, piece);
                     } else {
                         inst_ir = appendIr(inst_ir, piece);
+                        if (inst.opcode == "call" && has<int, string>(fn_plain.ret_take, inst.id)) {
+                            // the binding's value now belongs to the wrapper this call built: its own slot lets go
+                            inst_ir = appendIr(inst_ir, "  store i64 0, ptr %opl_" + lookupOr<int, string>(fn_plain.ret_take, inst.id, "") + "\n");
+                        }
+                        inst_ir = appendIr(inst_ir, emitOwnTempStore(fn_plain, inst, struct_defs, drop_types));
                         inst_ir = appendIr(inst_ir, emitPlainTempFrees(fn_plain, inst.id, struct_defs, drop_types));
                     }
                     inst_ir = appendIr(inst_ir, emitOwnedAfterStore(inst, fn_insts, fn_owned));
@@ -5506,6 +5614,7 @@ pub func emitLlvmIrToFile(ssa_in: SsaProgram, struct_defs: Vec<StructDef>, drop_
                 if (llvm_ret == "void") {
                     fn_ir = strConcat(fn_ir, dbgTag(dst, emitOwnedBeforeReturn("impl", fn_owned, fn_insts)));
                     fn_ir = strConcat(fn_ir, dbgTag(dst, emitPlainBindingFrees(fn_plain.ret_frees, "pe", struct_defs, drop_types)));
+                    if (f_inst_len > 0) { fn_ir = strConcat(fn_ir, dbgTag(dst, emitOwnSlotReturn(fn_plain, get<SsaInstruction>(fn_insts, 0), "impl", struct_defs, drop_types))); }
                     fn_ir = strConcat(fn_ir, dbgTag(dst, "  ret void\n"));
                 } else {
                     reportBackendError("BE005", "non-void function missing return terminator: " + ssa_fn.name);
@@ -5544,7 +5653,7 @@ pub func emitLlvmIrToFile(ssa_in: SsaProgram, struct_defs: Vec<StructDef>, drop_
     backend_errors = backend_errors + validateFunctionTypes("main", "int", main_insts, ssa_prog.functions, empty_main_params, empty_main_param_types);
     let main_slots = emitFunctionSlots(main_insts, empty_main_params, empty_main_param_types);
     let main_use_counts = buildValueUseCounts(main_insts);
-    let main_temp_drops = collectTempArgDrops(main_insts, ssa_prog.functions, drop_types, plain_facts.fn_index);
+    let main_temp_drops = collectTempArgDrops(main_insts);
     let main_fn = SsaFunction {
         id: 0,
         name: "main",
@@ -5559,7 +5668,7 @@ pub func emitLlvmIrToFile(ssa_in: SsaProgram, struct_defs: Vec<StructDef>, drop_
     main_ir = dbgHeader(mdst, main_ir);
     main_ir = strConcat(main_ir, dbgTag(mdst, main_slots));
     let main_owned = planOwnedStringBindings(main_insts, borrow_params, plainFreedNames(main_plain, main_insts), main_plain.ret_clones);
-    main_ir = strConcat(main_ir, dbgTag(mdst, emitOwnedFlags(main_insts, main_owned)));
+    main_ir = strConcat(main_ir, dbgTag(mdst, emitOwnedFlags(main_insts, main_owned) + emitOwnSlots(main_plain)));
     main_ir = strConcat(main_ir, dbgTag(mdst, emitHoistedFloatConstants(main_insts)));
     let inst_len = veclen<SsaInstruction>(main_insts);
     let mut main_base_id = 0;
@@ -5593,11 +5702,15 @@ pub func emitLlvmIrToFile(ssa_in: SsaProgram, struct_defs: Vec<StructDef>, drop_
                 inst_ir = emitOwnedBeforeReturn(intToStr(inst.id), main_owned, main_insts);
             }
             inst_ir = appendIr(inst_ir, emitOwnedBeforeStore(inst, main_owned));
+            inst_ir = appendIr(inst_ir, emitOwnSlotStore(main_plain, inst, struct_defs, drop_types));
             inst_ir = appendIr(inst_ir, emitPlainFreesBefore(main_plain, inst, false, struct_defs, drop_types));
-            let piece = emitInstruction(inst, "i32", main_base_id, ssa_prog.functions, main_insts, empty_main_params, empty_main_param_types, struct_defs, main_use_counts, main_temp_drops, plain_facts.fn_index, drop_types);
+            let mut piece = emitInstruction(inst, "i32", main_base_id, ssa_prog.functions, main_insts, empty_main_params, empty_main_param_types, struct_defs, main_use_counts, main_temp_drops, plain_facts.fn_index, drop_types);
             if (piece == "") {
                 reportBackendError("BE019", "cannot emit instruction " + intToStr(inst.id) + " (" + inst.opcode + ") in main");
                 backend_errors = backend_errors + 1;
+            }
+            if (lookupOr<int, int>(main_plain.own_store, inst.id, 0) == 2) {
+                piece = replaceFirstText(piece, "store i64 %v_" + intToStr(inst.op1) + ",", "store i64 %ocp_" + intToStr(inst.id) + ",");
             }
             if (inst.opcode == "ret" || inst.opcode == "br" || inst.opcode == "cond_br") {
                 // a terminator ends the block: its temporaries are freed before it, as in other functions
@@ -5605,6 +5718,7 @@ pub func emitLlvmIrToFile(ssa_in: SsaProgram, struct_defs: Vec<StructDef>, drop_
                 inst_ir = appendIr(inst_ir, piece);
             } else {
                 inst_ir = appendIr(inst_ir, piece);
+                inst_ir = appendIr(inst_ir, emitOwnTempStore(main_plain, inst, struct_defs, drop_types));
                 inst_ir = appendIr(inst_ir, emitPlainTempFrees(main_plain, inst.id, struct_defs, drop_types));
             }
             inst_ir = appendIr(inst_ir, emitOwnedAfterStore(inst, main_insts, main_owned));
@@ -6242,7 +6356,7 @@ pub func compileClangExecutableWith(ll_path: string, output_path: string, compat
     // fail rather than link without it
     let kiln_policy = env("SALIVO_DENY", "") != "" || env("SALIVO_CAP_MANIFEST", "") != "";
     if (kiln_policy && env("SALIVO_BACKEND", "llvm") != "kiln") {
-        reportBackendError("BE023", "capability enforcement (SALIVO_DENY, SALIVO_CAP_MANIFEST) needs SALIVO_BACKEND=kiln on a Windows x64, Linux (musl), or macOS arm64 target");
+        reportBackendError("BE023", "capability enforcement (SALIVO_DENY, SALIVO_CAP_MANIFEST) needs SALIVO_BACKEND=kiln on a Windows x64, Linux (musl, or glibc on x86-64), or macOS arm64 target");
         return 1;
     }
     // The Ledger and the machine-code certificate (SALIVO_BUDGET, SALIVO_CERTIFY) come from Kiln too
@@ -6303,7 +6417,9 @@ pub func compileClangExecutableWith(ll_path: string, output_path: string, compat
             reportBackendError("BE022", "Kiln: " + kiln_err);
             return 1;
         }
-        let musl = kilnMuslDirs(kiln_obj);
+        let mut musl = kilnMuslDirs(kiln_obj);
+        // x86-64 glibc: Kiln's linker links statically against glibc too
+        if (veclen<string>(musl) == 0 && kiln_arch == "x64") { musl = kilnGlibcDirs(kiln_obj); }
         if (veclen<string>(musl) > 0) {
             let rt = sysrootRuntimeObjects();
             let link_err = kilnLinkElf(kiln_obj, rt, musl, kiln_arch == "x64", clean_out);
@@ -6318,7 +6434,7 @@ pub func compileClangExecutableWith(ll_path: string, output_path: string, compat
         }
         if (kiln_policy) {
             removeFile(kiln_obj);
-            reportBackendError("BE023", "capability enforcement on Linux needs a musl C library (set SALIVO_SYSROOT to a musl sysroot)");
+            reportBackendError("BE023", "capability enforcement on Linux needs musl, or glibc on x86-64 (set SALIVO_SYSROOT to a musl sysroot)");
             return 1;
         }
         let mut kiln_flags = "";
@@ -6844,14 +6960,12 @@ pub func functionHasStringConcat(instructions: Vec<SsaInstruction>) -> bool {
 /// into a variable that is read back by name (phi/var) escapes and gets a count that can never be 1.
 /// Owned temporaries passed straight into a call, as in `f(g(x))`: no binding holds g's result, so no
 /// scope-end drop frees it. Parameters are borrowed from the caller, so the caller destroys such a
-/// temporary right after the call, exactly as it destroys a named binding at scope end. Only a call to
-/// a Salivo function with a scalar result qualifies, since such a result cannot alias the argument, and
-/// only a temporary with no other use. Maps each consuming call's id to "value:type;" entries.
-pub func collectTempArgDrops(insts: Vec<SsaInstruction>, all_functions: Vec<SsaFunction>, drop_types: HashMap<string, int>, fn_index: HashMap<string, int>) -> HashMap<int, string> {
+/// temporary right after the call, exactly as it destroys a named binding at scope end. Only MIR knows
+/// whether g's result is owned or is one of g's own arguments, so only the arguments it marked are
+/// destroyed. Maps each consuming call's id to "value:type;" entries.
+pub func collectTempArgDrops(insts: Vec<SsaInstruction>) -> HashMap<int, string> {
     let mut drops = mapNew<int, string>();
     let n = veclen<SsaInstruction>(insts);
-    let mut refs = mapNew<int, int>();
-    let mut have_candidates = false;
     let mut i = 0;
     while (i < n) {
         let it = get<SsaInstruction>(insts, i);
@@ -6859,22 +6973,7 @@ pub func collectTempArgDrops(insts: Vec<SsaInstruction>, all_functions: Vec<SsaF
             // arenaReset reclaims temporaries in bulk; freeing them here too would free them twice
             return mapNew<int, string>();
         }
-        if (it.opcode == "call" && it.str_val != "") {
-            refs = countValueRefs(refs, it.str_val);
-            let fi = lookupOr<string, int>(fn_index, stripDropSuffix(it.callee), 0 - 1);
-            if ((fi >= 0 && isScalarResultType(get<SsaFunction>(all_functions, fi).return_type)) || startsWithType(it.nest_ty, "tmp:") || isContainerSizeBuiltin(stripDropSuffix(it.callee))) {
-                have_candidates = true;
-            }
-        } else {
-            if (it.op1 > 0) { refs = bumpUseCount(refs, it.op1, 1); }
-            if (it.op2 > 0) { refs = bumpUseCount(refs, it.op2, 1); }
-            if (it.op3 > 0) { refs = bumpUseCount(refs, it.op3, 1); }
-            if (it.str_val != "") { refs = countValueRefs(refs, it.str_val); }
-        }
         i = i + 1;
-    }
-    if (!have_candidates) {
-        return drops;
     }
     i = 0;
     while (i < n) {
@@ -6904,36 +7003,58 @@ pub func collectTempArgDrops(insts: Vec<SsaInstruction>, all_functions: Vec<SsaF
                 if (entry != "") {
                     drops = put<int, string>(drops, it.id, entry);
                 }
-            } else if (it.opcode == "call" && it.str_val != "") {
-                let fi = lookupOr<string, int>(fn_index, stripDropSuffix(it.callee), 0 - 1);
-                if ((fi >= 0 && isScalarResultType(get<SsaFunction>(all_functions, fi).return_type)) || isContainerSizeBuiltin(stripDropSuffix(it.callee))) {
-                    let args = splitCallArguments(it.str_val);
-                    let mut entry = "";
-                    let mut ai = 0;
-                    while (ai < veclen<string>(args)) {
-                        let arg_id = parseInstructionId(trimArgText(get<string>(args, ai)));
-                        let pi = findInstructionIndexById(insts, arg_id);
-                        if (arg_id > 0 && pi >= 0 && lookupOr<int, int>(refs, arg_id, 0) == 1) {
-                            let prod = get<SsaInstruction>(insts, pi);
-                            let pfi = lookupOr<string, int>(fn_index, stripDropSuffix(prod.callee), 0 - 1);
-                            if (prod.opcode == "call" && pfi >= 0) {
-                                let ty = get<SsaFunction>(all_functions, pfi).return_type;
-                                if (isDropType(ty, drop_types) && mapToLlvmType(ty) == "i64") {
-                                    entry = entry + intToStr(arg_id) + ":" + ty + ";";
-                                }
-                            }
-                        }
-                        ai = ai + 1;
-                    }
-                    if (entry != "") {
-                        drops = put<int, string>(drops, it.id, entry);
-                    }
-                }
             }
         }
         i = i + 1;
     }
     return drops;
+}
+
+/// Argument mask of a MIX call marker ("tmp:k:Type;...@mask@Type", mixOwnedCall in MIR), or 0
+pub func mixMarkerMask(marker: string) -> int {
+    if (!startsWithType(marker, "tmp:")) { return 0; }
+    let a = findTextIndex(marker, "@");
+    if (a < 0) { return 0; }
+    let rest = slice(marker, a + 1, len(marker));
+    let b = findTextIndex(rest, "@");
+    if (b <= 0) { return 0; }
+    return strToIntSimple(slice(rest, 0, b));
+}
+
+/// Result type of a MIX call marker, or ""
+pub func mixMarkerType(marker: string) -> string {
+    let a = findTextIndex(marker, "@");
+    if (a < 0) { return ""; }
+    let rest = slice(marker, a + 1, len(marker));
+    let b = findTextIndex(rest, "@");
+    if (b < 0) { return ""; }
+    return slice(rest, b + 1, len(rest));
+}
+
+/// IR turning a MIX call's raw result %mxr_<id> into %v_<id>: for each argument in the mask, a result equal
+/// to it gets a second owner (nestedCloneName; null stays null, so no branch is needed); "" when an argument
+/// is not an i64 handle
+pub func emitMixResultCopy(id: int, mask: int, ty: string, args_str: string) -> string {
+    let sid = intToStr(id);
+    let mut cur = "%mxr_" + sid;
+    let mut ir = "";
+    let mut m = mask;
+    let mut k = 0;
+    while (m > 0) {
+        if (m % 2 == 1) {
+            let a = formattedArgAt(args_str, k);
+            if (!startsWithType(a, "i64 ")) { return ""; }
+            let ks = intToStr(k) + "_" + sid;
+            ir = ir + "  %mxe" + ks + " = icmp eq i64 " + cur + ", " + stripArgType(a) + "\n" +
+                "  %mxs" + ks + " = select i1 %mxe" + ks + ", i64 " + cur + ", i64 0\n" +
+                "  %mxc" + ks + " = call i64 @" + nestedCloneName(ty) + "(i64 %mxs" + ks + ")\n" +
+                "  %mxv" + ks + " = select i1 %mxe" + ks + ", i64 %mxc" + ks + ", i64 " + cur + "\n";
+            cur = "%mxv" + ks;
+        }
+        m = m / 2;
+        k = k + 1;
+    }
+    return ir + "  %v_" + sid + " = add i64 " + cur + ", 0\n";
 }
 
 /// True when a call's MIR temporary marker ("tmp:k:Type;...") lists argument position k
@@ -6948,11 +7069,6 @@ pub func callTempArgMarked(marker: string, k: int) -> bool {
 /// A result type that cannot refer to heap storage
 pub func isScalarResultType(ty: string) -> bool {
     return ty == "int" || ty == "i64" || ty == "i32" || ty == "u8" || ty == "u64" || ty == "bool" || ty == "float" || ty == "f64" || ty == "double" || ty == "void" || ty == "";
-}
-
-/// Builtins that read a container's size and keep no reference to it (`veclen(lines(s))`)
-pub func isContainerSizeBuiltin(callee: string) -> bool {
-    return callee == "veclen" || callee == "maplen" || callee == "deqlen" || callee == "setlen";
 }
 
 /// Argument text without surrounding spaces or a leading LLVM type ("i64 %v_3" -> "%v_3")
@@ -7011,6 +7127,19 @@ pub struct PlainFreePlan {
     HashMap<int, string> temp_after;
     // string returns handed back as a copy (`ret` ids): the value returned is borrowed or shared
     HashMap<int, int> ret_clones;
+    // stores (ids) of a binding in store_frees that must not free the value they replace: in
+    // `let mut o = <borrowed>; o = <fresh>;` the fresh store, which replaces the borrowed value (issue 20 pattern 3)
+    HashMap<int, int> store_keep;
+    // Bindings that own some of the values they hold and only borrow others: an own slot (%opl_<name>) holds the value
+    // to free, or 0. own_list: "name:Type;" entries, own_types: the same by name, own_store: how a store (id) fills the
+    // slot (1: the stored value, 2: a copy made for the binding, 3: nothing), ret_take: a return (id) of such a binding
+    HashMap<string, string> own_types;
+    string own_list;
+    HashMap<int, int> own_store;
+    HashMap<int, string> ret_take;
+    // temporaries whose last use is in another block: "id:Type;" entries, freed by the next run of their instruction or at a return
+    string own_temps;
+    HashMap<int, string> own_temp_at;
 }
 
 /// A struct with no owning fields and no Drop impl
@@ -7141,6 +7270,210 @@ pub func emitNestedStructHelpers(struct_defs: Vec<StructDef>, drop_types: HashMa
     return ir;
 }
 
+/// How a second owner of a value is made (nestedCloneName): 0 its bits (it owns nothing), 1 a copy emitted elsewhere
+/// (string, plain struct), 2 a new Vec of copied elements, 3 a new struct of copied fields, 4 a new Option/Result
+/// around a copied payload, 5 the same object with one more owner. Kind 5 is for types that have identity: a user
+/// `impl Drop` runs once per object, and maps, sets, deques and Strings are changed in place.
+pub func secondOwnerKind(ty: string, struct_defs: Vec<StructDef>, drop_types: HashMap<string, int>) -> int {
+    let t = canonicalTypeName(ty);
+    if (t == "" || isScalarCloneType(t)) { return 0; }
+    if (isOwnedTextType(t) || isNestedStructType(t, struct_defs, drop_types)) { return 1; }
+    let plan = resolveDropPlan(t, drop_types, struct_defs);
+    if (!plan.needs_drop || plan.error != "") { return 0; }
+    if (plan.kind == DropKind::OwnedVec) { return 2; }
+    if (plan.kind == DropKind::OwnedStruct && plan.user_drop_fn == "") { return 3; }
+    if (plan.kind == DropKind::OwnedOption || plan.kind == DropKind::OwnedResult) { return 4; }
+    return 5;
+}
+
+/// True when a MIX result of this type can get a second owner (emitMixResultCopy)
+pub func isSharableType(ty: string, struct_defs: Vec<StructDef>, drop_types: HashMap<string, int>) -> bool {
+    return secondOwnerKind(ty, struct_defs, drop_types) != 0;
+}
+
+/// The types whose second owners the program makes: the MIX results, the slot structs read out of a container
+/// (calls to rtnclone__S, B7), and every type those hold that needs its own function
+pub func collectSecondOwnerTypes(functions: Vec<SsaFunction>, struct_defs: Vec<StructDef>, drop_types: HashMap<string, int>) -> Vec<string> {
+    let mut wanted = mapNew<string, int>();
+    let mut queue = vecNew<string>();
+    let mut fi = 0;
+    while (fi < veclen<SsaFunction>(functions)) {
+        let insts = get<SsaFunction>(functions, fi).instructions;
+        let mut i = 0;
+        while (i < veclen<SsaInstruction>(insts)) {
+            let it = get<SsaInstruction>(insts, i);
+            if (it.opcode == "call" && len(it.callee) > 10 && slice(it.callee, 0, 10) == "rtnclone__") {
+                wanted = put<string, int>(wanted, slice(it.callee, 10, len(it.callee)), 1);
+                if (it.callee == "rtnclone__" + mangleTypeForSymbol(it.type_name)) { queue = push<string>(queue, canonicalTypeName(it.type_name)); }
+            }
+            if (it.opcode == "call" && startsWithType(it.callee, "rtntake__")) { queue = push<string>(queue, canonicalTypeName(it.type_name)); }
+            if (it.opcode == "call" && mixMarkerMask(it.nest_ty) > 0) {
+                queue = push<string>(queue, canonicalTypeName(mixMarkerType(it.nest_ty)));
+            }
+            i = i + 1;
+        }
+        fi = fi + 1;
+    }
+    let mut si = 0;
+    while (si < veclen<StructDef>(struct_defs) && maplen<string, int>(wanted) > 0) {
+        let nm = get<StructDef>(struct_defs, si).name;
+        if (lookupOr<string, int>(wanted, mangleTypeForSymbol(nm), 0) == 1) { queue = push<string>(queue, nm); }
+        // a Vec field copied by a struct literal operand (rtnown__Vec_T): named by the field's type
+        let sfs = get<StructDef>(struct_defs, si).fields;
+        let mut sfi = 0;
+        while (sfi < veclen<FieldDef>(sfs)) {
+            let sft = canonicalTypeName(get<FieldDef>(sfs, sfi).type_name);
+            if (startsWithType(sft, "Vec<") && lookupOr<string, int>(wanted, mangleTypeForSymbol(sft), 0) == 1) { queue = push<string>(queue, sft); }
+            sfi = sfi + 1;
+        }
+        si = si + 1;
+    }
+    let mut out = vecNew<string>();
+    let mut done = mapNew<string, int>();
+    let named = veclen<string>(queue);
+    let mut qi = 0;
+    while (qi < veclen<string>(queue)) {
+        let ty = canonicalTypeName(get<string>(queue, qi));
+        qi = qi + 1;
+        let kind = secondOwnerKind(ty, struct_defs, drop_types);
+        if (kind == 0 && qi <= named && ty != "" && !has<string, int>(done, ty)) {
+            // called by name although its bits are enough
+            done = put<string, int>(done, ty, 1);
+            out = push<string>(out, ty);
+        }
+        if (kind < 2 || has<string, int>(done, ty)) { continue; }
+        done = put<string, int>(done, ty, 1);
+        out = push<string>(out, ty);
+        if (kind == 5) { continue; }
+        let children = resolveDropPlan(ty, drop_types, struct_defs).child_types;
+        let mut ci = 0;
+        while (ci < veclen<string>(children)) {
+            queue = push<string>(queue, get<string>(children, ci));
+            ci = ci + 1;
+        }
+    }
+    return out;
+}
+
+/// The types whose objects may have several owners at run time
+pub func collectSharedTypes(functions: Vec<SsaFunction>, struct_defs: Vec<StructDef>, drop_types: HashMap<string, int>) -> HashMap<string, int> {
+    let mut shared = mapNew<string, int>();
+    let types = collectSecondOwnerTypes(functions, struct_defs, drop_types);
+    let mut i = 0;
+    while (i < veclen<string>(types)) {
+        let ty = get<string>(types, i);
+        if (secondOwnerKind(ty, struct_defs, drop_types) == 5) { shared = put<string, int>(shared, ty, 1); }
+        i = i + 1;
+    }
+    // locals that stay owners of what they stored elsewhere (rtnshare__T)
+    let mut fi = 0;
+    while (fi < veclen<SsaFunction>(functions)) {
+        let insts = get<SsaFunction>(functions, fi).instructions;
+        let mut k = 0;
+        while (k < veclen<SsaInstruction>(insts)) {
+            let it = get<SsaInstruction>(insts, k);
+            if (it.opcode == "call" && startsWithType(it.callee, "rtnshare__")) { shared = put<string, int>(shared, canonicalTypeName(it.type_name), 1); }
+            k = k + 1;
+        }
+        fi = fi + 1;
+    }
+    return shared;
+}
+
+/// IR giving the word at `off` of the new object %dst a second owner, or "" when its bits are enough
+func emitSecondOwnerField(k: string, off: int, ty: string, struct_defs: Vec<StructDef>, drop_types: HashMap<string, int>) -> string {
+    if (secondOwnerKind(ty, struct_defs, drop_types) == 0) { return ""; }
+    return "  %cp" + k + " = getelementptr inbounds i8, ptr %dst, i64 " + intToStr(off) + "\n  %co" + k + " = load i64, ptr %cp" + k + "\n" +
+        "  %cn" + k + " = call i64 @" + nestedCloneName(canonicalTypeName(ty)) + "(i64 %co" + k + ")\n  store i64 %cn" + k + ", ptr %cp" + k + "\n";
+}
+
+/// The owner count of a shared object lives in bits 5..31 of its size-class tag (salivo_str_alloc), above the class;
+/// 3266631232 is the tag's low word for one owner. __salivo_share adds an owner; __salivo_unshare gives one up and
+/// returns 0 when the caller was the last one and must destroy the object. Atomic: owners may be on several threads.
+func emitShareHelpers() -> string {
+    return "@.str_salivo_owners = private unnamed_addr constant [24 x i8] c\"too many shared owners!\\00\"\n" +
+        "define i64 @__salivo_share(i64 %h) noinline {\nentry:\n  %z = icmp eq i64 %h, 0\n  br i1 %z, label %out, label %add\nadd:\n" +
+        "  %ti = sub i64 %h, 8\n  %tp = inttoptr i64 %ti to ptr\n  %old = atomicrmw add ptr %tp, i64 32 seq_cst\n" +
+        "  %new = add i64 %old, 32\n  %hi = and i64 %new, -4294967296\n  %ok = icmp eq i64 %hi, 6491925569930788864\n  br i1 %ok, label %out, label %bad\nbad:\n" +
+        "  %m = ptrtoint ptr @.str_salivo_owners to i64\n  %pr = call i64 @panic(i64 %m)\n  unreachable\nout:\n  ret i64 %h\n}\n\n" +
+        "define i64 @__salivo_unshare(ptr %p) noinline {\nentry:\n  %h = ptrtoint ptr %p to i64\n  %ti = sub i64 %h, 8\n  %tp = inttoptr i64 %ti to ptr\n" +
+        "  %tg = load atomic i64, ptr %tp monotonic, align 8\n  %hi = and i64 %tg, -4294967296\n  %fl = icmp eq i64 %hi, 6491925569930788864\n  br i1 %fl, label %count, label %last\ncount:\n" +
+        "  %lo = and i64 %tg, 4294967264\n  %one = icmp eq i64 %lo, 3266631232\n  br i1 %one, label %last, label %give\ngive:\n" +
+        "  %old = atomicrmw add ptr %tp, i64 -32 seq_cst\n  %olo = and i64 %old, 4294967264\n  %raced = icmp eq i64 %olo, 3266631232\n  br i1 %raced, label %undo, label %others\nundo:\n" +
+        "  %u = atomicrmw add ptr %tp, i64 32 seq_cst\n  br label %last\nothers:\n  ret i64 1\nlast:\n  ret i64 0\n}\n\n";
+}
+
+/// One generated function per type of collectSecondOwnerTypes, named by nestedCloneName: it returns the handle a
+/// second owner of the value gets (secondOwnerKind). Null stays null.
+pub func emitSlotCloneHelpers(functions: Vec<SsaFunction>, struct_defs: Vec<StructDef>, drop_types: HashMap<string, int>) -> string {
+    let types = collectSecondOwnerTypes(functions, struct_defs, drop_types);
+    let mut ir = "";
+    let mut any_shared = false;
+    let mut qi = 0;
+    while (qi < veclen<string>(types)) {
+        let ty = get<string>(types, qi);
+        qi = qi + 1;
+        let sym = nestedCloneName(ty);
+        let kind = secondOwnerKind(ty, struct_defs, drop_types);
+        let children = resolveDropPlan(ty, drop_types, struct_defs).child_types;
+        ir = ir + "define i64 @__salivo_ntake_" + mangleTypeForSymbol(ty) + "(i64 %x, i64 %own) {\nentry:\n  %e = icmp eq i64 %x, %own\n  br i1 %e, label %move, label %copy\nmove:\n  ret i64 %x\ncopy:\n" +
+            "  %c = call i64 @" + sym + "(i64 %x)\n  ret i64 %c\n}\n\n";
+        if (kind == 0) {
+            ir = ir + "define i64 @" + sym + "(i64 %h) {\nentry:\n  ret i64 %h\n}\n\n";
+        } else if (kind == 5) {
+            any_shared = true;
+            ir = ir + "define i64 @" + sym + "(i64 %h) {\nentry:\n  %r = call i64 @__salivo_share(i64 %h)\n  ret i64 %r\n}\n\n";
+        } else if (kind == 2) {
+            let ety = canonicalTypeName(get<string>(children, 0));
+            let mut ecopy = "  %c = add i64 %e, 0\n";
+            if (secondOwnerKind(ety, struct_defs, drop_types) != 0) {
+                ecopy = "  %c = call i64 @" + nestedCloneName(ety) + "(i64 %e)\n";
+            }
+            ir = ir + "define i64 @" + sym + "(i64 %vec) {\nentry:\n  %is_null = icmp eq i64 %vec, 0\n  br i1 %is_null, label %vc_null, label %vc_copy\nvc_null:\n  ret i64 0\nvc_copy:\n" +
+                "  %len = call i64 @veclen(i64 %vec)\n  %new = call i64 @vecCap(i64 %len)\n  br label %vc_loop\nvc_loop:\n" +
+                "  %i = phi i64 [ 0, %vc_copy ], [ %i2, %vc_body ]\n  %r = phi i64 [ %new, %vc_copy ], [ %r2, %vc_body ]\n" +
+                "  %more = icmp slt i64 %i, %len\n  br i1 %more, label %vc_body, label %vc_done\nvc_body:\n" +
+                "  %e = call i64 @salivo_vec_get(i64 %vec, i64 %i)\n" + ecopy + "  %r2 = call i64 @push(i64 %r, i64 %c)\n  %i2 = add i64 %i, 1\n  br label %vc_loop\nvc_done:\n  ret i64 %r\n}\n\n";
+        } else {
+            let mut size = "24";
+            let mut align = "8";
+            let mut copies = "";
+            if (kind == 3) {
+                let sd = get<StructDef>(struct_defs, findStructDef(struct_defs, ty));
+                size = intToStr(sd.total_size);
+                align = intToStr(sd.total_align);
+                let mut k = 0;
+                while (k < veclen<FieldDef>(sd.fields)) {
+                    let fdef = get<FieldDef>(sd.fields, k);
+                    copies = copies + emitSecondOwnerField(intToStr(k), fdef.offset_bytes, fdef.type_name, struct_defs, drop_types);
+                    k = k + 1;
+                }
+            } else if (veclen<string>(children) == 1) {
+                // Option { value, is_some }: an empty one holds no payload
+                let pay = emitSecondOwnerField("0", 0, get<string>(children, 0), struct_defs, drop_types);
+                if (pay != "") {
+                    copies = "  %ps = getelementptr inbounds i64, ptr %dst, i64 1\n  %some = load i64, ptr %ps\n  %has = icmp ne i64 %some, 0\n  br i1 %has, label %pay, label %end\npay:\n" +
+                        pay + "  br label %end\nend:\n";
+                }
+            } else {
+                // Result { value, error, is_ok }: only the active arm holds a payload
+                let okp = emitSecondOwnerField("0", 0, get<string>(children, 0), struct_defs, drop_types);
+                let erp = emitSecondOwnerField("1", 8, get<string>(children, 1), struct_defs, drop_types);
+                if (okp != "" || erp != "") {
+                    copies = "  %ps = getelementptr inbounds i64, ptr %dst, i64 2\n  %okf = load i64, ptr %ps\n  %isok = icmp ne i64 %okf, 0\n  br i1 %isok, label %payok, label %payerr\npayok:\n" +
+                        okp + "  br label %end\npayerr:\n" + erp + "  br label %end\nend:\n";
+                }
+            }
+            ir = ir + "define i64 @" + sym + "(i64 %h) {\nentry:\n  %z = icmp eq i64 %h, 0\n  br i1 %z, label %none, label %copy\nnone:\n  ret i64 0\ncopy:\n" +
+                "  %src = inttoptr i64 %h to ptr\n  %dst = call ptr @salivo_alloc(i64 " + size + ", i64 " + align + ")\n" +
+                "  call void @llvm.memcpy.p0.p0.i64(ptr %dst, ptr %src, i64 " + size + ", i1 false)\n" + copies +
+                "  %r = ptrtoint ptr %dst to i64\n  ret i64 %r\n}\n\n";
+        }
+    }
+    if (any_shared || maplen<string, int>(collectSharedTypes(functions, struct_defs, drop_types)) > 0) { ir = emitShareHelpers() + ir; }
+    return ir;
+}
+
 /// The Option/Result type a field access reads from (its callee or resolved struct), or ""
 pub func shellOf(callee: string, sname: string) -> string {
     if (isShellResultType(canonicalTypeName(callee))) { return canonicalTypeName(callee); }
@@ -7231,7 +7564,15 @@ pub func nestedCallElemType(it: SsaInstruction, insts: Vec<SsaInstruction>, stru
     let mut ty = "";
     if (base == "some" || base == "ok" || base == "err") {
         let ids = callArgumentIds(it);
-        if (veclen<int>(ids) > 0) { ty = ssaValueType(insts, get<int>(ids, 0)); }
+        // the shell's type argument says the payload's type; the value's own type can be wrong (a parameter assigned to itself)
+        let shell = canonicalTypeName(it.type_name);
+        if (startsWithType(shell, "Option<") || startsWithType(shell, "Result<")) {
+            let sargs = splitGenericArgs(shell);
+            let mut at = 0;
+            if (base == "err") { at = 1; }
+            if (at < veclen<string>(sargs)) { ty = canonicalTypeName(get<string>(sargs, at)); }
+        }
+        if (veclen<int>(ids) > 0 && !(ty != "" && isValueElemType(ty, struct_defs, drop_types))) { ty = ssaValueType(insts, get<int>(ids, 0)); }
     } else if (nestedInsertArg(base) >= 0 || isNestedExtractCall(base)) {
         // push/set/get carry their type arguments; a runtime symbol carries its result type, which for
         // insert/resize/pushBack/pushFront/put is the container itself
@@ -7418,6 +7759,7 @@ pub func nestedBorrowedGets(insts: Vec<SsaInstruction>, uses: HashMap<int, int>,
     let mut stores = mapNew<string, int>();
     let mut store_of = mapNew<string, int>();
     let mut set_obj = mapNew<int, int>();
+    let mut bind_drops = mapNew<string, int>();
     let mut i = 0;
     while (i < n) {
         let op = get<SsaInstruction>(insts, i).opcode;
@@ -7434,6 +7776,15 @@ pub func nestedBorrowedGets(insts: Vec<SsaInstruction>, uses: HashMap<int, int>,
             store_of = put<string, int>(store_of, b, get<SsaInstruction>(insts, i).op1);
         } else if (op == "set_field") {
             set_obj = put<int, int>(set_obj, get<SsaInstruction>(insts, i).dest_var, 1);
+        } else if ((op == "drop_glue" || op == "drop_field") && get<SsaInstruction>(insts, i).str_val != "") {
+            // a binding's own drop of the value it holds ("name" or "name:..."): removed with the copy when
+            // the read is borrowed, so it does not count as a use of a slot struct copy (rtnclone__S)
+            let dv = get<SsaInstruction>(insts, i).str_val;
+            let dsep = findTextIndex(dv, ":");
+            let mut dname = dv;
+            if (dsep > 0) { dname = slice(dv, 0, dsep); }
+            let dk = intToStr(get<SsaInstruction>(insts, i).op1) + "|" + dname;
+            bind_drops = put<string, int>(bind_drops, dk, lookupOr<string, int>(bind_drops, dk, 0) + 1);
         }
         i = i + 1;
     }
@@ -7450,6 +7801,13 @@ pub func nestedBorrowedGets(insts: Vec<SsaInstruction>, uses: HashMap<int, int>,
             (lookupOr<int, int>(uses, id, 0) != lookupOr<int, int>(credit, id, 0) || has<int, int>(set_obj, id))) {
             bad = put<string, int>(bad, op + ":" + name, 1);
         }
+        if (op == "get_field" && get<SsaInstruction>(insts, i).nest_ty == "move") {
+            // a moved read clears the field in the object it reads: the object must be the reader's own copy
+            let mo = lookupOr<int, int>(producer, get<SsaInstruction>(insts, i).dest_var, 0 - 1);
+            if (mo >= 0 && get<SsaInstruction>(insts, mo).callee != "") {
+                bad = put<string, int>(bad, get<SsaInstruction>(insts, mo).opcode + ":" + get<SsaInstruction>(insts, mo).callee, 1);
+            }
+        }
         if (op == "get_field" && lookupOr<int, int>(uses, id, 0) != lookupOr<int, int>(credit, id, 0)) {
             let oi = lookupOr<int, int>(producer, get<SsaInstruction>(insts, i).dest_var, 0 - 1);
             if (oi >= 0 && get<SsaInstruction>(insts, oi).opcode == "param") {
@@ -7463,9 +7821,23 @@ pub func nestedBorrowedGets(insts: Vec<SsaInstruction>, uses: HashMap<int, int>,
         if (get<SsaInstruction>(insts, i).opcode == "store") {
             let b = get<SsaInstruction>(insts, i).str_val;
             let g = get<SsaInstruction>(insts, i).op1;
-            let gi = lookupOr<int, int>(producer, g, 0 - 1);
+            let mut g_uses = lookupOr<int, int>(uses, g, 0);
+            let mut gi = lookupOr<int, int>(producer, g, 0 - 1);
+            if (gi >= 0 && get<SsaInstruction>(insts, gi).opcode == "call" && startsWithType(get<SsaInstruction>(insts, gi).callee, "rtnclone__")) {
+                g_uses = g_uses - lookupOr<string, int>(bind_drops, intToStr(g) + "|" + b, 0);
+            }
+            if (gi >= 0 && get<SsaInstruction>(insts, gi).opcode == "call" && startsWithType(get<SsaInstruction>(insts, gi).callee, "rtnclone__") &&
+                g_uses == 1) {
+                // the deep copy of a slot struct read (hirSlotCloneElem): borrowed like a plain struct get, the copy is dropped
+                let wids = callArgumentIds(get<SsaInstruction>(insts, gi));
+                if (veclen<int>(wids) == 1 && lookupOr<int, int>(uses, get<int>(wids, 0), 0) == 1) {
+                    gi = lookupOr<int, int>(producer, get<int>(wids, 0), 0 - 1);
+                } else {
+                    gi = 0 - 1;
+                }
+            }
             if (b != "" && lookupOr<string, int>(stores, b, 0) == 1 && !has<string, int>(bad, "var:" + b) && gi >= 0 &&
-                lookupOr<int, int>(uses, g, 0) == 1 && get<SsaInstruction>(insts, gi).opcode == "call" &&
+                g_uses == 1 && get<SsaInstruction>(insts, gi).opcode == "call" &&
                 nestedCallBase(get<SsaInstruction>(insts, gi).callee) == "get") {
                 let ids = callArgumentIds(get<SsaInstruction>(insts, gi));
                 let mut ci = 0 - 1;
@@ -7491,6 +7863,178 @@ pub func nestedBorrowedGets(insts: Vec<SsaInstruction>, uses: HashMap<int, int>,
     return out;
 }
 
+/// True for a type that holds no text: a number, a bool or nothing
+func isPlainScalarType(ty: string) -> bool {
+    return ty == "int" || ty == "bool" || ty == "float" || ty == "byte" || ty == "char" || ty == "void" || ty == "i64" || ty == "f64" || ty == "i1";
+}
+
+/// True when the instruction can destroy a text some object, container or global holds: a field or element replaced or
+/// removed, a global assigned, or a call to a function that does so (`writers`) or that is not known here.
+/// `x.items = push(x.items, v)` only grows a container
+func mayDestroyText(it: SsaInstruction, insts: Vec<SsaInstruction>, producer: HashMap<int, int>, writers: HashMap<string, int>) -> bool {
+    if (it.opcode == "set_field") {
+        let vi = lookupOr<int, int>(producer, it.op2, 0 - 1);
+        if (vi < 0) { return true; }
+        let v = get<SsaInstruction>(insts, vi);
+        if (v.opcode == "call") {
+            let vb = nestedCallBase(v.callee);
+            if (vb == "push" || vb == "salivo_deque_push_back" || vb == "salivo_deque_push_front") { return false; }
+        }
+        return !isPlainScalarType(v.type_name);
+    }
+    if (it.opcode != "call") { return false; }
+    let base = nestedCallBase(it.callee);
+    if (has<string, int>(writers, base) || has<string, int>(writers, it.callee)) { return true; }
+    if (startsWithType(base, "rtcallptr") || startsWithType(base, "rtaiocall") || startsWithType(base, "rtglobalset")) { return true; }
+    if (base == "set" || base == "salivo_map_put" || base == "salivo_vec_resize") {
+        let ids = callArgumentIds(it);
+        if (veclen<int>(ids) < 3) { return true; }
+        let ei = lookupOr<int, int>(producer, get<int>(ids, 2), 0 - 1);
+        return ei < 0 || !isPlainScalarType(get<SsaInstruction>(insts, ei).type_name);
+    }
+    if (!startsWithType(base, "salivo_")) { return false; }
+    return findTextIndex(base, "_clear") > 0 || findTextIndex(base, "_pop") > 0 || findTextIndex(base, "_remove") > 0 || findTextIndex(base, "_delete") > 0 ||
+        findTextIndex(base, "_truncate") > 0 || findTextIndex(base, "_take") > 0 || findTextIndex(base, "_drop_") > 0;
+}
+
+/// Functions that may destroy a text held by an object they are given (mayDestroyText), directly or through a callee
+func textDestroyers(functions: Vec<SsaFunction>, fn_index: HashMap<string, int>) -> HashMap<string, int> {
+    let mut writers = mapNew<string, int>();
+    let nf = veclen<SsaFunction>(functions);
+    let mut head = vecNew<int>();
+    let mut edge_fn = vecNew<int>();
+    let mut edge_next = vecNew<int>();
+    let mut work = vecNew<int>();
+    let mut fi = 0;
+    while (fi < nf) {
+        head = push<int>(head, 0 - 1);
+        fi = fi + 1;
+    }
+    let none_yet = mapNew<string, int>();
+    fi = 0;
+    while (fi < nf) {
+        let insts = get<SsaFunction>(functions, fi).instructions;
+        let n = veclen<SsaInstruction>(insts);
+        let mut producer = mapNew<int, int>();
+        let mut direct = false;
+        let mut i = 0;
+        while (i < n) {
+            let it = get<SsaInstruction>(insts, i);
+            producer = put<int, int>(producer, it.id, i);
+            if (!direct && mayDestroyText(it, insts, producer, none_yet)) { direct = true; }
+            if (it.opcode == "call") {
+                let callee = lookupOr<string, int>(fn_index, it.callee, 0 - 1);
+                if (callee >= 0) {
+                    edge_fn = push<int>(edge_fn, fi);
+                    edge_next = push<int>(edge_next, get<int>(head, callee));
+                    set<int>(head, callee, veclen<int>(edge_fn) - 1);
+                }
+            }
+            i = i + 1;
+        }
+        if (direct) {
+            writers = put<string, int>(writers, get<SsaFunction>(functions, fi).name + "", 1);
+            work = push<int>(work, fi);
+        }
+        fi = fi + 1;
+    }
+    let mut wi = 0;
+    while (wi < veclen<int>(work)) {
+        let mut e = get<int>(head, get<int>(work, wi));
+        while (e >= 0) {
+            let caller = get<int>(edge_fn, e);
+            let name = get<SsaFunction>(functions, caller).name;
+            if (!has<string, int>(writers, name)) {
+                writers = put<string, int>(writers, name + "", 1);
+                work = push<int>(work, caller);
+            }
+            e = get<int>(edge_next, e);
+        }
+        wi = wi + 1;
+    }
+    return writers;
+}
+
+/// Marks in `kept` every text read out of an object, container or global that is still used after, or by, an
+/// instruction that may destroy it: `f(p, p.name)` with an f that assigns p.name, `p.name + reset(p)`. The use then gets
+/// a copy. A call can only reach the holder through another argument or a global
+func keepEndangeredText(insts: Vec<SsaInstruction>, producer: HashMap<int, int>, kept_in: HashMap<int, int>, writers: HashMap<string, int>) -> HashMap<int, int> {
+    let mut kept = kept_in;
+    let n = veclen<SsaInstruction>(insts);
+    // destroying instructions before each index: a read at i is endangered at u when the counts differ
+    let mut before = vecNew<int>();
+    let mut count = 0;
+    let mut i = 0;
+    while (i < n) {
+        before = push<int>(before, count);
+        if (mayDestroyText(get<SsaInstruction>(insts, i), insts, producer, writers)) { count = count + 1; }
+        i = i + 1;
+    }
+    if (count == 0) { return kept; }
+    i = 0;
+    while (i < n) {
+        let it = get<SsaInstruction>(insts, i);
+        if (it.opcode != "store" && it.opcode != "ret" && it.opcode != "get_field" && it.opcode != "phi") {
+            let refs = instructionValueRefs(it);
+            let nr = veclen<int>(refs);
+            let mut r = 0;
+            while (r < nr) {
+                let id = get<int>(refs, r);
+                let pi = lookupOr<int, int>(producer, id, 0 - 1);
+                if (pi >= 0 && pi < i && !has<int, int>(kept, id) && isHeldTextRead(get<SsaInstruction>(insts, pi))) {
+                    let mut danger = get<int>(before, i) > get<int>(before, pi);
+                    if (!danger && mayDestroyText(it, insts, producer, writers) && has<string, int>(writers, it.callee)) {
+                        danger = readsGlobal(insts, producer, pi);
+                        let mut o = 0;
+                        while (o < nr && !danger) {
+                            let oi = lookupOr<int, int>(producer, get<int>(refs, o), 0 - 1);
+                            if (o != r && oi >= 0) {
+                                let oty = canonicalTypeName(get<SsaInstruction>(insts, oi).type_name);
+                                danger = !isPlainScalarType(oty) && !isOwnedTextType(oty);
+                            }
+                            o = o + 1;
+                        }
+                    }
+                    if (danger) { kept = put<int, int>(kept, id, 1); }
+                }
+                r = r + 1;
+            }
+        }
+        i = i + 1;
+    }
+    return kept;
+}
+
+/// True for a text read that only borrows it from its holder
+func isHeldTextRead(it: SsaInstruction) -> bool {
+    if (it.opcode == "get_field") { return isOwnedTextType(canonicalTypeName(it.type_name)); }
+    if (it.opcode != "call") { return false; }
+    let base = nestedCallBase(it.callee);
+    if (base == "rtglobalgetstr") { return true; }
+    return isNestedExtractCall(base) && isOwnedTextType(canonicalTypeName(lastGenericArg(it.type_name)));
+}
+
+/// True when the read at index `at` reaches into a global
+func readsGlobal(insts: Vec<SsaInstruction>, producer: HashMap<int, int>, at: int) -> bool {
+    let mut cur = at;
+    let mut hops = 0;
+    while (cur >= 0 && hops < 32) {
+        let it = get<SsaInstruction>(insts, cur);
+        if (it.opcode == "get_field") {
+            cur = lookupOr<int, int>(producer, it.dest_var, 0 - 1);
+        } else if (it.opcode == "call") {
+            if (startsWithType(it.callee, "rtglobalget")) { return true; }
+            let ids = callArgumentIds(it);
+            if (!isNestedExtractCall(nestedCallBase(it.callee)) || veclen<int>(ids) == 0) { return false; }
+            cur = lookupOr<int, int>(producer, get<int>(ids, 0), 0 - 1);
+        } else {
+            return false;
+        }
+        hops = hops + 1;
+    }
+    return false;
+}
+
 /// Tags the accesses of nested struct fields (isNestedStructType) in op3, which they never use
 /// otherwise: a get_field whose value is used other than to reach into the object clones it (-1, its
 /// type_name becomes the field type); a set_field clones the value it stores (-1) or takes over a
@@ -7508,6 +8052,7 @@ pub func markNestedFieldOps(functions: Vec<SsaFunction>, struct_defs: Vec<Struct
         }
         fi = fi + 1;
     }
+    let writers = textDestroyers(functions, fn_index);
     let ro_params = nestedReadOnlyParams(functions);
     let mut out = vecNew<SsaFunction>();
     fi = 0;
@@ -7540,7 +8085,25 @@ pub func markNestedFieldOps(functions: Vec<SsaFunction>, struct_defs: Vec<Struct
             }
             i = i + 1;
         }
+        kept = keepEndangeredText(norm, producer, kept, writers);
         let borrowed = nestedBorrowedGets(norm, uses, ro_params);
+        // A borrowed read of a slot struct: its deep copy (rtnclone__S) is dropped and so is the binding's drop
+        let mut elided = mapNew<int, int>();
+        let mut elided_bind = mapNew<string, int>();
+        if (maplen<int, int>(borrowed) > 0) {
+            let mut bi = 0;
+            while (bi < n) {
+                let bit = get<SsaInstruction>(norm, bi);
+                if (bit.opcode == "store" && bit.str_val != "" && has<int, int>(borrowed, bit.op1)) {
+                    let wi = lookupOr<int, int>(producer, bit.op1, 0 - 1);
+                    if (wi >= 0 && get<SsaInstruction>(norm, wi).opcode == "call" && startsWithType(get<SsaInstruction>(norm, wi).callee, "rtnclone__")) {
+                        elided = put<int, int>(elided, bit.op1, get<int>(callArgumentIds(get<SsaInstruction>(norm, wi)), 0));
+                        elided_bind = put<string, int>(elided_bind, bit.str_val, 1);
+                    }
+                }
+                bi = bi + 1;
+            }
+        }
         let mut tagged = mapNew<int, int>();
         let mut tagged_ty = mapNew<int, string>();
         let mut insts = vecNew<SsaInstruction>();
@@ -7548,6 +8111,20 @@ pub func markNestedFieldOps(functions: Vec<SsaFunction>, struct_defs: Vec<Struct
         i = 0;
         while (i < n) {
             let it = get<SsaInstruction>(f.instructions, i);
+            let mut skip_it = false;
+            if (maplen<int, int>(elided) > 0) {
+                if ((it.opcode == "drop_glue" || it.opcode == "drop_field") && it.str_val != "") {
+                    let dsep = findTextIndex(it.str_val, ":");
+                    let mut dname = it.str_val;
+                    if (dsep > 0) { dname = slice(it.str_val, 0, dsep); }
+                    if (has<string, int>(elided_bind, dname)) { skip_it = true; }
+                }
+            }
+            if (skip_it) {
+                changed = true;
+                i = i + 1;
+                continue;
+            }
             let mut tag = 0;
             let mut nest = it.nest;
             let mut ty = it.type_name;
@@ -7614,7 +8191,10 @@ pub func markNestedFieldOps(functions: Vec<SsaFunction>, struct_defs: Vec<Struct
                     }
                 }
             }
-            if (tag != 0 || nest != it.nest) {
+            // the elided copy: the value itself (rtnown)
+            let mut callee_v = it.callee;
+            if (it.opcode == "call" && has<int, int>(elided, it.id)) { callee_v = "rtnown"; }
+            if (tag != 0 || nest != it.nest || callee_v != it.callee) {
                 if (tag == 0) {
                     tag = it.op3;
                 }
@@ -7627,7 +8207,7 @@ pub func markNestedFieldOps(functions: Vec<SsaFunction>, struct_defs: Vec<Struct
                     op2: it.op2,
                     op3: tag,
                     fn_name: it.fn_name,
-                    callee: it.callee,
+                    callee: callee_v,
                     str_val: it.str_val,
                     label: it.label,
                     type_name: ty,
@@ -7694,8 +8274,8 @@ pub func isFreshStringBuiltin(callee: string) -> bool {
     return callee == "slice" || callee == "strConcat" || callee == "salivo_fmt_int" || callee == "salivo_fmt_float" || isFreshBrowserString(callee) ||
         isFreshAioString(callee) ||
         // emitted wrappers that only forward a fresh result (intstr -> salivo_fmt_int, strconcat -> strConcat)
-        callee == "intstr" || callee == "floatstr" || callee == "strconcat" ||
-        isFreshRuntimeString(runtimeIntrinsicPart(callee, 0));
+        callee == "intstr" || callee == "floatstr" || callee == "strconcat" || callee == "sha256Hex" || callee == "sha256hex" ||
+        isFreshRuntimeString(runtimeIntrinsicPart(callee, 0)) || isFreshRuntimeString(callee);
 }
 
 /// Runtime C functions whose every result is a new string from the program's string allocator
@@ -7763,7 +8343,7 @@ pub func isStringReadingBuiltin(callee: string) -> bool {
         // (std/runtime/rtstr.sal, crypto.sal, the C file and env helpers); never one that keeps the pointer
         // (rtchannelsend, rttaskfail, rtstrtoptr, rtmemwritevalstr)
         callee == "rtcryptosha256str" || callee == "rtcryptohmacsha256str" || callee == "rtcryptoctequal" ||
-        callee == "rtstrint" || callee == "rtstrfloat" || callee == "rtstrlen" || callee == "rtsubstr" || callee == "rttrim" ||
+        callee == "rtdbmgbson" || callee == "rtstrint" || callee == "rtstrfloat" || callee == "rtstrlen" || callee == "rtsubstr" || callee == "rttrim" ||
         callee == "rtupper" || callee == "rtlower" || callee == "rtgetenv" || callee == "rtenvset" || callee == "rtenvunset" ||
         callee == "rtcfileexists" || callee == "rtcdirexists" || callee == "rtcfileopen" || callee == "rtcfilewrite" ||
         callee == "rtcfilecopy" || callee == "rtcfileremove" || callee == "rtcdircreate" || callee == "rtcdirremove" ||
@@ -7771,7 +8351,14 @@ pub func isStringReadingBuiltin(callee: string) -> bool {
         // IR-defined builtins of the same kind (getCoreAndIoRuntime)
         callee == "sha256Hex" || callee == "sha256hex" || callee == "pathExists" || callee == "pathexists" ||
         callee == "pathJoin" || callee == "pathjoin" || callee == "readStr" || callee == "readstr" || callee == "removeFile" ||
-        callee == "removefile" || callee == "appendStr" || callee == "appendstr";
+        callee == "removefile" || callee == "appendStr" || callee == "appendstr" || callee == "writeStr" || callee == "writestr" ||
+        // whole families that pass their text to the operating system or a library during the call
+        startsWith(callee, "rtsys") || callee == "rtsystem" || startsWith(callee, "rtcfile") || startsWith(callee, "rtcdir") ||
+        startsWith(callee, "rtfs") || startsWith(callee, "rttemp") || startsWith(callee, "rtnet") || startsWith(callee, "rtsqlite") ||
+        startsWith(callee, "rtgui") || startsWith(callee, "rtrsa") || startsWith(callee, "rtrs256") ||
+        callee == "rtchildopen" || callee == "rtchildwrite" || callee == "rtwatchopen" || callee == "rtmmapopen" ||
+        callee == "rtaiohttpheader" || callee == "rtaiohttpheadercount" || callee == "rtaiohttptrailer" || callee == "rtaiotcplisten" ||
+        callee == "rtaiotcpconnect" || callee == "rtaioudpbind" || callee == "rtaioudpsendto" || callee == "rtaiofileopen";
 }
 
 /// Every %v_<id> value named in a text, in order
@@ -7904,7 +8491,28 @@ pub func emitPlainFree(handle: string, ty: string, tag: string, struct_defs: Vec
     return "  %" + tag + "_p = inttoptr i64 " + handle + " to ptr\n  call void @salivo_deallocate(ptr %" + tag + "_p, i64 " + intToStr(layout.size_bytes) + ", i64 " + intToStr(layout.align_bytes) + ")\n";
 }
 
-/// IR freeing the current value of every entry of a "binding:Type;" list (slots start zeroed; null is a no-op)
+/// Declared type of parameter `name` of `f` ("" when `name` is not a parameter)
+pub func plainParamType(f: SsaFunction, name: string) -> string {
+    let mut i = 0;
+    while (i < veclen<string>(f.param_names) && i < veclen<string>(f.param_types)) {
+        if (get<string>(f.param_names, i) == name) { return get<string>(f.param_types, i); }
+        i = i + 1;
+    }
+    return "";
+}
+
+/// Index of the '?' that starts a parameter guard in a plain free entry's type ("Type?param"), or -1
+pub func plainGuardAt(ty: string) -> int {
+    let mut i = 0;
+    while (i < len(ty)) {
+        if (rtcharat(ty, i) == 63) { return i; }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+/// IR freeing the current value of every entry of a "binding:Type;" list (slots start zeroed; null is a no-op).
+/// An entry "binding:Type?param;" skips the free when the slot holds the value of that parameter
 pub func emitPlainBindingFrees(entries: string, tag: string, struct_defs: Vec<StructDef>, drop_types: HashMap<string, int>) -> string {
     let mut ir = "";
     let n = len(entries);
@@ -7919,7 +8527,19 @@ pub func emitPlainBindingFrees(entries: string, tag: string, struct_defs: Vec<St
         } else if (c == 59) {
             let name = slice(entries, start, colon);
             let t = tag + "_" + intToStr(k);
-            ir = ir + "  %" + t + "_h = load i64, ptr %slot_" + name + "\n" + emitPlainFree("%" + t + "_h", slice(entries, colon + 1, i), t, struct_defs, drop_types);
+            let mut ty = slice(entries, colon + 1, i);
+            ir = ir + "  %" + t + "_h = load i64, ptr %slot_" + name + "\n";
+            let mut handle = "%" + t + "_h";
+            let q = plainGuardAt(ty);
+            if (q >= 0) {
+                // "name:Type?param;": the slot may hold the parameter's own value, which is never freed here
+                let guard = slice(ty, q + 1, len(ty));
+                ty = slice(ty, 0, q);
+                ir = ir + "  %" + t + "_g = load i64, ptr %slot_" + guard + "\n  %" + t + "_e = icmp eq i64 %" + t + "_h, %" + t + "_g\n" +
+                    "  %" + t + "_s = select i1 %" + t + "_e, i64 0, i64 %" + t + "_h\n";
+                handle = "%" + t + "_s";
+            }
+            ir = ir + emitPlainFree(handle, ty, t, struct_defs, drop_types);
             k = k + 1;
             start = i + 1;
         }
@@ -7931,7 +8551,7 @@ pub func emitPlainBindingFrees(entries: string, tag: string, struct_defs: Vec<St
 /// IR a plan runs before an instruction: a binding's old struct before it is overwritten, and every
 /// freeable binding before a return (at_ret false skips those: main's return exits the process)
 pub func emitPlainFreesBefore(plan: PlainFreePlan, inst: SsaInstruction, at_ret: bool, struct_defs: Vec<StructDef>, drop_types: HashMap<string, int>) -> string {
-    if (inst.opcode == "store" && inst.str_val != "" && has<string, string>(plan.store_frees, inst.str_val)) {
+    if (inst.opcode == "store" && inst.str_val != "" && has<string, string>(plan.store_frees, inst.str_val) && !has<int, int>(plan.store_keep, inst.id)) {
         return emitPlainBindingFrees(inst.str_val + ":" + lookupOr<string, string>(plan.store_frees, inst.str_val, "") + ";", "ps_" + intToStr(inst.id), struct_defs, drop_types);
     }
     if (inst.opcode == "ret" && at_ret) {
@@ -7960,6 +8580,416 @@ pub func emitPlainTempFrees(plan: PlainFreePlan, inst_id: int, struct_defs: Vec<
         i = i + 1;
     }
     return ir;
+}
+
+/// SALIVO_TRACE_OWN=1: prints every string or plain struct a function makes and never frees, and every parameter that
+/// counts as escaping, with the instructions that cause it (compiler development; see scripts/leak_trace.py)
+func tracePlainLeaks(f: SsaFunction, insts: Vec<SsaInstruction>, fresh_ty: HashMap<int, string>, store_to: HashMap<int, string>, read_of: HashMap<int, string>, esc: HashMap<int, int>, rets: HashMap<int, int>, b_type: HashMap<string, string>, b_bad: HashMap<string, int>, store_frees: HashMap<string, string>, own_types: HashMap<string, string>, own_temp_at: HashMap<int, string>, temp_after: HashMap<int, string>, param_flags: string, param_flag_map: HashMap<string, string>, returns_fresh: bool) {
+    let n = veclen<SsaInstruction>(insts);
+    let mut i = 0;
+    while (i < n) {
+        let it = get<SsaInstruction>(insts, i);
+        let made = has<int, string>(fresh_ty, it.id);
+        let rb = lookupOr<int, string>(read_of, it.id, "");
+        let mut why = "";
+        if (lookupOr<int, int>(esc, it.id, 0) == 1 || (rb != "" && has<int, string>(store_to, it.id))) {
+            let mut k = i + 1;
+            while (k < n) {
+                let u = get<SsaInstruction>(insts, k);
+                let refs = instructionValueRefs(u);
+                let mut r = 0;
+                while (r < veclen<int>(refs)) {
+                    if (get<int>(refs, r) == it.id && u.id != it.id && u.opcode != "get_field") {
+                        why = why + " " + u.opcode + ":" + u.callee + ":" + u.str_val + "#" + intToStr(r) + "/" + intToStr(u.op3) + "/" + lookupOr<string, string>(param_flag_map, stripDropSuffix(u.callee), "-");
+                    }
+                    r = r + 1;
+                }
+                k = k + 1;
+            }
+        }
+        let bound = lookupOr<int, string>(store_to, it.id, "");
+        if (has<string, string>(own_types, bound) || has<int, string>(own_temp_at, it.id)) {
+            // freed through its own slot
+        } else if (made && bound != "" && !has<string, string>(store_frees, bound)) {
+            outln("OWN-BIND " + f.name + " " + bound + " made by " + it.opcode + ":" + it.callee + why);
+        } else if (made && bound == "" && why != "") {
+            outln("OWN-TEMP " + f.name + " " + it.opcode + ":" + it.callee + " %" + intToStr(it.id) + why);
+        } else if (rb != "" && why != "") {
+            outln("OWN-READ " + f.name + " " + rb + why);
+        }
+        if (it.opcode == "ret" && !returns_fresh && (f.return_type == "string")) { outln("OWN-RET " + f.name); }
+        i = i + 1;
+    }
+    let mut p = 0;
+    while (p < len(param_flags)) {
+        if (rtcharat(param_flags, p) == 101) { outln("OWN-PARAM " + f.name + " " + get<string>(f.param_names, p) + ":" + get<string>(f.param_types, p)); }
+        p = p + 1;
+    }
+}
+
+/// The own-slot bindings of a function (PlainFreePlan.own_types), how their stores fill the slot, and the bindings and
+/// parameters whose value something keeps
+pub struct OwnSlotPlan {
+    HashMap<string, string> own_types;
+    string own_list;
+    HashMap<int, int> own_store;
+    HashMap<string, int> escaping;
+}
+
+/// True when some return of the function does not hand back what binding b holds (the function has another exit
+/// where b's value must be freed, so b needs an own slot to move out only on the returning path)
+func hasOtherReturn(insts: Vec<SsaInstruction>, read_of: HashMap<int, string>, first_store: HashMap<int, int>, b: string) -> bool {
+    let n = veclen<SsaInstruction>(insts);
+    let mut i = 0;
+    while (i < n) {
+        let it = get<SsaInstruction>(insts, i);
+        if (it.opcode == "ret") {
+            let mut owner = "";
+            if (it.str_val == "reg") {
+                owner = lookupOr<int, string>(read_of, it.op1, "");
+                if (owner == "" && has<int, int>(first_store, it.op1)) {
+                    owner = get<SsaInstruction>(insts, lookupOr<int, int>(first_store, it.op1, 0)).str_val;
+                }
+            }
+            if (owner != b) { return true; }
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+/// Which bindings get an own slot: a string or plain-struct binding the simple verdicts rejected although nothing keeps
+/// its value. A fresh value stored in it is its own, a literal or a never reassigned parameter is only borrowed, and any
+/// other value (another binding's, a field's, a borrowed result) is copied for it. `escaping`: names some read of
+/// which is kept by something (an unknown callee, a raw store) or is parked in an escaping binding without a copy
+func planOwnSlots(f: SsaFunction, insts: Vec<SsaInstruction>, fresh_ty: HashMap<int, string>, read_of: HashMap<int, string>, esc: HashMap<int, int>, first_store: HashMap<int, int>, b_type: HashMap<string, string>, b_bad: HashMap<string, int>, b_ret: HashMap<string, int>, b_moved: HashMap<string, int>, guarded: HashMap<string, string>, uses_arena: bool, struct_defs: Vec<StructDef>, drop_types: HashMap<string, int>) -> OwnSlotPlan {
+    let n = veclen<SsaInstruction>(insts);
+    let mut escaping = mapNew<string, int>();
+    let mut stored = mapNew<string, int>();
+    let mut consts = mapNew<int, int>();
+    let mut i = 0;
+    while (i < n) {
+        let op = get<SsaInstruction>(insts, i).opcode;
+        let id = get<SsaInstruction>(insts, i).id;
+        if (op == "const") { consts = put<int, int>(consts, id, 1); }
+        if (has<int, string>(read_of, id) && lookupOr<int, int>(esc, id, 0) == 1) {
+            escaping = put<string, int>(escaping, lookupOr<int, string>(read_of, id, ""), 1);
+        }
+        if (op == "store" && get<SsaInstruction>(insts, i).str_val != "") {
+            let b = get<SsaInstruction>(insts, i).str_val;
+            let v = get<SsaInstruction>(insts, i).op1;
+            stored = put<string, int>(stored, b, 1);
+            if (has<int, string>(fresh_ty, v) && lookupOr<int, int>(esc, v, 0) == 1) { escaping = put<string, int>(escaping, b, 1); }
+        } else if (op == "drop_glue" || op == "drop_field") {
+            let d = get<SsaInstruction>(insts, i).str_val;
+            let sep = findTextIndex(d, ":");
+            if (sep > 0) {
+                escaping = put<string, int>(escaping, slice(d, 0, sep), 1);
+            } else {
+                escaping = put<string, int>(escaping, d, 1);
+            }
+        }
+        i = i + 1;
+    }
+    // A value read from one binding and parked in an escaping one escapes with it
+    let mut again = true;
+    while (again) {
+        again = false;
+        i = 0;
+        while (i < n) {
+            if (get<SsaInstruction>(insts, i).opcode == "store" && has<string, int>(escaping, get<SsaInstruction>(insts, i).str_val)) {
+                let v = get<SsaInstruction>(insts, i).op1;
+                let mut src = lookupOr<int, string>(read_of, v, "");
+                if (src == "" && lookupOr<int, int>(first_store, v, i) != i) { src = get<SsaInstruction>(insts, lookupOr<int, int>(first_store, v, 0)).str_val; }
+                if (src != "" && !has<string, int>(escaping, src)) {
+                    escaping = put<string, int>(escaping, src + "", 1);
+                    again = true;
+                }
+            }
+            i = i + 1;
+        }
+    }
+    let mut own_types = mapNew<string, string>();
+    let mut own_list = "";
+    let mut own_store = mapNew<int, int>();
+    if (uses_arena) {
+        return OwnSlotPlan { own_types: own_types, own_list: own_list, own_store: own_store, escaping: escaping };
+    }
+    let mut seen = mapNew<string, int>();
+    i = 0;
+    while (i < n) {
+        let b = get<SsaInstruction>(insts, i).str_val;
+        if (get<SsaInstruction>(insts, i).opcode != "store" || b == "" || has<string, int>(seen, b)) {
+            i = i + 1;
+            continue;
+        }
+        seen = put<string, int>(seen, b, 1);
+        if (has<string, int>(escaping, b) || !(has<string, int>(b_bad, b) || isParamName(f.param_names, b) || has<string, int>(b_moved, b) || (has<string, int>(b_ret, b) && hasOtherReturn(insts, read_of, first_store, b)))) {
+            i = i + 1;
+            continue;
+        }
+        // Its type, and whether it holds anything it must free
+        let mut ty = canonicalTypeName(lookupOr<string, string>(b_type, b, ""));
+        let mut needs = false;
+        let mut ok = true;
+        let mut k = 0;
+        while (k < n && ok) {
+            if (get<SsaInstruction>(insts, k).opcode == "store" && get<SsaInstruction>(insts, k).str_val == b) {
+                let v = get<SsaInstruction>(insts, k).op1;
+                if (has<int, string>(fresh_ty, v)) {
+                    let vt = canonicalTypeName(lookupOr<int, string>(fresh_ty, v, ""));
+                    if (ty == "") { ty = vt; }
+                    if (vt != ty) { ok = false; }
+                    needs = true;
+                } else {
+                    let vr = lookupOr<int, string>(read_of, v, "");
+                    if (vr != "" && (!isParamName(f.param_names, vr) || has<string, int>(stored, vr))) { needs = true; }
+                    if (ty == "") { ty = canonicalTypeName(get<SsaInstruction>(insts, k).type_name); }
+                }
+            }
+            k = k + 1;
+        }
+        if (ty == "str") { ty = "string"; }
+        if (ok && needs && (ty == "string" || isNestedStructType(ty, struct_defs, drop_types)) && mapToLlvmType(ty) == "i64") {
+            own_types = put<string, string>(own_types, b + "", ty + "");
+            own_list = own_list + b + ":" + ty + ";";
+            k = 0;
+            while (k < n) {
+                if (get<SsaInstruction>(insts, k).opcode == "store" && get<SsaInstruction>(insts, k).str_val == b) {
+                    let v = get<SsaInstruction>(insts, k).op1;
+                    let vr = lookupOr<int, string>(read_of, v, "");
+                    let mut mode = 2;
+                    if (has<int, string>(fresh_ty, v) && lookupOr<int, int>(first_store, v, 0 - 1) == k) {
+                        mode = 1;
+                    } else if (v <= 0 || has<int, int>(consts, v) || (vr != "" && isParamName(f.param_names, vr) && !has<string, int>(stored, vr))) {
+                        mode = 3;
+                    }
+                    own_store = put<int, int>(own_store, get<SsaInstruction>(insts, k).id, mode);
+                }
+                k = k + 1;
+            }
+        }
+        i = i + 1;
+    }
+    return OwnSlotPlan { own_types: own_types, own_list: own_list, own_store: own_store, escaping: escaping };
+}
+
+/// Own slots of a plan, empty at first
+pub func emitOwnSlots(plan: PlainFreePlan) -> string {
+    return emitOwnSlotDecls(plan.own_list, "opl_") + emitOwnSlotDecls(plan.own_temps, "opt_");
+}
+
+func emitOwnSlotDecls(entries: string, prefix: string) -> string {
+    let mut ir = "";
+    let mut start = 0;
+    let mut colon = 0;
+    let mut i = 0;
+    while (i < len(entries)) {
+        let c = rtcharat(entries, i);
+        if (c == 58) {
+            colon = i;
+        } else if (c == 59) {
+            let nm = "%" + prefix + slice(entries, start, colon);
+            ir = ir + "  " + nm + " = alloca i64\n  store i64 0, ptr " + nm + "\n";
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    return ir;
+}
+
+/// Before a store into an own-slot binding: the copy it needs, the free of the value it owned, and the new content of
+/// its slot. The stored value is %ocp_<id> for a copy
+pub func emitOwnSlotStore(plan: PlainFreePlan, inst: SsaInstruction, struct_defs: Vec<StructDef>, drop_types: HashMap<string, int>) -> string {
+    let mode = lookupOr<int, int>(plan.own_store, inst.id, 0);
+    if (mode == 0) { return ""; }
+    let ty = lookupOr<string, string>(plan.own_types, inst.str_val, "");
+    let t = intToStr(inst.id);
+    let mut ir = "";
+    let mut v = "0";
+    if (mode == 1) { v = "%v_" + intToStr(inst.op1); }
+    if (mode == 2) {
+        ir = "  %ocp_" + t + " = call i64 @" + nestedCloneName(ty) + "(i64 %v_" + intToStr(inst.op1) + ")\n";
+        v = "%ocp_" + t;
+    }
+    return ir + "  %ocl_" + t + " = load i64, ptr %opl_" + inst.str_val + "\n" + emitPlainFree("%ocl_" + t, ty, "ocf_" + t, struct_defs, drop_types) +
+        "  store i64 " + v + ", ptr %opl_" + inst.str_val + "\n";
+}
+
+/// After an instruction whose temporary outlives its block: its slot takes the value, the one of the last run is freed
+pub func emitOwnTempStore(plan: PlainFreePlan, inst: SsaInstruction, struct_defs: Vec<StructDef>, drop_types: HashMap<string, int>) -> string {
+    let ty = lookupOr<int, string>(plan.own_temp_at, inst.id, "");
+    if (ty == "") { return ""; }
+    let t = intToStr(inst.id);
+    return "  %otl_" + t + " = load i64, ptr %opt_" + t + "\n" + emitPlainFree("%otl_" + t, ty, "otf_" + t, struct_defs, drop_types) +
+        "  store i64 %v_" + t + ", ptr %opt_" + t + "\n";
+}
+
+/// Before a return: every own slot's value is freed. A returned own-slot binding hands over the value it owns, or a copy
+/// of the one it borrows, as %rto_<id> (when the caller frees results; else its raw value, which is then not freed)
+pub func emitOwnSlotReturn(plan: PlainFreePlan, inst: SsaInstruction, tag: string, struct_defs: Vec<StructDef>, drop_types: HashMap<string, int>) -> string {
+    let taken = lookupOr<int, string>(plan.ret_take, inst.id, "");
+    let mut ir = "";
+    let mut entries = plan.own_list;
+    let mut prefix = "opl_";
+    let mut pass = 0;
+    while (pass < 2) {
+        let mut start = 0;
+        let mut colon = 0;
+        let mut i = 0;
+        while (i < len(entries)) {
+            let c = rtcharat(entries, i);
+            if (c == 58) {
+                colon = i;
+            } else if (c == 59) {
+                let nm = slice(entries, start, colon);
+                let ty = slice(entries, colon + 1, i);
+                let r = "%or" + intToStr(pass) + "_" + tag + "_" + intToStr(start);
+                ir = ir + "  " + r + " = load i64, ptr %" + prefix + nm + "\n";
+                let mut handle = r;
+                if (pass == 0 && nm == taken && inst.opcode == "ret") {
+                    let v = "%v_" + intToStr(inst.op1);
+                    ir = ir + "  " + r + "_e = icmp eq i64 " + v + ", " + r + "\n  " + r + "_k = select i1 " + r + "_e, i64 0, i64 " + r + "\n";
+                    handle = r + "_k";
+                    if (plan.returns_fresh) {
+                        ir = ir + "  " + r + "_s = select i1 " + r + "_e, i64 0, i64 " + v + "\n  " + r + "_c = call i64 @" + nestedCloneName(ty) + "(i64 " + r + "_s)\n" +
+                            "  %rto_" + intToStr(inst.id) + " = select i1 " + r + "_e, i64 " + v + ", i64 " + r + "_c\n";
+                    }
+                }
+                ir = ir + emitPlainFree(handle, ty, slice(r, 1, len(r)) + "_f", struct_defs, drop_types);
+                start = i + 1;
+            }
+            i = i + 1;
+        }
+        entries = plan.own_temps;
+        prefix = "opt_";
+        pass = pass + 1;
+    }
+    return ir;
+}
+
+/// True when a store in insts writes the parameter `name` (the entry spill of the incoming argument does not count)
+func paramWritten(insts: Vec<SsaInstruction>, name: string) -> bool {
+    let n = veclen<SsaInstruction>(insts);
+    let mut producer = mapNew<int, string>();
+    let mut k = 0;
+    while (k < n) {
+        let inst = get<SsaInstruction>(insts, k);
+        producer = put<int, string>(producer, inst.id, inst.opcode + "");
+        if (inst.opcode == "store" && inst.str_val == name && lookupOr<int, string>(producer, inst.op1, "") != "param") {
+            return true;
+        }
+        k = k + 1;
+    }
+    return false;
+}
+
+/// True when the value of instruction `start` (a string's address) is only used as an address: it flows through bindings,
+/// add/sub and checkedAdd, and every other use is a comparison or a read/copy of the bytes it points at. Any use that
+/// could keep the address (a return, a field, a stored struct, an unnamed store, another call) gives false.
+func addressOnlyRead(insts: Vec<SsaInstruction>, start: int) -> bool {
+    let n = veclen<SsaInstruction>(insts);
+    if (n == 0) { return false; }
+    let base = get<SsaInstruction>(insts, 0).id;
+    let mut dset = mapNew<int, int>();
+    dset = put<int, int>(dset, start, 1);
+    let mut names = mapNew<string, int>();
+    let mut changed = true;
+    while (changed) {
+        changed = false;
+        let mut k = 0;
+        while (k < n) {
+            let inst = get<SsaInstruction>(insts, k);
+            let op = inst.opcode;
+            if (op == "store" && inst.str_val != "" && has<int, int>(dset, inst.op1) && !has<string, int>(names, inst.str_val)) {
+                names = put<string, int>(names, inst.str_val + "", 1);
+                changed = true;
+            } else if ((op == "var" || op == "phi") && has<string, int>(names, inst.callee) && !has<int, int>(dset, inst.id)) {
+                dset = put<int, int>(dset, inst.id, 1);
+                changed = true;
+            } else if (!has<int, int>(dset, inst.id)) {
+                let c = stripDropSuffix(inst.callee);
+                if (op == "add" || op == "sub" || (op == "call" && (c == "checkedAdd" || c == "checkedadd"))) {
+                    let refs = ownValueRefs(inst, base);
+                    let mut r = 0;
+                    while (r < veclen<int>(refs)) {
+                        if (has<int, int>(dset, get<int>(refs, r))) {
+                            dset = put<int, int>(dset, inst.id, 1);
+                            changed = true;
+                            r = veclen<int>(refs);
+                        }
+                        r = r + 1;
+                    }
+                }
+            }
+            k = k + 1;
+        }
+    }
+    let mut k = 0;
+    while (k < n) {
+        let inst = get<SsaInstruction>(insts, k);
+        let op = inst.opcode;
+        let refs = ownValueRefs(inst, base);
+        let mut uses = false;
+        let mut r = 0;
+        while (r < veclen<int>(refs)) {
+            if (has<int, int>(dset, get<int>(refs, r))) { uses = true; }
+            r = r + 1;
+        }
+        if (uses && !has<int, int>(dset, inst.id)) {
+            let c = stripDropSuffix(inst.callee);
+            let ok = op == "icmp_eq" || op == "icmp_ne" || op == "icmp_slt" || op == "icmp_sgt" || op == "icmp_sle" || op == "icmp_sge" ||
+                (op == "call" && (c == "readbyte" || c == "readi64" || c == "move" || c == "mem__move" || c == "rtmemcopy" || c == "rtdeflate"));
+            // a store into a binding was taken into names above; any other store, return or field write keeps the address
+            if (!ok && !(op == "store" && inst.str_val != "")) { return false; }
+        }
+        k = k + 1;
+    }
+    return true;
+}
+
+/// A string made by casting a block the string allocator just handed out (`rtptrtostr(salivo_rt_smalloc(n))`, the
+/// shape of every *_out_str helper in std/runtime): the cast adopts the block, so the result is a new string. Any other
+/// pointer (an address read from memory, a static empty string) stays borrowed and is copied when returned.
+pub func adoptsFreshBlock(insts: Vec<SsaInstruction>, at: int) -> bool {
+    let it = get<SsaInstruction>(insts, at);
+    let target = stripDropSuffix(it.callee);
+    if (it.opcode != "call" || !(target == "salivo_ptr_to_str" || target == "rtptrtostr")) { return false; }
+    let ids = callArgumentIds(it);
+    if (veclen<int>(ids) != 1) { return false; }
+    let want = get<int>(ids, 0);
+    let mut j = at - 1;
+    while (j >= 0) {
+        let p = get<SsaInstruction>(insts, j);
+        if (p.id == want) {
+            let c = stripDropSuffix(p.callee);
+            if (p.opcode == "var" && p.callee != "") {
+                // unoptimized SSA: the block sits in a binding that is stored exactly once, by the allocation
+                let mut stores = 0;
+                let mut value = 0;
+                let mut k = 0;
+                while (k < veclen<SsaInstruction>(insts)) {
+                    let sk = get<SsaInstruction>(insts, k);
+                    if (sk.opcode == "store" && sk.str_val == p.callee) { stores = stores + 1; value = sk.op1; }
+                    k = k + 1;
+                }
+                if (stores != 1) { return false; }
+                let mut m = 0;
+                while (m < j) {
+                    let a = get<SsaInstruction>(insts, m);
+                    if (a.id == value) {
+                        let ac = stripDropSuffix(a.callee);
+                        return a.opcode == "call" && (ac == "salivo_rt_smalloc" || ac == "salivo_rtstr_smalloc");
+                    }
+                    m = m + 1;
+                }
+                return false;
+            }
+            return p.opcode == "call" && (c == "salivo_rt_smalloc" || c == "salivo_rtstr_smalloc");
+        }
+        j = j - 1;
+    }
+    return false;
 }
 
 /// Escape analysis of one function (see PlainEscapeFacts)
@@ -8004,7 +9034,7 @@ pub func analyzePlainStructs(f: SsaFunction, insts: Vec<SsaInstruction>, fn_inde
             if (g >= 0 && lookupOr<string, int>(fresh_fns, stripDropSuffix(it.callee), 0) == 1) {
                 fresh_ty = put<int, string>(fresh_ty, it.id, get<SsaFunction>(all_functions, g).return_type);
                 fresh_idx = put<int, int>(fresh_idx, it.id, i);
-            } else if (isFreshStringBuiltin(stripDropSuffix(it.callee))) {
+            } else if (isFreshStringBuiltin(stripDropSuffix(it.callee)) || adoptsFreshBlock(insts, i)) {
                 fresh_ty = put<int, string>(fresh_ty, it.id, "string");
                 fresh_idx = put<int, int>(fresh_idx, it.id, i);
             } else if (isFreshStrSliceBuiltin(stripDropSuffix(it.callee))) {
@@ -8037,12 +9067,21 @@ pub func analyzePlainStructs(f: SsaFunction, insts: Vec<SsaInstruction>, fn_inde
     let mut esc = mapNew<int, int>();
     let mut rets = mapNew<int, int>();
     let mut store_to = mapNew<int, string>();
+    // the first store of a value (its index): that binding may own it, any other binding needs a copy
+    let mut first_store = mapNew<int, int>();
     let mut last_use = mapNew<int, int>();
     let mut b_type = mapNew<string, string>();
     let mut b_bad = mapNew<string, int>();
     let mut b_stored = mapNew<string, int>();
+    // shared (non-fresh) stores per binding: how many, the index of the last one, the names in order
+    let mut b_shared_store = mapNew<string, int>();
+    let mut b_shared_at = mapNew<string, int>();
+    let mut b_shared_names = vecNew<string>();
     // String temporaries a concatenation consumes are freed by the concat lowering itself
     let mut concat_use = mapNew<int, int>();
+    // bindings moved into a returned wrapper (b_moved) and the calls that move them (call id -> binding)
+    let mut b_moved = mapNew<string, int>();
+    let mut moved_calls = mapNew<int, string>();
     let mut has_ret = false;
     i = 0;
     while (i < n) {
@@ -8080,9 +9119,10 @@ pub func analyzePlainStructs(f: SsaFunction, insts: Vec<SsaInstruction>, fn_inde
         } else if (op == "store" && it.str_val != "") {
             b_stored = put<string, int>(b_stored, it.str_val, 1);
             if (it.op1 > 0 && has<int, string>(fresh_ty, it.op1)) {
+                if (!has<int, int>(first_store, it.op1)) { first_store = put<int, int>(first_store, it.op1, i); }
                 if (has<int, string>(store_to, it.op1)) {
                     // One value parked in two bindings (`let b = a;` reads a's value directly): neither may free it
-                    esc = put<int, int>(esc, it.op1, 1);
+                    // (as an own-slot binding the first one owns it, see planOwnSlots)
                     b_bad = put<string, int>(b_bad, lookupOr<int, string>(store_to, it.op1, ""), 1);
                     b_bad = put<string, int>(b_bad, it.str_val, 1);
                 }
@@ -8097,8 +9137,11 @@ pub func analyzePlainStructs(f: SsaFunction, insts: Vec<SsaInstruction>, fn_inde
                     b_bad = put<string, int>(b_bad, it.str_val, 1);
                 }
             } else if (it.op1 > 0) {
-                // The binding receives a value that may be shared (a copy, a parameter, a field, a builtin result)
-                b_bad = put<string, int>(b_bad, it.str_val, 1);
+                // The binding receives a value that may be shared (a copy, a parameter, a field, a builtin result);
+                // decided after this pass, as `let mut o = <borrowed>; o = <fresh>;` may still own what it gets later
+                b_shared_store = put<string, int>(b_shared_store, it.str_val, lookupOr<string, int>(b_shared_store, it.str_val, 0) + 1);
+                b_shared_at = put<string, int>(b_shared_at, it.str_val, i);
+                b_shared_names = push<string>(b_shared_names, it.str_val);
                 if (has<int, string>(read_of, it.op1)) {
                     store_to = put<int, string>(store_to, it.op1, it.str_val + "");
                 }
@@ -8111,10 +9154,20 @@ pub func analyzePlainStructs(f: SsaFunction, insts: Vec<SsaInstruction>, fn_inde
             // pointer as an int, so their own flags say it escapes)
             let reads_only = isStringReadingBuiltin(callee);
             let ids = callArgumentIds(it);
+            // `return ok(b)` / `err(b)` / `some(b)`: the binding's value moves into the returned wrapper, on this path only
+            let mut moved_arg = 0 - 1;
+            if ((callee == "ok" || callee == "err" || callee == "some") && veclen<int>(ids) == 1 && i + 1 < n) {
+                let nx = get<SsaInstruction>(insts, i + 1);
+                if (nx.opcode == "ret" && nx.str_val == "reg" && nx.op1 == it.id) { moved_arg = get<int>(ids, 0); }
+            }
             let mut k = 0;
             while (k < veclen<int>(ids)) {
                 let v = get<int>(ids, k);
-                if (has<int, string>(fresh_ty, v) || has<int, string>(read_of, v)) {
+                if (v == moved_arg && !(it.nest > 0 && it.nest != 9 && k == it.nest - 1) && has<int, string>(read_of, v) && !has<int, string>(fresh_ty, v) && !isParamName(f.param_names, lookupOr<int, string>(read_of, v, ""))) {
+                    last_use = put<int, int>(last_use, v, i);
+                    b_moved = put<string, int>(b_moved, lookupOr<int, string>(read_of, v, "") + "", 1);
+                    moved_calls = put<int, string>(moved_calls, it.id, lookupOr<int, string>(read_of, v, "") + "");
+                } else if (has<int, string>(fresh_ty, v) || has<int, string>(read_of, v)) {
                     let is_str = lookupOr<int, string>(fresh_ty, v, "") == "string" || lookupOr<int, string>(fresh_ty, v, "") == "StrSlice";
                     // A value a container copies (nest k+1), resize's fill, or lookupOr's fallback is only read
                     if (callTempArgMarked(it.nest_ty, k)) {
@@ -8123,7 +9176,11 @@ pub func analyzePlainStructs(f: SsaFunction, insts: Vec<SsaInstruction>, fn_inde
                     }
                     let copied = (it.nest > 0 && it.nest != 9 && k == it.nest - 1) || (it.nest == 9 && k == 2) ||
                         (it.nest == 0 - 1 && k == 2 && nestedCallBase(it.callee) == "salivo_map_lookup_or");
-                    if (copied || (known && k < len(flags) && rtcharat(flags, k) == 110) || (reads_only && (is_str || has<int, string>(read_of, v)))) {
+                    // A parameter's text address that is only read through (fromCString, fromStr) keeps nothing
+                    let addr_read = (callee == "strtoptr" || callee == "rtstrtoptr") && lookupOr<int, string>(read_of, v, "") != "" &&
+                        isParamName(f.param_names, lookupOr<int, string>(read_of, v, "")) &&
+                        !paramWritten(insts, lookupOr<int, string>(read_of, v, "")) && addressOnlyRead(insts, it.id);
+                    if (copied || addr_read || (known && k < len(flags) && rtcharat(flags, k) == 110) || (reads_only && (is_str || has<int, string>(read_of, v)))) {
                         last_use = put<int, int>(last_use, v, i);
                     } else {
                         esc = put<int, int>(esc, v, 1);
@@ -8208,6 +9265,77 @@ pub func analyzePlainStructs(f: SsaFunction, insts: Vec<SsaInstruction>, fn_inde
         }
     }
 
+    // Issue 20 pattern 3, straight line: a binding whose one shared store (a read of another binding or a
+    // parameter) is followed, in the same basic block, by its only other store, of a fresh plain struct, owns
+    // that fresh value; the fresh store does not free what it replaces (store_keep), so the shared value is
+    // never freed.
+    // Any other binding with a shared store is bad, as before.
+    let mut store_keep = mapNew<int, int>();
+    // guarded bindings: binding -> the parameter whose value the binding may hold (never freed)
+    let mut guarded = mapNew<string, string>();
+    let mut sni = 0;
+    while (sni < veclen<string>(b_shared_names)) {
+        let b = get<string>(b_shared_names, sni);
+        sni = sni + 1;
+        if (has<string, int>(b_bad, b) && lookupOr<string, int>(b_shared_store, b, 0) > 1) { continue; }
+        let at = lookupOr<string, int>(b_shared_at, b, 0 - 1);
+        let mut later = 0 - 1;
+        let mut nstores = 0;
+        let mut k = 0;
+        while (k < n) {
+            let sk = get<SsaInstruction>(insts, k);
+            if (sk.opcode == "store" && sk.str_val == b) {
+                nstores = nstores + 1;
+                if (k > at && later < 0) { later = k; }
+            }
+            k = k + 1;
+        }
+        let mut kept = false;
+        if (!uses_arena && lookupOr<string, int>(b_shared_store, b, 0) == 1 && nstores == 2 && at >= 0 && later > at &&
+            get<int>(block_of, later) == get<int>(block_of, at) && !isParamName(f.param_names, b)) {
+            let sv = get<SsaInstruction>(insts, later).op1;
+            let sat = get<SsaInstruction>(insts, at);
+            kept = has<int, string>(fresh_ty, sv) && isNestedStructType(lookupOr<int, string>(fresh_ty, sv, ""), struct_defs, drop_types) &&
+                sat.op1 > 0 && has<int, string>(read_of, sat.op1);
+            if (kept) {
+                // only the fresh store keeps the value it replaces (the shared one). The shared store frees the
+                // slot as any store does: it holds null (slots start at 0) or, when a loop re-enters the
+                // block, the fresh value of the previous pass, never the shared value (both stores are in
+                // one block, so the fresh one always follows)
+                store_keep = put<int, int>(store_keep, get<SsaInstruction>(insts, later).id, 1);
+            }
+        }
+        if (!kept && !uses_arena && lookupOr<string, int>(b_shared_store, b, 0) == 1 && nstores >= 2 && at >= 0 && !isParamName(f.param_names, b)) {
+            // Issue 20 pattern 3 under control flow: the one shared store is a read of a parameter that is
+            // never reassigned, and every other store is a fresh plain struct of the parameter's type (the
+            // stores may sit in different blocks: a loop, continue, break or return between them). The
+            // binding then owns whatever it holds except the parameter's value: each free compares the slot
+            // with the parameter's slot first (guarded, below)
+            let sat = get<SsaInstruction>(insts, at);
+            let pname = lookupOr<int, string>(read_of, sat.op1, "");
+            let pty = plainParamType(f, pname);
+            if (sat.op1 > 0 && pname != "" && pty != "" && !has<string, int>(b_stored, pname) && isNestedStructType(pty, struct_defs, drop_types)) {
+                let mut all_fresh = true;
+                let mut k2 = 0;
+                while (k2 < n) {
+                    let sk = get<SsaInstruction>(insts, k2);
+                    if (sk.opcode == "store" && sk.str_val == b && k2 != at) {
+                        let fty = lookupOr<int, string>(fresh_ty, sk.op1, "");
+                        if (!has<int, string>(fresh_ty, sk.op1) || canonicalTypeName(fty) != canonicalTypeName(pty)) { all_fresh = false; }
+                    }
+                    k2 = k2 + 1;
+                }
+                if (all_fresh) {
+                    guarded = put<string, string>(guarded, b, pname);
+                    kept = true;
+                }
+            }
+        }
+        if (!kept) {
+            b_bad = put<string, int>(b_bad, b, 1);
+        }
+    }
+
     // Pass 3: binding verdicts from their reads and stores
     let mut b_ret = mapNew<string, int>();
     i = 0;
@@ -8234,17 +9362,48 @@ pub func analyzePlainStructs(f: SsaFunction, insts: Vec<SsaInstruction>, fn_inde
         i = i + 1;
     }
 
-    // Parameters: never escaping when every read is only read from or lent on, and the slot is never reassigned
-    let mut param_flags = "";
-    let mut pi = 0;
-    while (pi < veclen<string>(f.param_names)) {
-        let pname = get<string>(f.param_names, pi);
-        if (has<string, int>(b_bad, pname) || has<string, int>(b_ret, pname) || has<string, int>(b_stored, pname)) {
-            param_flags = param_flags + "e";
-        } else {
-            param_flags = param_flags + "n";
+    // The bindings left bad above only because they hold values of several kinds get an own slot
+    let own = planOwnSlots(f, insts, fresh_ty, read_of, esc, first_store, b_type, b_bad, b_ret, b_moved, guarded, uses_arena, struct_defs, drop_types);
+    let own_types = own.own_types;
+    // an own-slot binding is freed through its slot, never by the simple verdict
+    let mut oi = 0;
+    while (oi < len(own.own_list)) {
+        if (rtcharat(own.own_list, oi) == 59) { oi = oi + 1; continue; }
+        let mut oj = oi;
+        while (rtcharat(own.own_list, oj) != 58) { oj = oj + 1; }
+        let on = slice(own.own_list, oi, oj);
+        b_bad = put<string, int>(b_bad, on, 1);
+        while (rtcharat(own.own_list, oj) != 59) { oj = oj + 1; }
+        oi = oj + 1;
+    }
+    let own_list = own.own_list;
+    let own_store = own.own_store;
+    let mut ret_take = mapNew<int, string>();
+    // a binding moved into a returned wrapper is cleared in its own slot right after the call (its entry here is keyed by
+    // the call's id, not a return's); one that got no own slot is simply never freed, as before
+    let mut mvi = 0;
+    while (mvi < n) {
+        let mid = get<SsaInstruction>(insts, mvi).id;
+        if (has<int, string>(moved_calls, mid)) {
+            let mb = lookupOr<int, string>(moved_calls, mid, "");
+            if (has<string, string>(own_types, mb)) { ret_take = put<int, string>(ret_take, mid, mb + ""); } else { b_bad = put<string, int>(b_bad, mb, 1); }
         }
-        pi = pi + 1;
+        mvi = mvi + 1;
+    }
+    let mut own_temps = "";
+    let mut own_temp_at = mapNew<int, string>();
+
+    // A guarded binding that is returned may hand back the parameter itself: it stays bad, so the return is a
+    // copy (ret_clones) and nothing frees what the binding holds (it may leak, as before)
+    let mut guard_ret = mapNew<string, int>();
+    let mut gi = 0;
+    while (gi < veclen<string>(b_shared_names)) {
+        let gb = get<string>(b_shared_names, gi);
+        if (has<string, string>(guarded, gb) && has<string, int>(b_ret, gb) && !has<string, int>(b_bad, gb) && !has<string, string>(own_types, gb)) {
+            b_bad = put<string, int>(b_bad, gb, 1);
+            guard_ret = put<string, int>(guard_ret, gb, 1);
+        }
+        gi = gi + 1;
     }
 
     // Frees: bindings holding only fresh, unshared structs, and single-block temporaries
@@ -8262,9 +9421,11 @@ pub func analyzePlainStructs(f: SsaFunction, insts: Vec<SsaInstruction>, fn_inde
             let b = it.str_val;
             let t = lookupOr<string, string>(b_type, b, "");
             if (t != "" && !has<string, int>(b_bad, b) && !isParamName(f.param_names, b) && mapToLlvmType(t) == "i64") {
-                store_frees = put<string, string>(store_frees, b, t);
+                let mut te = t;
+                if (has<string, string>(guarded, b)) { te = t + "?" + lookupOr<string, string>(guarded, b, ""); }
+                store_frees = put<string, string>(store_frees, b, te);
                 if (!has<string, int>(b_ret, b)) {
-                    ret_frees = ret_frees + b + ":" + t + ";";
+                    ret_frees = ret_frees + b + ":" + te + ";";
                 }
             }
         }
@@ -8275,10 +9436,20 @@ pub func analyzePlainStructs(f: SsaFunction, insts: Vec<SsaInstruction>, fn_inde
                 (sb == "" || (has<string, string>(b_type, sb) && !has<string, int>(b_bad, sb) && !isParamName(f.param_names, sb)));
             let rb = lookupOr<int, string>(read_of, v, "");
             let via_binding = rb != "" && has<string, string>(b_type, rb) && !has<string, int>(b_bad, rb) && !isParamName(f.param_names, rb);
-            if (!fresh_direct && !via_binding) {
-                if (f.return_type == "string" && !uses_arena) {
+            // an own-slot binding hands over what it owns; what it only borrows is copied
+            let mut ob = "";
+            if (rb != "" && has<string, string>(own_types, rb)) { ob = rb; }
+            else if (has<int, int>(first_store, v)) {
+                let fsb = get<SsaInstruction>(insts, lookupOr<int, int>(first_store, v, 0)).str_val;
+                if (has<string, string>(own_types, fsb)) { ob = fsb; }
+            }
+            if (ob != "") {
+                ret_take = put<int, string>(ret_take, it.id, ob + "");
+            } else if (!fresh_direct && !via_binding) {
+                if ((f.return_type == "string" || isNestedStructType(f.return_type, struct_defs, drop_types)) && !uses_arena) {
                     // A literal, a parameter or a borrowed string is returned as a copy, so every string
-                    // result is the caller's to free
+                    // result is the caller's to free; a parameter or borrowed plain struct the same way, by its
+                    // deep copy (issue 20 pattern 3)
                     ret_clones = put<int, int>(ret_clones, it.id, 1);
                 } else {
                     returns_fresh = false;
@@ -8295,6 +9466,9 @@ pub func analyzePlainStructs(f: SsaFunction, insts: Vec<SsaInstruction>, fn_inde
                 let at = get<SsaInstruction>(insts, last).id;
                 let entry = lookupOr<int, string>(temp_after, at, "");
                 temp_after = put<int, string>(temp_after, at, entry + intToStr(it.id) + ":" + lookupOr<int, string>(fresh_ty, it.id, "") + ";");
+            } else if (!uses_arena && temp_ty != "StrSlice") {
+                own_temps = own_temps + intToStr(it.id) + ":" + temp_ty + ";";
+                own_temp_at = put<int, string>(own_temp_at, it.id, temp_ty + "");
             }
         }
         i = i + 1;
@@ -8310,6 +9484,75 @@ pub func analyzePlainStructs(f: SsaFunction, insts: Vec<SsaInstruction>, fn_inde
         // a caller never frees the result, so a copy would leak
         ret_clones = mapNew<int, int>();
     }
+    // A returned guarded binding whose every return is a copy (ret_clones, made before the frees at the return)
+    // owns what it holds after all: its stores and the returns free it, guarded like any guarded binding
+    if (returns_fresh) {
+        let mut gj = 0;
+        while (gj < veclen<string>(b_shared_names)) {
+            let gb = get<string>(b_shared_names, gj);
+            gj = gj + 1;
+            if (!has<string, int>(guard_ret, gb) || has<string, string>(store_frees, gb) || has<string, string>(own_types, gb)) { continue; }
+            let gt = lookupOr<string, string>(b_type, gb, "");
+            let mut all_copied = gt != "" && mapToLlvmType(gt) == "i64";
+            let mut k3 = 0;
+            while (k3 < n && all_copied) {
+                let rt = get<SsaInstruction>(insts, k3);
+                if (rt.opcode == "ret" && rt.op1 > 0 && (lookupOr<int, string>(read_of, rt.op1, "") == gb || lookupOr<int, string>(store_to, rt.op1, "") == gb) &&
+                    !has<int, int>(ret_clones, rt.id)) {
+                    all_copied = false;
+                }
+                k3 = k3 + 1;
+            }
+            if (all_copied) {
+                let ge = gt + "?" + lookupOr<string, string>(guarded, gb, "");
+                store_frees = put<string, string>(store_frees, gb, ge);
+                ret_frees = ret_frees + gb + ":" + ge + ";";
+            }
+        }
+    }
+
+    // Parameters: never escaping when every read is only read from or lent on. Reassigning the parameter's own slot
+    // keeps nothing of the caller's value, and neither does a return that hands back a copy (ret_clones, ret_take)
+    let mut ret_uncloned = mapNew<string, int>();
+    i = 0;
+    while (i < n) {
+        let it = get<SsaInstruction>(insts, i);
+        if (it.opcode == "ret" && it.str_val == "reg" && has<int, string>(read_of, it.op1) && !has<int, int>(ret_clones, it.id) && !(returns_fresh && has<int, string>(ret_take, it.id))) {
+            ret_uncloned = put<string, int>(ret_uncloned, lookupOr<int, string>(read_of, it.op1, ""), 1);
+        }
+        i = i + 1;
+    }
+    // `let mut r = p; .. return r;` hands p back too: what is stored in a binding leaves the way the binding does
+    let mut leaves_grew = maplen<string, int>(ret_uncloned) > 0;
+    while (leaves_grew) {
+        leaves_grew = false;
+        i = 0;
+        while (i < n) {
+            let it = get<SsaInstruction>(insts, i);
+            if (it.opcode == "store" && it.str_val != "" && has<string, int>(ret_uncloned, it.str_val) && has<int, string>(read_of, it.op1)) {
+                let from = lookupOr<int, string>(read_of, it.op1, "");
+                if (!has<string, int>(ret_uncloned, from)) {
+                    ret_uncloned = put<string, int>(ret_uncloned, from, 1);
+                    leaves_grew = true;
+                }
+            }
+            i = i + 1;
+        }
+    }
+    let mut param_flags = "";
+    let mut pi = 0;
+    while (pi < veclen<string>(f.param_names)) {
+        let pname = get<string>(f.param_names, pi);
+        if (has<string, int>(own.escaping, pname) || has<string, int>(ret_uncloned, pname)) {
+            param_flags = param_flags + "e";
+        } else {
+            param_flags = param_flags + "n";
+        }
+        pi = pi + 1;
+    }
+    if (env("SALIVO_TRACE_OWN", "") != "") {
+        tracePlainLeaks(f, insts, fresh_ty, store_to, read_of, esc, rets, b_type, b_bad, store_frees, own_types, own_temp_at, temp_after, param_flags, param_flag_map, returns_fresh);
+    }
     if (uses_arena) {
         return PlainFreePlan {
             param_flags: param_flags,
@@ -8318,6 +9561,13 @@ pub func analyzePlainStructs(f: SsaFunction, insts: Vec<SsaInstruction>, fn_inde
             ret_frees: "",
             temp_after: mapNew<int, string>(),
             ret_clones: mapNew<int, int>(),
+            store_keep: mapNew<int, int>(),
+            own_types: mapNew<string, string>(),
+            own_list: "",
+            own_store: mapNew<int, int>(),
+            ret_take: mapNew<int, string>(),
+            own_temps: "",
+            own_temp_at: mapNew<int, string>(),
         };
     }
     return PlainFreePlan {
@@ -8327,6 +9577,13 @@ pub func analyzePlainStructs(f: SsaFunction, insts: Vec<SsaInstruction>, fn_inde
         ret_frees: ret_frees,
         temp_after: temp_after,
         ret_clones: ret_clones,
+        store_keep: store_keep,
+        own_types: own_types,
+        own_list: own_list,
+        own_store: own_store,
+        ret_take: ret_take,
+        own_temps: own_temps,
+        own_temp_at: own_temp_at,
     };
 }
 
@@ -8799,6 +10056,13 @@ pub func planPlainFrees(f: SsaFunction, insts: Vec<SsaInstruction>, facts: Plain
         ret_frees: "",
         temp_after: mapNew<int, string>(),
         ret_clones: mapNew<int, int>(),
+        store_keep: mapNew<int, int>(),
+        own_types: mapNew<string, string>(),
+        own_list: "",
+        own_store: mapNew<int, int>(),
+        ret_take: mapNew<int, string>(),
+        own_temps: "",
+        own_temp_at: mapNew<int, string>(),
     };
 }
 
@@ -10917,7 +12181,7 @@ pub func plainFreedNames(plan: PlainFreePlan, insts: Vec<SsaInstruction>) -> Has
     let mut k = 0;
     while (k < veclen<SsaInstruction>(insts)) {
         let inst = get<SsaInstruction>(insts, k);
-        if (inst.opcode == "store" && inst.str_val != "" && has<string, string>(plan.store_frees, inst.str_val)) {
+        if (inst.opcode == "store" && inst.str_val != "" && (has<string, string>(plan.store_frees, inst.str_val) || has<string, string>(plan.own_types, inst.str_val))) {
             names = put<string, int>(names, inst.str_val, 1);
         }
         k = k + 1;

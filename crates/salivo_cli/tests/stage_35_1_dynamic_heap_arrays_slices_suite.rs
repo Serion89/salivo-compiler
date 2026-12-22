@@ -100,6 +100,14 @@ fn run_sf_ir(test_name: &str, source: &str) -> std::process::Output {
         .stdin(std::process::Stdio::null())
         .env("PATH", &llvm_path)
         .env("SALIVO_STD_PATH", &std_dir)
+        .env(
+            "SALIVO_COMPILER",
+            if STAGE3_GAPS.contains(&test_name) {
+                "rust"
+            } else {
+                "stage3"
+            },
+        )
         .arg("ir")
         .arg(&test_file)
         .output()
@@ -109,7 +117,8 @@ fn run_sf_ir(test_name: &str, source: &str) -> std::process::Output {
 /// Programs that use a language feature the Stage 3 compiler does not support yet. sf no longer falls
 /// back to the Rust pipeline, so these run on it explicitly until Stage 3 closes each gap;
 /// remove a name when its gap is closed.
-const STAGE3_GAPS: &[&str] = &[];
+/// test_04: Stage 3 does not parse range sub-slicing (`s[0..5]`, `s[2..]`, `s[..3]`) yet.
+const STAGE3_GAPS: &[&str] = &["test_04"];
 
 fn run_sf_run(test_name: &str, source: &str) -> std::process::Output {
     let test_dir = create_temp_test_dir(&format!("{}_run", test_name));
@@ -521,7 +530,7 @@ pub func leak_local_slice() -> [int] {
     );
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
-        stderr.contains("Lifetime violation") || stderr.contains("outlive local allocation"),
+        stderr.contains("SEM080: cannot return a slice of local"),
         "Expected Lifetime violation error in stderr, found: {}",
         stderr
     );

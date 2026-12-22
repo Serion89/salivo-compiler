@@ -3,6 +3,8 @@ module compiler.stage3.lexer;
 
 ><salivo.std.core::{panic, outln};
 ><salivo.std.collections::{Vec, vecNew, push, get, veclen, HashMap, mapNew, put, has, lookup, lookupOr, maplen};
+><salivo.std.io::{readStr};
+><salivo.std.fs::{pathJoin, pathExists};
 ><compiler.stage3.tokens::{Token, TokenKind, Span, createToken, strConcat, intToStr};
 
 /// Classifies an identifier or checks if it is a reserved keyword
@@ -494,11 +496,56 @@ pub func lexDiagnostics(source: string) -> int {
                 errors = errors + 1;
                 reportSyntaxErrorAt(code, bad, lexLineOf(source, start), lexColOf(source, start));
             }
+        } else if (c == 43 || c == 45) {
+            // `+=` and `-=` are operators, `->` the arrow; two equal signs in a row are the unsupported `++` / `--`
+            if (nx == 61 || (c == 45 && nx == 62)) {
+                i = i + 2;
+            } else if (nx == c) {
+                errors = errors + 1;
+                if (c == 43) {
+                    reportSyntaxErrorAt("SYN009", "'++' is not supported: write 'x += 1' instead", lexLineOf(source, i), lexColOf(source, i));
+                } else {
+                    reportSyntaxErrorAt("SYN009", "'--' is not supported: write 'x -= 1' instead", lexLineOf(source, i), lexColOf(source, i));
+                }
+                i = i + 2;
+            } else {
+                i = i + 1;
+            }
         } else {
             i = i + 1;
         }
     }
     return errors;
+}
+
+/// How a token reads in a syntax error message
+func lexDescribeToken(t: Token) -> string {
+    if (t.kind == TokenKind::Eof) { return "end of file"; }
+    if (t.kind == TokenKind::StringLiteral) { return "a string literal"; }
+    return "'" + t.text + "'";
+}
+
+/// A token for the parser to report: `CODE message` at the position of `at`
+func lexSyntaxErrorToken(code: string, message: string, at: Token) -> Token {
+    return createToken(TokenKind::SyntaxError, code + " " + message, at.span.line, at.span.column);
+}
+
+/// 0 when toks[at] can start a match pattern (`_`, a name, a literal, `(`, or `-` and a number), 1 for "expected
+/// pattern", 2 for a `-` not followed by a number. `limit` ends the alternative; an empty one is an error.
+func lexPatternStartError(toks: Vec<Token>, at: int, limit: int) -> int {
+    if (at >= limit) { return 1; }
+    let k = get<Token>(toks, at).kind;
+    if (k == TokenKind::Identifier || k == TokenKind::IntLiteral || k == TokenKind::FloatLiteral || k == TokenKind::StringLiteral ||
+        k == TokenKind::CharLiteral || k == TokenKind::BoolLiteral || k == TokenKind::OpenParen) {
+        return 0;
+    }
+    if (k == TokenKind::Minus) {
+        if (at + 1 < limit && (get<Token>(toks, at + 1).kind == TokenKind::IntLiteral || get<Token>(toks, at + 1).kind == TokenKind::FloatLiteral)) {
+            return 0;
+        }
+        return 2;
+    }
+    return 1;
 }
 
 /// Tokenizes source string into dynamic Vec<Token> using Stage-35 standard collections
@@ -920,7 +967,34 @@ pub func tokenize(source: string) -> Vec<Token> {
     }
 
     tokens = push<Token>(tokens, createToken(TokenKind::Eof, "", line, col));
-    return desugarPostfixModifiers(desugarVariadicPrints(desugarFormatMacros(desugarCompoundAssignments(desugarTypedDeclarations(desugarTypeAliases(desugarSliceTypes(lexDropNames(tokens))))))));
+    return desugarPostfixModifiers(desugarVariadicPrints(desugarFormatMacros(desugarCompoundAssignments(desugarTypedDeclarations(desugarTypeAliases(desugarSliceTypes(lexDropNames(lexMarkTotal(tokens)))))))));
+}
+
+/// `total func f`: `total` is a keyword only directly before `func`. The `total` token is dropped and the `func`
+/// token's text becomes "total" (its kind stays KeywordFunc, so every pass sees an ordinary function); the parser
+/// reads the text and marks the FunctionDecl. A variable, field or function named `total` is not touched.
+func lexMarkTotal(toks: Vec<Token>) -> Vec<Token> {
+    let n = veclen<Token>(toks);
+    let mut any = false;
+    let mut i = 0;
+    while (i + 1 < n) {
+        if (get<Token>(toks, i).kind == TokenKind::Identifier && get<Token>(toks, i).text == "total" && get<Token>(toks, i + 1).kind == TokenKind::KeywordFunc) { any = true; }
+        i = i + 1;
+    }
+    if (!any) { return toks; }
+    let mut out = vecNew<Token>();
+    i = 0;
+    while (i < n) {
+        let t = get<Token>(toks, i);
+        if (i + 1 < n && t.kind == TokenKind::Identifier && t.text == "total" && get<Token>(toks, i + 1).kind == TokenKind::KeywordFunc) {
+            out = push<Token>(out, createToken(TokenKind::KeywordFunc, "total", t.span.line, t.span.column));
+            i = i + 2;
+        } else {
+            out = push<Token>(out, t);
+            i = i + 1;
+        }
+    }
+    return out;
 }
 
 /// `drop` is the drop statement only as `drop(x)` / `drop<T>(x)` (and a method or function name after
@@ -1234,13 +1308,67 @@ pub func skipBracketGroup(toks: Vec<Token>, i: int) -> int {
     return n;
 }
 
-/// Replaces identifiers bound by a match pattern: each binding is "name|member" and stands for scrut or scrut.member
-pub func substituteBindings(out: Vec<Token>, toks: Vec<Token>, start: int, end: int, bindings: Vec<string>, scrut: Vec<Token>) -> Vec<Token> {
-    let mut res = out;
+func endsWithChar(s: string, ch: string) -> bool {
+    return len(s) > 0 && slice(s, len(s) - 1, len(s)) == ch;
+}
+
+/// True when a block body [start, end) declares one of the bound names again or assigns to the scrutinee: its
+/// bindings then need variables of their own, because a replaced name would read the wrong value
+func bodyNeedsBindingVars(toks: Vec<Token>, start: int, end: int, bindings: Vec<string>, scrut: Vec<Token>) -> bool {
     let mut i = start;
     while (i < end) {
         let t = get<Token>(toks, i);
-        let after_member = i > 0 && (get<Token>(toks, i - 1).kind == TokenKind::Dot || get<Token>(toks, i - 1).kind == TokenKind::ColonColon);
+        if (t.kind == TokenKind::KeywordLet && i + 2 < end) {
+            let mut at = i + 1;
+            if (get<Token>(toks, at).kind == TokenKind::KeywordMut) { at = at + 1; }
+            let name = get<Token>(toks, at).text;
+            let mut b = 0;
+            while (b < veclen<string>(bindings)) {
+                let entry = get<string>(bindings, b);
+                if (slice(entry, 0, findChar(entry, "|")) == name) { return true; }
+                b = b + 1;
+            }
+        }
+        if (t.kind == TokenKind::Identifier && t.text == get<Token>(scrut, 0).text) {
+            let mut k = TokenKind::Semicolon;
+            if (i > start) { k = get<Token>(toks, i - 1).kind; }
+            if (k == TokenKind::Semicolon || k == TokenKind::OpenBrace || k == TokenKind::CloseBrace || k == TokenKind::OpenParen) {
+                // `x = ..`, `x.f = ..`: the statement's target starts with the scrutinee
+                let mut j = i + 1;
+                while (j + 1 < end && get<Token>(toks, j).kind == TokenKind::Dot) { j = j + 2; }
+                if (j < end && lexIsAssignToken(get<Token>(toks, j).kind)) { return true; }
+            }
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+func lexIsAssignToken(k: TokenKind) -> bool {
+    return k == TokenKind::Equal || k == TokenKind::PlusEqual || k == TokenKind::MinusEqual || k == TokenKind::StarEqual || k == TokenKind::SlashEqual;
+}
+
+/// Replaces identifiers bound by a match pattern: each binding is "name|member" and stands for scrut or scrut.member
+pub func substituteBindings(out: Vec<Token>, toks: Vec<Token>, start: int, end: int, bindings: Vec<string>, scrut: Vec<Token>) -> Vec<Token> {
+    let mut res = out;
+    // one character per open bracket: 'L' for the brace of a struct literal, whose field labels are not bindings
+    let mut open_kinds = "";
+    let mut i = start;
+    while (i < end) {
+        let t = get<Token>(toks, i);
+        let mut after_member = i > 0 && (get<Token>(toks, i - 1).kind == TokenKind::Dot || get<Token>(toks, i - 1).kind == TokenKind::ColonColon);
+        if (t.kind == TokenKind::OpenParen || t.kind == TokenKind::OpenBracket) {
+            open_kinds = open_kinds + "g";
+        } else if (t.kind == TokenKind::OpenBrace) {
+            let mut before = TokenKind::Semicolon;
+            if (i > start) { before = get<Token>(toks, i - 1).kind; }
+            if (before == TokenKind::Identifier || before == TokenKind::Greater) { open_kinds = open_kinds + "L"; } else { open_kinds = open_kinds + "g"; }
+        } else if ((t.kind == TokenKind::CloseParen || t.kind == TokenKind::CloseBracket || t.kind == TokenKind::CloseBrace) && len(open_kinds) > 0) {
+            open_kinds = slice(open_kinds, 0, len(open_kinds) - 1);
+        } else if (t.kind == TokenKind::Identifier && i > start && i + 1 < end && get<Token>(toks, i + 1).kind == TokenKind::Colon && endsWithChar(open_kinds, "L")) {
+            let prev = get<Token>(toks, i - 1).kind;
+            if (prev == TokenKind::OpenBrace || prev == TokenKind::Comma) { after_member = true; }
+        }
         let mut member = "";
         let mut found = false;
         if (t.kind == TokenKind::Identifier && !after_member) {
@@ -1424,6 +1552,10 @@ pub func patternBindings(toks: Vec<Token>, start: int, end: int, info: HashMap<s
 
 /// Rewrites `match` statements and `let x = match`, `x = match`, `return match` into if/else chains
 pub func desugarMatches(toks: Vec<Token>, info: HashMap<string, string>) -> Vec<Token> {
+    return desugarVariantConstructors(desugarMatchTokens(toks, info));
+}
+
+func desugarMatchTokens(toks: Vec<Token>, info: HashMap<string, string>) -> Vec<Token> {
     let n = veclen<Token>(toks);
     let mut out = vecNew<Token>();
     let mut stmt_start = 0;
@@ -1437,7 +1569,8 @@ pub func desugarMatches(toks: Vec<Token>, info: HashMap<string, string>) -> Vec<
         if (t.kind == TokenKind::KeywordFunc) {
             pending_fn = true;
         }
-        let brace_at = findTopLevel(toks, i + 1, n, TokenKind::OpenBrace);
+        let mut brace_at = n;
+        if (t.kind == TokenKind::KeywordMatch) { brace_at = findTopLevel(toks, i + 1, n, TokenKind::OpenBrace); }
         let mut handled = false;
         if (t.kind == TokenKind::KeywordMatch && brace_at < n) {
             let prefix_len = veclen<Token>(out) - stmt_start;
@@ -1495,7 +1628,8 @@ pub func desugarMatches(toks: Vec<Token>, info: HashMap<string, string>) -> Vec<
                 if (brace_at == i + 2 && get<Token>(toks, i + 1).kind == TokenKind::Identifier) {
                     scrut = push<Token>(scrut, get<Token>(toks, i + 1));
                 } else {
-                    let temp = "match_scrutinee_" + intToStr(temp_id);
+                    // the position keeps the names of nested matches apart: each level is rewritten on its own
+                    let temp = "match_scrutinee_" + intToStr(temp_id) + "_" + intToStr(t.span.line) + "_" + intToStr(t.span.column);
                     temp_id = temp_id + 1;
                     out = push<Token>(out, retoken(t, TokenKind::KeywordLet, "let"));
                     out = push<Token>(out, retoken(t, TokenKind::Identifier, temp));
@@ -1533,9 +1667,15 @@ pub func desugarMatches(toks: Vec<Token>, info: HashMap<string, string>) -> Vec<
                     let mut bindings = vecNew<string>();
                     let mut unconditional = false;
                     let mut alt = a;
-                    while (alt < guard_at) {
+                    // `alt == guard_at` is a missing pattern: before the `=>` / `if`, or after a trailing `|`
+                    while (alt <= guard_at) {
                         let alt_end = findTopLevel(toks, alt, guard_at, TokenKind::Pipe);
-                        if (alt_end - alt == 1 && get<Token>(toks, alt).text == "_") {
+                        let pat_err = lexPatternStartError(toks, alt, alt_end);
+                        if (pat_err == 1) {
+                            out = push<Token>(out, lexSyntaxErrorToken("SYN011", "expected pattern, found " + lexDescribeToken(get<Token>(toks, alt)), get<Token>(toks, alt)));
+                        } else if (pat_err == 2) {
+                            out = push<Token>(out, lexSyntaxErrorToken("SYN012", "expected a number after '-' in a pattern", get<Token>(toks, alt)));
+                        } else if (alt_end - alt == 1 && get<Token>(toks, alt).text == "_") {
                             unconditional = true;
                         } else {
                             let alt_bindings = patternBindings(toks, alt, alt_end, info);
@@ -1551,7 +1691,12 @@ pub func desugarMatches(toks: Vec<Token>, info: HashMap<string, string>) -> Vec<
                         if (veclen<Token>(cond) > 0) {
                             cond = push<Token>(cond, retoken(arm_tok, TokenKind::PipePipe, "||"));
                         }
-                        cond = emitPatternTest(cond, toks, alt, alt_end, scrut, info);
+                        if (pat_err != 0) {
+                            // already reported; a placeholder condition keeps the chain well formed
+                            cond = push<Token>(cond, retoken(arm_tok, TokenKind::BoolLiteral, "true"));
+                        } else {
+                            cond = emitPatternTest(cond, toks, alt, alt_end, scrut, info);
+                        }
                         alt = alt_end + 1;
                     }
                     if (guard_at < arrow) {
@@ -1574,15 +1719,58 @@ pub func desugarMatches(toks: Vec<Token>, info: HashMap<string, string>) -> Vec<
                         closed = true;
                     }
                     out = push<Token>(out, retoken(arm_tok, TokenKind::OpenBrace, "{"));
+                    // Matches inside the arm are rewritten first, while their patterns still hold their own names. The
+                    // target of an assignment stays a placeholder until the bindings are replaced: it is not a binding
+                    let mut body = vecNew<Token>();
                     if (form == "return" && !is_block) {
-                        out = push<Token>(out, retoken(arm_tok, TokenKind::KeywordReturn, "return"));
+                        body = push<Token>(body, retoken(arm_tok, TokenKind::KeywordReturn, "return"));
                     } else if (form == "assign" && !is_block) {
-                        out = pushTokenRange(out, target, 0, veclen<Token>(target));
-                        out = push<Token>(out, retoken(arm_tok, TokenKind::Equal, "="));
+                        body = push<Token>(body, retoken(arm_tok, TokenKind::Identifier, "match_target_"));
+                        body = push<Token>(body, retoken(arm_tok, TokenKind::Equal, "="));
                     }
-                    out = substituteBindings(out, toks, body_start, body_stop, bindings, scrut);
+                    let prefixed = veclen<Token>(body) > 0;
+                    body = pushTokenRange(body, toks, body_start, body_stop);
                     if (!is_block) {
-                        out = push<Token>(out, retoken(arm_tok, TokenKind::Semicolon, ";"));
+                        body = push<Token>(body, retoken(arm_tok, TokenKind::Semicolon, ";"));
+                    }
+                    let mut nested = false;
+                    let mut bk = 0;
+                    while (bk < veclen<Token>(body)) {
+                        if (get<Token>(body, bk).kind == TokenKind::KeywordMatch) { nested = true; }
+                        bk = bk + 1;
+                    }
+                    if (nested) { body = desugarMatchTokens(body, info); }
+                    if (is_block && bodyNeedsBindingVars(body, 0, veclen<Token>(body), bindings, scrut)) {
+                        let mut bi = 0;
+                        while (bi < veclen<string>(bindings)) {
+                            let entry = get<string>(bindings, bi);
+                            let bar = findChar(entry, "|");
+                            out = push<Token>(out, retoken(arm_tok, TokenKind::KeywordLet, "let"));
+                            out = push<Token>(out, retoken(arm_tok, TokenKind::Identifier, slice(entry, 0, bar)));
+                            out = push<Token>(out, retoken(arm_tok, TokenKind::Equal, "="));
+                            out = pushTokenRange(out, scrut, 0, veclen<Token>(scrut));
+                            if (bar + 1 < len(entry)) {
+                                out = push<Token>(out, retoken(arm_tok, TokenKind::Dot, "."));
+                                out = push<Token>(out, retoken(arm_tok, TokenKind::Identifier, slice(entry, bar + 1, len(entry))));
+                            }
+                            out = push<Token>(out, retoken(arm_tok, TokenKind::Semicolon, ";"));
+                            bi = bi + 1;
+                        }
+                        out = push<Token>(out, retoken(arm_tok, TokenKind::OpenBrace, "{"));
+                        out = pushTokenRange(out, body, 0, veclen<Token>(body));
+                        out = push<Token>(out, retoken(arm_tok, TokenKind::CloseBrace, "}"));
+                    } else {
+                        let filled = substituteBindings(vecNew<Token>(), body, 0, veclen<Token>(body), bindings, scrut);
+                        let mut fk = 0;
+                        while (fk < veclen<Token>(filled)) {
+                            let ft = get<Token>(filled, fk);
+                            if (prefixed && ft.text == "match_target_") {
+                                out = pushTokenRange(out, target, 0, veclen<Token>(target));
+                            } else {
+                                out = push<Token>(out, ft);
+                            }
+                            fk = fk + 1;
+                        }
                     }
                     out = push<Token>(out, retoken(arm_tok, TokenKind::CloseBrace, "}"));
                     arm_index = arm_index + 1;
@@ -1612,7 +1800,7 @@ pub func desugarMatches(toks: Vec<Token>, info: HashMap<string, string>) -> Vec<
             i = i + 1;
         }
     }
-    return desugarVariantConstructors(out);
+    return out;
 }
 
 /// Option/Result variant expressions become the runtime constructors: `Option::Some(x)`/`Some(x)` -> `some(x)`, `None` -> `none()`
@@ -1887,6 +2075,78 @@ func fmtFatLetNameIdx(toks: Vec<Token>, i: int) -> int {
     return p;
 }
 
+/// "1 argument", "2 arguments"
+func fmtCount(n: int, noun: string) -> string {
+    if (n == 1) { return "1 " + noun; }
+    return intToStr(n) + " " + noun + "s";
+}
+
+/// `CODE message` of the first fault in format string `fmt` called with `nargs` arguments, "" when it is valid. `{{` and
+/// `}}` are literal braces, a placeholder is `{}` or `{:?}`.
+func fmtCheckString(fmt: string, nargs: int) -> string {
+    let flen = len(fmt);
+    let mut holes = 0;
+    let mut k = 0;
+    while (k < flen) {
+        let c = rtcharat(fmt, k);
+        if (c == 123 && k + 1 < flen && rtcharat(fmt, k + 1) == 123) {
+            k = k + 2;
+        } else if (c == 125 && k + 1 < flen && rtcharat(fmt, k + 1) == 125) {
+            k = k + 2;
+        } else if (c == 123) {
+            let mut hole_end = k + 1;
+            while (hole_end < flen && rtcharat(fmt, hole_end) != 125) { hole_end = hole_end + 1; }
+            if (hole_end >= flen) {
+                return "SYN016 format! string has a '{' without a closing '}' (write '{{' for a literal brace)";
+            }
+            let spec = lexTrimSpaces(slice(fmt, k + 1, hole_end));
+            if (spec != "" && spec != ":?") {
+                return "SYN015 format! placeholder '{" + spec + "}' is not supported: use '{}' or '{:?}'";
+            }
+            holes = holes + 1;
+            k = hole_end + 1;
+        } else if (c == 125) {
+            return "SYN017 format! string has a '}' without an opening '{' (write '}}' for a literal brace)";
+        } else {
+            k = k + 1;
+        }
+    }
+    if (holes > nargs) {
+        return "SYN018 format! has " + fmtCount(holes, "placeholder") + " but " + fmtCount(nargs, "argument");
+    }
+    if (holes < nargs) {
+        return "SYN019 format! has " + fmtCount(nargs, "argument") + " but " + fmtCount(holes, "placeholder");
+    }
+    return "";
+}
+
+/// `CODE message` when the `format!(...)` call whose name is at toks[i] is malformed, otherwise "". A first
+/// argument that is not a string literal is valid only when it is the only argument (format!(s) is s).
+func fmtCallError(toks: Vec<Token>, i: int) -> string {
+    let n = veclen<Token>(toks);
+    let close = skipBracketGroup(toks, i + 2) - 1;
+    if (close >= n || close < i + 3) { return ""; }
+    if (close == i + 3) {
+        return "SYN013 format! needs a format string: format!(\"...\", arguments)";
+    }
+    let first = i + 3;
+    let first_end = findTopLevel(toks, first, close, TokenKind::Comma);
+    if (get<Token>(toks, first).kind != TokenKind::StringLiteral || first_end != first + 1) {
+        if (first_end + 1 < close) {
+            return "SYN014 the first argument of format! must be a string literal";
+        }
+        return "";
+    }
+    let mut nargs = 0;
+    let mut j = first_end + 1;
+    while (j < close) {
+        let comma_at = findTopLevel(toks, j, close, TokenKind::Comma);
+        nargs = nargs + 1;
+        j = comma_at + 1;
+    }
+    return fmtCheckString(get<Token>(toks, first).text, nargs);
+}
+
 /// `format!("a{}b{:?}", x, y)` becomes the string concatenation `("" + "a" + (x) + "b" + fmtDebugArg(y))`: the
 /// `+` converts each operand by its static type, `fmtDebugArg` picks the Debug text by type. `{{` and `}}` are
 /// literal braces. A format string without a literal first argument, or with other specifiers, is left to the
@@ -1914,6 +2174,18 @@ pub func desugarFormatMacros(toks: Vec<Token>) -> Vec<Token> {
             }
         }
         let prev_member = i > 0 && (get<Token>(toks, i - 1).kind == TokenKind::Dot || get<Token>(toks, i - 1).kind == TokenKind::KeywordFunc);
+        if (t.kind == TokenKind::Identifier && t.text == "format" && !prev_member && i + 2 < n &&
+            get<Token>(toks, i + 1).kind == TokenKind::Exclamation && get<Token>(toks, i + 2).kind == TokenKind::OpenParen) {
+            let call_err = fmtCallError(toks, i);
+            if (call_err != "") {
+                // reported by parseProgram; the call becomes an empty string so the statement around it still parses
+                out = push<Token>(out, createToken(TokenKind::SyntaxError, call_err, t.span.line, t.span.column));
+                out = push<Token>(out, retoken(t, TokenKind::StringLiteral, ""));
+                fat_name = "";
+                i = skipBracketGroup(toks, i + 2);
+                continue;
+            }
+        }
         let is_macro = t.kind == TokenKind::Identifier && t.text == "format" && !prev_member && i + 3 < n &&
             get<Token>(toks, i + 1).kind == TokenKind::Exclamation && get<Token>(toks, i + 2).kind == TokenKind::OpenParen &&
             get<Token>(toks, i + 3).kind == TokenKind::StringLiteral;
@@ -2330,4 +2602,3132 @@ pub func desugarCompoundAssignments(toks: Vec<Token>) -> Vec<Token> {
         }
     }
     return out;
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Declaration and resolution diagnostics (release 1.2 Part B, unit F3).
+//
+// One scan over the program's own tokens, before the trait, generic and associated-type desugars rewrite them.
+// It reports SEM027.. as SyntaxError tokens (`CODE message`), which parseProgram turns into ParseError nodes.
+// Facts come from the tokens only (a trait that exists or not, parameter counts, explicit type-argument
+// counts); anything that needs inference, erased generics, or a name another module keeps private is skipped.
+// ---------------------------------------------------------------------------------------------------------
+
+/// What the first scan learned about the program's declarations
+pub struct DcInfo {
+    HashMap<string, int> types;
+    HashMap<string, int> type_generic;
+    HashMap<string, int> traits;
+    HashMap<string, int> trait_generic;
+    HashMap<string, string> tr_req;
+    HashMap<string, string> tr_all;
+    HashMap<string, string> tr_assoc;
+    HashMap<string, string> tr_sig;
+    HashMap<string, int> impl_for;
+    HashMap<string, string> assoc_by;
+    HashMap<string, int> imported;
+    HashMap<string, int> fn_cnt;
+    HashMap<string, int> gf_n;
+    HashMap<string, string> gf_params;
+    HashMap<string, string> gf_bnd;
+    HashMap<string, string> gf_free;
+    Vec<int> impls;
+    Vec<int> gen_lts;
+    int impl_unknown;
+    Vec<Token> errs;
+}
+
+func dcKindAt(toks: Vec<Token>, i: int, n: int) -> TokenKind {
+    if (i < 0 || i >= n) { return TokenKind::Eof; }
+    return get<Token>(toks, i).kind;
+}
+
+func dcTextAt(toks: Vec<Token>, i: int, n: int) -> string {
+    if (i < 0 || i >= n) { return ""; }
+    return get<Token>(toks, i).text;
+}
+
+/// A declaration error at the position of toks[at]
+pub func dcErr(errs: Vec<Token>, toks: Vec<Token>, at: int, code: string, message: string) -> Vec<Token> {
+    return push<Token>(errs, lexSyntaxErrorToken(code, message, get<Token>(toks, at)));
+}
+
+/// True when `hay` contains `needle`
+pub func dcHas(hay: string, needle: string) -> bool {
+    let hn = len(hay);
+    let nn = len(needle);
+    if (nn == 0) { return true; }
+    let first = rtcharat(needle, 0);
+    let mut i = 0;
+    while (i + nn <= hn) {
+        if (rtcharat(hay, i) == first && slice(hay, i, i + nn) == needle) { return true; }
+        i = i + 1;
+    }
+    return false;
+}
+
+/// Number of items in a ";a;b;" list
+func dcItems(list: string) -> int {
+    let mut count = 0;
+    let ln = len(list);
+    let mut i = 1;
+    while (i < ln) {
+        if (rtcharat(list, i) == 59) { count = count + 1; }
+        i = i + 1;
+    }
+    return count;
+}
+
+/// Item k of a ";a;b;" list
+func dcItemAt(list: string, k: int) -> string {
+    let ln = len(list);
+    let mut idx = 0;
+    let mut start = 1;
+    let mut i = 1;
+    while (i < ln) {
+        if (rtcharat(list, i) == 59) {
+            if (idx == k) { return slice(list, start, i); }
+            idx = idx + 1;
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    return "";
+}
+
+/// True for a std trait a program may implement or use as a bound without declaring it (the traits std/ declares)
+// Limit: hard-coded copy of std's `pub trait` names (4 on 2026-12-17); a new std trait must be added here, or derive the list from std sources if they grow
+func dcStdTrait(name: string) -> bool {
+    return name == "Iterator" || name == "Drop" || name == "Display" || name == "Debug";
+}
+
+/// Capability names the front end accepts as constraints without a trait declaration
+func dcCapability(name: string) -> bool {
+    return name == "Comparable" || name == "Clone" || name == "Serializable" || name == "Error";
+}
+
+func dcPrimitive(name: string) -> bool {
+    return name == "int" || name == "long" || name == "short" || name == "byte" || name == "float" || name == "double" ||
+        name == "bool" || name == "char" || name == "string";
+}
+
+/// True when the `><` at i starts an import (the same test as isImportAt in main.sal)
+func dcIsImport(toks: Vec<Token>, i: int, n: int) -> bool {
+    if (dcKindAt(toks, i, n) != TokenKind::StreamImportOp) { return false; }
+    if (dcKindAt(toks, i + 1, n) != TokenKind::Identifier) { return false; }
+    let k = dcKindAt(toks, i + 2, n);
+    return k == TokenKind::Dot || k == TokenKind::ColonColon || k == TokenKind::Semicolon;
+}
+
+/// Index of the bracket closing the one at ob (a `{` or `(`), or n - 1
+func dcClose(toks: Vec<Token>, ob: int, n: int) -> int {
+    return skipBracketGroup(toks, ob) - 1;
+}
+
+/// Index of the `>` closing the `<` at lt, or -1 when a `;`, brace or `)` comes first
+func dcAngleClose(toks: Vec<Token>, lt: int, n: int) -> int {
+    let mut depth = 0;
+    let mut j = lt;
+    while (j < n) {
+        let k = get<Token>(toks, j).kind;
+        if (k == TokenKind::Less) {
+            depth = depth + 1;
+        } else if (k == TokenKind::Greater) {
+            depth = depth - 1;
+            if (depth == 0) { return j; }
+        } else if (k == TokenKind::OpenBrace || k == TokenKind::CloseBrace || k == TokenKind::Semicolon || k == TokenKind::CloseParen) {
+            return 0 - 1;
+        }
+        j = j + 1;
+    }
+    return 0 - 1;
+}
+
+/// Index of the first `{` at or after `from` that comes before a `;`, or -1
+func dcFindOpen(toks: Vec<Token>, from: int, n: int) -> int {
+    let mut j = from;
+    while (j < n) {
+        let k = get<Token>(toks, j).kind;
+        if (k == TokenKind::OpenBrace) { return j; }
+        if (k == TokenKind::Semicolon) { return 0 - 1; }
+        j = j + 1;
+    }
+    return 0 - 1;
+}
+
+/// Index of the first `{` or `;` outside parentheses in [from, limit), or limit
+func dcBodyOrSemi(toks: Vec<Token>, from: int, limit: int, n: int) -> int {
+    let mut depth = 0;
+    let mut j = from;
+    while (j < limit && j < n) {
+        let k = get<Token>(toks, j).kind;
+        if (k == TokenKind::OpenParen) {
+            depth = depth + 1;
+        } else if (k == TokenKind::CloseParen) {
+            depth = depth - 1;
+        } else if (depth <= 0 && (k == TokenKind::OpenBrace || k == TokenKind::Semicolon)) {
+            return j;
+        }
+        j = j + 1;
+    }
+    return limit;
+}
+
+/// Start and end index pairs of the comma-separated parts of [from, to) (commas inside brackets do not split)
+func dcSplit(toks: Vec<Token>, from: int, to: int) -> Vec<int> {
+    let mut out = vecNew<int>();
+    let mut depth = 0;
+    let mut start = from;
+    let mut j = from;
+    while (j < to) {
+        let k = get<Token>(toks, j).kind;
+        if (k == TokenKind::OpenParen || k == TokenKind::OpenBracket || k == TokenKind::Less) {
+            depth = depth + 1;
+        } else if (k == TokenKind::CloseParen || k == TokenKind::CloseBracket || k == TokenKind::Greater) {
+            depth = depth - 1;
+        } else if (k == TokenKind::Comma && depth == 0) {
+            out = push<int>(out, start);
+            out = push<int>(out, j);
+            start = j + 1;
+        }
+        j = j + 1;
+    }
+    if (start < to) {
+        out = push<int>(out, start);
+        out = push<int>(out, to);
+    }
+    return out;
+}
+
+/// The tokens [a, b) written together, `String` normalized to `string` (the front end treats them alike)
+func dcTypeText(toks: Vec<Token>, a: int, b: int) -> string {
+    let mut s = "";
+    let mut j = a;
+    while (j < b) {
+        s = s + get<Token>(toks, j).text;
+        j = j + 1;
+    }
+    if (s == "String") { return "string"; }
+    return s;
+}
+
+/// True when [a, b) mentions `Self` or a `::` path (a type the scan cannot compare by text)
+func dcMentionsSelfOrPath(toks: Vec<Token>, a: int, b: int) -> bool {
+    let mut j = a;
+    while (j < b) {
+        let t = get<Token>(toks, j);
+        if (t.kind == TokenKind::ColonColon || t.text == "Self") { return true; }
+        j = j + 1;
+    }
+    return false;
+}
+
+/// Indices of the `func` and `type` keywords that start the members of the body `{ ... }` [ob, cb]
+func dcMembers(toks: Vec<Token>, ob: int, cb: int) -> Vec<int> {
+    let mut out = vecNew<int>();
+    let mut depth = 0;
+    let mut j = ob + 1;
+    while (j < cb) {
+        let k = get<Token>(toks, j).kind;
+        if (k == TokenKind::OpenBrace || k == TokenKind::OpenParen || k == TokenKind::OpenBracket) {
+            depth = depth + 1;
+        } else if (k == TokenKind::CloseBrace || k == TokenKind::CloseParen || k == TokenKind::CloseBracket) {
+            depth = depth - 1;
+        } else if (depth == 0 && (k == TokenKind::KeywordFunc || k == TokenKind::KeywordType)) {
+            out = push<int>(out, j);
+        }
+        j = j + 1;
+    }
+    return out;
+}
+
+/// Signature of the function whose `func` is at f as text: "(self, int, string) -> int". "?" when it cannot be
+/// compared: async, generic, or a type that names `Self` or a `::` path
+func dcFuncSig(toks: Vec<Token>, f: int, n: int) -> string {
+    if (dcKindAt(toks, f - 1, n) == TokenKind::KeywordAsync) { return "?"; }
+    if (dcKindAt(toks, f + 2, n) != TokenKind::OpenParen) { return "?"; }
+    let rp = dcClose(toks, f + 2, n);
+    if (rp >= n - 1) { return "?"; }
+    let parts = dcSplit(toks, f + 3, rp);
+    let mut sig = "(";
+    let mut first = true;
+    let mut p = 0;
+    while (p + 1 < veclen<int>(parts)) {
+        let a = get<int>(parts, p);
+        let b = get<int>(parts, p + 1);
+        p = p + 2;
+        let mut piece = "";
+        if (b - a <= 2 && get<Token>(toks, b - 1).text == "self") {
+            piece = "self";
+        } else {
+            let mut ta = a;
+            let mut tb = b;
+            if (b - a >= 3 && get<Token>(toks, a + 1).kind == TokenKind::Colon) {
+                ta = a + 2;
+            } else if (b - a >= 2) {
+                tb = b - 1;
+            } else {
+                return "?";
+            }
+            if (dcMentionsSelfOrPath(toks, ta, tb)) { return "?"; }
+            piece = dcTypeText(toks, ta, tb);
+        }
+        if (!first) { sig = sig + ", "; }
+        sig = sig + piece;
+        first = false;
+    }
+    sig = sig + ") -> ";
+    let mut ret = "void";
+    if (dcKindAt(toks, rp + 1, n) == TokenKind::Arrow) {
+        let mut e = rp + 2;
+        while (e < n && get<Token>(toks, e).kind != TokenKind::OpenBrace && get<Token>(toks, e).kind != TokenKind::Semicolon) { e = e + 1; }
+        if (dcMentionsSelfOrPath(toks, rp + 2, e)) { return "?"; }
+        ret = dcTypeText(toks, rp + 2, e);
+    }
+    return sig + ret;
+}
+
+/// [trait name index, target start, body open] of the trait impl at i (`impl Tr for Type {`), empty for anything else
+func dcImplHeader(toks: Vec<Token>, i: int, n: int) -> Vec<int> {
+    let mut out = vecNew<int>();
+    if (dcKindAt(toks, i + 1, n) != TokenKind::Identifier) { return out; }
+    let mut j = i + 2;
+    if (dcKindAt(toks, j, n) == TokenKind::Less) {
+        let gt = dcAngleClose(toks, j, n);
+        if (gt < 0) { return out; }
+        j = gt + 1;
+    }
+    if (dcKindAt(toks, j, n) != TokenKind::KeywordFor) { return out; }
+    let ob = dcFindOpen(toks, j + 1, n);
+    if (ob < 0 || ob == j + 1) { return out; }
+    out = push<int>(out, i + 1);
+    out = push<int>(out, j + 1);
+    out = push<int>(out, ob);
+    return out;
+}
+
+/// First pass: every top-level declaration the checks need, and the errors that need nothing else
+func dcCollect(toks: Vec<Token>, n: int) -> DcInfo {
+    let mut types = mapNew<string, int>();
+    let mut type_generic = mapNew<string, int>();
+    let mut traits = mapNew<string, int>();
+    let mut trait_generic = mapNew<string, int>();
+    let mut tr_req = mapNew<string, string>();
+    let mut tr_all = mapNew<string, string>();
+    let mut tr_assoc = mapNew<string, string>();
+    let mut tr_sig = mapNew<string, string>();
+    let mut impl_for = mapNew<string, int>();
+    let mut assoc_by = mapNew<string, string>();
+    let mut imported = mapNew<string, int>();
+    let mut fn_cnt = mapNew<string, int>();
+    let mut gf_n = mapNew<string, int>();
+    let mut gf_params = mapNew<string, string>();
+    let mut gf_bnd = mapNew<string, string>();
+    let mut gf_free = mapNew<string, string>();
+    let mut impls = vecNew<int>();
+    let mut gen_lts = vecNew<int>();
+    let mut impl_unknown = 0;
+    let mut errs = vecNew<Token>();
+    let mut depth = 0;
+    let mut i = 0;
+    while (i < n) {
+        let k = get<Token>(toks, i).kind;
+        let named = dcKindAt(toks, i + 1, n) == TokenKind::Identifier;
+        if (k == TokenKind::OpenBrace) {
+            depth = depth + 1;
+        } else if (k == TokenKind::CloseBrace) {
+            if (depth > 0) { depth = depth - 1; }
+        }
+        if (named && (k == TokenKind::KeywordFunc || k == TokenKind::KeywordStruct || k == TokenKind::KeywordEnum || k == TokenKind::KeywordTrait) &&
+            dcKindAt(toks, i + 2, n) == TokenKind::Less) {
+            gen_lts = push<int>(gen_lts, i + 2);
+        }
+        if (depth == 0 && named && (k == TokenKind::KeywordStruct || k == TokenKind::KeywordEnum)) {
+            let nm = get<Token>(toks, i + 1).text;
+            let mut code = 1;
+            if (k == TokenKind::KeywordEnum) { code = 2; }
+            types = put<string, int>(types, nm, code);
+            if (dcKindAt(toks, i + 2, n) == TokenKind::Less) { type_generic = put<string, int>(type_generic, nm, 1); }
+        } else if (depth == 0 && named && k == TokenKind::KeywordTrait) {
+            let tname = get<Token>(toks, i + 1).text;
+            let before = lookupOr<string, int>(traits, tname, 0);
+            traits = put<string, int>(traits, tname, before + 1);
+            if (dcKindAt(toks, i + 2, n) == TokenKind::Less) { trait_generic = put<string, int>(trait_generic, tname, 1); }
+            let ob = dcFindOpen(toks, i + 2, n);
+            if (ob >= 0) {
+                let cb = dcClose(toks, ob, n);
+                let mems = dcMembers(toks, ob, cb);
+                let mut al = ";";
+                let mut req = ";";
+                let mut assoc = ";";
+                let mut m = 0;
+                while (m < veclen<int>(mems)) {
+                    let at = get<int>(mems, m);
+                    m = m + 1;
+                    let mname = dcTextAt(toks, at + 1, n);
+                    if (get<Token>(toks, at).kind == TokenKind::KeywordFunc) {
+                        if (dcHas(al, ";" + mname + ";")) {
+                            errs = dcErr(errs, toks, i, "SEM028", "duplicate method '" + mname + "' in trait '" + tname + "'");
+                        } else {
+                            al = al + mname + ";";
+                            let bo = dcBodyOrSemi(toks, at + 2, cb, n);
+                            if (dcKindAt(toks, bo, n) != TokenKind::OpenBrace) { req = req + mname + ";"; }
+                            if (before == 0) { tr_sig = put<string, string>(tr_sig, tname + "." + mname, dcFuncSig(toks, at, n)); }
+                        }
+                    } else if (dcHas(assoc, ";" + mname + ";")) {
+                        errs = dcErr(errs, toks, i, "SEM028", "duplicate associated type '" + mname + "' in trait '" + tname + "'");
+                    } else {
+                        assoc = assoc + mname + ";";
+                    }
+                }
+                if (before == 0) {
+                    tr_all = put<string, string>(tr_all, tname, al);
+                    tr_req = put<string, string>(tr_req, tname, req);
+                    tr_assoc = put<string, string>(tr_assoc, tname, assoc);
+                }
+            }
+        } else if (depth == 0 && k == TokenKind::KeywordImpl) {
+            impls = push<int>(impls, i);
+            if (dcKindAt(toks, i + 1, n) == TokenKind::Less) { impl_unknown = 1; }
+            let hd = dcImplHeader(toks, i, n);
+            if (veclen<int>(hd) > 0) {
+                let trn = get<Token>(toks, get<int>(hd, 0)).text;
+                let ts = get<int>(hd, 1);
+                let ob = get<int>(hd, 2);
+                let target = get<Token>(toks, ts).text;
+                impl_for = put<string, int>(impl_for, trn + "|" + target, 1);
+                if (ob - ts == 1) {
+                    // the target is one name: remember which traits give it each associated type
+                    let cb = dcClose(toks, ob, n);
+                    let mems = dcMembers(toks, ob, cb);
+                    let mut m = 0;
+                    while (m < veclen<int>(mems)) {
+                        let at = get<int>(mems, m);
+                        m = m + 1;
+                        if (get<Token>(toks, at).kind == TokenKind::KeywordType) {
+                            let key = target + "|" + dcTextAt(toks, at + 1, n);
+                            let cur = lookupOr<string, string>(assoc_by, key, ";");
+                            if (!dcHas(cur, ";" + trn + ";")) { assoc_by = put<string, string>(assoc_by, key, cur + trn + ";"); }
+                        }
+                    }
+                }
+            }
+        } else if (depth == 0 && named && k == TokenKind::KeywordFunc) {
+            let fname = get<Token>(toks, i + 1).text;
+            fn_cnt = put<string, int>(fn_cnt, fname, lookupOr<string, int>(fn_cnt, fname, 0) + 1);
+            if (dcKindAt(toks, i + 2, n) == TokenKind::Less) {
+                let gt = dcAngleClose(toks, i + 2, n);
+                if (gt > 0) {
+                    let parts = dcSplit(toks, i + 3, gt);
+                    let cnt = veclen<int>(parts) / 2;
+                    gf_n = put<string, int>(gf_n, fname, cnt);
+                    let bo = dcBodyOrSemi(toks, gt + 1, n, n);
+                    // every name the parameter and return types mention
+                    let mut mentioned = ",";
+                    let mut s = gt + 1;
+                    while (s < bo) {
+                        if (get<Token>(toks, s).kind == TokenKind::Identifier) { mentioned = mentioned + get<Token>(toks, s).text + ","; }
+                        s = s + 1;
+                    }
+                    let mut frees = ";";
+                    let mut plist = ";";
+                    let mut p = 0;
+                    while (p < cnt) {
+                        let a = get<int>(parts, 2 * p);
+                        let b = get<int>(parts, 2 * p + 1);
+                        let pname = get<Token>(toks, a).text;
+                        plist = plist + pname + ";";
+                        let mut bl = ";";
+                        let mut j = a + 1;
+                        if (dcKindAt(toks, j, n) == TokenKind::Colon) {
+                            j = j + 1;
+                            while (j < b && (get<Token>(toks, j).kind == TokenKind::Identifier || get<Token>(toks, j).kind == TokenKind::Plus)) {
+                                if (get<Token>(toks, j).kind == TokenKind::Identifier) { bl = bl + get<Token>(toks, j).text + ";"; }
+                                j = j + 1;
+                            }
+                        }
+                        gf_bnd = put<string, string>(gf_bnd, fname + "#" + intToStr(p), bl);
+                        let has_default = j < b && get<Token>(toks, j).kind == TokenKind::Equal;
+                        if (!has_default && !dcHas(mentioned, "," + pname + ",")) { frees = frees + pname + ";"; }
+                        p = p + 1;
+                    }
+                    gf_free = put<string, string>(gf_free, fname, frees);
+                    gf_params = put<string, string>(gf_params, fname, plist);
+                }
+            }
+        } else if (depth == 0 && dcIsImport(toks, i, n)) {
+            let mut j = i + 1;
+            while (j < n && get<Token>(toks, j).kind != TokenKind::Semicolon) {
+                if (get<Token>(toks, j).kind == TokenKind::Identifier) { imported = put<string, int>(imported, get<Token>(toks, j).text, 1); }
+                j = j + 1;
+            }
+        }
+        i = i + 1;
+    }
+    return DcInfo {
+        types: types,
+        type_generic: type_generic,
+        traits: traits,
+        trait_generic: trait_generic,
+        tr_req: tr_req,
+        tr_all: tr_all,
+        tr_assoc: tr_assoc,
+        tr_sig: tr_sig,
+        impl_for: impl_for,
+        assoc_by: assoc_by,
+        imported: imported,
+        fn_cnt: fn_cnt,
+        gf_n: gf_n,
+        gf_params: gf_params,
+        gf_bnd: gf_bnd,
+        gf_free: gf_free,
+        impls: impls,
+        gen_lts: gen_lts,
+        impl_unknown: impl_unknown,
+        errs: errs,
+    };
+}
+
+/// Checks of every `impl Trait for Type` against the trait declarations of the program
+func dcCheckImpls(toks: Vec<Token>, n: int, info: DcInfo, errs_in: Vec<Token>) -> Vec<Token> {
+    let mut errs = errs_in;
+    let mut q = 0;
+    while (q < veclen<int>(info.impls)) {
+        let ii = get<int>(info.impls, q);
+        q = q + 1;
+        let hd = dcImplHeader(toks, ii, n);
+        if (veclen<int>(hd) == 0) { continue; }
+        let tname = get<Token>(toks, get<int>(hd, 0)).text;
+        let tstart = get<int>(hd, 1);
+        let ob = get<int>(hd, 2);
+        let is_trait = has<string, int>(info.traits, tname);
+        let is_type = has<string, int>(info.types, tname);
+        if (!is_trait) {
+            if (is_type) {
+                errs = dcErr(errs, toks, ii, "SEM033", "'" + tname + "' is a type, not a trait: only a trait can be implemented with 'impl " + tname + " for ...'");
+            } else if (!dcStdTrait(tname) && !has<string, int>(info.imported, tname)) {
+                errs = dcErr(errs, toks, ii, "SEM032", "'impl " + tname + " for ...' names no trait: '" + tname + "' is not declared");
+            }
+            continue;
+        }
+        // a user trait declared once; two traits of one name (in two modules) are not told apart
+        if (lookupOr<string, int>(info.traits, tname, 0) != 1) { continue; }
+        let cb = dcClose(toks, ob, n);
+        let target = dcTypeText(toks, tstart, ob);
+        let assoc = lookupOr<string, string>(info.tr_assoc, tname, ";");
+        let req = lookupOr<string, string>(info.tr_req, tname, ";");
+        let compare_sigs = !has<string, int>(info.trait_generic, tname) && assoc == ";";
+        let mems = dcMembers(toks, ob, cb);
+        let mut have = ";";
+        let mut seen_assoc = ";";
+        let mut m = 0;
+        while (m < veclen<int>(mems)) {
+            let at = get<int>(mems, m);
+            m = m + 1;
+            let mname = dcTextAt(toks, at + 1, n);
+            if (get<Token>(toks, at).kind == TokenKind::KeywordType) {
+                if (!dcHas(assoc, ";" + mname + ";")) {
+                    errs = dcErr(errs, toks, at, "SEM030", "trait '" + tname + "' declares no associated type '" + mname + "'");
+                } else if (dcHas(seen_assoc, ";" + mname + ";")) {
+                    errs = dcErr(errs, toks, at, "SEM029", "associated type '" + mname + "' is assigned twice in this impl");
+                } else {
+                    seen_assoc = seen_assoc + mname + ";";
+                }
+            } else {
+                have = have + mname + ";";
+                let want = lookupOr<string, string>(info.tr_sig, tname + "." + mname, "?");
+                if (compare_sigs && want != "?") {
+                    let got = dcFuncSig(toks, at, n);
+                    if (got != "?" && got != want) {
+                        errs = dcErr(errs, toks, at, "SEM035", "method '" + mname + "' of '" + target + "' does not match trait '" + tname + "': expected " + want + ", found " + got);
+                    }
+                }
+            }
+        }
+        let missing = dcItems(req);
+        let mut r = 0;
+        while (r < missing) {
+            let need = dcItemAt(req, r);
+            if (!dcHas(have, ";" + need + ";")) {
+                errs = dcErr(errs, toks, ii, "SEM034", "impl of '" + tname + "' for '" + target + "' is missing method '" + need + "'");
+            }
+            r = r + 1;
+        }
+    }
+    return errs;
+}
+
+/// Duplicate and unknown constraints in every generic parameter list (`<T: A + B, U>`)
+func dcCheckGenerics(toks: Vec<Token>, n: int, info: DcInfo, errs_in: Vec<Token>) -> Vec<Token> {
+    let mut errs = errs_in;
+    let mut q = 0;
+    while (q < veclen<int>(info.gen_lts)) {
+        let lt = get<int>(info.gen_lts, q);
+        q = q + 1;
+        let gt = dcAngleClose(toks, lt, n);
+        if (gt < 0) { continue; }
+        let parts = dcSplit(toks, lt + 1, gt);
+        let mut p = 0;
+        while (p + 1 < veclen<int>(parts)) {
+            let a = get<int>(parts, p);
+            let b = get<int>(parts, p + 1);
+            p = p + 2;
+            if (get<Token>(toks, a).kind != TokenKind::Identifier || dcKindAt(toks, a + 1, n) != TokenKind::Colon) { continue; }
+            let pname = get<Token>(toks, a).text;
+            let mut seen = ",";
+            let mut j = a + 2;
+            while (j < b && (get<Token>(toks, j).kind == TokenKind::Identifier || get<Token>(toks, j).kind == TokenKind::Plus)) {
+                if (get<Token>(toks, j).kind == TokenKind::Identifier) {
+                    let c = get<Token>(toks, j).text;
+                    if (dcHas(seen, "," + c + ",")) {
+                        errs = dcErr(errs, toks, a, "SEM036", "constraint '" + c + "' appears twice on type parameter '" + pname + "'");
+                    } else if (!has<string, int>(info.traits, c) && !dcStdTrait(c) && !dcCapability(c) && !has<string, int>(info.imported, c)) {
+                        errs = dcErr(errs, toks, a, "SEM037", "unknown constraint '" + c + "' on type parameter '" + pname + "': no such trait");
+                    }
+                    seen = seen + c + ",";
+                }
+                j = j + 1;
+            }
+        }
+    }
+    return errs;
+}
+
+/// `X::Name` in a type position (after `:` or `->`) where X is a primitive type
+func dcCheckAssocPaths(toks: Vec<Token>, n: int, info: DcInfo, errs_in: Vec<Token>) -> Vec<Token> {
+    let mut errs = errs_in;
+    let mut i = 1;
+    while (i + 2 < n) {
+        if (get<Token>(toks, i).kind == TokenKind::Identifier && get<Token>(toks, i + 1).kind == TokenKind::ColonColon &&
+            get<Token>(toks, i + 2).kind == TokenKind::Identifier) {
+            let pk = get<Token>(toks, i - 1).kind;
+            if ((pk == TokenKind::Colon || pk == TokenKind::Arrow) && dcKindAt(toks, i + 3, n) != TokenKind::OpenParen) {
+                let base = get<Token>(toks, i).text;
+                let nm = get<Token>(toks, i + 2).text;
+                // only primitives: the front end resolves `S::Name` on a user struct differently (and a struct may name a function that way)
+                let checked = dcPrimitive(base);
+                if (checked) {
+                    let by = lookupOr<string, string>(info.assoc_by, base + "|" + nm, ";");
+                    let count = dcItems(by);
+                    if (count == 0) {
+                        errs = dcErr(errs, toks, i, "SEM030", "no associated type '" + nm + "' found for '" + base + "': no impl for it assigns one");
+                    } else if (count >= 2) {
+                        errs = dcErr(errs, toks, i, "SEM031", "associated type '" + nm + "' of '" + base + "' is ambiguous: more than one trait impl assigns it");
+                    }
+                }
+            }
+        }
+        i = i + 1;
+    }
+    return errs;
+}
+
+/// `module` declarations and `><` imports: duplicate module, legacy and unresolved imports, duplicate names, cycles
+func dcCheckImports(toks: Vec<Token>, n: int, std_dir: string, info: DcInfo, errs_in: Vec<Token>) -> Vec<Token> {
+    let mut errs = errs_in;
+    // the modules the source declares
+    let mut modules = mapNew<string, int>();
+    let mut depth = 0;
+    let mut i = 0;
+    while (i < n) {
+        let k = get<Token>(toks, i).kind;
+        if (k == TokenKind::OpenBrace) {
+            depth = depth + 1;
+        } else if (k == TokenKind::CloseBrace) {
+            if (depth > 0) { depth = depth - 1; }
+        } else if (depth == 0 && k == TokenKind::KeywordModule) {
+            let mut name = "";
+            let mut j = i + 1;
+            while (j < n && get<Token>(toks, j).kind != TokenKind::Semicolon) {
+                name = name + get<Token>(toks, j).text;
+                j = j + 1;
+            }
+            if (name != "" && has<string, int>(modules, name)) {
+                errs = dcErr(errs, toks, i, "SEM043", "duplicate module declaration '" + name + "'");
+            }
+            modules = put<string, int>(modules, name, 1);
+        }
+        i = i + 1;
+    }
+    // the imports of each module section
+    let mut section = "main";
+    let mut sections = vecNew<string>();
+    sections = push<string>(sections, section);
+    let mut deps = mapNew<string, string>();
+    let mut edge_at = mapNew<string, int>();
+    let mut bound = mapNew<string, int>();
+    depth = 0;
+    i = 0;
+    while (i < n) {
+        let k = get<Token>(toks, i).kind;
+        if (k == TokenKind::OpenBrace) {
+            depth = depth + 1;
+        } else if (k == TokenKind::CloseBrace) {
+            if (depth > 0) { depth = depth - 1; }
+        } else if (depth == 0 && k == TokenKind::KeywordModule) {
+            let mut name = "";
+            let mut j = i + 1;
+            while (j < n && get<Token>(toks, j).kind != TokenKind::Semicolon) {
+                name = name + get<Token>(toks, j).text;
+                j = j + 1;
+            }
+            section = name;
+            sections = push<string>(sections, section);
+            bound = mapNew<string, int>();
+        } else if (depth == 0 && dcIsImport(toks, i, n)) {
+            // path
+            let mut j = i + 1;
+            let mut path = get<Token>(toks, j).text;
+            let mut segs = 1;
+            let mut grouped = false;
+            j = j + 1;
+            let mut go = true;
+            while (go && (dcKindAt(toks, j, n) == TokenKind::Dot || dcKindAt(toks, j, n) == TokenKind::ColonColon)) {
+                if (dcKindAt(toks, j + 1, n) == TokenKind::OpenBrace) {
+                    grouped = true;
+                    j = j + 1;
+                    go = false;
+                } else if (dcKindAt(toks, j + 1, n) == TokenKind::Identifier) {
+                    path = path + "." + get<Token>(toks, j + 1).text;
+                    segs = segs + 1;
+                    j = j + 2;
+                } else {
+                    go = false;
+                }
+            }
+            // the names it binds, with the module path each one is looked up in
+            let mut items = vecNew<string>();
+            let mut binds = vecNew<string>();
+            if (grouped) {
+                let mut p = j + 1;
+                while (dcKindAt(toks, p, n) == TokenKind::Identifier) {
+                    let item = get<Token>(toks, p).text;
+                    let mut bind = item;
+                    p = p + 1;
+                    if (dcKindAt(toks, p, n) == TokenKind::Identifier && get<Token>(toks, p).text == "as" && dcKindAt(toks, p + 1, n) == TokenKind::Identifier) {
+                        bind = get<Token>(toks, p + 1).text;
+                        p = p + 2;
+                    }
+                    items = push<string>(items, item);
+                    binds = push<string>(binds, bind);
+                    if (dcKindAt(toks, p, n) == TokenKind::Comma) { p = p + 1; } else { break; }
+                }
+            } else {
+                let mut bind = get<Token>(toks, j - 1).text;
+                if (dcKindAt(toks, j, n) == TokenKind::Identifier && get<Token>(toks, j).text == "as" && dcKindAt(toks, j + 1, n) == TokenKind::Identifier) {
+                    bind = get<Token>(toks, j + 1).text;
+                }
+                items = push<string>(items, "");
+                binds = push<string>(binds, bind);
+            }
+            // legacy `std.` and `std_` paths
+            let first_seg = get<Token>(toks, i + 1).text;
+            let legacy = path == "std" || (len(path) >= 4 && slice(path, 0, 4) == "std.") || (len(path) >= 4 && slice(path, 0, 4) == "std_");
+            if (legacy) {
+                errs = dcErr(errs, toks, i, "SEM045", "legacy import '><" + path + "': standard library modules are imported as '><salivo.std.<module>'");
+            }
+            // names bound twice in one module
+            let mut b = 0;
+            while (b < veclen<string>(binds)) {
+                let bn = get<string>(binds, b);
+                if (has<string, int>(bound, bn)) {
+                    errs = dcErr(errs, toks, i, "SEM046", "the name '" + bn + "' is imported twice in this module");
+                }
+                bound = put<string, int>(bound, bn, 1);
+                b = b + 1;
+            }
+            // unresolved module
+            if (!legacy) {
+                if (first_seg == "salivo") {
+                    // salivo.std.<module>: the file must exist in the std directory
+                    if (segs == 3 && len(path) > 11 && slice(path, 0, 11) == "salivo.std.") {
+                        let mod_name = slice(path, 11, len(path));
+                        if (!pathExists(pathJoin(std_dir, mod_name + ".sal"))) {
+                            errs = dcErr(errs, toks, i, "SEM047", "unresolved import '" + path + "': there is no standard library module '" + mod_name + "'");
+                        }
+                    }
+                } else if (first_seg != "runtime" && (len(first_seg) < 6 || slice(first_seg, 0, 6) != "salivo")) {
+                    // (`runtime.*` is refused with its own message: the compiler links runtime modules into every program)
+                    let mut it = 0;
+                    while (it < veclen<string>(items)) {
+                        let item = get<string>(items, it);
+                        it = it + 1;
+                        let mut full = path;
+                        if (item != "") { full = path + "." + item; }
+                        let mut found = has<string, int>(modules, full);
+                        let mut parent = path;
+                        if (item == "" && segs >= 2) {
+                            // `><a.b;` may name item b of module a
+                            let mut cut = len(path) - 1;
+                            while (cut >= 0 && rtcharat(path, cut) != 46) { cut = cut - 1; }
+                            parent = slice(path, 0, cut);
+                        }
+                        if (!found && (item != "" || segs >= 2) && has<string, int>(modules, parent)) { found = true; }
+                        if (!found) {
+                            errs = dcErr(errs, toks, i, "SEM047", "unresolved import '" + full + "': no module '" + full + "' or '" + parent + "'");
+                        }
+                    }
+                }
+            }
+            // a whole-module import of a module the source declares is a dependency edge
+            if (!grouped && has<string, int>(modules, path)) {
+                deps = put<string, string>(deps, section, lookupOr<string, string>(deps, section, ";") + path + ";");
+                edge_at = put<string, int>(edge_at, section + ">" + path, i);
+            }
+        }
+        i = i + 1;
+    }
+    // a cycle among the modules: modules whose imports all lead out of the remaining set are removed until none is left to remove
+    let mut removed = mapNew<string, int>();
+    let mut changed = true;
+    while (changed) {
+        changed = false;
+        let mut s = 0;
+        while (s < veclen<string>(sections)) {
+            let sec = get<string>(sections, s);
+            s = s + 1;
+            if (has<string, int>(removed, sec)) { continue; }
+            let dl = lookupOr<string, string>(deps, sec, ";");
+            let dn = dcItems(dl);
+            let mut live = false;
+            let mut d = 0;
+            while (d < dn) {
+                let dep = dcItemAt(dl, d);
+                if (has<string, int>(modules, dep) && !has<string, int>(removed, dep) && dep != sec) { live = true; }
+                if (dep == sec) { live = true; }
+                d = d + 1;
+            }
+            if (!live) {
+                removed = put<string, int>(removed, sec, 1);
+                changed = true;
+            }
+        }
+    }
+    let mut start = "";
+    let mut s2 = 0;
+    while (s2 < veclen<string>(sections) && start == "") {
+        let sec = get<string>(sections, s2);
+        if (!has<string, int>(removed, sec)) { start = sec; }
+        s2 = s2 + 1;
+    }
+    if (start != "") {
+        let mut trace = start;
+        let mut visited = ";" + start + ";";
+        let mut cur = start;
+        let mut closing = 0 - 1;
+        let mut guard = 0;
+        while (closing < 0 && guard < 1000) {
+            guard = guard + 1;
+            let dl = lookupOr<string, string>(deps, cur, ";");
+            let dn = dcItems(dl);
+            let mut nxt = "";
+            let mut d = 0;
+            while (d < dn && nxt == "") {
+                let dep = dcItemAt(dl, d);
+                if (!has<string, int>(removed, dep) && has<string, int>(modules, dep)) { nxt = dep; }
+                d = d + 1;
+            }
+            if (nxt == "") { guard = 1000; } else {
+                trace = trace + " -> " + nxt;
+                if (dcHas(visited, ";" + nxt + ";")) {
+                    closing = lookupOr<string, int>(edge_at, cur + ">" + nxt, 0);
+                } else {
+                    visited = visited + nxt + ";";
+                    cur = nxt;
+                }
+            }
+        }
+        if (closing >= 0) {
+            errs = dcErr(errs, toks, closing, "SEM044", "circular module dependency: " + trace);
+        }
+    }
+    return errs;
+}
+
+/// True when a standard library module the program imports (or core and prelude) declares a generic function `name`
+func dcStdGeneric(toks: Vec<Token>, n: int, std_dir: string, name: string) -> bool {
+    let mut mods = ";core;prelude;";
+    let mut i = 0;
+    while (i < n) {
+        if (dcIsImport(toks, i, n)) {
+            let mut j = i + 1;
+            let mut path = "";
+            while (j < n && get<Token>(toks, j).kind != TokenKind::ColonColon && get<Token>(toks, j).kind != TokenKind::Semicolon && get<Token>(toks, j).kind != TokenKind::OpenBrace) {
+                path = path + get<Token>(toks, j).text;
+                j = j + 1;
+            }
+            if (len(path) > 11 && slice(path, 0, 11) == "salivo.std.") { mods = mods + slice(path, 11, len(path)) + ";"; }
+        }
+        i = i + 1;
+    }
+    let count = dcItems(mods);
+    let mut m = 0;
+    while (m < count) {
+        let src = readStr(pathJoin(std_dir, dcItemAt(mods, m) + ".sal"));
+        if (src.is_ok && dcHas(src.value, "func " + name + "<")) { return true; }
+        m = m + 1;
+    }
+    return false;
+}
+
+/// ";T;U;" as "T, U"
+func dcListText(list: string) -> string {
+    let count = dcItems(list);
+    let mut out = "";
+    let mut k = 0;
+    while (k < count) {
+        if (k > 0) { out = out + ", "; }
+        out = out + dcItemAt(list, k);
+        k = k + 1;
+    }
+    return out;
+}
+
+/// Calls of the program's own functions: explicit type-argument counts, uninferable type parameters, unsatisfied
+/// constraints, recursive instantiation and non-generic functions called with type arguments
+func dcCheckCalls(toks: Vec<Token>, n: int, std_dir: string, info: DcInfo, errs_in: Vec<Token>) -> Vec<Token> {
+    let mut errs = errs_in;
+    let mut depth = 0;
+    let mut cur_name = "";
+    let mut cur_end = 0;
+    let mut gen_end = 0;
+    let mut in_import = false;
+    let mut rec_name = vecNew<string>();
+    let mut rec_at = vecNew<int>();
+    let mut rec_msg = vecNew<string>();
+    let mut reach = mapNew<string, int>();
+    let mut i = 0;
+    while (i < n) {
+        let t = get<Token>(toks, i);
+        let k = t.kind;
+        if (k == TokenKind::OpenBrace) {
+            depth = depth + 1;
+        } else if (k == TokenKind::CloseBrace) {
+            if (depth > 0) { depth = depth - 1; }
+        }
+        if (k == TokenKind::StreamImportOp && depth == 0 && dcIsImport(toks, i, n)) {
+            in_import = true;
+        } else if (k == TokenKind::Semicolon) {
+            in_import = false;
+        }
+        if (cur_name != "" && i > cur_end) { cur_name = ""; }
+        if (k == TokenKind::KeywordFunc && dcKindAt(toks, i + 1, n) == TokenKind::Identifier) {
+            let bo = dcBodyOrSemi(toks, i + 2, n, n);
+            if (dcKindAt(toks, bo, n) == TokenKind::OpenBrace) {
+                let be = dcClose(toks, bo, n);
+                if (depth == 0) {
+                    cur_name = get<Token>(toks, i + 1).text;
+                    cur_end = be;
+                }
+                if (dcKindAt(toks, i + 2, n) == TokenKind::Less) { gen_end = be; }
+            }
+            i = i + 2;
+            continue;
+        }
+        if (!in_import && k == TokenKind::Identifier && i + 1 < n) {
+            let pk = dcKindAt(toks, i - 1, n);
+            if (pk != TokenKind::Dot && pk != TokenKind::ColonColon && pk != TokenKind::KeywordFunc && pk != TokenKind::KeywordStruct &&
+                pk != TokenKind::KeywordEnum && pk != TokenKind::KeywordTrait && pk != TokenKind::KeywordType) {
+                let nm = t.text;
+                let nk = get<Token>(toks, i + 1).kind;
+                let once = lookupOr<string, int>(info.fn_cnt, nm, 0) == 1;
+                let generic = has<string, int>(info.gf_n, nm);
+                if (once && nk == TokenKind::OpenParen) {
+                    if (generic && i >= gen_end) {
+                        if (cur_name != nm) { reach = put<string, int>(reach, nm, 1); }
+                        let frees = lookupOr<string, string>(info.gf_free, nm, ";");
+                        if (frees != ";") {
+                            let tp = dcItemAt(frees, 0);
+                            errs = dcErr(errs, toks, i, "SEM040", "cannot infer type parameter '" + tp + "' of '" + nm + "': it appears in no parameter or return type, so give it explicitly as '" + nm + "<...>(...)'");
+                        }
+                    }
+                } else if (once && nk == TokenKind::Less) {
+                    let ce = genericCallArgsEnd(toks, i + 1, n);
+                    if (ce > 0) {
+                        let parts = dcSplit(toks, i + 2, ce);
+                        let count = veclen<int>(parts) / 2;
+                        if (generic) {
+                            let want = lookupOr<string, int>(info.gf_n, nm, 0);
+                            if (cur_name == nm && i < gen_end) {
+                                // `f<T>` calling `f<W<T>>`: the type argument grows with every instantiation
+                                let own = lookupOr<string, string>(info.gf_params, nm, ";");
+                                let mut ai = 0;
+                                while (ai < count) {
+                                    let a = get<int>(parts, 2 * ai);
+                                    let b = get<int>(parts, 2 * ai + 1);
+                                    ai = ai + 1;
+                                    let mut nested = false;
+                                    if (b - a > 1) {
+                                        let mut j = a;
+                                        while (j < b) {
+                                            if (get<Token>(toks, j).kind == TokenKind::Identifier && dcHas(own, ";" + get<Token>(toks, j).text + ";")) { nested = true; }
+                                            j = j + 1;
+                                        }
+                                    }
+                                    if (nested) {
+                                        rec_name = push<string>(rec_name, nm);
+                                        rec_at = push<int>(rec_at, i);
+                                        rec_msg = push<string>(rec_msg, "'" + nm + "<" + dcListText(own) + ">' instantiates '" + nm + "<" + dcTypeText(toks, i + 2, ce) + ">': recursive instantiation never terminates");
+                                    }
+                                }
+                            } else if (i >= gen_end) {
+                                if (cur_name != nm) { reach = put<string, int>(reach, nm, 1); }
+                                if (count != want) {
+                                    errs = dcErr(errs, toks, i, "SEM039", "'" + nm + "' takes " + intToStr(want) + " type argument(s), found " + intToStr(count));
+                                } else {
+                                    let mut ai = 0;
+                                    while (ai < count) {
+                                        let a = get<int>(parts, 2 * ai);
+                                        let b = get<int>(parts, 2 * ai + 1);
+                                        let idx = ai;
+                                        ai = ai + 1;
+                                        if (b - a == 1 && get<Token>(toks, a).kind == TokenKind::Identifier) {
+                                            let arg = get<Token>(toks, a).text;
+                                            if (has<string, int>(info.types, arg) && !has<string, int>(info.type_generic, arg) && info.impl_unknown == 0) {
+                                                let bl = lookupOr<string, string>(info.gf_bnd, nm + "#" + intToStr(idx), ";");
+                                                let bn = dcItems(bl);
+                                                let mut bi = 0;
+                                                while (bi < bn) {
+                                                    let c = dcItemAt(bl, bi);
+                                                    bi = bi + 1;
+                                                    if (lookupOr<string, int>(info.traits, c, 0) == 1 && !has<string, int>(info.impl_for, c + "|" + arg)) {
+                                                        errs = dcErr(errs, toks, i, "SEM038", "type '" + arg + "' does not satisfy constraint '" + c + "' of type parameter " + intToStr(idx + 1) + " of '" + nm + "': there is no 'impl " + c + " for " + arg + "'");
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        } else if (i >= gen_end) {
+                            if (dcStdGeneric(toks, n, std_dir, nm)) {
+                                errs = dcErr(errs, toks, i, "SEM042", "local function '" + nm + "' is not generic and shadows the standard library generic function of the same name: rename it or call it without type arguments");
+                            } else {
+                                errs = dcErr(errs, toks, i, "SEM039", "'" + nm + "' takes no type arguments, found " + intToStr(count));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        i = i + 1;
+    }
+    let mut r = 0;
+    while (r < veclen<string>(rec_name)) {
+        if (has<string, int>(reach, get<string>(rec_name, r))) {
+            errs = dcErr(errs, toks, get<int>(rec_at, r), "SEM041", get<string>(rec_msg, r));
+        }
+        r = r + 1;
+    }
+    return errs;
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// F4: type and value rules that need only the program's own tokens (SEM051..SEM057). Every rule fires on a
+// fact read from the tokens: a literal of one base type where another base type is declared, a name that
+// is certainly a constant, a body that certainly ends without a return. int against float is never reported.
+// ---------------------------------------------------------------------------------------------------------
+
+/// The base type (int, float, bool, string) a literal token has, or ""
+func dcLiteralType(k: TokenKind) -> string {
+    if (k == TokenKind::IntLiteral) { return "int"; }
+    if (k == TokenKind::FloatLiteral) { return "float"; }
+    if (k == TokenKind::StringLiteral) { return "string"; }
+    if (k == TokenKind::BoolLiteral) { return "bool"; }
+    return "";
+}
+
+func dcBaseType(name: string) -> bool {
+    return name == "int" || name == "float" || name == "bool" || name == "string";
+}
+
+/// True when a value of base type `found` is certainly not accepted where `want` is declared
+func dcBaseMismatch(want: string, found: string) -> bool {
+    if (!dcBaseType(want) || !dcBaseType(found) || want == found) { return false; }
+    if ((want == "int" && found == "float") || (want == "float" && found == "int")) { return false; }
+    return true;
+}
+
+/// Base type of the operand [a, b) when it is one literal (or `-` and a number), else ""
+func dcOperandType(toks: Vec<Token>, a: int, b: int) -> string {
+    if (b - a == 1) { return dcLiteralType(get<Token>(toks, a).kind); }
+    if (b - a == 2 && get<Token>(toks, a).kind == TokenKind::Minus) {
+        let t = dcLiteralType(get<Token>(toks, a + 1).kind);
+        if (t == "int" || t == "float") { return t; }
+    }
+    return "";
+}
+
+/// SEM052 (`const C: int = "x";`) and SEM053 (assigning to a constant). A name that is also declared as a binding,
+/// a parameter or a field anywhere in the program is left alone: the scan does not follow scopes.
+func dcCheckConsts(toks: Vec<Token>, n: int, errs_in: Vec<Token>) -> Vec<Token> {
+    let mut errs = errs_in;
+    let mut consts = mapNew<string, int>();
+    let mut shadow = mapNew<string, int>();
+    let mut i = 0;
+    while (i < n) {
+        let t = get<Token>(toks, i);
+        if (t.kind == TokenKind::KeywordConst && dcKindAt(toks, i + 1, n) == TokenKind::Identifier) {
+            let nm = get<Token>(toks, i + 1).text;
+            if (has<string, int>(consts, nm)) { shadow = put<string, int>(shadow, nm, 1); }
+            consts = put<string, int>(consts, nm, 1);
+            if (dcKindAt(toks, i + 2, n) == TokenKind::Colon && dcKindAt(toks, i + 4, n) == TokenKind::Equal) {
+                let want = dcTextAt(toks, i + 3, n);
+                let mut j = i + 5;
+                while (j < n && get<Token>(toks, j).kind != TokenKind::Semicolon && get<Token>(toks, j).kind != TokenKind::Eof) { j = j + 1; }
+                let found = dcOperandType(toks, i + 5, j);
+                if (dcBaseMismatch(want, found)) {
+                    errs = dcErr(errs, toks, i, "SEM052", "constant '" + nm + "' is declared " + want + ", found " + found);
+                }
+            }
+        } else if (t.kind == TokenKind::Identifier) {
+            let pk = dcKindAt(toks, i - 1, n);
+            let nk = dcKindAt(toks, i + 1, n);
+            if (pk == TokenKind::KeywordLet || pk == TokenKind::KeywordMut || pk == TokenKind::Identifier || (nk == TokenKind::Colon && pk != TokenKind::KeywordConst)) {
+                shadow = put<string, int>(shadow, t.text, 1);
+            }
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while (i < n) {
+        let t = get<Token>(toks, i);
+        if (t.kind == TokenKind::Identifier && has<string, int>(consts, t.text) && !has<string, int>(shadow, t.text)) {
+            let pk = dcKindAt(toks, i - 1, n);
+            let nk = dcKindAt(toks, i + 1, n);
+            if ((pk == TokenKind::Semicolon || pk == TokenKind::OpenBrace || pk == TokenKind::CloseBrace) &&
+                (nk == TokenKind::Equal || nk == TokenKind::PlusEqual || nk == TokenKind::MinusEqual || nk == TokenKind::StarEqual || nk == TokenKind::SlashEqual)) {
+                errs = dcErr(errs, toks, i, "SEM053", "cannot assign to constant '" + t.text + "'");
+            } else if ((pk == TokenKind::Semicolon || pk == TokenKind::OpenBrace || pk == TokenKind::CloseBrace) && nk == TokenKind::Dot) {
+                // SEM073: `C.x = v`, `C.a.b = v`, `C.a[i] = v`: a field of a constant (Rust reports the outermost member)
+                let mut last = "";
+                let mut j = i + 1;
+                let mut walking = true;
+                while (walking) {
+                    if (dcKindAt(toks, j, n) == TokenKind::Dot && dcKindAt(toks, j + 1, n) == TokenKind::Identifier) {
+                        last = get<Token>(toks, j + 1).text;
+                        j = j + 2;
+                    } else if (dcKindAt(toks, j, n) == TokenKind::OpenBracket) {
+                        j = skipBracketGroup(toks, j);
+                    } else {
+                        walking = false;
+                    }
+                }
+                if (last != "" && dcIsAssignOp(dcKindAt(toks, j, n))) {
+                    errs = dcErr(errs, toks, i, "SEM073", "cannot assign to field '" + last + "' of constant '" + t.text + "'");
+                }
+            }
+        }
+        i = i + 1;
+    }
+    return errs;
+}
+
+/// SEM054: `let x;` and `let mut x;` have neither a type nor a value to take one from
+func dcCheckBareLets(toks: Vec<Token>, n: int, errs_in: Vec<Token>) -> Vec<Token> {
+    let mut errs = errs_in;
+    let mut i = 0;
+    while (i < n) {
+        if (get<Token>(toks, i).kind == TokenKind::KeywordLet && dcKindAt(toks, i - 1, n) != TokenKind::KeywordGlobal) {
+            let mut j = i + 1;
+            if (dcKindAt(toks, j, n) == TokenKind::KeywordMut) { j = j + 1; }
+            if (dcKindAt(toks, j, n) == TokenKind::Identifier && dcKindAt(toks, j + 1, n) == TokenKind::Semicolon && get<Token>(toks, j).text != "_") {
+                errs = dcErr(errs, toks, i, "SEM054", "cannot infer the type of '" + get<Token>(toks, j).text + "' without a type or an initial value");
+            }
+        }
+        i = i + 1;
+    }
+    return errs;
+}
+
+/// SEM055: a `global` initializer must be a constant expression: literals, constants, operators, struct and enum
+/// literals. A call, a member access, `?` or another global is certainly not one.
+func dcCheckGlobalInits(toks: Vec<Token>, n: int, errs_in: Vec<Token>) -> Vec<Token> {
+    let mut errs = errs_in;
+    let mut globals = mapNew<string, int>();
+    let mut i = 0;
+    while (i < n) {
+        if (get<Token>(toks, i).kind == TokenKind::KeywordGlobal) {
+            let mut j = i + 1;
+            if (dcKindAt(toks, j, n) == TokenKind::KeywordLet) {
+                j = j + 1;
+                if (dcKindAt(toks, j, n) == TokenKind::KeywordMut) { j = j + 1; }
+                if (dcKindAt(toks, j, n) == TokenKind::Identifier) { globals = put<string, int>(globals, get<Token>(toks, j).text, 1); }
+            } else if (dcKindAt(toks, j, n) == TokenKind::Identifier && dcKindAt(toks, j + 1, n) == TokenKind::Identifier) {
+                globals = put<string, int>(globals, get<Token>(toks, j + 1).text, 1);
+            }
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while (i < n) {
+        if (get<Token>(toks, i).kind == TokenKind::KeywordGlobal) {
+            let mut eq = i + 1;
+            while (eq < n && get<Token>(toks, eq).kind != TokenKind::Equal && get<Token>(toks, eq).kind != TokenKind::Semicolon && get<Token>(toks, eq).kind != TokenKind::Eof) { eq = eq + 1; }
+            if (dcKindAt(toks, eq, n) == TokenKind::Equal) {
+                let mut semi = eq + 1;
+                while (semi < n && get<Token>(toks, semi).kind != TokenKind::Semicolon && get<Token>(toks, semi).kind != TokenKind::Eof) { semi = semi + 1; }
+                let mut bad = false;
+                let mut j = eq + 1;
+                while (j < semi && !bad) {
+                    let k = get<Token>(toks, j).kind;
+                    let pk = dcKindAt(toks, j - 1, n);
+                    if (k == TokenKind::TryOp || k == TokenKind::Dot) {
+                        bad = true;
+                    } else if (k == TokenKind::Identifier && pk != TokenKind::ColonColon) {
+                        if (dcKindAt(toks, j + 1, n) == TokenKind::OpenParen) { bad = true; }
+                        if (has<string, int>(globals, get<Token>(toks, j).text) && dcKindAt(toks, j + 1, n) != TokenKind::ColonColon) { bad = true; }
+                    }
+                    j = j + 1;
+                }
+                if (bad && semi > eq + 1) {
+                    errs = dcErr(errs, toks, eq + 1, "SEM055", "a global must be initialized with a constant expression: a literal, a constant, an operator on them, or a struct or enum literal of them");
+                }
+                i = semi;
+            }
+        }
+        i = i + 1;
+    }
+    return errs;
+}
+
+/// SEM051: a struct literal field written with a literal of another base type than the field declares
+func dcCheckStructLits(toks: Vec<Token>, n: int, errs_in: Vec<Token>) -> Vec<Token> {
+    let mut errs = errs_in;
+    let mut fields = mapNew<string, string>();
+    let mut plain = mapNew<string, int>();
+    let mut seen = mapNew<string, int>();
+    let mut i = 0;
+    while (i < n) {
+        if (get<Token>(toks, i).kind == TokenKind::KeywordStruct && dcKindAt(toks, i + 1, n) == TokenKind::Identifier) {
+            let nm = get<Token>(toks, i + 1).text;
+            let again = has<string, int>(seen, nm);
+            seen = put<string, int>(seen, nm, 1);
+            if (again) {
+                plain = put<string, int>(plain, nm, 0);
+            } else if (dcKindAt(toks, i + 2, n) == TokenKind::OpenBrace) {
+                plain = put<string, int>(plain, nm, 1);
+                let cb = dcClose(toks, i + 2, n);
+                let mut ms = i + 3;
+                let mut depth = 0;
+                let mut j = i + 3;
+                while (j <= cb && j < n) {
+                    let k = get<Token>(toks, j).kind;
+                    if (j < cb && (k == TokenKind::OpenParen || k == TokenKind::OpenBracket || k == TokenKind::OpenBrace)) {
+                        depth = depth + 1;
+                    } else if (j < cb && (k == TokenKind::CloseParen || k == TokenKind::CloseBracket || k == TokenKind::CloseBrace)) {
+                        depth = depth - 1;
+                    } else if (j == cb || (depth == 0 && (k == TokenKind::Comma || k == TokenKind::Semicolon))) {
+                        let mut a = ms;
+                        if (dcKindAt(toks, a, n) == TokenKind::KeywordPub) { a = a + 1; }
+                        if (j - a == 3 && dcKindAt(toks, a, n) == TokenKind::Identifier && dcKindAt(toks, a + 1, n) == TokenKind::Colon && dcKindAt(toks, a + 2, n) == TokenKind::Identifier) {
+                            fields = put<string, string>(fields, nm + "." + get<Token>(toks, a).text, get<Token>(toks, a + 2).text);
+                        } else if (j - a == 2 && dcKindAt(toks, a, n) == TokenKind::Identifier && dcKindAt(toks, a + 1, n) == TokenKind::Identifier) {
+                            fields = put<string, string>(fields, nm + "." + get<Token>(toks, a + 1).text, get<Token>(toks, a).text);
+                        }
+                        ms = j + 1;
+                    }
+                    j = j + 1;
+                }
+            }
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while (i < n) {
+        let t = get<Token>(toks, i);
+        if (t.kind == TokenKind::Identifier && lookupOr<string, int>(plain, t.text, 0) == 1 &&
+            dcKindAt(toks, i + 1, n) == TokenKind::OpenBrace && dcKindAt(toks, i + 2, n) == TokenKind::Identifier && dcKindAt(toks, i + 3, n) == TokenKind::Colon) {
+            let pk = dcKindAt(toks, i - 1, n);
+            if (pk != TokenKind::KeywordStruct && pk != TokenKind::KeywordEnum && pk != TokenKind::KeywordImpl && pk != TokenKind::KeywordFor &&
+                pk != TokenKind::KeywordTrait && pk != TokenKind::KeywordType && pk != TokenKind::Dot && pk != TokenKind::ColonColon) {
+                let cb = dcClose(toks, i + 1, n);
+                let mut ms = i + 2;
+                let mut depth = 0;
+                let mut j = i + 2;
+                while (j <= cb && j < n) {
+                    let k = get<Token>(toks, j).kind;
+                    if (j < cb && (k == TokenKind::OpenParen || k == TokenKind::OpenBracket || k == TokenKind::OpenBrace)) {
+                        depth = depth + 1;
+                    } else if (j < cb && (k == TokenKind::CloseParen || k == TokenKind::CloseBracket || k == TokenKind::CloseBrace)) {
+                        depth = depth - 1;
+                    } else if (j == cb || (depth == 0 && k == TokenKind::Comma)) {
+                        if (j > ms + 2 && dcKindAt(toks, ms, n) == TokenKind::Identifier && dcKindAt(toks, ms + 1, n) == TokenKind::Colon) {
+                            let fname = get<Token>(toks, ms).text;
+                            let want = lookupOr<string, string>(fields, t.text + "." + fname, "");
+                            let found = dcOperandType(toks, ms + 2, j);
+                            if (dcBaseMismatch(want, found)) {
+                                errs = dcErr(errs, toks, ms, "SEM051", "field '" + fname + "' of '" + t.text + "' expects " + want + ", found " + found);
+                            }
+                        }
+                        ms = j + 1;
+                    }
+                    j = j + 1;
+                }
+            }
+        }
+        i = i + 1;
+    }
+    return errs;
+}
+
+/// Index of the `{` that opens the body of the `if`, `while` or `for` whose keyword is at kw (parenthesized
+/// groups are skipped), or -1 when a `;` or the limit comes first
+func dcCondOpen(toks: Vec<Token>, kw: int, lim: int, n: int) -> int {
+    let mut j = kw + 1;
+    while (j < lim && j < n) {
+        let k = get<Token>(toks, j).kind;
+        if (k == TokenKind::OpenParen || k == TokenKind::OpenBracket) {
+            j = skipBracketGroup(toks, j);
+        } else if (k == TokenKind::OpenBrace) {
+            return j;
+        } else if (k == TokenKind::Semicolon) {
+            return 0 - 1;
+        } else {
+            j = j + 1;
+        }
+    }
+    return 0 - 1;
+}
+
+/// Index just past the statement that starts at i inside a block whose closing brace is at lim
+func dcStmtEnd(toks: Vec<Token>, i: int, lim: int, n: int) -> int {
+    let k = get<Token>(toks, i).kind;
+    if (k == TokenKind::OpenBrace) { return dcClose(toks, i, n) + 1; }
+    if (k == TokenKind::KeywordIf) {
+        let ob = dcCondOpen(toks, i, lim, n);
+        if (ob < 0) { return lim; }
+        let e = dcClose(toks, ob, n) + 1;
+        if (dcKindAt(toks, e, n) == TokenKind::KeywordElse) {
+            if (dcKindAt(toks, e + 1, n) == TokenKind::KeywordIf) { return dcStmtEnd(toks, e + 1, lim, n); }
+            if (dcKindAt(toks, e + 1, n) == TokenKind::OpenBrace) { return dcClose(toks, e + 1, n) + 1; }
+            return e + 1;
+        }
+        return e;
+    }
+    if (k == TokenKind::KeywordWhile || k == TokenKind::KeywordFor) {
+        let ob = dcCondOpen(toks, i, lim, n);
+        if (ob < 0) { return lim; }
+        return dcClose(toks, ob, n) + 1;
+    }
+    if (k == TokenKind::KeywordFunc || k == TokenKind::KeywordStruct || k == TokenKind::KeywordEnum || k == TokenKind::KeywordImpl || k == TokenKind::KeywordTrait) {
+        let mut j = i + 1;
+        while (j < lim && j < n) {
+            let kk = get<Token>(toks, j).kind;
+            if (kk == TokenKind::OpenBrace) { return dcClose(toks, j, n) + 1; }
+            if (kk == TokenKind::Semicolon) { return j + 1; }
+            j = j + 1;
+        }
+        return lim;
+    }
+    let mut depth = 0;
+    let mut j = i;
+    while (j < lim && j < n) {
+        let kk = get<Token>(toks, j).kind;
+        if (kk == TokenKind::OpenParen || kk == TokenKind::OpenBracket || kk == TokenKind::OpenBrace) {
+            depth = depth + 1;
+        } else if (kk == TokenKind::CloseParen || kk == TokenKind::CloseBracket || kk == TokenKind::CloseBrace) {
+            depth = depth - 1;
+        } else if (kk == TokenKind::Semicolon && depth == 0) {
+            return j + 1;
+        }
+        j = j + 1;
+    }
+    return lim;
+}
+
+/// True when [a, b) is the literal `true`, possibly in parentheses
+func dcIsTrue(toks: Vec<Token>, a_in: int, b_in: int, n: int) -> bool {
+    let mut a = a_in;
+    let mut b = b_in;
+    while (b - a >= 2 && dcKindAt(toks, a, n) == TokenKind::OpenParen && dcClose(toks, a, n) == b - 1) {
+        a = a + 1;
+        b = b - 1;
+    }
+    return b - a == 1 && dcKindAt(toks, a, n) == TokenKind::BoolLiteral && get<Token>(toks, a).text == "true";
+}
+
+/// True when the `if` at i (a statement ending at e) is followed by an `else` and every branch exits
+func dcIfExits(toks: Vec<Token>, i: int, e: int, n: int) -> bool {
+    let ob = dcCondOpen(toks, i, e, n);
+    if (ob < 0) { return true; }
+    let cb = dcClose(toks, ob, n);
+    if (!dcBlockExits(toks, ob + 1, cb, n)) { return false; }
+    if (dcKindAt(toks, cb + 1, n) != TokenKind::KeywordElse) { return false; }
+    let nx = cb + 2;
+    if (dcKindAt(toks, nx, n) == TokenKind::KeywordIf) { return dcIfExits(toks, nx, e, n); }
+    if (dcKindAt(toks, nx, n) == TokenKind::OpenBrace) { return dcBlockExits(toks, nx + 1, dcClose(toks, nx, n), n); }
+    return true;
+}
+
+/// True when the statement [i, e) never lets control reach the next one (the front end's `function_body_returns`).
+/// A `match` counts as exiting and so does any shape the scan does not understand: only a certain fall-through is reported.
+func dcStmtExits(toks: Vec<Token>, i: int, e: int, n: int) -> bool {
+    let k = get<Token>(toks, i).kind;
+    if (k == TokenKind::KeywordReturn || k == TokenKind::KeywordMatch) { return true; }
+    if (k == TokenKind::OpenBrace) { return dcBlockExits(toks, i + 1, dcClose(toks, i, n), n); }
+    if (k == TokenKind::KeywordIf) { return dcIfExits(toks, i, e, n); }
+    if (k == TokenKind::KeywordWhile) {
+        let ob = dcCondOpen(toks, i, e, n);
+        if (ob < 0) { return true; }
+        return dcIsTrue(toks, i + 1, ob, n);
+    }
+    if (k == TokenKind::KeywordFor) {
+        if (dcKindAt(toks, i + 1, n) != TokenKind::OpenParen) { return true; }
+        let hc = dcClose(toks, i + 1, n);
+        let mut s1 = 0 - 1;
+        let mut s2 = 0 - 1;
+        let mut semis = 0;
+        let mut depth = 0;
+        let mut j = i + 2;
+        while (j < hc && j < n) {
+            let kk = get<Token>(toks, j).kind;
+            if (kk == TokenKind::OpenParen || kk == TokenKind::OpenBracket || kk == TokenKind::OpenBrace) {
+                depth = depth + 1;
+            } else if (kk == TokenKind::CloseParen || kk == TokenKind::CloseBracket || kk == TokenKind::CloseBrace) {
+                depth = depth - 1;
+            } else if (kk == TokenKind::Semicolon && depth == 0) {
+                semis = semis + 1;
+                if (semis == 1) { s1 = j; }
+                if (semis == 2) { s2 = j; }
+            }
+            j = j + 1;
+        }
+        if (semis != 2) { return true; }
+        if (s2 == s1 + 1) { return true; }
+        return dcIsTrue(toks, s1 + 1, s2, n);
+    }
+    if (k == TokenKind::KeywordLet || k == TokenKind::KeywordConst || k == TokenKind::KeywordBreak || k == TokenKind::KeywordContinue || k == TokenKind::KeywordFunc) {
+        return false;
+    }
+    let mut j = i;
+    while (j + 1 < e) {
+        let t = get<Token>(toks, j);
+        if (t.kind == TokenKind::Identifier && get<Token>(toks, j + 1).kind == TokenKind::OpenParen) {
+            let nm = t.text;
+            if (nm == "panic" || nm == "unreachable" || nm == "abort" || nm == "exit" || nm == "todo" || nm == "unimplemented") { return true; }
+        }
+        j = j + 1;
+    }
+    return false;
+}
+
+/// True when some statement of the block [a, b) always exits
+func dcBlockExits(toks: Vec<Token>, a: int, b: int, n: int) -> bool {
+    let mut i = a;
+    while (i < b && i < n) {
+        let mut e = dcStmtEnd(toks, i, b, n);
+        if (e <= i) { e = i + 1; }
+        if (dcStmtExits(toks, i, e, n)) { return true; }
+        i = e;
+    }
+    return false;
+}
+
+/// SEM056: a function with a return type whose body can finish without returning
+func dcCheckReturns(toks: Vec<Token>, n: int, errs_in: Vec<Token>) -> Vec<Token> {
+    let mut errs = errs_in;
+    let mut i = 0;
+    while (i < n) {
+        let k = get<Token>(toks, i).kind;
+        if (k == TokenKind::KeywordTrait && dcKindAt(toks, i + 1, n) == TokenKind::Identifier) {
+            // a default method of a trait is checked where an impl uses it, not here
+            let tb = dcFindOpen(toks, i + 2, n);
+            if (tb > 0) {
+                i = dcClose(toks, tb, n) + 1;
+                continue;
+            }
+        }
+        if (k == TokenKind::KeywordFunc && dcKindAt(toks, i + 1, n) == TokenKind::Identifier) {
+            let mut j = i + 2;
+            let mut sig_ok = true;
+            if (dcKindAt(toks, j, n) == TokenKind::Less) {
+                let gt = dcAngleClose(toks, j, n);
+                if (gt < 0) { sig_ok = false; } else { j = gt + 1; }
+            }
+            if (sig_ok && dcKindAt(toks, j, n) == TokenKind::OpenParen) {
+                let rp = dcClose(toks, j, n);
+                if (dcKindAt(toks, rp + 1, n) == TokenKind::Arrow) {
+                    let bo = dcBodyOrSemi(toks, rp + 2, n, n);
+                    let is_void = bo == rp + 3 && get<Token>(toks, rp + 2).text == "void";
+                    if (dcKindAt(toks, bo, n) == TokenKind::OpenBrace && !is_void && dcKindAt(toks, i - 1, n) != TokenKind::KeywordAsync) {
+                        let cb = dcClose(toks, bo, n);
+                        if (!dcBlockExits(toks, bo + 1, cb, n)) {
+                            errs = dcErr(errs, toks, i, "SEM056", "function '" + get<Token>(toks, i + 1).text + "' declares a return type but its body can end without returning a value");
+                        }
+                    }
+                }
+            }
+            i = i + 2;
+            continue;
+        }
+        i = i + 1;
+    }
+    return errs;
+}
+
+/// Value of a string of decimal digits
+func dcDigits(s: string) -> int {
+    let mut v = 0;
+    let sl = len(s);
+    let mut i = 0;
+    while (i < sl) {
+        v = v * 10 + (rtcharat(s, i) - 48);
+        i = i + 1;
+    }
+    return v;
+}
+
+/// SEM057 (narrow): a call of a user generic function without type arguments whose parameter is a bare type
+/// parameter, given the name of another generic function: neither one can be instantiated
+func dcCheckGenericValues(toks: Vec<Token>, n: int, info: DcInfo, errs_in: Vec<Token>) -> Vec<Token> {
+    let mut errs = errs_in;
+    let mut bare = mapNew<string, string>();
+    let mut depth = 0;
+    let mut i = 0;
+    while (i < n) {
+        let k = get<Token>(toks, i).kind;
+        if (k == TokenKind::OpenBrace) {
+            depth = depth + 1;
+        } else if (k == TokenKind::CloseBrace) {
+            if (depth > 0) { depth = depth - 1; }
+        } else if (depth == 0 && k == TokenKind::KeywordFunc && dcKindAt(toks, i + 1, n) == TokenKind::Identifier && dcKindAt(toks, i + 2, n) == TokenKind::Less) {
+            let fname = get<Token>(toks, i + 1).text;
+            let gt = dcAngleClose(toks, i + 2, n);
+            if (gt > 0 && lookupOr<string, int>(info.fn_cnt, fname, 0) == 1 && dcKindAt(toks, gt + 1, n) == TokenKind::OpenParen) {
+                let plist = lookupOr<string, string>(info.gf_params, fname, ";");
+                let rp = dcClose(toks, gt + 1, n);
+                let parts = dcSplit(toks, gt + 2, rp);
+                let mut ks = ";";
+                let mut p = 0;
+                while (p * 2 + 1 < veclen<int>(parts)) {
+                    let a = get<int>(parts, p * 2);
+                    let b = get<int>(parts, p * 2 + 1);
+                    let mut ty = "";
+                    if (b - a == 3 && dcKindAt(toks, a + 1, n) == TokenKind::Colon) {
+                        ty = get<Token>(toks, a + 2).text;
+                    } else if (b - a == 2) {
+                        ty = get<Token>(toks, a).text;
+                    }
+                    if (ty != "" && dcHas(plist, ";" + ty + ";")) {
+                        ks = ks + intToStr(p) + ";";
+                        bare = put<string, string>(bare, fname + "#" + intToStr(p), ty);
+                    }
+                    p = p + 1;
+                }
+                if (ks != ";") { bare = put<string, string>(bare, fname, ks); }
+            }
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while (i + 1 < n) {
+        let t = get<Token>(toks, i);
+        if (t.kind == TokenKind::Identifier && has<string, string>(bare, t.text) && get<Token>(toks, i + 1).kind == TokenKind::OpenParen) {
+            let pk = dcKindAt(toks, i - 1, n);
+            if (pk != TokenKind::Dot && pk != TokenKind::ColonColon && pk != TokenKind::KeywordFunc) {
+                let ks = lookupOr<string, string>(bare, t.text, ";");
+                let rp = dcClose(toks, i + 1, n);
+                let parts = dcSplit(toks, i + 2, rp);
+                let mut q = 0;
+                while (q < dcItems(ks)) {
+                    let idx = dcDigits(dcItemAt(ks, q));
+                    q = q + 1;
+                    if (idx * 2 + 1 < veclen<int>(parts)) {
+                        let a = get<int>(parts, idx * 2);
+                        let b = get<int>(parts, idx * 2 + 1);
+                        if (b - a == 1 && get<Token>(toks, a).kind == TokenKind::Identifier) {
+                            let arg = get<Token>(toks, a).text;
+                            if (has<string, int>(info.gf_n, arg) && lookupOr<string, int>(info.fn_cnt, arg, 0) == 1) {
+                                let tp = lookupOr<string, string>(bare, t.text + "#" + intToStr(idx), "T");
+                                errs = dcErr(errs, toks, i, "SEM057", "cannot infer type parameter '" + tp + "' of '" + t.text + "': argument " + intToStr(idx + 1) + " is the generic function '" + arg + "', which has no type to give it");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        i = i + 1;
+    }
+    return errs;
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// F5: pattern and enum variant rules (SEM058..SEM070). `match` is rewritten to an if chain before the parser,
+// so the rules read the arms from the source tokens, split the way desugarMatches splits them (`=>` ends a
+// pattern, a top-level `if` starts a guard, a top-level `|` separates alternatives). The variant rules only
+// fire for an enum declared exactly once in the program, with a shape the scan fully understood; a pattern
+// or expression the scan cannot classify is skipped, never reported.
+// ---------------------------------------------------------------------------------------------------------
+
+/// True for an enum std declares (or the language predefines): a user enum of that name is left alone
+// Limit: hard-coded copy of std's `enum` names (17 on 2026-12-20) plus Option and Result; a new std enum must be added here
+func dcStdEnum(name: string) -> bool {
+    return name == "Option" || name == "Result" || name == "AioError" || name == "CryptoErrorKind" || name == "ExecutorDiagnostic" ||
+        name == "FileState" || name == "FsError" || name == "FsPollEvent" || name == "HttpError" || name == "HttpMethod" ||
+        name == "HttpVersion" || name == "IoErrorKind" || name == "IpVersion" || name == "JwtError" || name == "NetworkErrorKind" ||
+        name == "Poll" || name == "ScopeState" || name == "TaskState" || name == "WebError";
+}
+
+/// "int", "float", "string", "char" or "bool" for a literal token kind, else ""
+func dcLiteralTag(k: TokenKind) -> string {
+    if (k == TokenKind::IntLiteral) { return "int"; }
+    if (k == TokenKind::FloatLiteral) { return "float"; }
+    if (k == TokenKind::StringLiteral) { return "string"; }
+    if (k == TokenKind::CharLiteral) { return "char"; }
+    if (k == TokenKind::BoolLiteral) { return "bool"; }
+    return "";
+}
+
+/// Literal kind of the range bound [s, e): one literal, or `-` and a number; "" for anything else
+func dcBoundKind(toks: Vec<Token>, s: int, e: int) -> string {
+    if (e - s == 1) { return dcLiteralTag(get<Token>(toks, s).kind); }
+    if (e - s == 2 && get<Token>(toks, s).kind == TokenKind::Minus) {
+        let t = dcLiteralTag(get<Token>(toks, s + 1).kind);
+        if (t == "int" || t == "float") { return t; }
+    }
+    return "";
+}
+
+/// Start and end index pairs of the top-level comma separated items of [from, to) (expressions and patterns:
+/// an angle bracket does not group here)
+func dcArgs(toks: Vec<Token>, from: int, to: int) -> Vec<int> {
+    let mut out = vecNew<int>();
+    let mut p = from;
+    while (p < to) {
+        let e = findTopLevel(toks, p, to, TokenKind::Comma);
+        out = push<int>(out, p);
+        out = push<int>(out, e);
+        p = e + 1;
+    }
+    return out;
+}
+
+/// What the scan knows about each enum declared in the program:
+///   "E" -> ";A;B;" variants, "E#bad" -> "1" when the enum must not be checked (declared twice, shadows a std enum,
+///   a shape the scan does not understand), "E::A#k" -> "unit" | "tuple" | "struct", "E::A#t" -> ";int;string;"
+///   payload types, "E::A#n" -> payload count, "E::A#f" -> ";a;b;" field names, "E::A.a" -> type of field a
+func dcEnumScan(toks: Vec<Token>, n: int) -> HashMap<string, string> {
+    let mut en = mapNew<string, string>();
+    let mut i = 0;
+    while (i + 2 < n) {
+        if (get<Token>(toks, i).kind == TokenKind::KeywordEnum && get<Token>(toks, i + 1).kind == TokenKind::Identifier) {
+            let name = get<Token>(toks, i + 1).text;
+            let mut bad = has<string, string>(en, name) || dcStdEnum(name);
+            let mut j = i + 2;
+            if (get<Token>(toks, j).kind == TokenKind::Less) {
+                let gt = dcAngleClose(toks, j, n);
+                if (gt < 0) { bad = true; } else { j = gt + 1; }
+            }
+            if (!bad && dcKindAt(toks, j, n) != TokenKind::OpenBrace) { bad = true; }
+            if (!bad) {
+                let cb = dcClose(toks, j, n);
+                let mut list = ";";
+                let mut v = j + 1;
+                while (v < cb && !bad) {
+                    let v_end = findTopLevel(toks, v, cb, TokenKind::Comma);
+                    if (v_end > v) {
+                        if (get<Token>(toks, v).kind != TokenKind::Identifier) {
+                            bad = true;
+                        } else {
+                            let vn = get<Token>(toks, v).text;
+                            let key = name + "::" + vn;
+                            if (dcHas(list, ";" + vn + ";")) { bad = true; }
+                            list = list + vn + ";";
+                            if (v_end == v + 1) {
+                                en = put<string, string>(en, key + "#k", "unit");
+                            } else if (dcKindAt(toks, v + 1, n) == TokenKind::OpenParen && dcClose(toks, v + 1, n) == v_end - 1) {
+                                let parts = dcSplit(toks, v + 2, v_end - 1);
+                                let cnt = veclen<int>(parts) / 2;
+                                let mut types = ";";
+                                let mut p = 0;
+                                while (p < cnt) {
+                                    types = types + dcTypeText(toks, get<int>(parts, p * 2), get<int>(parts, p * 2 + 1)) + ";";
+                                    p = p + 1;
+                                }
+                                if (cnt == 0) { bad = true; }
+                                en = put<string, string>(en, key + "#k", "tuple");
+                                en = put<string, string>(en, key + "#t", types);
+                                en = put<string, string>(en, key + "#n", intToStr(cnt));
+                            } else if (dcKindAt(toks, v + 1, n) == TokenKind::OpenBrace && dcClose(toks, v + 1, n) == v_end - 1) {
+                                let parts = dcSplit(toks, v + 2, v_end - 1);
+                                let cnt = veclen<int>(parts) / 2;
+                                let mut fields = ";";
+                                let mut p = 0;
+                                while (p < cnt) {
+                                    let a = get<int>(parts, p * 2);
+                                    let b = get<int>(parts, p * 2 + 1);
+                                    if (b - a >= 3 && dcKindAt(toks, a, n) == TokenKind::Identifier && dcKindAt(toks, a + 1, n) == TokenKind::Colon) {
+                                        fields = fields + get<Token>(toks, a).text + ";";
+                                        en = put<string, string>(en, key + "." + get<Token>(toks, a).text, dcTypeText(toks, a + 2, b));
+                                    } else {
+                                        bad = true;
+                                    }
+                                    p = p + 1;
+                                }
+                                if (cnt == 0 || findTopLevel(toks, v + 2, v_end - 1, TokenKind::Semicolon) < v_end - 1) { bad = true; }
+                                en = put<string, string>(en, key + "#k", "struct");
+                                en = put<string, string>(en, key + "#f", fields);
+                            } else {
+                                bad = true;
+                            }
+                        }
+                    }
+                    v = v_end + 1;
+                }
+                en = put<string, string>(en, name, list);
+            }
+            if (bad) {
+                en = put<string, string>(en, name + "#bad", "1");
+                if (!has<string, string>(en, name)) { en = put<string, string>(en, name, ";"); }
+            }
+        }
+        i = i + 1;
+    }
+    return en;
+}
+
+/// True when `name` is an enum declared once with a shape the scan understood
+func dcEnumUsable(en: HashMap<string, string>, name: string) -> bool {
+    return has<string, string>(en, name) && !has<string, string>(en, name + "#bad");
+}
+
+/// "unit", "tuple" or "struct" when toks[i] `::` toks[i + 2] names a variant of a usable enum, else ""
+func dcVariantShape(toks: Vec<Token>, i: int, n: int, en: HashMap<string, string>) -> string {
+    if (dcKindAt(toks, i, n) != TokenKind::Identifier || dcKindAt(toks, i + 1, n) != TokenKind::ColonColon || dcKindAt(toks, i + 2, n) != TokenKind::Identifier) { return ""; }
+    let e = get<Token>(toks, i).text;
+    if (!dcEnumUsable(en, e)) { return ""; }
+    return lookupOr<string, string>(en, e + "::" + get<Token>(toks, i + 2).text + "#k", "");
+}
+
+/// The arms of the match whose body opens at brace_at, as [pattern start, `=>`, guard `if` or `=>`, next arm start]
+/// quadruples: the same split desugarMatches makes
+func dcArms(toks: Vec<Token>, brace_at: int, n: int) -> Vec<int> {
+    let mut out = vecNew<int>();
+    let body_end = skipBracketGroup(toks, brace_at) - 1;
+    let mut a = brace_at + 1;
+    while (a < body_end && body_end < n) {
+        let arrow = findTopLevel(toks, a, body_end, TokenKind::FatArrow);
+        if (arrow >= body_end) { break; }
+        let guard_at = findTopLevel(toks, a, arrow, TokenKind::KeywordIf);
+        let body_start = arrow + 1;
+        let mut body_stop = findTopLevel(toks, body_start, body_end, TokenKind::Comma);
+        let mut next_arm = body_stop + 1;
+        if (get<Token>(toks, body_start).kind == TokenKind::OpenBrace) {
+            body_stop = skipBracketGroup(toks, body_start) - 1;
+            next_arm = body_stop + 1;
+            if (next_arm < body_end && get<Token>(toks, next_arm).kind == TokenKind::Comma) { next_arm = next_arm + 1; }
+        }
+        out = push<int>(out, a);
+        out = push<int>(out, arrow);
+        out = push<int>(out, guard_at);
+        out = push<int>(out, next_arm);
+        a = next_arm;
+    }
+    return out;
+}
+
+/// Start and end index pairs of the `|` alternatives of the pattern [a, to); empty when the pattern or one
+/// alternative is empty
+func dcAlts(toks: Vec<Token>, a: int, to: int) -> Vec<int> {
+    let mut out = vecNew<int>();
+    let mut alt = a;
+    while (alt <= to) {
+        let alt_end = findTopLevel(toks, alt, to, TokenKind::Pipe);
+        if (alt_end <= alt) { return vecNew<int>(); }
+        out = push<int>(out, alt);
+        out = push<int>(out, alt_end);
+        alt = alt_end + 1;
+    }
+    return out;
+}
+
+/// Token indices that lie in a match arm's pattern (up to its guard or `=>`)
+func dcPatternMask(toks: Vec<Token>, n: int) -> HashMap<int, int> {
+    let mut mask = mapNew<int, int>();
+    let mut i = 0;
+    while (i < n) {
+        if (get<Token>(toks, i).kind == TokenKind::KeywordMatch) {
+            let brace_at = findTopLevel(toks, i + 1, n, TokenKind::OpenBrace);
+            if (brace_at < n) {
+                let arms = dcArms(toks, brace_at, n);
+                let mut q = 0;
+                while (q + 3 < veclen<int>(arms)) {
+                    let mut k = get<int>(arms, q);
+                    let stop = get<int>(arms, q + 2);
+                    while (k < stop) {
+                        mask = put<int, int>(mask, k, 1);
+                        k = k + 1;
+                    }
+                    q = q + 4;
+                }
+            }
+        }
+        i = i + 1;
+    }
+    return mask;
+}
+
+/// "wild" (`_`), "bind" (one name), "lit" (one literal or `-` and a number), "unit" (`E::A` of a unit variant),
+/// "var" (any other variant pattern of a usable enum: bare, `(..)` or `{..}`), or "" for anything else
+func dcAltKind(toks: Vec<Token>, a: int, b: int, n: int, en: HashMap<string, string>) -> string {
+    let k = b - a;
+    if (k == 1) {
+        let t = get<Token>(toks, a);
+        if (t.kind == TokenKind::Identifier) {
+            if (t.text == "_") { return "wild"; }
+            if (t.text == "None") { return ""; }
+            return "bind";
+        }
+        if (dcLiteralTag(t.kind) != "") { return "lit"; }
+        return "";
+    }
+    if (k == 2 && dcBoundKind(toks, a, b) != "") { return "lit"; }
+    let shape = dcVariantShape(toks, a, n, en);
+    if (shape == "") { return ""; }
+    if (k == 3) {
+        if (shape == "unit") { return "unit"; }
+        return "var";
+    }
+    let open = get<Token>(toks, a + 3).kind;
+    if ((open == TokenKind::OpenParen || open == TokenKind::OpenBrace) && dcClose(toks, a + 3, n) == b - 1) { return "var"; }
+    return "";
+}
+
+/// Text that is the same for two alternatives exactly when their tokens are: the literal's kind and text, or the variant path
+func dcAltKey(toks: Vec<Token>, a: int, b: int) -> string {
+    let lk = dcBoundKind(toks, a, b);
+    return lk + ":" + dcTypeText(toks, a, b);
+}
+
+/// The name a single-token pattern binds: a lowercase or `_`-led identifier other than `_` and `None`, else ""
+/// (an uppercase name might be a constant or a variant: the scan does not guess)
+func dcBindName(toks: Vec<Token>, a: int, b: int) -> string {
+    if (b - a != 1 || get<Token>(toks, a).kind != TokenKind::Identifier) { return ""; }
+    let nm = get<Token>(toks, a).text;
+    if (nm == "_" || nm == "None") { return ""; }
+    let c = rtcharat(nm, 0);
+    if ((c >= 97 && c <= 122) || c == 95) { return nm; }
+    return "";
+}
+
+/// Names the alternative [a, b) binds, as ";x|int;y|;" (the declared type after `|`, empty when unknown);
+/// ";" for none; "?" when the alternative has a shape the scan does not read
+func dcAltBinds(toks: Vec<Token>, a: int, b: int, n: int, en: HashMap<string, string>) -> string {
+    let ak = dcAltKind(toks, a, b, n, en);
+    if (ak == "wild" || ak == "lit" || ak == "unit") { return ";"; }
+    if (ak == "bind") {
+        let nm = dcBindName(toks, a, b);
+        if (nm == "") { return "?"; }
+        return ";" + nm + "|;";
+    }
+    if (ak != "var") { return "?"; }
+    if (b - a == 3) { return ";"; }
+    let key = get<Token>(toks, a).text + "::" + get<Token>(toks, a + 2).text;
+    let shape = lookupOr<string, string>(en, key + "#k", "");
+    let open = get<Token>(toks, a + 3).kind;
+    let items = dcArgs(toks, a + 4, b - 1);
+    let cnt = veclen<int>(items) / 2;
+    let mut res = ";";
+    let mut p = 0;
+    if (shape == "tuple" && open == TokenKind::OpenParen) {
+        if (cnt != dcDigits(lookupOr<string, string>(en, key + "#n", "0"))) { return "?"; }
+        while (p < cnt) {
+            let s = get<int>(items, p * 2);
+            let e = get<int>(items, p * 2 + 1);
+            if (e - s != 1) { return "?"; }
+            if (dcBindName(toks, s, e) != "") {
+                res = res + get<Token>(toks, s).text + "|" + dcItemAt(lookupOr<string, string>(en, key + "#t", ";"), p) + ";";
+            } else if (dcAltKind(toks, s, e, n, en) != "wild" && dcAltKind(toks, s, e, n, en) != "lit") {
+                return "?";
+            }
+            p = p + 1;
+        }
+        return res;
+    }
+    if (shape == "struct" && open == TokenKind::OpenBrace) {
+        while (p < cnt) {
+            let s = get<int>(items, p * 2);
+            let e = get<int>(items, p * 2 + 1);
+            if (dcKindAt(toks, s, n) != TokenKind::Identifier) { return "?"; }
+            let field = get<Token>(toks, s).text;
+            if (!has<string, string>(en, key + "." + field)) { return "?"; }
+            let fty = lookupOr<string, string>(en, key + "." + field, "");
+            if (e - s == 1) {
+                res = res + field + "|" + fty + ";";
+            } else if (e - s == 3 && dcKindAt(toks, s + 1, n) == TokenKind::Colon) {
+                if (dcBindName(toks, s + 2, e) != "") {
+                    res = res + get<Token>(toks, s + 2).text + "|" + fty + ";";
+                } else if (dcAltKind(toks, s + 2, e, n, en) != "wild" && dcAltKind(toks, s + 2, e, n, en) != "lit") {
+                    return "?";
+                }
+            } else {
+                return "?";
+            }
+            p = p + 1;
+        }
+        return res;
+    }
+    return "?";
+}
+
+/// The name listed twice in ";x|int;y|;", or ""
+func dcDupName(binds: string) -> string {
+    let mut seen = mapNew<string, int>();
+    let cnt = dcItems(binds);
+    let mut k = 0;
+    while (k < cnt) {
+        let item = dcItemAt(binds, k);
+        let nm = slice(item, 0, findChar(item, "|"));
+        if (has<string, int>(seen, nm)) { return nm; }
+        seen = put<string, int>(seen, nm, 1);
+        k = k + 1;
+    }
+    return "";
+}
+
+/// Declared type of name in ";x|int;y|;", "?" when it is not listed
+func dcBindType(binds: string, name: string) -> string {
+    let cnt = dcItems(binds);
+    let mut k = 0;
+    while (k < cnt) {
+        let item = dcItemAt(binds, k);
+        let bar = findChar(item, "|");
+        if (slice(item, 0, bar) == name) { return slice(item, bar + 1, len(item)); }
+        k = k + 1;
+    }
+    return "?";
+}
+
+/// SEM058..SEM065: exhaustiveness, unreachable alternatives, duplicate and unequal bindings, range patterns
+func dcCheckMatches(toks: Vec<Token>, n: int, en: HashMap<string, string>, errs_in: Vec<Token>) -> Vec<Token> {
+    let mut errs = errs_in;
+    let mut i = 0;
+    while (i < n) {
+        let mut brace_at = n;
+        if (get<Token>(toks, i).kind == TokenKind::KeywordMatch) { brace_at = findTopLevel(toks, i + 1, n, TokenKind::OpenBrace); }
+        if (brace_at < n) {
+            let arms = dcArms(toks, brace_at, n);
+            let arm_n = veclen<int>(arms) / 4;
+            let mut sane = arm_n > 0;
+            let mut q = 0;
+            while (q < arm_n && sane) {
+                if (veclen<int>(dcAlts(toks, get<int>(arms, q * 4), get<int>(arms, q * 4 + 2))) == 0) { sane = false; }
+                q = q + 1;
+            }
+            let mut all_seen = false;
+            let mut seen = mapNew<string, int>();
+            let mut ex_enum = "";
+            let mut ex_ok = true;
+            let mut covered = ";";
+            q = 0;
+            while (q < arm_n && sane) {
+                let a = get<int>(arms, q * 4);
+                let arrow = get<int>(arms, q * 4 + 1);
+                let guard_at = get<int>(arms, q * 4 + 2);
+                let guarded = guard_at < arrow;
+                let alts = dcAlts(toks, a, guard_at);
+                let alt_n = veclen<int>(alts) / 2;
+                let mut binds = vecNew<string>();
+                let mut known = true;
+                let mut r = 0;
+                while (r < alt_n) {
+                    let s = get<int>(alts, r * 2);
+                    let e = get<int>(alts, r * 2 + 1);
+                    let ak = dcAltKind(toks, s, e, n, en);
+                    let key = dcAltKey(toks, s, e);
+                    // SEM059: after a catch-all, or a repeat of a unit variant or literal
+                    if (all_seen) {
+                        errs = dcErr(errs, toks, s, "SEM059", "unreachable pattern");
+                    } else if ((ak == "lit" || ak == "unit") && has<string, int>(seen, key)) {
+                        errs = dcErr(errs, toks, s, "SEM059", "unreachable pattern");
+                    }
+                    if (!guarded) {
+                        if (ak == "wild" || ak == "bind") {
+                            all_seen = true;
+                        } else if (ak == "lit" || ak == "unit") {
+                            seen = put<string, int>(seen, key, 1);
+                        }
+                    }
+                    // SEM058 bookkeeping: every alternative must be a variant of one enum
+                    if (ak == "unit" || ak == "var") {
+                        let en_name = get<Token>(toks, s).text;
+                        if (ex_enum == "") { ex_enum = en_name; }
+                        if (ex_enum != en_name) { ex_ok = false; }
+                        if (!guarded) { covered = covered + get<Token>(toks, s + 2).text + ";"; }
+                    } else {
+                        ex_ok = false;
+                    }
+                    // SEM063..SEM065: range patterns
+                    let dd = findTopLevel(toks, s, e, TokenKind::DotDot);
+                    if (dd < e) {
+                        let mut hs = dd + 1;
+                        if (hs < e && dcKindAt(toks, hs, n) == TokenKind::Equal) { hs = hs + 1; }
+                        if (dd > s && hs < e) {
+                            let lk = dcBoundKind(toks, s, dd);
+                            let hk = dcBoundKind(toks, hs, e);
+                            if (lk == "") { errs = dcErr(errs, toks, s, "SEM063", "range pattern bounds must be literals"); }
+                            if (hk == "") { errs = dcErr(errs, toks, hs, "SEM063", "range pattern bounds must be literals"); }
+                            if (lk != "" && hk != "") {
+                                if (lk != hk) {
+                                    errs = dcErr(errs, toks, s, "SEM064", "range pattern bounds have different types: " + lk + " and " + hk);
+                                } else if (lk != "int" && lk != "char") {
+                                    errs = dcErr(errs, toks, s, "SEM065", lk + " is not supported in range patterns");
+                                }
+                            }
+                        }
+                    }
+                    // SEM060: one name bound twice by one alternative
+                    let bl = dcAltBinds(toks, s, e, n, en);
+                    if (bl == "?") {
+                        known = false;
+                    } else if (dcDupName(bl) != "") {
+                        errs = dcErr(errs, toks, s, "SEM060", "duplicate binding '" + dcDupName(bl) + "' in pattern");
+                    }
+                    binds = push<string>(binds, bl);
+                    r = r + 1;
+                }
+                // SEM061, SEM062: the alternatives of an or-pattern bind the same names, of the same type
+                if (known && alt_n >= 2) {
+                    let first = get<string>(binds, 0);
+                    r = 1;
+                    while (r < alt_n) {
+                        let other = get<string>(binds, r);
+                        let mut missing = "";
+                        let mut k = 0;
+                        while (k < dcItems(first) && missing == "") {
+                            let item = dcItemAt(first, k);
+                            let nm = slice(item, 0, findChar(item, "|"));
+                            if (!dcHas(other, ";" + nm + "|")) { missing = nm; }
+                            k = k + 1;
+                        }
+                        k = 0;
+                        while (k < dcItems(other) && missing == "") {
+                            let item = dcItemAt(other, k);
+                            let nm = slice(item, 0, findChar(item, "|"));
+                            if (!dcHas(first, ";" + nm + "|")) { missing = nm; }
+                            k = k + 1;
+                        }
+                        if (missing != "") {
+                            errs = dcErr(errs, toks, a, "SEM061", "variable '" + missing + "' is not bound in all alternatives of the or-pattern");
+                        } else {
+                            let mut done = false;
+                            k = 0;
+                            while (k < dcItems(first) && !done) {
+                                let item = dcItemAt(first, k);
+                                let nm = slice(item, 0, findChar(item, "|"));
+                                let t0 = dcBindType(first, nm);
+                                let t1 = dcBindType(other, nm);
+                                if (dcBaseMismatch(t0, t1)) {
+                                    errs = dcErr(errs, toks, a, "SEM062", "'" + nm + "' is " + t0 + " in one alternative and " + t1 + " in another");
+                                    done = true;
+                                }
+                                k = k + 1;
+                            }
+                        }
+                        r = r + 1;
+                    }
+                }
+                q = q + 1;
+            }
+            // SEM058: the arms name only variants of one enum, and some variant is named by no unguarded arm
+            if (sane && ex_ok && ex_enum != "") {
+                let list = lookupOr<string, string>(en, ex_enum, ";");
+                let mut absent = "";
+                let mut kv = 0;
+                while (kv < dcItems(list)) {
+                    let vn = dcItemAt(list, kv);
+                    if (!dcHas(covered, ";" + vn + ";")) {
+                        if (absent != "") { absent = absent + ", "; }
+                        absent = absent + ex_enum + "::" + vn;
+                    }
+                    kv = kv + 1;
+                }
+                if (absent != "") {
+                    errs = dcErr(errs, toks, i, "SEM058", "non-exhaustive match on '" + ex_enum + "': missing " + absent);
+                }
+            }
+        }
+        i = i + 1;
+    }
+    return errs;
+}
+
+/// SEM066..SEM070: a variant written with the wrong payload (`E::V(..)` count, `E::V` for a variant with data,
+/// `E::V(..)` for a unit variant, a struct variant literal with a missing or unknown field). Patterns are skipped.
+func dcCheckVariants(toks: Vec<Token>, n: int, en: HashMap<string, string>, errs_in: Vec<Token>) -> Vec<Token> {
+    let mut errs = errs_in;
+    let mask = dcPatternMask(toks, n);
+    let mut i = 0;
+    while (i + 2 < n) {
+        let shape = dcVariantShape(toks, i, n, en);
+        let pk = dcKindAt(toks, i - 1, n);
+        if (shape != "" && !has<int, int>(mask, i) && pk != TokenKind::ColonColon && pk != TokenKind::Dot && pk != TokenKind::Arrow && pk != TokenKind::Less &&
+            pk != TokenKind::KeywordFor && pk != TokenKind::KeywordImpl && pk != TokenKind::KeywordEnum && pk != TokenKind::KeywordStruct &&
+            pk != TokenKind::KeywordTrait && pk != TokenKind::KeywordType) {
+            let key = get<Token>(toks, i).text + "::" + get<Token>(toks, i + 2).text;
+            let nk = dcKindAt(toks, i + 3, n);
+            if (nk == TokenKind::OpenParen) {
+                let close = dcClose(toks, i + 3, n);
+                let cnt = veclen<int>(dcArgs(toks, i + 4, close)) / 2;
+                if (shape == "unit") {
+                    errs = dcErr(errs, toks, i, "SEM067", "'" + key + "' takes no payload");
+                } else if (shape == "tuple" && cnt != dcDigits(lookupOr<string, string>(en, key + "#n", "0"))) {
+                    errs = dcErr(errs, toks, i, "SEM066", "'" + key + "' takes " + lookupOr<string, string>(en, key + "#n", "0") + " payload values, found " + intToStr(cnt));
+                }
+            } else if (nk == TokenKind::OpenBrace) {
+                if (dcKindAt(toks, i + 4, n) == TokenKind::Identifier && dcKindAt(toks, i + 5, n) == TokenKind::Colon) {
+                    let close = dcClose(toks, i + 3, n);
+                    let items = dcArgs(toks, i + 4, close);
+                    let cnt = veclen<int>(items) / 2;
+                    let mut named = ";";
+                    let mut sure = true;
+                    let mut p = 0;
+                    while (p < cnt) {
+                        let s = get<int>(items, p * 2);
+                        let e = get<int>(items, p * 2 + 1);
+                        if (dcKindAt(toks, s, n) == TokenKind::Identifier && (e - s == 1 || dcKindAt(toks, s + 1, n) == TokenKind::Colon)) {
+                            named = named + get<Token>(toks, s).text + ";";
+                        } else {
+                            sure = false;
+                        }
+                        p = p + 1;
+                    }
+                    if (shape == "unit") {
+                        errs = dcErr(errs, toks, i, "SEM067", "'" + key + "' takes no payload");
+                    } else if (shape == "struct" && sure) {
+                        let declared = lookupOr<string, string>(en, key + "#f", ";");
+                        let mut d = 0;
+                        while (d < dcItems(declared)) {
+                            if (!dcHas(named, ";" + dcItemAt(declared, d) + ";")) {
+                                errs = dcErr(errs, toks, i, "SEM069", "'" + key + "' is missing field '" + dcItemAt(declared, d) + "'");
+                            }
+                            d = d + 1;
+                        }
+                        p = 0;
+                        while (p < cnt) {
+                            let s = get<int>(items, p * 2);
+                            if (!dcHas(declared, ";" + get<Token>(toks, s).text + ";")) {
+                                errs = dcErr(errs, toks, s, "SEM070", "'" + key + "' has no field '" + get<Token>(toks, s).text + "'");
+                            }
+                            p = p + 1;
+                        }
+                    }
+                }
+            } else if (shape != "unit") {
+                errs = dcErr(errs, toks, i, "SEM068", "'" + key + "' needs a payload");
+            }
+        }
+        i = i + 1;
+    }
+    return errs;
+}
+
+/// True for `=` and the compound assignment operators
+func dcIsAssignOp(k: TokenKind) -> bool {
+    return k == TokenKind::Equal || k == TokenKind::PlusEqual || k == TokenKind::MinusEqual || k == TokenKind::StarEqual || k == TokenKind::SlashEqual;
+}
+
+/// True when the stream already holds error `code` at the position of `at`
+func dcHasErrAt(errs: Vec<Token>, code: string, at: Token) -> bool {
+    let en = veclen<Token>(errs);
+    let cl = len(code);
+    let mut q = 0;
+    while (q < en) {
+        let e = get<Token>(errs, q);
+        if (e.span.line == at.span.line && e.span.column == at.span.column && len(e.text) >= cl && slice(e.text, 0, cl) == code) { return true; }
+        q = q + 1;
+    }
+    return false;
+}
+
+/// SEM071: a `return` outside every function body: at module level, or directly in an impl or trait body
+func dcOutsideReturns(toks: Vec<Token>, a: int, b: int, n: int, errs_in: Vec<Token>) -> Vec<Token> {
+    let mut errs = errs_in;
+    let mut i = a;
+    while (i < b && i < n) {
+        let k = get<Token>(toks, i).kind;
+        if (k == TokenKind::KeywordReturn) {
+            errs = dcErr(errs, toks, i, "SEM071", "'return' outside of a function");
+            i = i + 1;
+        } else if (k == TokenKind::KeywordImpl || k == TokenKind::KeywordTrait) {
+            let ob = dcFindOpen(toks, i + 1, n);
+            if (ob < 0) {
+                i = i + 1;
+            } else {
+                let cb = dcClose(toks, ob, n);
+                errs = dcOutsideReturns(toks, ob + 1, cb, n, errs);
+                i = cb + 1;
+            }
+        } else if (k == TokenKind::KeywordFunc) {
+            let bo = dcBodyOrSemi(toks, i + 1, b, n);
+            if (bo < b && get<Token>(toks, bo).kind == TokenKind::OpenBrace) {
+                i = dcClose(toks, bo, n) + 1;
+            } else {
+                i = bo + 1;
+            }
+        } else if (k == TokenKind::OpenBrace || k == TokenKind::OpenParen || k == TokenKind::OpenBracket) {
+            i = skipBracketGroup(toks, i);
+        } else {
+            i = i + 1;
+        }
+    }
+    return errs;
+}
+
+/// SEM072: a statement `X = v` whose target Rust cannot assign to: a literal, a parenthesized operation, or the
+/// result of a call to a function the program declares (`f().x = 1`). Names, member accesses and indexes are fine.
+func dcCheckAssignTargets(toks: Vec<Token>, n: int, errs_in: Vec<Token>) -> Vec<Token> {
+    let mut errs = errs_in;
+    let mut funcs = mapNew<string, int>();
+    let mut bound = mapNew<string, int>();
+    let mut i = 0;
+    while (i < n) {
+        let t = get<Token>(toks, i);
+        if (t.kind == TokenKind::KeywordFunc && dcKindAt(toks, i + 1, n) == TokenKind::Identifier) {
+            let nm = get<Token>(toks, i + 1).text;
+            funcs = put<string, int>(funcs, nm, lookupOr<string, int>(funcs, nm, 0) + 1);
+        } else if (t.kind == TokenKind::Identifier) {
+            let pk = dcKindAt(toks, i - 1, n);
+            if (pk == TokenKind::KeywordLet || pk == TokenKind::KeywordMut || pk == TokenKind::Identifier || dcKindAt(toks, i + 1, n) == TokenKind::Colon) {
+                bound = put<string, int>(bound, t.text, 1);
+            }
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while (i < n) {
+        let pk = dcKindAt(toks, i - 1, n);
+        if (pk == TokenKind::Semicolon || pk == TokenKind::OpenBrace || pk == TokenKind::CloseBrace) {
+            let k = get<Token>(toks, i).kind;
+            let mut bad = false;
+            if (k == TokenKind::IntLiteral || k == TokenKind::FloatLiteral || k == TokenKind::StringLiteral || k == TokenKind::CharLiteral || k == TokenKind::BoolLiteral) {
+                bad = dcIsAssignOp(dcKindAt(toks, i + 1, n));
+            } else if (k == TokenKind::OpenParen) {
+                let cp = dcClose(toks, i, n);
+                if (dcIsAssignOp(dcKindAt(toks, cp + 1, n))) {
+                    let mut j = i + 1;
+                    while (j < cp) {
+                        let jk = get<Token>(toks, j).kind;
+                        if (jk == TokenKind::OpenParen || jk == TokenKind::OpenBracket || jk == TokenKind::OpenBrace) {
+                            j = skipBracketGroup(toks, j);
+                        } else {
+                            if (jk == TokenKind::Plus || jk == TokenKind::Minus || jk == TokenKind::Star || jk == TokenKind::Slash || jk == TokenKind::Percent ||
+                                jk == TokenKind::AmpAmp || jk == TokenKind::PipePipe || jk == TokenKind::EqualEqual || jk == TokenKind::NotEqual ||
+                                jk == TokenKind::Less || jk == TokenKind::LessEqual || jk == TokenKind::Greater || jk == TokenKind::GreaterEqual) {
+                                bad = true;
+                            }
+                            j = j + 1;
+                        }
+                    }
+                }
+            } else if (k == TokenKind::Identifier && dcKindAt(toks, i + 1, n) == TokenKind::OpenParen) {
+                let nm = get<Token>(toks, i).text;
+                if (lookupOr<string, int>(funcs, nm, 0) == 1 && !has<string, int>(bound, nm)) {
+                    let mut j = dcClose(toks, i + 1, n) + 1;
+                    let mut walking = true;
+                    while (walking) {
+                        if (dcKindAt(toks, j, n) == TokenKind::Dot && dcKindAt(toks, j + 1, n) == TokenKind::Identifier && dcKindAt(toks, j + 2, n) != TokenKind::OpenParen) {
+                            j = j + 2;
+                        } else if (dcKindAt(toks, j, n) == TokenKind::OpenBracket) {
+                            j = skipBracketGroup(toks, j);
+                        } else {
+                            walking = false;
+                        }
+                    }
+                    bad = dcIsAssignOp(dcKindAt(toks, j, n));
+                }
+            }
+            if (bad) {
+                errs = dcErr(errs, toks, i, "SEM072", "invalid assignment target: only a name, a member access or an index can be assigned to");
+            }
+        }
+        i = i + 1;
+    }
+    return errs;
+}
+
+/// The names a struct body [ob, cb] declares as ";a;b;", or "?" when one field declaration cannot be read
+func dcFieldNames(toks: Vec<Token>, ob: int, cb: int, n: int) -> string {
+    let mut names = ";";
+    let mut depth = 0;
+    let mut ms = ob + 1;
+    let mut j = ob + 1;
+    while (j <= cb && j < n) {
+        let k = get<Token>(toks, j).kind;
+        if (j < cb && (k == TokenKind::OpenParen || k == TokenKind::OpenBracket || k == TokenKind::OpenBrace || k == TokenKind::Less)) {
+            depth = depth + 1;
+        } else if (j < cb && (k == TokenKind::CloseParen || k == TokenKind::CloseBracket || k == TokenKind::CloseBrace || k == TokenKind::Greater)) {
+            depth = depth - 1;
+        } else if (j == cb || (depth == 0 && (k == TokenKind::Comma || k == TokenKind::Semicolon))) {
+            let mut a = ms;
+            if (dcKindAt(toks, a, n) == TokenKind::KeywordPub) { a = a + 1; }
+            if (j > a) {
+                let mut nm = "";
+                if (j - a >= 2 && dcKindAt(toks, a, n) == TokenKind::Identifier && dcKindAt(toks, a + 1, n) == TokenKind::Colon) {
+                    nm = get<Token>(toks, a).text;
+                } else if (j - a >= 2 && dcKindAt(toks, a, n) == TokenKind::Identifier && dcKindAt(toks, j - 1, n) == TokenKind::Identifier) {
+                    let bk = dcKindAt(toks, j - 2, n);
+                    if (bk != TokenKind::Colon && bk != TokenKind::ColonColon && bk != TokenKind::Dot && bk != TokenKind::Less && bk != TokenKind::Comma) {
+                        nm = get<Token>(toks, j - 1).text;
+                    }
+                }
+                if (nm == "") { return "?"; }
+                names = names + nm + ";";
+            }
+            ms = j + 1;
+        }
+        j = j + 1;
+    }
+    return names;
+}
+
+/// SEM074: a struct literal that names a field the struct does not declare. A struct is checked only when it is
+/// declared once, not generic, and every one of its field declarations was read.
+func dcCheckLitFields(toks: Vec<Token>, n: int, errs_in: Vec<Token>) -> Vec<Token> {
+    let mut errs = errs_in;
+    let mut names = mapNew<string, string>();
+    let mut seen = mapNew<string, int>();
+    let mut i = 0;
+    while (i < n) {
+        if (get<Token>(toks, i).kind == TokenKind::KeywordStruct && dcKindAt(toks, i + 1, n) == TokenKind::Identifier) {
+            let nm = get<Token>(toks, i + 1).text;
+            let again = has<string, int>(seen, nm);
+            seen = put<string, int>(seen, nm, 1);
+            if (again || dcKindAt(toks, i + 2, n) != TokenKind::OpenBrace) {
+                names = put<string, string>(names, nm, "?");
+            } else {
+                names = put<string, string>(names, nm, dcFieldNames(toks, i + 2, dcClose(toks, i + 2, n), n));
+            }
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while (i < n) {
+        let t = get<Token>(toks, i);
+        if (t.kind == TokenKind::Identifier && has<string, string>(names, t.text) && lookupOr<string, string>(names, t.text, "?") != "?" &&
+            dcKindAt(toks, i + 1, n) == TokenKind::OpenBrace && dcKindAt(toks, i + 2, n) == TokenKind::Identifier && dcKindAt(toks, i + 3, n) == TokenKind::Colon) {
+            let pk = dcKindAt(toks, i - 1, n);
+            if (pk != TokenKind::KeywordStruct && pk != TokenKind::KeywordEnum && pk != TokenKind::KeywordImpl && pk != TokenKind::KeywordFor &&
+                pk != TokenKind::KeywordTrait && pk != TokenKind::KeywordType && pk != TokenKind::Dot && pk != TokenKind::ColonColon) {
+                let declared = lookupOr<string, string>(names, t.text, "?");
+                let cb = dcClose(toks, i + 1, n);
+                let mut ms = i + 2;
+                let mut depth = 0;
+                let mut j = i + 2;
+                while (j <= cb && j < n) {
+                    let k = get<Token>(toks, j).kind;
+                    if (j < cb && (k == TokenKind::OpenParen || k == TokenKind::OpenBracket || k == TokenKind::OpenBrace)) {
+                        depth = depth + 1;
+                    } else if (j < cb && (k == TokenKind::CloseParen || k == TokenKind::CloseBracket || k == TokenKind::CloseBrace)) {
+                        depth = depth - 1;
+                    } else if (j == cb || (depth == 0 && k == TokenKind::Comma)) {
+                        if (j > ms + 1 && dcKindAt(toks, ms, n) == TokenKind::Identifier && dcKindAt(toks, ms + 1, n) == TokenKind::Colon) {
+                            let fname = get<Token>(toks, ms).text;
+                            if (!dcHas(declared, ";" + fname + ";")) {
+                                errs = dcErr(errs, toks, ms, "SEM074", "'" + t.text + "' has no field '" + fname + "'");
+                            }
+                        }
+                        ms = j + 1;
+                    }
+                    j = j + 1;
+                }
+            }
+        }
+        i = i + 1;
+    }
+    return errs;
+}
+
+/// The module a `module a;` declaration at i names when it is one plain name a program may qualify with, else ""
+func dcModuleName(toks: Vec<Token>, i: int, n: int) -> string {
+    if (dcKindAt(toks, i + 1, n) != TokenKind::Identifier || dcKindAt(toks, i + 2, n) != TokenKind::Semicolon) { return ""; }
+    let nm = get<Token>(toks, i + 1).text;
+    if (len(nm) >= 6 && slice(nm, 0, 6) == "salivo") { return ""; }
+    return nm;
+}
+
+// Limit: the seed frozen on 2026-12-20 compares two reassigned strings by address in a later block; fixed in ssa.sal, remove at the next freeze
+func dcSameName(a: string, b: string) -> bool {
+    return a == b;
+}
+
+/// SEM075: a symbol a module declares without `pub`, used from another module of the source (`m.name`, an alias of
+/// `m`, or an import of it). Only plain single-name modules the source declares itself.
+func dcCheckPrivate(toks: Vec<Token>, n: int, errs_in: Vec<Token>) -> Vec<Token> {
+    let mut errs = errs_in;
+    let mut mods = mapNew<string, int>();
+    let mut priv = mapNew<string, int>();
+    let mut bound = mapNew<string, int>();
+    let mut aliases = mapNew<string, string>();
+    let mut depth = 0;
+    let mut section = "";
+    let mut i = 0;
+    while (i < n) {
+        let t = get<Token>(toks, i);
+        let k = t.kind;
+        if (k == TokenKind::OpenBrace) {
+            depth = depth + 1;
+        } else if (k == TokenKind::CloseBrace) {
+            if (depth > 0) { depth = depth - 1; }
+        } else if (depth == 0 && k == TokenKind::KeywordModule) {
+            section = dcModuleName(toks, i, n);
+            if (section != "") { mods = put<string, int>(mods, section, 1); }
+        } else if (depth == 0 && section != "" && (k == TokenKind::KeywordFunc || k == TokenKind::KeywordStruct || k == TokenKind::KeywordEnum || k == TokenKind::KeywordConst) &&
+                   dcKindAt(toks, i + 1, n) == TokenKind::Identifier) {
+            let mut pb = i - 1;
+            if (dcKindAt(toks, pb, n) == TokenKind::KeywordAsync) { pb = pb - 1; }
+            let key = section + "." + get<Token>(toks, i + 1).text;
+            if (has<string, int>(priv, key)) {
+                priv = put<string, int>(priv, key, 2);
+            } else if (dcKindAt(toks, pb, n) == TokenKind::KeywordPub) {
+                priv = put<string, int>(priv, key, 2);
+            } else {
+                priv = put<string, int>(priv, key, 1);
+            }
+        } else if (k == TokenKind::Identifier) {
+            let pk = dcKindAt(toks, i - 1, n);
+            if (pk == TokenKind::KeywordLet || pk == TokenKind::KeywordMut || (pk == TokenKind::Identifier && dcTextAt(toks, i - 1, n) != "as") || dcKindAt(toks, i + 1, n) == TokenKind::Colon) {
+                bound = put<string, int>(bound, t.text, 1);
+            }
+        } else if (k == TokenKind::StreamImportOp && dcKindAt(toks, i + 1, n) == TokenKind::Identifier && dcTextAt(toks, i + 2, n) == "as" && dcKindAt(toks, i + 3, n) == TokenKind::Identifier) {
+            aliases = put<string, string>(aliases, section + "|" + get<Token>(toks, i + 3).text, get<Token>(toks, i + 1).text);
+        }
+        i = i + 1;
+    }
+    depth = 0;
+    section = "";
+    i = 0;
+    while (i < n) {
+        let t = get<Token>(toks, i);
+        let k = t.kind;
+        if (k == TokenKind::OpenBrace) {
+            depth = depth + 1;
+        } else if (k == TokenKind::CloseBrace) {
+            if (depth > 0) { depth = depth - 1; }
+        } else if (depth == 0 && k == TokenKind::KeywordModule) {
+            section = dcModuleName(toks, i, n);
+        } else if (k == TokenKind::StreamImportOp && dcKindAt(toks, i + 1, n) == TokenKind::Identifier) {
+            let m = get<Token>(toks, i + 1).text;
+            if (has<string, int>(mods, m) && !dcSameName(m, section)) {
+                let nk = dcKindAt(toks, i + 2, n);
+                if (nk == TokenKind::Dot && dcKindAt(toks, i + 3, n) == TokenKind::Identifier && dcKindAt(toks, i + 4, n) != TokenKind::Dot) {
+                    let item = get<Token>(toks, i + 3).text;
+                    if (lookupOr<string, int>(priv, m + "." + item, 0) == 1) {
+                        errs = dcErr(errs, toks, i, "SEM075", "cannot import private symbol '" + item + "' from module '" + m + "'");
+                    }
+                } else if (nk == TokenKind::ColonColon && dcKindAt(toks, i + 3, n) == TokenKind::OpenBrace) {
+                    let mut p = i + 4;
+                    while (dcKindAt(toks, p, n) == TokenKind::Identifier) {
+                        let item = get<Token>(toks, p).text;
+                        if (lookupOr<string, int>(priv, m + "." + item, 0) == 1) {
+                            errs = dcErr(errs, toks, i, "SEM075", "cannot import private symbol '" + item + "' from module '" + m + "'");
+                        }
+                        p = p + 1;
+                        if (dcTextAt(toks, p, n) == "as" && dcKindAt(toks, p + 1, n) == TokenKind::Identifier) { p = p + 2; }
+                        if (dcKindAt(toks, p, n) == TokenKind::Comma) { p = p + 1; } else { p = n; }
+                    }
+                }
+            }
+        } else if (k == TokenKind::Identifier && dcKindAt(toks, i + 1, n) == TokenKind::Dot && dcKindAt(toks, i + 2, n) == TokenKind::Identifier) {
+            let pk = dcKindAt(toks, i - 1, n);
+            if (pk != TokenKind::Dot && pk != TokenKind::ColonColon && pk != TokenKind::StreamImportOp && !has<string, int>(bound, t.text)) {
+                let mut m = "";
+                if (has<string, int>(mods, t.text)) { m = t.text; } else { m = lookupOr<string, string>(aliases, section + "|" + t.text, ""); }
+                let item = get<Token>(toks, i + 2).text;
+                let mut hit = 0;
+                if (m != "") { hit = lookupOr<string, int>(priv, m + "." + item, 0); }
+                if (hit == 1 && !dcSameName(m, section)) {
+                    errs = dcErr(errs, toks, i, "SEM075", "'" + item + "' is private in module '" + m + "'");
+                }
+            }
+        }
+        i = i + 1;
+    }
+    return errs;
+}
+
+/// Index just past the member and index chain (`.a`, `[i]`) that starts with the name at a
+func dcChainEnd(toks: Vec<Token>, a: int, n: int) -> int {
+    let mut j = a + 1;
+    let mut walking = true;
+    while (walking) {
+        if (dcKindAt(toks, j, n) == TokenKind::Dot && dcKindAt(toks, j + 1, n) == TokenKind::Identifier) {
+            j = j + 2;
+        } else if (dcKindAt(toks, j, n) == TokenKind::OpenBracket) {
+            j = skipBracketGroup(toks, j);
+        } else {
+            walking = false;
+        }
+    }
+    return j;
+}
+
+/// The root name of [a, b) when it is exactly a name with member and index accesses, else ""
+func dcChainRoot(toks: Vec<Token>, a: int, b: int, n: int) -> string {
+    if (a >= b || dcKindAt(toks, a, n) != TokenKind::Identifier) { return ""; }
+    if (dcChainEnd(toks, a, n) != b) { return ""; }
+    return get<Token>(toks, a).text;
+}
+
+func dcIterName(name: string) -> bool {
+    return name == "iter" || name == "vecIter" || name == "vec_iter" || name == "deqIter" || name == "deq_iter" ||
+        name == "dequeIter" || name == "deque_iter" || name == "mapIter" || name == "map_iter" || name == "setIter" || name == "set_iter";
+}
+
+// The names below are Rust's `is_mutating_call` list (analyzer.rs); keep them equal
+func dcIterMutName(name: string) -> bool {
+    return name == "set" || name == "vec_set" || name == "sliceset" || name == "slice_set" || name == "push" || name == "vec_push" ||
+        name == "pushBack" || name == "push_back" || name == "pushFront" || name == "push_front" || name == "pop" || name == "vec_pop" ||
+        name == "popFront" || name == "pop_front" || name == "popBack" || name == "pop_back" || name == "remove" || name == "swapRemove" ||
+        name == "swap_remove" || name == "insert" || name == "take" || name == "mapTake" || name == "map_take" || name == "put" ||
+        name == "mapPut" || name == "map_put" || name == "delete" || name == "mapDelete" || name == "map_delete" || name == "clear" ||
+        name == "dequeClear" || name == "deque_clear" || name == "mapClear" || name == "map_clear" || name == "truncate" || name == "reserve" ||
+        name == "reserveExact" || name == "reserve_exact" || name == "resize" || name == "add" || name == "discard";
+}
+
+/// The collection an iterator-creating expression [a, b) iterates (`v.iter()`, `vecIter(v)`, `vecIter<int>(v.items)`), or ""
+func dcIterSource(toks: Vec<Token>, a: int, b: int, n: int) -> string {
+    if (dcKindAt(toks, a, n) != TokenKind::Identifier) { return ""; }
+    let mut j = a;
+    let mut dots = 0;
+    let mut name = get<Token>(toks, a).text;
+    while (dcKindAt(toks, j + 1, n) == TokenKind::Dot && dcKindAt(toks, j + 2, n) == TokenKind::Identifier) {
+        j = j + 2;
+        dots = dots + 1;
+        name = get<Token>(toks, j).text;
+    }
+    let mut p = j + 1;
+    if (dcKindAt(toks, p, n) == TokenKind::Less) {
+        let gt = dcAngleClose(toks, p, n);
+        if (gt < 0) { return ""; }
+        p = gt + 1;
+    }
+    if (dcKindAt(toks, p, n) != TokenKind::OpenParen) { return ""; }
+    let cp = dcClose(toks, p, n);
+    if (cp != b - 1 || !dcIterName(name)) { return ""; }
+    if (dots == 1) { return get<Token>(toks, a).text; }
+    let parts = dcSplit(toks, p + 1, cp);
+    if (veclen<int>(parts) < 2) { return ""; }
+    let s = get<int>(parts, 0);
+    let e = get<int>(parts, 1);
+    if (e - s == 1 && dcKindAt(toks, s, n) == TokenKind::Identifier) { return get<Token>(toks, s).text; }
+    if (e - s == 3 && dcKindAt(toks, s, n) == TokenKind::Identifier && dcKindAt(toks, s + 1, n) == TokenKind::Dot && dcKindAt(toks, s + 2, n) == TokenKind::Identifier) {
+        return get<Token>(toks, s).text;
+    }
+    return "";
+}
+
+/// The part of an "it=coll" entry before the `=`
+func dcIterEntryName(item: string) -> string {
+    let mut i = 0;
+    while (i < len(item) && rtcharat(item, i) != 61) { i = i + 1; }
+    return slice(item, 0, i);
+}
+
+/// The part of an "it=coll" entry after the `=`
+func dcIterEntryColl(item: string) -> string {
+    let mut i = 0;
+    while (i < len(item) && rtcharat(item, i) != 61) { i = i + 1; }
+    return slice(item, i + 1, len(item));
+}
+
+/// The collection the active iterator `name` of the ";it=coll;" list iterates, or ""
+func dcIterFind(its: string, name: string) -> string {
+    let cnt = dcItems(its);
+    let mut q = 0;
+    while (q < cnt) {
+        let item = dcItemAt(its, q);
+        if (dcIterEntryName(item) == name) { return dcIterEntryColl(item); }
+        q = q + 1;
+    }
+    return "";
+}
+
+/// True when the name is used in the tokens [from, to): not as a member, a field label or a declared name
+func dcRefs(toks: Vec<Token>, from: int, to: int, n: int, name: string) -> bool {
+    let mut j = from;
+    while (j < to && j < n) {
+        let t = get<Token>(toks, j);
+        if (t.kind == TokenKind::Identifier && t.text == name) {
+            let pk = dcKindAt(toks, j - 1, n);
+            if (pk != TokenKind::Dot && pk != TokenKind::ColonColon && pk != TokenKind::KeywordLet && pk != TokenKind::KeywordMut && dcKindAt(toks, j + 1, n) != TokenKind::Colon) { return true; }
+        }
+        j = j + 1;
+    }
+    return false;
+}
+
+/// Index just past the statement at i of a block that ends at lim: dcStmtEnd, and a `match` statement ends at its `}`
+func dcIterStmtEnd(toks: Vec<Token>, i: int, lim: int, n: int) -> int {
+    if (get<Token>(toks, i).kind == TokenKind::KeywordMatch) {
+        let ob = dcCondOpen(toks, i, lim, n);
+        if (ob < 0) { return dcStmtEnd(toks, i, lim, n); }
+        let mut e = dcClose(toks, ob, n) + 1;
+        if (dcKindAt(toks, e, n) == TokenKind::Semicolon) { e = e + 1; }
+        return e;
+    }
+    let e = dcStmtEnd(toks, i, lim, n);
+    if (e <= i) { return i + 1; }
+    return e;
+}
+
+/// True when the simple statement [s, e) (no trailing `;`) changes the collection `coll`: it assigns to it (or a
+/// member or index of it), or calls a mutating function with it as the first explicit argument
+func dcIterSimpleMut(toks: Vec<Token>, s: int, e: int, n: int, coll: string) -> bool {
+    if (dcKindAt(toks, s, n) != TokenKind::Identifier) { return false; }
+    let ce = dcChainEnd(toks, s, n);
+    if (ce < e && dcIsAssignOp(dcKindAt(toks, ce, n))) { return get<Token>(toks, s).text == coll; }
+    let mut j = s;
+    let mut name = get<Token>(toks, s).text;
+    while (dcKindAt(toks, j + 1, n) == TokenKind::Dot && dcKindAt(toks, j + 2, n) == TokenKind::Identifier) {
+        j = j + 2;
+        name = get<Token>(toks, j).text;
+    }
+    let mut p = j + 1;
+    if (dcKindAt(toks, p, n) == TokenKind::Less) {
+        let gt = dcAngleClose(toks, p, n);
+        if (gt < 0) { return false; }
+        p = gt + 1;
+    }
+    if (dcKindAt(toks, p, n) != TokenKind::OpenParen) { return false; }
+    let cp = dcClose(toks, p, n);
+    if (cp != e - 1 || !dcIterMutName(name)) { return false; }
+    let parts = dcSplit(toks, p + 1, cp);
+    if (veclen<int>(parts) < 2) { return false; }
+    return dcChainRoot(toks, get<int>(parts, 0), get<int>(parts, 1), n) == coll;
+}
+
+/// Token index of every change of `coll` inside the statement at i (ending at e), like Rust's find_mutations_in_stmt:
+/// it looks through `if`, `while`, `for` and plain blocks, and skips `match` and `else if` chains' conditions
+func dcIterMuts(toks: Vec<Token>, i: int, e: int, n: int, coll: string, found_in: Vec<int>) -> Vec<int> {
+    let mut found = found_in;
+    let k = get<Token>(toks, i).kind;
+    if (k == TokenKind::KeywordIf) {
+        let ob = dcCondOpen(toks, i, e, n);
+        if (ob < 0) { return found; }
+        let cb = dcClose(toks, ob, n);
+        found = dcIterBlockMuts(toks, ob + 1, cb, n, coll, found);
+        if (dcKindAt(toks, cb + 1, n) == TokenKind::KeywordElse && cb + 2 < e) {
+            found = dcIterMuts(toks, cb + 2, e, n, coll, found);
+        }
+    } else if (k == TokenKind::KeywordWhile) {
+        let ob = dcCondOpen(toks, i, e, n);
+        if (ob < 0) { return found; }
+        found = dcIterBlockMuts(toks, ob + 1, dcClose(toks, ob, n), n, coll, found);
+    } else if (k == TokenKind::KeywordFor) {
+        let ob = dcCondOpen(toks, i, e, n);
+        if (ob < 0) { return found; }
+        if (dcKindAt(toks, i + 1, n) == TokenKind::OpenParen) {
+            let cp = dcClose(toks, i + 1, n);
+            let mut s1 = 0 - 1;
+            let mut s2 = 0 - 1;
+            let mut j = i + 2;
+            while (j < cp) {
+                let jk = get<Token>(toks, j).kind;
+                if (jk == TokenKind::OpenParen || jk == TokenKind::OpenBracket || jk == TokenKind::OpenBrace) {
+                    j = skipBracketGroup(toks, j);
+                } else {
+                    if (jk == TokenKind::Semicolon) {
+                        if (s1 < 0) { s1 = j; } else if (s2 < 0) { s2 = j; }
+                    }
+                    j = j + 1;
+                }
+            }
+            if (s1 > 0 && s2 > 0) {
+                if (dcIterSimpleMut(toks, i + 2, s1, n, coll)) { found = push<int>(found, i + 2); }
+                if (s2 + 1 < cp && dcIterSimpleMut(toks, s2 + 1, cp, n, coll)) { found = push<int>(found, s2 + 1); }
+            }
+        }
+        found = dcIterBlockMuts(toks, ob + 1, dcClose(toks, ob, n), n, coll, found);
+    } else if (k == TokenKind::OpenBrace) {
+        found = dcIterBlockMuts(toks, i + 1, dcClose(toks, i, n), n, coll, found);
+    } else if (k == TokenKind::KeywordLet || k == TokenKind::KeywordMatch || k == TokenKind::KeywordReturn) {
+        return found;
+    } else {
+        let mut ee = e;
+        if (dcKindAt(toks, e - 1, n) == TokenKind::Semicolon) { ee = e - 1; }
+        if (dcIterSimpleMut(toks, i, ee, n, coll)) { found = push<int>(found, i); }
+    }
+    return found;
+}
+
+func dcIterBlockMuts(toks: Vec<Token>, a: int, b: int, n: int, coll: string, found_in: Vec<int>) -> Vec<int> {
+    let mut found = found_in;
+    let mut i = a;
+    while (i < b) {
+        let e = dcIterStmtEnd(toks, i, b, n);
+        found = dcIterMuts(toks, i, e, n, coll, found);
+        i = e;
+    }
+    return found;
+}
+
+/// Port of Rust's check_block_iterator_internal for the statements [a, b) of one block. `its` is ";it=coll;" for the
+/// iterators active when the block starts.
+func dcIterBlock(toks: Vec<Token>, a: int, b: int, n: int, its_in: string, errs_in: Vec<Token>) -> Vec<Token> {
+    let mut errs = errs_in;
+    let mut its = its_in;
+    let mut i = a;
+    while (i < b) {
+        let e = dcIterStmtEnd(toks, i, b, n);
+        let k = get<Token>(toks, i).kind;
+        // 1. an iterator is created or copied
+        let mut nm = "";
+        let mut vs = 0 - 1;
+        if (k == TokenKind::KeywordLet) {
+            let mut j = i + 1;
+            if (dcKindAt(toks, j, n) == TokenKind::KeywordMut) { j = j + 1; }
+            if (dcKindAt(toks, j, n) == TokenKind::Identifier) {
+                nm = get<Token>(toks, j).text;
+                j = j + 1;
+                if (dcKindAt(toks, j, n) == TokenKind::Colon) {
+                    while (j < e && dcKindAt(toks, j, n) != TokenKind::Equal && dcKindAt(toks, j, n) != TokenKind::Semicolon) { j = j + 1; }
+                }
+                if (dcKindAt(toks, j, n) == TokenKind::Equal) { vs = j + 1; }
+            }
+        } else if (k == TokenKind::Identifier && dcKindAt(toks, i + 1, n) == TokenKind::Equal) {
+            nm = get<Token>(toks, i).text;
+            vs = i + 2;
+        }
+        if (vs > 0) {
+            let mut ve = e;
+            if (dcKindAt(toks, e - 1, n) == TokenKind::Semicolon) { ve = e - 1; }
+            let src = dcIterSource(toks, vs, ve, n);
+            if (src != "") {
+                its = its + nm + "=" + src + ";";
+            } else if (ve == vs + 1 && dcKindAt(toks, vs, n) == TokenKind::Identifier) {
+                let from = dcIterFind(its, get<Token>(toks, vs).text);
+                if (from != "") { its = its + nm + "=" + from + ";"; }
+            }
+        }
+        // 2. a statement that changes a collection an active iterator still needs
+        let cnt = dcItems(its);
+        let mut q = 0;
+        while (q < cnt) {
+            let item = dcItemAt(its, q);
+            let it_name = dcIterEntryName(item);
+            let coll = dcIterEntryColl(item);
+            let muts = dcIterMuts(toks, i, e, n, coll, vecNew<int>());
+            let mn = veclen<int>(muts);
+            if (mn > 0) {
+                let mut used = dcRefs(toks, e, b, n, it_name);
+                if (!used && (k == TokenKind::KeywordWhile || k == TokenKind::KeywordFor)) { used = dcRefs(toks, i + 1, e, n, it_name); }
+                if (used) {
+                    let mut m = 0;
+                    while (m < mn) {
+                        let at = get<int>(muts, m);
+                        if (!dcHasErrAt(errs, "SEM076", get<Token>(toks, at))) {
+                            errs = dcErr(errs, toks, at, "SEM076", "cannot change collection '" + coll + "' while iterator '" + it_name + "' over it is still used");
+                        }
+                        m = m + 1;
+                    }
+                }
+            }
+            q = q + 1;
+        }
+        // 3. nested blocks (an `else if` chain is not entered, as in Rust)
+        if (k == TokenKind::KeywordIf) {
+            let ob = dcCondOpen(toks, i, e, n);
+            if (ob > 0) {
+                let cb = dcClose(toks, ob, n);
+                errs = dcIterBlock(toks, ob + 1, cb, n, its, errs);
+                if (dcKindAt(toks, cb + 1, n) == TokenKind::KeywordElse && dcKindAt(toks, cb + 2, n) == TokenKind::OpenBrace) {
+                    errs = dcIterBlock(toks, cb + 3, dcClose(toks, cb + 2, n), n, its, errs);
+                }
+            }
+        } else if (k == TokenKind::KeywordWhile || k == TokenKind::KeywordFor) {
+            let ob = dcCondOpen(toks, i, e, n);
+            if (ob > 0) { errs = dcIterBlock(toks, ob + 1, dcClose(toks, ob, n), n, its, errs); }
+        } else if (k == TokenKind::OpenBrace) {
+            errs = dcIterBlock(toks, i + 1, dcClose(toks, i, n), n, its, errs);
+        }
+        i = e;
+    }
+    return errs;
+}
+
+/// SEM076: a collection changed while an iterator over it is still used later (Rust's iterator invalidation check)
+func dcCheckIterators(toks: Vec<Token>, n: int, errs_in: Vec<Token>) -> Vec<Token> {
+    let mut errs = errs_in;
+    let mut i = 0;
+    while (i < n) {
+        if (get<Token>(toks, i).kind == TokenKind::KeywordFunc) {
+            let bo = dcBodyOrSemi(toks, i + 1, n, n);
+            if (bo < n && get<Token>(toks, bo).kind == TokenKind::OpenBrace) {
+                let cb = dcClose(toks, bo, n);
+                errs = dcIterBlock(toks, bo + 1, cb, n, ";", errs);
+                i = cb;
+            }
+        }
+        i = i + 1;
+    }
+    return errs;
+}
+
+/// A name the way Rust compares std function names: lower case, no underscores (`asStr`, `as_str` and `asstr` are one name)
+func dcNormName(name: string) -> string {
+    let mut out = "";
+    let lower = "abcdefghijklmnopqrstuvwxyz";
+    let ln = len(name);
+    let mut i = 0;
+    while (i < ln) {
+        let c = rtcharat(name, i);
+        if (c >= 65 && c <= 90) {
+            out = out + slice(lower, c - 65, c - 64);
+        } else if (c != 95) {
+            out = out + slice(name, i, i + 1);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+/// True when the type written in [a, b) is a slice: StrSlice, ByteSlice or Slice<T>
+func dcIsSliceType(toks: Vec<Token>, a: int, b: int, n: int) -> bool {
+    if (b - a == 1) {
+        let t = get<Token>(toks, a).text;
+        return t == "StrSlice" || t == "ByteSlice";
+    }
+    return b - a >= 4 && get<Token>(toks, a).text == "Slice" && dcKindAt(toks, a + 1, n) == TokenKind::Less;
+}
+
+/// Functions that return a slice of their first argument or build one from raw parts (std's and the program's)
+func dcSliceMaker(norm: string) -> bool {
+    return norm == "toslice" || norm == "subslice" || norm == "slicesub" || norm == "asbytes" || norm == "stringbytes" ||
+        norm == "asstr" || norm == "cstringview" || norm == "subslicestr" || norm == "slicestr" || norm == "stringslice" ||
+        norm == "slice" || norm == "asslice" || norm == "slicebytes" || norm == "fromrawparts" || norm == "fromparts" || norm == "byteslice";
+}
+
+/// Constructors Rust's origin analysis counts as fresh allocations
+func dcTempMaker(norm: string) -> bool {
+    return norm == "vecnew" || norm == "vecwithcapacity" || norm == "veccap" || norm == "stringfrom" || norm == "stringnew" ||
+        norm == "stringwithcap" || norm == "fromcstring";
+}
+
+/// The origin of the expression [a, b) like Rust's determine_expression_origin: "S" static, "P" a parameter,
+/// "L:name" a local allocation, "T:text" a temporary one, "" when it cannot be told (nothing is reported then).
+/// `slices` holds ";name;" for the user functions that return a slice.
+func dcOrigin(toks: Vec<Token>, a: int, b: int, n: int, params: string, globals: string, origins: HashMap<string, string>) -> string {
+    if (a >= b) { return ""; }
+    let k = get<Token>(toks, a).kind;
+    if (b - a == 1) {
+        if (k == TokenKind::IntLiteral || k == TokenKind::FloatLiteral || k == TokenKind::StringLiteral || k == TokenKind::CharLiteral || k == TokenKind::BoolLiteral) { return "S"; }
+        if (k == TokenKind::Identifier) {
+            let nm = get<Token>(toks, a).text;
+            if (dcHas(params, ";" + nm + ";")) { return "P"; }
+            if (dcHas(globals, ";" + nm + ";")) { return "S"; }
+            return lookupOr<string, string>(origins, nm, "");
+        }
+        return "";
+    }
+    if (k == TokenKind::OpenParen && dcClose(toks, a, n) == b - 1) { return dcOrigin(toks, a + 1, b - 1, n, params, globals, origins); }
+    if (dcKindAt(toks, b - 1, n) == TokenKind::TryOp) { return dcOrigin(toks, a, b - 1, n, params, globals, origins); }
+    if (k != TokenKind::Identifier) { return ""; }
+    // a member and index chain on a name: the origin of the name
+    let ce = dcChainEnd(toks, a, n);
+    if (ce == b) { return dcOrigin(toks, a, a + 1, n, params, globals, origins); }
+    // a call: callee chain, optional type arguments, arguments to the end
+    let mut j = a;
+    let mut dots = 0;
+    let mut last_dot = 0 - 1;
+    let mut name = get<Token>(toks, a).text;
+    while (dcKindAt(toks, j + 1, n) == TokenKind::Dot && dcKindAt(toks, j + 2, n) == TokenKind::Identifier) {
+        last_dot = j + 1;
+        j = j + 2;
+        dots = dots + 1;
+        name = get<Token>(toks, j).text;
+    }
+    let mut p = j + 1;
+    if (dcKindAt(toks, p, n) == TokenKind::Less) {
+        let gt = dcAngleClose(toks, p, n);
+        if (gt < 0) { return ""; }
+        p = gt + 1;
+    }
+    if (dcKindAt(toks, p, n) == TokenKind::OpenParen && dcClose(toks, p, n) == b - 1) {
+        let norm = dcNormName(name);
+        if (dots > 0) {
+            if (norm == "asslice" || norm == "subslice" || norm == "asstr" || norm == "slicestr" || norm == "slice" || norm == "asbytes" || norm == "subslicestr" || norm == "slicebytes") {
+                return dcOrigin(toks, a, last_dot, n, params, globals, origins);
+            }
+            return "S";
+        }
+        if (norm == "fromcstringview") { return "S"; }
+        if (dcTempMaker(norm)) { return "T:temporary allocation"; }
+        let parts = dcSplit(toks, p + 1, b - 1);
+        let np = veclen<int>(parts);
+        let mut q = 0;
+        while (q < np) {
+            let o = dcOrigin(toks, get<int>(parts, q), get<int>(parts, q + 1), n, params, globals, origins);
+            if (o != "S") { return o; }
+            q = q + 2;
+        }
+        return "S";
+    }
+    return "";
+}
+
+/// True when the expression [a, b) is certainly a slice: a call of a slice-making function, a binding the scan
+/// recorded as a slice, or a literal of a slice struct
+func dcIsSliceValue(toks: Vec<Token>, a: int, b: int, n: int, makers: string, slices: HashMap<string, int>) -> bool {
+    if (dcKindAt(toks, a, n) != TokenKind::Identifier) { return false; }
+    if (b - a == 1) { return has<string, int>(slices, get<Token>(toks, a).text); }
+    let mut j = a;
+    let mut name = get<Token>(toks, a).text;
+    while (dcKindAt(toks, j + 1, n) == TokenKind::Dot && dcKindAt(toks, j + 2, n) == TokenKind::Identifier) {
+        j = j + 2;
+        name = get<Token>(toks, j).text;
+    }
+    let mut p = j + 1;
+    if (dcKindAt(toks, p, n) == TokenKind::Less) {
+        let gt = dcAngleClose(toks, p, n);
+        if (gt < 0) { return false; }
+        p = gt + 1;
+    }
+    if (dcKindAt(toks, p, n) == TokenKind::OpenParen && dcClose(toks, p, n) == b - 1) {
+        let norm = dcNormName(name);
+        return dcSliceMaker(norm) || dcHas(makers, ";" + norm + ";");
+    }
+    return false;
+}
+
+/// The names declared by the parameter list [a, b) as ";x;y;"
+func dcParamNames(toks: Vec<Token>, a: int, b: int, n: int) -> string {
+    let mut out = ";";
+    let parts = dcSplit(toks, a, b);
+    let np = veclen<int>(parts);
+    let mut q = 0;
+    while (q < np) {
+        let s = get<int>(parts, q);
+        let e = get<int>(parts, q + 1);
+        if (e - s >= 2 && dcKindAt(toks, s, n) == TokenKind::Identifier && dcKindAt(toks, s + 1, n) == TokenKind::Colon) {
+            out = out + get<Token>(toks, s).text + ";";
+        } else if (e - s >= 2 && dcKindAt(toks, e - 1, n) == TokenKind::Identifier) {
+            out = out + get<Token>(toks, e - 1).text + ";";
+        } else if (e - s == 1) {
+            out = out + get<Token>(toks, s).text + ";";
+        }
+        q = q + 2;
+    }
+    return out;
+}
+
+/// SEM080: a function that returns a slice must not return a view of one of its own allocations (Rust's slice
+/// lifetime check). Silent whenever the origin of the returned value cannot be told.
+func dcCheckEscapes(toks: Vec<Token>, n: int, errs_in: Vec<Token>) -> Vec<Token> {
+    let mut errs = errs_in;
+    // names of the functions the program declares to return a slice, and of its globals
+    let mut makers = ";";
+    let mut globals = ";";
+    let mut i = 0;
+    while (i < n) {
+        let k = get<Token>(toks, i).kind;
+        if (k == TokenKind::KeywordFunc && dcKindAt(toks, i + 1, n) == TokenKind::Identifier) {
+            let mut j = i + 2;
+            if (dcKindAt(toks, j, n) == TokenKind::Less) {
+                let gt = dcAngleClose(toks, j, n);
+                if (gt > 0) { j = gt + 1; }
+            }
+            if (dcKindAt(toks, j, n) == TokenKind::OpenParen) {
+                let rp = dcClose(toks, j, n);
+                if (dcKindAt(toks, rp + 1, n) == TokenKind::Arrow) {
+                    let bo = dcBodyOrSemi(toks, rp + 2, n, n);
+                    if (dcIsSliceType(toks, rp + 2, bo, n)) { makers = makers + dcNormName(get<Token>(toks, i + 1).text) + ";"; }
+                }
+            }
+        } else if (k == TokenKind::KeywordGlobal) {
+            let mut j = i + 1;
+            if (dcKindAt(toks, j, n) == TokenKind::KeywordLet) { j = j + 1; }
+            if (dcKindAt(toks, j, n) == TokenKind::KeywordMut) { j = j + 1; }
+            if (dcKindAt(toks, j, n) == TokenKind::Identifier) { globals = globals + get<Token>(toks, j).text + ";"; }
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while (i < n) {
+        if (get<Token>(toks, i).kind == TokenKind::KeywordFunc && dcKindAt(toks, i + 1, n) == TokenKind::Identifier) {
+            let mut j = i + 2;
+            if (dcKindAt(toks, j, n) == TokenKind::Less) {
+                let gt = dcAngleClose(toks, j, n);
+                if (gt > 0) { j = gt + 1; }
+            }
+            if (dcKindAt(toks, j, n) == TokenKind::OpenParen) {
+                let rp = dcClose(toks, j, n);
+                if (dcKindAt(toks, rp + 1, n) == TokenKind::Arrow) {
+                    let bo = dcBodyOrSemi(toks, rp + 2, n, n);
+                    if (dcIsSliceType(toks, rp + 2, bo, n) && dcKindAt(toks, bo, n) == TokenKind::OpenBrace) {
+                        let cb = dcClose(toks, bo, n);
+                        errs = dcEscapesIn(toks, bo + 1, cb, n, dcParamNames(toks, j + 1, rp, n), globals, makers, errs);
+                        i = cb;
+                    }
+                }
+            }
+        }
+        i = i + 1;
+    }
+    return errs;
+}
+
+/// The statements [a, b) of one slice-returning function: bindings record an origin, a `return` is checked
+func dcEscapesIn(toks: Vec<Token>, a: int, b: int, n: int, params: string, globals: string, makers: string, errs_in: Vec<Token>) -> Vec<Token> {
+    let mut errs = errs_in;
+    let mut origins = mapNew<string, string>();
+    let mut slices = mapNew<string, int>();
+    let mut i = a;
+    while (i < b) {
+        let k = get<Token>(toks, i).kind;
+        let mut nm = "";
+        let mut vs = 0 - 1;
+        let mut owned_type = false;
+        if (k == TokenKind::KeywordLet) {
+            let mut j = i + 1;
+            if (dcKindAt(toks, j, n) == TokenKind::KeywordMut) { j = j + 1; }
+            if (dcKindAt(toks, j, n) == TokenKind::Identifier) {
+                nm = get<Token>(toks, j).text;
+                j = j + 1;
+                if (dcKindAt(toks, j, n) == TokenKind::Colon) {
+                    let ty = get<Token>(toks, j + 1).text;
+                    if (ty == "String" || ty == "Vec" || ty == "HashMap" || ty == "Deque") { owned_type = true; }
+                    if (ty == "StrSlice" || ty == "ByteSlice" || ty == "Slice") { slices = put<string, int>(slices, nm, 1); }
+                    while (j < b && dcKindAt(toks, j, n) != TokenKind::Equal && dcKindAt(toks, j, n) != TokenKind::Semicolon) { j = j + 1; }
+                }
+                if (dcKindAt(toks, j, n) == TokenKind::Equal) { vs = j + 1; }
+            }
+        } else if (k == TokenKind::Identifier && dcKindAt(toks, i + 1, n) == TokenKind::Equal && dcKindAt(toks, i - 1, n) != TokenKind::Dot) {
+            nm = get<Token>(toks, i).text;
+            vs = i + 2;
+        }
+        if (vs > 0) {
+            let mut ve = vs;
+            let mut depth = 0;
+            while (ve < b && !(depth == 0 && dcKindAt(toks, ve, n) == TokenKind::Semicolon)) {
+                let vk = get<Token>(toks, ve).kind;
+                if (vk == TokenKind::OpenParen || vk == TokenKind::OpenBracket || vk == TokenKind::OpenBrace) { depth = depth + 1; }
+                if (vk == TokenKind::CloseParen || vk == TokenKind::CloseBracket || vk == TokenKind::CloseBrace) { depth = depth - 1; }
+                ve = ve + 1;
+            }
+            let mut o = dcOrigin(toks, vs, ve, n, params, globals, origins);
+            let mut ctor = false;
+            if (dcKindAt(toks, vs, n) == TokenKind::Identifier && dcKindAt(toks, ve - 1, n) == TokenKind::CloseParen) {
+                let mut cj = vs;
+                while (dcKindAt(toks, cj + 1, n) == TokenKind::Dot && dcKindAt(toks, cj + 2, n) == TokenKind::Identifier) { cj = cj + 2; }
+                if (cj == vs && dcTempMaker(dcNormName(get<Token>(toks, vs).text))) { ctor = true; }
+            }
+            if ((owned_type || ctor) && o != "P" && o != "") { o = "L:" + nm; }
+            let known = lookupOr<string, string>(origins, nm, "");
+            if (k == TokenKind::KeywordLet || known != "L:" + nm) {
+                origins = put<string, string>(origins, nm, o);
+            }
+            if (dcIsSliceValue(toks, vs, ve, n, makers, slices) || (ve - vs == 1 && has<string, int>(slices, get<Token>(toks, vs).text))) {
+                slices = put<string, int>(slices, nm, 1);
+            }
+        } else if (k == TokenKind::KeywordReturn) {
+            let mut re = i + 1;
+            let mut depth = 0;
+            while (re < b && !(depth == 0 && dcKindAt(toks, re, n) == TokenKind::Semicolon)) {
+                let rk = get<Token>(toks, re).kind;
+                if (rk == TokenKind::OpenParen || rk == TokenKind::OpenBracket || rk == TokenKind::OpenBrace) { depth = depth + 1; }
+                if (rk == TokenKind::CloseParen || rk == TokenKind::CloseBracket || rk == TokenKind::CloseBrace) { depth = depth - 1; }
+                re = re + 1;
+            }
+            if (re > i + 1 && dcIsSliceValue(toks, i + 1, re, n, makers, slices)) {
+                let o = dcOrigin(toks, i + 1, re, n, params, globals, origins);
+                if (len(o) > 2 && slice(o, 0, 2) == "L:") {
+                    errs = dcErr(errs, toks, i, "SEM080", "cannot return a slice of local '" + slice(o, 2, len(o)) + "': it would outlive the allocation");
+                } else if (len(o) > 2 && slice(o, 0, 2) == "T:") {
+                    errs = dcErr(errs, toks, i, "SEM080", "cannot return a slice of a temporary allocation: it would outlive the allocation");
+                }
+            }
+        }
+        i = i + 1;
+    }
+    return errs;
+}
+
+/// SEM082: `><math as m;` twice with the same alias in one module (a single-name path with `as`, which dcCheckImports
+/// does not read; dotted and grouped imports are counted there)
+func dcCheckAliasDup(toks: Vec<Token>, n: int, errs_in: Vec<Token>) -> Vec<Token> {
+    let mut errs = errs_in;
+    let mut seen = ";";
+    let mut depth = 0;
+    let mut i = 0;
+    while (i < n) {
+        let k = get<Token>(toks, i).kind;
+        if (k == TokenKind::OpenBrace) {
+            depth = depth + 1;
+        } else if (k == TokenKind::CloseBrace) {
+            if (depth > 0) { depth = depth - 1; }
+        } else if (depth == 0 && k == TokenKind::KeywordModule) {
+            seen = ";";
+        } else if (k == TokenKind::StreamImportOp && dcKindAt(toks, i + 1, n) == TokenKind::Identifier && dcTextAt(toks, i + 2, n) == "as" &&
+                   dcKindAt(toks, i + 3, n) == TokenKind::Identifier) {
+            let alias = get<Token>(toks, i + 3).text;
+            if (dcHas(seen, ";" + alias + ";")) {
+                errs = dcErr(errs, toks, i, "SEM082", "duplicate import alias '" + alias + "' in this module");
+            } else {
+                seen = seen + alias + ";";
+            }
+        }
+        i = i + 1;
+    }
+    return errs;
+}
+
+/// SEM081: `type Item = Self::Item;` in an impl: an associated type that is defined as itself
+func dcCheckAssocSelf(toks: Vec<Token>, n: int, errs_in: Vec<Token>) -> Vec<Token> {
+    let mut errs = errs_in;
+    let mut i = 0;
+    while (i + 6 < n) {
+        if (get<Token>(toks, i).kind == TokenKind::KeywordType && dcKindAt(toks, i + 1, n) == TokenKind::Identifier && dcKindAt(toks, i + 2, n) == TokenKind::Equal &&
+            dcTextAt(toks, i + 3, n) == "Self" && dcKindAt(toks, i + 4, n) == TokenKind::ColonColon && dcKindAt(toks, i + 5, n) == TokenKind::Identifier &&
+            dcKindAt(toks, i + 6, n) == TokenKind::Semicolon) {
+            let nm = get<Token>(toks, i + 1).text;
+            if (dcSameName(nm, get<Token>(toks, i + 5).text)) {
+                errs = dcErr(errs, toks, i, "SEM081", "associated type '" + nm + "' refers to itself: it is defined as Self::" + nm);
+            }
+        }
+        i = i + 1;
+    }
+    return errs;
+}
+
+/// The declaration and resolution errors of the program tokens (SEM028..SEM082) as SyntaxError tokens
+pub func declDiagnostics(toks: Vec<Token>, std_dir: string) -> Vec<Token> {
+    let n = veclen<Token>(toks);
+    let info = dcCollect(toks, n);
+    let mut errs = info.errs;
+    errs = dcCheckImpls(toks, n, info, errs);
+    errs = dcCheckGenerics(toks, n, info, errs);
+    errs = dcCheckAssocPaths(toks, n, info, errs);
+    errs = dcCheckImports(toks, n, std_dir, info, errs);
+    errs = dcCheckCalls(toks, n, std_dir, info, errs);
+    errs = dcCheckConsts(toks, n, errs);
+    errs = dcCheckBareLets(toks, n, errs);
+    errs = dcCheckGlobalInits(toks, n, errs);
+    errs = dcCheckStructLits(toks, n, errs);
+    errs = dcCheckReturns(toks, n, errs);
+    errs = dcCheckGenericValues(toks, n, info, errs);
+    let en = dcEnumScan(toks, n);
+    errs = dcCheckMatches(toks, n, en, errs);
+    errs = dcCheckVariants(toks, n, en, errs);
+    errs = dcOutsideReturns(toks, 0, n, n, errs);
+    errs = dcCheckAssignTargets(toks, n, errs);
+    errs = dcCheckLitFields(toks, n, errs);
+    errs = dcCheckPrivate(toks, n, errs);
+    errs = dcCheckIterators(toks, n, errs);
+    errs = dcCheckEscapes(toks, n, errs);
+    errs = dcCheckAssocSelf(toks, n, errs);
+    errs = dcCheckAliasDup(toks, n, errs);
+    return errs;
+}
+
+/// True when the stream already carries a SyntaxError token (a desugar pass found invalid input)
+pub func hasSyntaxErrorToken(toks: Vec<Token>) -> bool {
+    let n = veclen<Token>(toks);
+    let mut i = 0;
+    while (i < n) {
+        if (get<Token>(toks, i).kind == TokenKind::SyntaxError) { return true; }
+        i = i + 1;
+    }
+    return false;
 }

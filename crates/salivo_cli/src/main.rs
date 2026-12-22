@@ -173,6 +173,9 @@ enum Commands {
         file: String,
         #[arg(long)]
         verbose: bool,
+        /// Front end and code generator: stage3 (default, the self-hosted compiler) or rust. Also SALIVO_COMPILER.
+        #[arg(long)]
+        compiler: Option<String>,
     },
     /// Print lexer tokens
     Tokens {
@@ -180,6 +183,9 @@ enum Commands {
         file: String,
         #[arg(long)]
         verbose: bool,
+        /// Front end and code generator: stage3 (default, the self-hosted compiler) or rust. Also SALIVO_COMPILER.
+        #[arg(long)]
+        compiler: Option<String>,
     },
     /// Print AST
     Ast {
@@ -187,6 +193,9 @@ enum Commands {
         file: String,
         #[arg(long)]
         verbose: bool,
+        /// Front end and code generator: stage3 (default, the self-hosted compiler) or rust. Also SALIVO_COMPILER.
+        #[arg(long)]
+        compiler: Option<String>,
     },
     /// Print HIR
     Hir {
@@ -194,6 +203,9 @@ enum Commands {
         file: String,
         #[arg(long)]
         verbose: bool,
+        /// Front end and code generator: stage3 (default, the self-hosted compiler) or rust. Also SALIVO_COMPILER.
+        #[arg(long)]
+        compiler: Option<String>,
     },
     /// Print MIR
     Mir {
@@ -201,6 +213,9 @@ enum Commands {
         file: String,
         #[arg(long)]
         verbose: bool,
+        /// Front end and code generator: stage3 (default, the self-hosted compiler) or rust. Also SALIVO_COMPILER.
+        #[arg(long)]
+        compiler: Option<String>,
     },
     /// Print SSA
     Ssa {
@@ -208,6 +223,9 @@ enum Commands {
         file: String,
         #[arg(long)]
         verbose: bool,
+        /// Front end and code generator: stage3 (default, the self-hosted compiler) or rust. Also SALIVO_COMPILER.
+        #[arg(long)]
+        compiler: Option<String>,
     },
     /// Print LLVM IR
     Ir {
@@ -215,6 +233,9 @@ enum Commands {
         file: String,
         #[arg(long)]
         verbose: bool,
+        /// Front end and code generator: stage3 (default, the self-hosted compiler) or rust. Also SALIVO_COMPILER.
+        #[arg(long)]
+        compiler: Option<String>,
     },
     /// Print compiler version
     Version,
@@ -520,13 +541,48 @@ fn main() {
                     &args,
                 )
             }),
-        Commands::Check { file, verbose } => commands::check(&file, verbose),
-        Commands::Tokens { file, verbose } => commands::tokens(&file, verbose),
-        Commands::Ast { file, verbose } => commands::ast(&file, verbose),
-        Commands::Hir { file, verbose } => commands::hir(&file, verbose),
-        Commands::Mir { file, verbose } => commands::mir(&file, verbose),
-        Commands::Ssa { file, verbose } => commands::ssa(&file, verbose),
-        Commands::Ir { file, verbose } => commands::ir(&file, verbose),
+        Commands::Check {
+            file,
+            verbose,
+            compiler,
+        } => stage3_driver::CompilerChoice::resolve(compiler.as_deref())
+            .and_then(|choice| commands::check(&file, verbose, choice)),
+        Commands::Tokens {
+            file,
+            verbose,
+            compiler,
+        } => stage3_driver::CompilerChoice::resolve(compiler.as_deref())
+            .and_then(|choice| commands::tokens(&file, verbose, choice)),
+        Commands::Ast {
+            file,
+            verbose,
+            compiler,
+        } => stage3_driver::CompilerChoice::resolve(compiler.as_deref())
+            .and_then(|choice| commands::ast(&file, verbose, choice)),
+        Commands::Hir {
+            file,
+            verbose,
+            compiler,
+        } => stage3_driver::CompilerChoice::resolve(compiler.as_deref())
+            .and_then(|choice| commands::hir(&file, verbose, choice)),
+        Commands::Mir {
+            file,
+            verbose,
+            compiler,
+        } => stage3_driver::CompilerChoice::resolve(compiler.as_deref())
+            .and_then(|choice| commands::mir(&file, verbose, choice)),
+        Commands::Ssa {
+            file,
+            verbose,
+            compiler,
+        } => stage3_driver::CompilerChoice::resolve(compiler.as_deref())
+            .and_then(|choice| commands::ssa(&file, verbose, choice)),
+        Commands::Ir {
+            file,
+            verbose,
+            compiler,
+        } => stage3_driver::CompilerChoice::resolve(compiler.as_deref())
+            .and_then(|choice| commands::ir(&file, verbose, choice)),
         Commands::Version => {
             println!("salivo {}", SALIVO_VERSION);
             Ok(())

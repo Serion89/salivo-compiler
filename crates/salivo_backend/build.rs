@@ -23,6 +23,7 @@ fn main() {
     println!("cargo:rerun-if-changed=src/salivo_rsa.inc");
     println!("cargo:rerun-if-changed=src/salivo_compress.inc");
     println!("cargo:rerun-if-changed=src/salivo_fsx.inc");
+    println!("cargo:rerun-if-changed=src/salivo_posix_exec.inc");
     println!("cargo:rerun-if-changed=build.rs");
 
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();

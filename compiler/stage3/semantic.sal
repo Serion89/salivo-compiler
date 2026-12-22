@@ -259,6 +259,8 @@ pub func substituteGenericParam(field_ty: string, owner_ty: string) -> string {
     if (field_ty == "E" && a_len >= 2) {
         return get<string>(args, 1);
     }
+    // a struct of the program may hold a field of its own type `T` or `E`
+    if (a_len == 0 && owner_ty != "Option" && owner_ty != "Result") { return field_ty; }
     return "var";
 }
 
@@ -692,6 +694,66 @@ pub func isWordSlotElement(ty: string) -> bool {
 /// Slice<S> element at stride 8 (std.mem's slice accessors read and write that slot's handle).
 pub func isSlotStructElement(ty: string, struct_defs: Vec<StructDef>) -> bool {
     return findStructDef(struct_defs, ty) >= 0;
+}
+
+/// A scalar a struct field or Vec slot holds as plain bits: a deep copy needs nothing for it
+pub func isScalarCloneType(ty: string) -> bool {
+    return ty == "int" || ty == "i64" || ty == "i32" || ty == "i16" || ty == "i8" || ty == "u8" || ty == "u16" || ty == "u32" || ty == "u64" ||
+        ty == "float" || ty == "f64" || ty == "double" || ty == "bool" || ty == "byte" || ty == "char";
+}
+
+/// A type deepCloneType can copy: scalars, C strings, plain structs, Vec<T> of such, and slot structs
+/// (isSlotCloneStruct). `seen` (";A;B;") guards a struct that holds itself through a Vec.
+pub func isDeepCloneType(ty: string, struct_defs: Vec<StructDef>, drop_types: HashMap<string, int>, seen: string) -> bool {
+    let t = canonicalTypeName(ty);
+    if (t == "") { return false; }
+    if (isScalarCloneType(t) || isOwnedTextType(t)) { return true; }
+    if (extractBaseType(t) == "Vec") {
+        let args = splitGenericArgs(t);
+        return veclen<string>(args) == 1 && isDeepCloneType(get<string>(args, 0), struct_defs, drop_types, seen);
+    }
+    if (t == "StrSlice") { return false; }
+    let idx = findStructDef(struct_defs, t);
+    if (idx < 0 || extractBaseType(t) != t) { return false; }
+    if (!isDropType(t, drop_types)) {
+        // a plain struct: copied by its nested clone, unless it has a Drop impl
+        return !get<StructDef>(struct_defs, idx).has_drop;
+    }
+    return isSlotCloneStruct(t, struct_defs, drop_types, seen);
+}
+
+/// A struct whose container slot owns the object (it holds owning fields), has no user Drop impl and
+/// whose every field has a deep copy: such an element is a value, so reads copy it out and stores copy
+/// borrowed values in (B7). A struct with a Drop impl keeps view semantics.
+pub func isSlotCloneStruct(ty: string, struct_defs: Vec<StructDef>, drop_types: HashMap<string, int>, seen: string) -> bool {
+    let t = canonicalTypeName(ty);
+    if (t == "" || extractBaseType(t) != t || !isDropType(t, drop_types)) { return false; }
+    let idx = findStructDef(struct_defs, t);
+    if (idx < 0) { return false; }
+    let sd = get<StructDef>(struct_defs, idx);
+    let flags = lookupOr<string, int>(drop_types, t, 0);
+    // a user `impl Drop` keeps view semantics (a copy would duplicate the resource)
+    if (flags == dropFlagUserImpl() || flags == dropFlagUserImpl() + dropFlagOwnsFields()) { return false; }
+    if (findTextIndexSem(seen, ";" + t + ";") >= 0) { return true; }
+    let seen2 = seen + ";" + t + ";";
+    let mut i = 0;
+    while (i < veclen<FieldDef>(sd.fields)) {
+        if (!isDeepCloneType(get<FieldDef>(sd.fields, i).type_name, struct_defs, drop_types, seen2)) { return false; }
+        i = i + 1;
+    }
+    return true;
+}
+
+/// Index of the first occurrence of needle in text, or -1
+pub func findTextIndexSem(text: string, needle: string) -> int {
+    let n = len(text);
+    let m = len(needle);
+    let mut i = 0;
+    while (i + m <= n) {
+        if (slice(text, i, i + m) == needle) { return i; }
+        i = i + 1;
+    }
+    return 0 - 1;
 }
 
 /// A C string type: a container, Option/Result or struct field holding one owns a private copy
@@ -1243,7 +1305,15 @@ pub func resolveNodeExprType(
     let node = get<AstNode>(nodes, idx);
     let k = node.kind;
     if (k == AstNodeKind::MemberAccessExpr && idx > 0) {
-        let base_ty = extractBaseType(resolveNodeExprType(nodes, idx - 1, symbols, func_rets));
+        let full_ty = resolveNodeExprType(nodes, idx - 1, symbols, func_rets);
+        let base_ty = extractBaseType(full_ty);
+        if ((base_ty == "Option" || base_ty == "Result") && base_ty != full_ty && (node.name == "value" || node.name == "error")) {
+            // the payload has the type written in the argument list: `o.value.method()` finds the method of that type
+            let shell_args = splitGenericArgs(full_ty);
+            let mut arg_at = 0;
+            if (node.name == "error") { arg_at = 1; }
+            if (arg_at < veclen<string>(shell_args) && get<string>(shell_args, arg_at) != "Any") { return get<string>(shell_args, arg_at); }
+        }
         let field_key = "field:" + base_ty + "." + node.name;
         if (base_ty != "") {
             let fty = lookupOr<string, string>(symbols, field_key, "");
@@ -1254,7 +1324,8 @@ pub func resolveNodeExprType(
     }
     if (k == AstNodeKind::CallExpr && node.name == "some" && idx > 0) {
         let elem_ty = resolveNodeExprType(nodes, idx - 1, symbols, func_rets);
-        if (elem_ty != "") {
+        // a binding whose type is not known here (`let y = o.value;`) leaves the written type argument to decide
+        if (elem_ty != "" && elem_ty != "var") {
             return "Option<" + elem_ty + ">";
         }
     }
@@ -1262,6 +1333,7 @@ pub func resolveNodeExprType(
         return "String";
     }
     if (k == AstNodeKind::CallExpr && node.name == "none") {
+        if (node.type_name != "" && node.type_name != "call" && node.value_text != "" && node.value_text != node.name) { return "Option<" + node.value_text + ">"; }
         // no payload to destroy, so any element type describes it
         return "Option<int>";
     }
@@ -1481,6 +1553,8 @@ pub func inferExprType(node: AstNode, symbols: HashMap<string, string>, func_ret
             }
             if (node.name == "get" || node.name == "getRef" || node.name == "peek" ||
                 node.name == "some" || node.name == "ok") {
+                // type_name keeps only the base of a nested element type: `get<Vec<string>>` reads a Vec<string>, not a Vec
+                if (node.value_text != node.type_name && extractBaseType(node.value_text) == node.type_name) { return node.value_text; }
                 return node.type_name;
             }
         }
@@ -1628,7 +1702,567 @@ pub func resolveMemberAccessType(
 
 /// Reports a formatted semantic error to standard output
 pub func reportSemanticErrorAt(code: string, message: string, line: int, column: int) {
-    outln("[Stage 3 Semantic Error] " + code + ": " + message + " (line " + intToStr(line) + ", column " + intToStr(column) + ")");
+    outln("[Stage 3 Semantic Error] " + code + ": " + semUserNames(message) + " (line " + intToStr(line) + ", column " + intToStr(column) + ")");
+}
+
+/// A message with the compiler's renames removed: a name the user wrote as `pathJoin` is carried as `std_pathJoin`
+/// (a std function) or `user_pathJoin` (the program's function of a std name); the user sees the name as written
+func semUserNames(message: string) -> string {
+    let ln = len(message);
+    let mut out = "";
+    let mut from = 0;
+    let mut i = 0;
+    while (i < ln) {
+        if (rtcharat(message, i) == 39) {
+            if (i + 5 <= ln && slice(message, i + 1, i + 5) == "std_") {
+                out = out + slice(message, from, i + 1);
+                i = i + 5;
+                from = i;
+                continue;
+            }
+            if (i + 6 <= ln && slice(message, i + 1, i + 6) == "user_") {
+                out = out + slice(message, from, i + 1);
+                i = i + 6;
+                from = i;
+                continue;
+            }
+        }
+        i = i + 1;
+    }
+    return out + slice(message, from, ln);
+}
+
+/// F6b: how many arguments the core builtins take when the program does not import them (Rust declares the same
+/// counts: assert(cond, msg), assertEq(a, b, msg), ...); -1 for every other name, and for out/outln, which take any number
+func semBuiltinArity(name: string) -> int {
+    if (name == "assert" || name == "env") { return 2; }
+    if (name == "assertEq" || name == "asserteq" || name == "assertStrEq" || name == "assertstreq" || name == "assertNe" || name == "assertne" ||
+        name == "assertStrNe" || name == "assertstrne" || name == "slice") { return 3; }
+    if (name == "panic" || name == "some" || name == "ok" || name == "err" || name == "len") { return 1; }
+    if (name == "none") { return 0; }
+    return 0 - 1;
+}
+
+/// F4: true for the four base types the type rules compare
+func semF4IsBase(ty: string) -> bool {
+    return ty == "int" || ty == "float" || ty == "bool" || ty == "string";
+}
+
+/// F4: records the declared type of a binding; a name declared again with another type becomes "?" (unknown)
+func semF4Declare(types: HashMap<string, string>, key: string, ty: string) -> HashMap<string, string> {
+    let mut out = types;
+    let mut text = ty;
+    if (text == "") { text = "?"; }
+    if (has<string, string>(out, key)) {
+        if (lookupOr<string, string>(out, key, "") != text) { out = put<string, string>(out, key, "?"); }
+    } else {
+        out = put<string, string>(out, key, text);
+    }
+    return out;
+}
+
+/// F4: the base type (int, float, bool, string) of the expression ending at idx when it is certain, else "".
+/// It trusts only literals, bindings declared with a type or a certain value, calls of declared functions, and operators.
+func semF4ExprType(
+    nodes: Vec<AstNode>,
+    idx: int,
+    f4_types: HashMap<string, string>,
+    func_rets: HashMap<string, string>,
+    user_fns: HashMap<string, int>,
+    symbols: HashMap<string, int>
+) -> string {
+    if (idx < 0 || idx >= veclen<AstNode>(nodes)) { return ""; }
+    let node = get<AstNode>(nodes, idx);
+    let k = node.kind;
+    if (k == AstNodeKind::LiteralExpr) {
+        if (node.op != "") { return ""; }
+        if (node.name == "string" && node.type_name == "string") { return "string"; }
+        if (node.name == "bool" && node.type_name == "bool") { return "bool"; }
+        if (node.name == "float" && node.type_name == "float") { return "float"; }
+        if (node.name == "int" && node.type_name == "int") { return "int"; }
+        return "";
+    }
+    if (k == AstNodeKind::IdentifierExpr) {
+        let bound = lookupOr<string, string>(f4_types, makeFunctionSymbolKey(node.parent_id, node.name), "");
+        if (semF4IsBase(bound)) { return bound; }
+        return "";
+    }
+    if (k == AstNodeKind::CallExpr) {
+        if (node.op == "struct" || len(node.name) == 0 || slice(node.name, 0, 1) == ".") { return ""; }
+        if (!has<string, int>(user_fns, node.name)) { return ""; }
+        if (has<string, int>(symbols, makeFunctionSymbolKey(node.parent_id, node.name))) { return ""; }
+        let ret = lookupOr<string, string>(func_rets, node.name, "");
+        if (semF4IsBase(ret)) { return ret; }
+        return "";
+    }
+    if (k == AstNodeKind::BinaryExpr) {
+        let op = node.op;
+        if (op == "==" || op == "!=" || op == "<" || op == "<=" || op == ">" || op == ">=" || op == "&&" || op == "||") { return "bool"; }
+        if (idx < 2) { return ""; }
+        let left_ty = semF4ExprType(nodes, findSubtreeStartIndex(nodes, idx - 1) - 1, f4_types, func_rets, user_fns, symbols);
+        let right_ty = semF4ExprType(nodes, idx - 1, f4_types, func_rets, user_fns, symbols);
+        if (left_ty == "int" && right_ty == "int" &&
+            (op == "+" || op == "-" || op == "*" || op == "/" || op == "%" || op == "&" || op == "|" || op == "^" || op == "<<" || op == ">>")) { return "int"; }
+        if (op == "+" && left_ty == "string" && right_ty == "string") { return "string"; }
+        return "";
+    }
+    if (k == AstNodeKind::UnaryExpr) {
+        if (node.op == "!" || node.name == "!" || node.op == "not" || node.name == "not") { return "bool"; }
+        if ((node.op == "-" || node.name == "-") && idx > 0) {
+            let operand_ty = semF4ExprType(nodes, idx - 1, f4_types, func_rets, user_fns, symbols);
+            if (operand_ty == "int" || operand_ty == "float") { return operand_ty; }
+        }
+        return "";
+    }
+    return "";
+}
+
+/// F4: true when a value of base type `found` is certainly not accepted where `want` is declared (int and float are left alone)
+func semF4Mismatch(want: string, found: string) -> bool {
+    if (!semF4IsBase(want) || !semF4IsBase(found) || want == found) { return false; }
+    if ((want == "int" && found == "float") || (want == "float" && found == "int")) { return false; }
+    return true;
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// F8: `total func` (SEM085). A function marked `total` is an error if any path in it can panic. The check is a
+// whitelist: a total function may use float arithmetic, comparisons, bit operations, string `+`, control flow,
+// `?`, struct and Option/Result constructors and calls of other total functions. Everything else is named in the
+// error. Out of memory and endless loops (also endless recursion) are outside the promise.
+// ---------------------------------------------------------------------------------------------------------------
+
+/// SEM085 for one node: what can panic, and what to use instead
+func semTotErr(node: AstNode, message: string) -> int {
+    reportSemanticErrorAt("SEM085", message, node.line, node.column);
+    return 1;
+}
+
+func semTotIdentChar(c: int) -> bool {
+    return (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95;
+}
+
+/// The identifier words of a type text ("Vec<Point>" -> Vec, Point)
+func semTotWords(ty: string) -> Vec<string> {
+    let mut words = vecNew<string>();
+    let l = len(ty);
+    let mut start = 0 - 1;
+    let mut i = 0;
+    while (i <= l) {
+        let mut word_char = false;
+        if (i < l) { word_char = semTotIdentChar(rtcharat(ty, i)); }
+        if (word_char) {
+            if (start < 0) { start = i; }
+        } else if (start >= 0) {
+            words = push<string>(words, slice(ty, start, i));
+            start = 0 - 1;
+        }
+        i = i + 1;
+    }
+    return words;
+}
+
+/// The name of a type in `ty` (or reachable through the fields of the structs in it) whose Drop is not total, else ""
+func semTotBadType(ty: string, bad: HashMap<string, int>, sfields: HashMap<string, string>, depth: int) -> string {
+    if (ty == "" || depth > 8) { return ""; }
+    let words = semTotWords(ty);
+    let n = veclen<string>(words);
+    let mut i = 0;
+    while (i < n) {
+        let w = get<string>(words, i);
+        if (has<string, int>(bad, w)) { return w; }
+        if (has<string, string>(sfields, w)) {
+            if (semTotBadType(lookupOr<string, string>(sfields, w, ""), bad, sfields, depth + 1) != "") { return w; }
+        }
+        i = i + 1;
+    }
+    return "";
+}
+
+/// The type of the expression ending at idx when it is certain, else "". Trusts literals, declared bindings,
+/// declared functions and fields, and the operators; a type that is not one of these is never guessed.
+func semTotType(
+    nodes: Vec<AstNode>,
+    idx: int,
+    locals: HashMap<string, string>,
+    fn_ret: HashMap<string, string>,
+    fields: HashMap<string, string>
+) -> string {
+    if (idx < 0 || idx >= veclen<AstNode>(nodes)) { return ""; }
+    let node = get<AstNode>(nodes, idx);
+    let k = node.kind;
+    if (k == AstNodeKind::LiteralExpr) {
+        if (node.op != "") { return ""; }
+        if (node.name == "string" && node.type_name == "string") { return "string"; }
+        if (node.name == "bool" && node.type_name == "bool") { return "bool"; }
+        if (node.name == "float" && node.type_name == "float") { return "float"; }
+        if (node.name == "int" && node.type_name == "int") { return "int"; }
+        return "";
+    }
+    if (k == AstNodeKind::IdentifierExpr) {
+        let t = lookupOr<string, string>(locals, node.name, "");
+        if (t == "?") { return ""; }
+        return t;
+    }
+    if (k == AstNodeKind::CallExpr) {
+        if (node.op == "struct") { return node.name; }
+        if (len(node.name) > 0 && slice(node.name, 0, 1) == ".") {
+            let recv = semTotRecvType(nodes, idx, locals, fn_ret, fields);
+            return canonicalTypeName(lookupOr<string, string>(fn_ret, extractBaseType(recv) + node.name, ""));
+        }
+        if (has<string, string>(locals, node.name)) { return ""; }
+        return canonicalTypeName(lookupOr<string, string>(fn_ret, node.name, ""));
+    }
+    if (k == AstNodeKind::MemberAccessExpr) {
+        let base = semTotType(nodes, idx - 1, locals, fn_ret, fields);
+        let b = extractBaseType(base);
+        if (b == "Option" || b == "Result") {
+            let args = splitGenericArgs(base);
+            if (node.name == "is_some" || node.name == "is_ok") { return "bool"; }
+            if (node.name == "value" && veclen<string>(args) >= 1) { return get<string>(args, 0); }
+            if (node.name == "error" && veclen<string>(args) >= 2) { return get<string>(args, 1); }
+            return "";
+        }
+        return canonicalTypeName(lookupOr<string, string>(fields, b + "." + node.name, ""));
+    }
+    if (k == AstNodeKind::BinaryExpr) {
+        let op = node.op;
+        if (op == "==" || op == "!=" || op == "<" || op == "<=" || op == ">" || op == ">=" || op == "&&" || op == "||") { return "bool"; }
+        if (idx < 2) { return ""; }
+        let l = semTotType(nodes, findSubtreeStartIndex(nodes, idx - 1) - 1, locals, fn_ret, fields);
+        let r = semTotType(nodes, idx - 1, locals, fn_ret, fields);
+        if (l == "float" && r == "float" && (op == "+" || op == "-" || op == "*" || op == "/" || op == "%")) { return "float"; }
+        if (op == "+" && (l == "string" || r == "string")) { return "string"; }
+        if (l == "int" && r == "int") { return "int"; }
+        return "";
+    }
+    if (k == AstNodeKind::UnaryExpr) {
+        if (node.op == "!" || node.name == "!") { return "bool"; }
+        let t = semTotType(nodes, idx - 1, locals, fn_ret, fields);
+        if (t == "int" || t == "float") { return t; }
+        return "";
+    }
+    if (k == AstNodeKind::TryExpr) {
+        let t = semTotType(nodes, idx - 1, locals, fn_ret, fields);
+        let b = extractBaseType(t);
+        if (b == "Option" || b == "Result") {
+            let args = splitGenericArgs(t);
+            if (veclen<string>(args) >= 1) { return get<string>(args, 0); }
+        }
+        return "";
+    }
+    return "";
+}
+
+/// Type of the receiver (first argument) of the method call at idx
+func semTotRecvType(
+    nodes: Vec<AstNode>,
+    idx: int,
+    locals: HashMap<string, string>,
+    fn_ret: HashMap<string, string>,
+    fields: HashMap<string, string>
+) -> string {
+    let nd = get<AstNode>(nodes, idx);
+    let mut root = idx - 1;
+    let mut back = nd.child_count - 1;
+    while (back > 0 && root >= 0) {
+        root = findSubtreeStartIndex(nodes, root) - 1;
+        back = back - 1;
+    }
+    if (root < 0) { return ""; }
+    return semTotType(nodes, root, locals, fn_ret, fields);
+}
+
+/// What to use instead of a callee that can panic: "" when the name is not a known panicking one
+func semTotAdvice(name: string) -> string {
+    if (name == "panic") { return "'panic' always panics: return an Option or Result instead"; }
+    if (name == "assert" || name == "assertEq" || name == "asserteq" || name == "assertNe" || name == "assertne" ||
+        name == "assertStrEq" || name == "assertstreq" || name == "assertStrNe" || name == "assertstrne") {
+        return "'" + name + "' panics when the check fails: test the condition and return an Option or Result instead";
+    }
+    if (name == "unwrap" || name == "unwraperr" || name == "unwrapErr" || name == "unwrap_err") {
+        return "'" + name + "' panics on None or Err: use unwrapOr, or match the value";
+    }
+    if (name == "get" || name == "set" || name == "getRef" || name == "remove" || name == "insert" || name == "deqget") {
+        return "'" + name + "' checks the index and panics when it is out of range: use tryGet, which returns an Option";
+    }
+    if (len(name) > 8 && slice(name, 0, 8) == "rtglobal") {
+        return "a global variable is read through a table this check cannot see: pass the value in as a parameter";
+    }
+    if (name == "slice" || name == "subslice") { return "'" + name + "' panics when the range is out of bounds: check the bounds in a function that is not total"; }
+    if (name == "strint" || name == "strfloat" || name == "str" || name == "intstr" || name == "floatstr") {
+        return "the converter '" + name + "' can panic on a value it cannot convert: convert in a function that is not total and pass the number in";
+    }
+    return "";
+}
+
+/// Builtins that cannot panic, checked in the backend and runtime: the Option and Result constructors; `len` (strlen)
+/// and `veclen` (a null-safe load of the length); `maplen` and `lookupOr` (salivo_map_len and salivo_map_lookup_or,
+/// whose int, string and String variants only read the table, see runtime_shims.c); the compile-time size and alignment
+/// intrinsics (`strideof__int` is the instance of `strideof<int>`). The copy out of raw memory (`cloneval`) can crash on a
+/// wrong address, so only std's `tryGet`, which has checked the index, may use it.
+/// The raw name is compared: a program's own function of the same name is renamed `user_...` and is checked like any other.
+func semTotBuiltinOk(name: string, caller: string) -> bool {
+    if (name == "some" || name == "none" || name == "ok" || name == "err" || name == "len" || name == "veclen" ||
+        name == "maplen" || name == "lookupOr" || name == "rtstrlen" ||
+        name == "size_of" || name == "align_of" || name == "stride_of") { return true; }
+    let n = len(name);
+    let mut cut = 0;
+    while (cut + 1 < n && !(rtcharat(name, cut) == 95 && rtcharat(name, cut + 1) == 95)) { cut = cut + 1; }
+    if (cut + 1 >= n) { return false; }
+    let base = slice(name, 0, cut);
+    return base == "strideof" || base == "alignof" || (base == "cloneval" && len(caller) > 8 && slice(caller, 0, 8) == "tryGet__");
+}
+
+/// A callee as the user wrote it: without the `std_` / `user_` rename and without the `__int` of a generic instance
+func semTotShow(name: string) -> string {
+    let mut out = name;
+    if (len(out) > 4 && slice(out, 0, 4) == "std_") { out = slice(out, 4, len(out)); }
+    if (len(out) > 5 && slice(out, 0, 5) == "user_") { out = slice(out, 5, len(out)); }
+    let n = len(out);
+    let mut cut = 1;
+    while (cut + 1 < n && !(rtcharat(out, cut) == 95 && rtcharat(out, cut + 1) == 95)) { cut = cut + 1; }
+    if (cut + 1 < n) { out = slice(out, 0, cut); }
+    return out;
+}
+
+/// Reports every operation of one total function that can panic. fi is the index of its FunctionDecl.
+func semTotCheckFn(
+    nodes: Vec<AstNode>,
+    fi: int,
+    fn_ret: HashMap<string, string>,
+    fn_total: HashMap<string, int>,
+    fields: HashMap<string, string>,
+    sfields: HashMap<string, string>,
+    bad: HashMap<string, int>
+) -> int {
+    let n_len = veclen<AstNode>(nodes);
+    let fnode = get<AstNode>(nodes, fi);
+    let mut errs = 0;
+    let mut locals = mapNew<string, string>();
+    let rbad = semTotBadType(fnode.type_name, bad, sfields, 0);
+    if (rbad != "") {
+        errs = errs + semTotErr(fnode, "a total function cannot return a value of type '" + rbad + "': its Drop implementation is not total (mark '" + rbad + ".drop' as total)");
+    }
+    let mut j = fi + 1;
+    while (j < n_len && get<AstNode>(nodes, j).parent_id == fnode.id) {
+        let node = get<AstNode>(nodes, j);
+        let k = node.kind;
+        if (k == AstNodeKind::Parameter) {
+            locals = semF4Declare(locals, node.name, canonicalTypeName(node.type_name));
+            let pbad = semTotBadType(node.type_name, bad, sfields, 0);
+            if (pbad != "") {
+                errs = errs + semTotErr(node, "a total function cannot take a value of type '" + pbad + "': its Drop implementation is not total (mark '" + pbad + ".drop' as total)");
+            }
+        } else if (k == AstNodeKind::LetStmt || k == AstNodeKind::MutStmt) {
+            let mut ty = "";
+            if (node.type_name != "" && node.type_name != "var") {
+                ty = canonicalTypeName(node.type_name);
+            } else if (node.op == "=") {
+                ty = semTotType(nodes, j - 1, locals, fn_ret, fields);
+            }
+            locals = semF4Declare(locals, node.name, ty);
+            let lbad = semTotBadType(ty, bad, sfields, 0);
+            if (lbad != "") {
+                errs = errs + semTotErr(node, "'" + node.name + "' holds a '" + lbad + "', whose Drop implementation is not total (mark '" + lbad + ".drop' as total)");
+            }
+        } else if (k == AstNodeKind::UnaryExpr) {
+            if (node.op == "-" || node.name == "-") {
+                // `-1` is a literal: it cannot overflow
+                let operand = get<AstNode>(nodes, j - 1);
+                if (semTotType(nodes, j - 1, locals, fn_ret, fields) != "float" && operand.kind != AstNodeKind::LiteralExpr) {
+                    errs = errs + semTotErr(node, "int negation can panic on overflow (-MIN): subtract with checkedSub, or write it on a float");
+                }
+            }
+        } else if (k == AstNodeKind::BinaryExpr || (k == AstNodeKind::AssignStmt && (node.op == "+=" || node.op == "-=" || node.op == "*=" || node.op == "/=" || node.op == "%="))) {
+            let mut op = node.op;
+            let mut lt = "";
+            let mut rt = "";
+            if (k == AstNodeKind::AssignStmt) {
+                op = slice(node.op, 0, 1);
+                lt = lookupOr<string, string>(locals, node.name, "");
+                if (lt == "?") { lt = ""; }
+                rt = semTotType(nodes, j - 1, locals, fn_ret, fields);
+            } else if (j >= 2) {
+                lt = semTotType(nodes, findSubtreeStartIndex(nodes, j - 1) - 1, locals, fn_ret, fields);
+                rt = semTotType(nodes, j - 1, locals, fn_ret, fields);
+            }
+            if (op == "+" || op == "-" || op == "*" || op == "/" || op == "%") {
+                let both_float = lt == "float" && rt == "float";
+                let concat = op == "+" && (lt == "string" || rt == "string");
+                if (!both_float && !concat) {
+                    let mut why = "the operand types are not certain to be float: write the type on the binding, or use a total function";
+                    if (lt == "int" || rt == "int") {
+                        if (op == "+") { why = "int '+' can panic on overflow: use checkedAdd, which returns an Option"; }
+                        if (op == "-") { why = "int '-' can panic on overflow: use checkedSub, which returns an Option"; }
+                        if (op == "*") { why = "int '*' can panic on overflow: use checkedMul, which returns an Option"; }
+                        if (op == "/") { why = "int '/' can panic on a zero divisor: use checkedDiv, which returns an Option"; }
+                        if (op == "%") { why = "int '%' can panic on a zero divisor: use checkedRem, which returns an Option"; }
+                    }
+                    errs = errs + semTotErr(node, "'" + op + "' can panic in a total function: " + why);
+                }
+            }
+        } else if (k == AstNodeKind::CallExpr) {
+            if (node.op == "struct") {
+                let sbad = semTotBadType(node.name, bad, sfields, 0);
+                if (sbad != "") {
+                    errs = errs + semTotErr(node, "a total function cannot build a '" + sbad + "': its Drop implementation is not total (mark '" + sbad + ".drop' as total)");
+                }
+            } else {
+                // a call node sits at its `(` (or the `<` of its type arguments): report at the callee name instead
+                let mut cn = node;
+                // (not for a converter: `s:int` is a call of `strint` written elsewhere)
+                if (len(node.name) > 0 && slice(node.name, 0, 1) != "." && node.column > len(node.name) && semTotShow(node.name) == node.name &&
+                    !(len(node.name) > 7 && slice(node.name, 0, 7) == "fnaddr_") &&
+                    !(node.name == "strint" || node.name == "strfloat" || node.name == "str" || node.name == "intstr" || node.name == "floatstr")) {
+                    cn.column = node.column - len(node.name);
+                }
+                let mut callee = node.name;
+                if (len(callee) > 0 && slice(callee, 0, 1) == ".") {
+                    let rty = extractBaseType(semTotRecvType(nodes, j, locals, fn_ret, fields));
+                    if (rty == "" || !has<string, string>(fn_ret, rty + callee)) {
+                        errs = errs + semTotErr(cn, "cannot tell which method '" + slice(callee, 1, len(callee)) + "' this calls (a trait call on a type parameter, or a receiver of unknown type): a total function may call only methods it can see are total");
+                        callee = "";
+                    } else {
+                        callee = rty + callee;
+                    }
+                }
+                if (callee != "") {
+                    let plain = semTotShow(callee);
+                    if (has<string, string>(locals, callee)) {
+                        errs = errs + semTotErr(cn, "a call through the function value '" + plain + "' is not allowed in a total function: the callee is not known");
+                    } else if (len(callee) > 7 && slice(callee, 0, 7) == "fnaddr_") {
+                        errs = errs + semTotErr(cn, "'" + slice(callee, 7, len(callee)) + "' is used as a function value: a total function cannot take a function's address, because a call through it cannot be checked");
+                    } else if (semTotBuiltinOk(callee, fnode.name)) {
+                        // cannot panic
+                    } else if (has<string, int>(fn_total, callee)) {
+                        if (lookupOr<string, int>(fn_total, callee, 0) == 0) {
+                            let hint = semTotAdvice(plain);
+                            if (hint != "") {
+                                errs = errs + semTotErr(cn, hint);
+                            } else {
+                                errs = errs + semTotErr(cn, "'" + plain + "' is not total, so it can panic: mark it `total func` (it must then pass this check) or call a total function");
+                            }
+                        } else {
+                            let cbad = semTotBadType(lookupOr<string, string>(fn_ret, callee, ""), bad, sfields, 0);
+                            if (cbad != "") {
+                                errs = errs + semTotErr(cn, "'" + plain + "' returns a '" + cbad + "', whose Drop implementation is not total (mark '" + cbad + ".drop' as total)");
+                            }
+                        }
+                    } else {
+                        let hint = semTotAdvice(plain);
+                        if (hint != "") {
+                            errs = errs + semTotErr(cn, hint);
+                        } else {
+                            errs = errs + semTotErr(cn, "cannot prove that '" + plain + "' cannot panic (it is not a total function this program can see): a total function may call only total functions");
+                        }
+                    }
+                }
+            }
+        }
+        j = j + 1;
+    }
+    return errs;
+}
+
+/// F8: checks every `total func` in the program (std included) and returns the number of errors
+pub func semTotalCheck(nodes: Vec<AstNode>) -> int {
+    let n_len = veclen<AstNode>(nodes);
+    let mut any = false;
+    let mut i = 0;
+    while (i < n_len) {
+        let nd = get<AstNode>(nodes, i);
+        if (nd.kind == AstNodeKind::FunctionDecl && nd.op == "total") { any = true; }
+        i = i + 1;
+    }
+    if (!any) { return 0; }
+    let mut fn_ret = mapNew<string, string>();
+    let mut fn_total = mapNew<string, int>();
+    let mut fields = mapNew<string, string>();
+    let mut sfields = mapNew<string, string>();
+    i = 0;
+    while (i < n_len) {
+        let nd = get<AstNode>(nodes, i);
+        if (nd.kind == AstNodeKind::FunctionDecl) {
+            fn_ret = put<string, string>(fn_ret, nd.name, nd.type_name);
+            let mut is_total = 0;
+            if (nd.op == "total") { is_total = 1; }
+            fn_total = put<string, int>(fn_total, nd.name, is_total);
+        } else if (nd.kind == AstNodeKind::VarDecl && nd.value_text != "" && nd.type_name != "enum_variant") {
+            fields = put<string, string>(fields, nd.value_text + "." + nd.name, nd.type_name);
+            sfields = put<string, string>(sfields, nd.value_text, lookupOr<string, string>(sfields, nd.value_text, "") + " " + nd.type_name);
+        }
+        i = i + 1;
+    }
+    // types with a user Drop whose `drop` is not total
+    let mut bad = mapNew<string, int>();
+    i = 0;
+    while (i < n_len) {
+        let nd = get<AstNode>(nodes, i);
+        if (nd.kind == AstNodeKind::ImplBlock && (nd.type_name == "Drop" || nd.value_text == "Drop")) {
+            if (lookupOr<string, int>(fn_total, nd.name + ".drop", 0) == 0) { bad = put<string, int>(bad, nd.name, 1); }
+        }
+        i = i + 1;
+    }
+    let mut errs = 0;
+    i = 0;
+    while (i < n_len) {
+        let nd = get<AstNode>(nodes, i);
+        if (nd.kind == AstNodeKind::FunctionDecl && nd.op == "total") {
+            errs = errs + semTotCheckFn(nodes, i, fn_ret, fn_total, fields, sfields, bad);
+        }
+        i = i + 1;
+    }
+    return errs;
+}
+
+/// Reports every ParseError node (the parser's syntax errors) in source order and returns how many there are
+pub func semReportParseErrors(nodes: Vec<AstNode>, n_len: int) -> int {
+    let mut idxs = vecNew<int>();
+    let mut i = 0;
+    while (i < n_len) {
+        if (get<AstNode>(nodes, i).kind == AstNodeKind::ParseError) {
+            idxs = push<int>(idxs, i);
+        }
+        i = i + 1;
+    }
+    let total = veclen<int>(idxs);
+    if (total == 0) { return 0; }
+    let limit = 100;
+    let mut done = vecNew<int>();
+    let mut d = 0;
+    while (d < total) {
+        done = push<int>(done, 0);
+        d = d + 1;
+    }
+    let mut shown = 0;
+    while (shown < total && shown < limit) {
+        // the earliest error not shown yet
+        let mut best = 0 - 1;
+        let mut k = 0;
+        while (k < total) {
+            if (get<int>(done, k) == 0) {
+                if (best < 0) {
+                    best = k;
+                } else {
+                    let a = get<AstNode>(nodes, get<int>(idxs, k));
+                    let b = get<AstNode>(nodes, get<int>(idxs, best));
+                    if (a.line < b.line || (a.line == b.line && a.column < b.column)) { best = k; }
+                }
+            }
+            k = k + 1;
+        }
+        set<int>(done, best, 1);
+        let node = get<AstNode>(nodes, get<int>(idxs, best));
+        // SEM codes come from the declaration checks of the lexer (F3), SYN codes from the lexer and parser
+        let mut error_kind = "Syntax";
+        if (len(node.name) >= 3 && slice(node.name, 0, 3) == "SEM") { error_kind = "Semantic"; }
+        outln("[Stage 3 " + error_kind + " Error] " + node.name + ": " + node.str_val + " (line " + intToStr(node.line) + ", column " + intToStr(node.column) + ")");
+        shown = shown + 1;
+    }
+    if (total > limit) {
+        outln("[Stage 3 Syntax Error] " + intToStr(total - limit) + " more syntax errors not shown");
+    }
+    return total;
 }
 
 /// Analyzes AST nodes, populates symbol and type tables, computes struct layouts, and validates AST
@@ -1744,6 +2378,29 @@ pub func analyzeSemantics(nodes: Vec<AstNode>) -> SemanticModel {
     let mut enum_names = mapNew<string, int>();
     let mut struct_defs = builtinStructDefs();
 
+    // Syntax errors stop the analysis: the passes below would only cascade over a broken tree
+    let parse_errors = semReportParseErrors(nodes, n_len);
+    if (parse_errors > 0) {
+        return createSemanticModel(symbols, types, 0, 0, 0, 0, parse_errors, drop_types, symbol_types, func_ret_types, func_param_counts, struct_sizes, struct_aligns, struct_defs);
+    }
+
+    // F4: the type rules apply to the program's own code: after `module userCodeBegins;` (std items come first) and
+    // before `module stdCodeBegins;` (runtime modules are appended last)
+    let mut f4_first = 0;
+    let mut f4_last = n_len;
+    let mut f4_scan = 0;
+    while (f4_scan < n_len) {
+        let mk = get<AstNode>(nodes, f4_scan);
+        if (mk.kind == AstNodeKind::ModuleDecl && mk.name == "userCodeBegins") { f4_first = f4_scan; }
+        if (mk.kind == AstNodeKind::ModuleDecl && mk.name == "stdCodeBegins" && f4_last == n_len) { f4_last = f4_scan; }
+        f4_scan = f4_scan + 1;
+    }
+    // F4: functions declared in the program's own code (a std function's signature may use Stage 3's own representation)
+    let mut f4_user_fns = mapNew<string, int>();
+    // F6: structs declared in the program's own code, and every method name any impl or trait declares
+    let mut f6_structs = mapNew<string, int>();
+    let mut f6_methods = mapNew<string, int>();
+
     // Type names are known before any field is checked, so a struct may use a type declared later
     let mut pre = 0;
     while (pre < n_len) {
@@ -1773,6 +2430,7 @@ pub func analyzeSemantics(nodes: Vec<AstNode>) -> SemanticModel {
                 declared_types = put<string, int>(declared_types, node.name, node.id);
                 types = put<string, int>(types, node.name, node.id);
                 struct_type_names = put<string, int>(struct_type_names, node.name, 1);
+                if (i >= f4_first && i < f4_last) { f6_structs = put<string, int>(f6_structs, node.name, 1); }
                 total_declarations = total_declarations + 1;
 
                 // Ownership-aware struct field collection & validation
@@ -1814,6 +2472,15 @@ pub func analyzeSemantics(nodes: Vec<AstNode>) -> SemanticModel {
                             }
                         }
 
+                        let mut earlier = 0;
+                        while (earlier < veclen<string>(field_names)) {
+                            if (get<string>(field_names, earlier) == fnode.name) {
+                                error_count = error_count + 1;
+                                reportSemanticErrorAt("SEM027", "duplicate field '" + fnode.name + "' in struct '" + node.name + "'", fnode.line, fnode.column);
+                                earlier = veclen<string>(field_names);
+                            }
+                            earlier = earlier + 1;
+                        }
                         field_names = push<string>(field_names, fnode.name);
                         field_types = push<string>(field_types, fnode.type_name);
                         if (isDropType(fnode.type_name, drop_types)) {
@@ -1883,18 +2550,25 @@ pub func analyzeSemantics(nodes: Vec<AstNode>) -> SemanticModel {
                     reportSemanticErrorAt("SEM015", "duplicate trait '" + node.name + "'", node.line, node.column);
                 }
             } else {
-                if (k == AstNodeKind::EnumDecl) {
-                    enum_names = put<string, int>(enum_names, node.name, 1);
-                }
                 declared_types = put<string, int>(declared_types, node.name, node.id);
-                types = put<string, int>(types, node.name, node.id);
                 total_declarations = total_declarations + 1;
-                struct_sizes = put<string, int>(struct_sizes, node.name, 16);
-                struct_aligns = put<string, int>(struct_aligns, node.name, 8);
+                // a program's own `enum Option<T>` / `enum Result<T, E>` is the built-in type (its variants are already
+                // some/none/ok/err calls): it keeps the built-in layout and destructor
+                if (!(k == AstNodeKind::EnumDecl && (node.name == "Option" || node.name == "Result"))) {
+                    if (k == AstNodeKind::EnumDecl) {
+                        enum_names = put<string, int>(enum_names, node.name, 1);
+                    }
+                    types = put<string, int>(types, node.name, node.id);
+                    struct_sizes = put<string, int>(struct_sizes, node.name, 16);
+                    struct_aligns = put<string, int>(struct_aligns, node.name, 8);
+                }
             }
         } else if (k == AstNodeKind::HeaderImport || k == AstNodeKind::ModuleDecl) {
             total_declarations = total_declarations + 1;
         } else if (k == AstNodeKind::FunctionDecl) {
+            let mut mdot = len(node.name) - 1;
+            while (mdot >= 0 && rtcharat(node.name, mdot) != 46) { mdot = mdot - 1; }
+            if (mdot >= 0) { f6_methods = put<string, int>(f6_methods, slice(node.name, mdot + 1, len(node.name)), 1); }
             if (len(node.name) >= 9 && slice(node.name, 0, 9) == "__salivo_") {
                 error_count = error_count + 1;
                 reportSemanticErrorAt("SEM019", "function '" + node.name + "' uses the reserved compiler symbol prefix '__salivo_'", node.line, node.column);
@@ -1903,6 +2577,7 @@ pub func analyzeSemantics(nodes: Vec<AstNode>) -> SemanticModel {
                 reportSemanticErrorAt("SEM014", "duplicate function '" + node.name + "'", node.line, node.column);
             } else {
                 symbols = put<string, int>(symbols, node.name, node.id);
+                if (i >= f4_first && i < f4_last) { f4_user_fns = put<string, int>(f4_user_fns, node.name, 1); }
                 let mut ret_ty = node.type_name;
                 if (ret_ty == "") { ret_ty = "void"; }
                 func_ret_types = put<string, string>(func_ret_types, node.name, ret_ty);
@@ -1969,9 +2644,14 @@ pub func analyzeSemantics(nodes: Vec<AstNode>) -> SemanticModel {
     let mut immut_undo_len = 0;
     let mut immut_marks = vecNew<int>();
     let mut immut_marks_len = 0;
+    // F4: bindings whose base type is certain (see semF4ExprType)
+    let mut f4_types = mapNew<string, string>();
+    // F6: bindings whose type is certainly one struct the program declares (same "?" rule as f4_types)
+    let mut f6_types = mapNew<string, string>();
     while (i < n_len) {
         let node = get<AstNode>(nodes, i);
         let k = node.kind;
+        let f4_on = i >= f4_first && i < f4_last;
 
         if (k == AstNodeKind::FunctionDecl) {
             current_fn = node.name;
@@ -2000,6 +2680,10 @@ pub func analyzeSemantics(nodes: Vec<AstNode>) -> SemanticModel {
                         symbols = put<string, int>(symbols, sym_key, node.id);
                         symbol_types = put<string, string>(symbol_types, sym_key, node.type_name);
                         immut_lets = put<string, int>(immut_lets, sym_key, 0);
+                        f4_types = semF4Declare(f4_types, sym_key, node.type_name);
+                        let mut f6_decl = "";
+                        if (has<string, int>(f6_structs, node.type_name)) { f6_decl = node.type_name; }
+                        f6_types = semF4Declare(f6_types, sym_key, f6_decl);
                     }
                 } else {
                     symbols = put<string, int>(symbols, node.name, node.id);
@@ -2025,6 +2709,28 @@ pub func analyzeSemantics(nodes: Vec<AstNode>) -> SemanticModel {
             } else {
                 symbols = put<string, int>(symbols, sym_key, node.id);
             }
+            // F4: the binding's type counts only when it is written or its value's type is certain
+            let mut f4_decl_ty = "";
+            if (node.type_name != "" && node.type_name != "var") {
+                f4_decl_ty = node.type_name;
+            } else if (node.op == "=" && i > 0 && isExpressionNodeKind(get<AstNode>(nodes, i - 1).kind)) {
+                f4_decl_ty = semF4ExprType(nodes, i - 1, f4_types, func_ret_types, f4_user_fns, symbols);
+            }
+            f4_types = semF4Declare(f4_types, sym_key, f4_decl_ty);
+            let mut f6_decl = "";
+            if (node.type_name != "" && node.type_name != "var") {
+                if (has<string, int>(f6_structs, node.type_name)) { f6_decl = node.type_name; }
+            } else if (node.op == "=" && i > 0 && get<AstNode>(nodes, i - 1).kind == AstNodeKind::CallExpr) {
+                let init_node = get<AstNode>(nodes, i - 1);
+                if (init_node.op == "struct") {
+                    if (has<string, int>(f6_structs, init_node.name)) { f6_decl = init_node.name; }
+                } else if (len(init_node.name) > 0 && slice(init_node.name, 0, 1) != "." && has<string, int>(f4_user_fns, init_node.name) &&
+                           !has<string, int>(symbols, makeFunctionSymbolKey(init_node.parent_id, init_node.name))) {
+                    let init_ret = lookupOr<string, string>(func_ret_types, init_node.name, "");
+                    if (has<string, int>(f6_structs, init_ret)) { f6_decl = init_ret; }
+                }
+            }
+            f6_types = semF4Declare(f6_types, sym_key, f6_decl);
             let mut inferred = node.type_name;
             let mut type_unknown = false;
             if (node.type_name != "" && node.type_name != "var") {
@@ -2051,6 +2757,14 @@ pub func analyzeSemantics(nodes: Vec<AstNode>) -> SemanticModel {
             if (inferred == "" || inferred == "var") {
                 if (init_ty != "") {
                     inferred = init_ty;
+                }
+            }
+            if ((inferred == "" || inferred == "var") && node.op == "=" && i > 0) {
+                let get_node = get<AstNode>(nodes, i - 1);
+                if (get_node.kind == AstNodeKind::CallExpr && get_node.name == "get" && (get_node.value_text == "" || get_node.value_text == get_node.name)) {
+                    // the element type decides how the value is stored: without it the backend could only fail later (BE016)
+                    error_count = error_count + 1;
+                    reportSemanticErrorAt("SEM005", "cannot infer the element type of 'get' for '" + node.name + "': write it, as in 'get<int>(v, 0)'", get_node.line, get_node.column);
                 }
             }
             if (inferred == "" || (inferred == "var" && node.op == "")) {
@@ -2132,7 +2846,9 @@ pub func analyzeSemantics(nodes: Vec<AstNode>) -> SemanticModel {
                     if (isExpressionNodeKind(prev_node.kind)) {
                         let rhs_ty = resolveNodeExprType(nodes, i - 1, symbol_types, func_ret_types);
                         if (target_ty != "" && rhs_ty != "") {
-                            if (!checkTypeCompatibility(target_ty, rhs_ty)) {
+                            // `none()` has no payload: it is an empty value of every Option type
+                            let none_rhs = prev_node.kind == AstNodeKind::CallExpr && prev_node.name == "none" && extractBaseType(target_ty) == "Option";
+                            if (!none_rhs && !checkTypeCompatibility(target_ty, rhs_ty)) {
                                 error_count = error_count + 1;
                                 reportSemanticErrorAt("SEM008", "assignment type mismatch: expected '" + target_ty + "', found '" + rhs_ty + "'", prev_node.line, prev_node.column);
                             }
@@ -2143,6 +2859,13 @@ pub func analyzeSemantics(nodes: Vec<AstNode>) -> SemanticModel {
         } else if (k == AstNodeKind::IfStmt) {
             total_statements = total_statements + 1;
             if (node.name == "if") {
+                if (f4_on && i > 0 && isExpressionNodeKind(get<AstNode>(nodes, i - 1).kind)) {
+                    let cond_ty = semF4ExprType(nodes, i - 1, f4_types, func_ret_types, f4_user_fns, symbols);
+                    if (cond_ty == "int" || cond_ty == "float" || cond_ty == "string") {
+                        error_count = error_count + 1;
+                        reportSemanticErrorAt("SEM049", "condition of 'if' must be bool, found " + cond_ty, get<AstNode>(nodes, i - 1).line, get<AstNode>(nodes, i - 1).column);
+                    }
+                }
                 block_depth = block_depth + 1;
                 if (immut_marks_len < veclen<int>(immut_marks)) {
                     set<int>(immut_marks, immut_marks_len, immut_undo_len);
@@ -2181,6 +2904,14 @@ pub func analyzeSemantics(nodes: Vec<AstNode>) -> SemanticModel {
                     immut_marks = push<int>(immut_marks, immut_undo_len);
                 }
                 immut_marks_len = immut_marks_len + 1;
+            } else if (node.name == "while_cond") {
+                if (f4_on && i > 0 && isExpressionNodeKind(get<AstNode>(nodes, i - 1).kind)) {
+                    let cond_ty = semF4ExprType(nodes, i - 1, f4_types, func_ret_types, f4_user_fns, symbols);
+                    if (cond_ty == "int" || cond_ty == "float" || cond_ty == "string") {
+                        error_count = error_count + 1;
+                        reportSemanticErrorAt("SEM049", "loop condition must be bool, found " + cond_ty, get<AstNode>(nodes, i - 1).line, get<AstNode>(nodes, i - 1).column);
+                    }
+                }
             } else if (node.name == "while_end") {
                 block_depth = block_depth - 1;
                 if (block_depth < 0) { block_depth = 0; }
@@ -2374,6 +3105,16 @@ pub func analyzeSemantics(nodes: Vec<AstNode>) -> SemanticModel {
             } else if (stringMutatorCallee(nodes, i, symbol_types, func_ret_types) != "") {
                 is_known = true;
             }
+            if (is_known && f4_on && node.op != "struct" && len(node.name) > 0 && slice(node.name, 0, 1) != ".") {
+                // F6: calling a binding whose certain type is a base type, when no function, global or std name is also called that
+                let callee_ty = lookupOr<string, string>(f4_types, makeFunctionSymbolKey(node.parent_id, node.name), "");
+                if (semF4IsBase(callee_ty) && !has<string, string>(func_ret_types, node.name) && !has<string, int>(symbols, node.name) &&
+                    !has<string, int>(symbols, makeFunctionSymbolKey(0, node.name)) && !has<string, int>(types, node.name) &&
+                    !isKnownBuiltin(node.name) && !isCollectionBuiltinCall(node.name, node.value_text)) {
+                    error_count = error_count + 1;
+                    reportSemanticErrorAt("SEM077", "'" + node.name + "' is not callable: it is " + callee_ty, node.line, node.column);
+                }
+            }
             if (!is_known) {
                 error_count = error_count + 1;
                 reportSemanticErrorAt("SEM003", "unknown function '" + node.name + "'", node.line, node.column);
@@ -2412,6 +3153,22 @@ pub func analyzeSemantics(nodes: Vec<AstNode>) -> SemanticModel {
                         }
                     }
                 }
+                // F6b: a core builtin the program did not import has no declaration to count against
+                if (f4_on && node.op != "struct" && !has<string, int>(func_param_counts, node.name) && !has<string, int>(f4_user_fns, node.name) &&
+                    !has<string, string>(func_ret_types, node.name) && !has<string, int>(symbols, node.name) && !has<string, int>(symbols, makeFunctionSymbolKey(0, node.name))) {
+                    let want_args = semBuiltinArity(node.name);
+                    if (want_args >= 0 && want_args != node.child_count) {
+                        error_count = error_count + 1;
+                        reportSemanticErrorAt("SEM010", "argument count mismatch for function '" + node.name + "': expected " + intToStr(want_args) + ", found " + intToStr(node.child_count), node.line, node.column);
+                    }
+                }
+                // F6b: `{b:int}` and `{b:float}` read a string: a bool is certainly not one
+                if (f4_on && (node.name == "strint" || node.name == "strfloat") && node.child_count == 1 && i > 0 && !has<string, int>(f4_user_fns, node.name)) {
+                    if (semF4ExprType(nodes, i - 1, f4_types, func_ret_types, f4_user_fns, symbols) == "bool") {
+                        error_count = error_count + 1;
+                        reportSemanticErrorAt("SEM083", "'" + node.name + "' converts a string, found bool", get<AstNode>(nodes, i - 1).line, get<AstNode>(nodes, i - 1).column);
+                    }
+                }
                 if (has<string, int>(func_param_counts, node.name)) {
                     let expected_args = lookupOr<string, int>(func_param_counts, node.name, 0);
                     let actual_args = node.child_count;
@@ -2423,8 +3180,18 @@ pub func analyzeSemantics(nodes: Vec<AstNode>) -> SemanticModel {
                         // instead of a Task) is a type error. Arguments precede the call node (postfix).
                         let mut root = i - 1;
                         let mut ai = actual_args - 1;
+                        let local_shadows = has<string, int>(symbols, makeFunctionSymbolKey(node.parent_id, node.name));
                         while (ai >= 0 && root >= 0) {
                             let pkey = node.name + "#" + intToStr(ai);
+                            if (f4_on && !local_shadows && has<string, int>(f4_user_fns, node.name) && has<string, string>(func_param_types, pkey)) {
+                                // F4: a base type the parameter does not accept
+                                let want_ty = lookupOr<string, string>(func_param_types, pkey, "");
+                                let given_ty = semF4ExprType(nodes, root, f4_types, func_ret_types, f4_user_fns, symbols);
+                                if (semF4Mismatch(want_ty, given_ty)) {
+                                    error_count = error_count + 1;
+                                    reportSemanticErrorAt("SEM050", "argument " + intToStr(ai + 1) + " of '" + node.name + "' expects " + want_ty + ", found " + given_ty, get<AstNode>(nodes, root).line, get<AstNode>(nodes, root).column);
+                                }
+                            }
                             if (has<string, string>(func_param_types, pkey)) {
                                 let pty = lookupOr<string, string>(func_param_types, pkey, "");
                                 if (has<string, int>(struct_type_names, pty)) {
@@ -2466,7 +3233,21 @@ pub func analyzeSemantics(nodes: Vec<AstNode>) -> SemanticModel {
             if (m_ty == "") {
                 m_ty = inferExprType(node, symbol_types, func_ret_types);
             }
-            if (m_ty == "") {
+            // F6: a member of a binding whose certain type is a struct the program declares, which has no such field or method
+            let mut f6_bad = false;
+            if (f4_on && i > 0 && get<AstNode>(nodes, i - 1).kind == AstNodeKind::IdentifierExpr && !has<string, int>(f6_methods, node.name)) {
+                let base_node = get<AstNode>(nodes, i - 1);
+                let base_ty = lookupOr<string, string>(f6_types, makeFunctionSymbolKey(base_node.parent_id, base_node.name), "");
+                if (base_ty != "" && base_ty != "?" && has<string, int>(f6_structs, base_ty)) {
+                    let base_def = findStructDef(struct_defs, base_ty);
+                    if (base_def >= 0 && findFieldDefIndex(get<StructDef>(struct_defs, base_def), node.name) < 0) {
+                        f6_bad = true;
+                        error_count = error_count + 1;
+                        reportSemanticErrorAt("SEM078", "'" + base_ty + "' has no member '" + node.name + "'", node.line, node.column);
+                    }
+                }
+            }
+            if (m_ty == "" && !f6_bad) {
                 error_count = error_count + 1;
                 reportSemanticErrorAt("SEM006", "unknown member access '" + node.name + "'" + enclosingFunctionSuffix(nodes, node.parent_id), node.line, node.column);
             }
@@ -2587,6 +3368,8 @@ pub func analyzeSemantics(nodes: Vec<AstNode>) -> SemanticModel {
         i = i + 1;
     }
 
+    error_count = error_count + semTotalCheck(nodes);
+
     let res_model = createSemanticModel(
         symbols,
         types,
@@ -2616,6 +3399,14 @@ pub func runtimeIntrinsic(name: string) -> string {
     // frees the plain struct object a slice slot held (the helper emitNestedStructHelpers defines for a plain struct S)
     // destroys a value of an owning struct (its destructor, defined with it by emitDropDestructor)
     if (len(name) > 11 && slice(name, 0, 11) == "rtdestroy__") { return name + "|void|Any|ir"; }
+    // deep copy of a slot struct or Vec the backend defines with it (emitSlotCloneHelpers)
+    if (name == "rtnown") { return "rtnown|int|int|ir"; }
+    // the value own.X holds moves out, or a borrowed one gets a second owner (makeOwnTake), and its bookkeeping
+    if (len(name) > 9 && slice(name, 0, 9) == "rtntake__") { return "__salivo_ntake_" + slice(name, 9, len(name)) + "|int|int,int|ir"; }
+    if (name == "rtnkeep") { return "rtnkeep|int|int,int|ir"; }
+    if (name == "rtnpick") { return "rtnpick|int|int,int,int|ir"; }
+    if (len(name) > 10 && slice(name, 0, 10) == "rtnshare__") { return "__salivo_share|int|int|ir"; }
+    if (len(name) > 10 && slice(name, 0, 10) == "rtnclone__") { return "__salivo_nclone_" + slice(name, 10, len(name)) + "|int|int|ir"; }
     if (len(name) > 9 && slice(name, 0, 9) == "rtnfree__") { return "__salivo_nfree_" + slice(name, 9, len(name)) + "|void|int"; }
     if (name == "rtactiveallocations") { return "salivo_crt_salivo_get_active_allocations|int|"; }
     if (name == "rtalloc") { return "salivo_crt_salivo_alloc|int|int,int"; }

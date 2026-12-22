@@ -1,0 +1,239 @@
+module salivolsp.check;
+
+// Semantic diagnostics from the Stage 3 compiler. A check runs salivoc on a temporary copy of the
+// document with SALIVO_SOURCE_FILE, SALIVO_CHECK_ONLY=1, SALIVO_STAGE3_DIR and SALIVO_STD_DIR set;
+// salivoc prints one line per error,
+//   [Stage 3 <Syntax|Semantic> Error] CODE: message (line N, column M)
+// and exits 1. The check is a child process the main loop polls, so a new edit can stop it.
+//
+// The check-only mode is Part B unit F7, not yet on main: until it lands this is a stub that starts
+// no check unless SALIVO_LSP_STAGE3_CHECK=1 (used by the unit tests with a stand-in compiler).
+
+><salivo.std.collections::{Vec, vecNew, push, get, veclen};
+><salivo.std.fs::{pathExists, tempFile, removeFile, parent, pathJoin};
+><salivo.std.args::{programName};
+><salivo.std.process::{envSet, childStartArgv, childRead, childReadErr, childWait, childKill, childFree};
+><salivo.std.text::{byteAtUnchecked};
+><salivosyntax.io_util::{writeFileStr, isWindows};
+><salivolsp.jsonw::{lspDiagnostic};
+
+pub struct LspCheck {
+    bool running;
+    string uri;
+    int child;
+    string tmpPath;
+    string out;
+}
+
+pub func lspNoCheck() -> LspCheck {
+    return LspCheck { running: false, uri: "", child: 0 - 1, tmpPath: "", out: "" };
+}
+
+/// The F7 stub: false until salivoc's check-only mode is on main
+pub func lspCheckEnabled() -> bool {
+    return env("SALIVO_LSP_STAGE3_CHECK", "") == "1";
+}
+
+func lspExeSuffix() -> string {
+    if (isWindows()) { return ".exe"; }
+    return "";
+}
+
+func lspFirstExisting(cands: Vec<string>) -> string {
+    let n = veclen<string>(cands);
+    let mut i = 0;
+    while (i < n) {
+        let c = get<string>(cands, i);
+        if (pathExists(c)) { return c; }
+        i = i + 1;
+    }
+    return "";
+}
+
+/// Directory of this executable, from argv[0]
+func lspExeDir() -> string {
+    let p = parent(programName());
+    if (p == "") { return "."; }
+    return p;
+}
+
+/// The Stage 3 compiler, as sf finds it: SALIVO_STAGE3_COMPILER, else salivoc next to this
+/// executable (an installed toolchain), else target/bootstrap/salivoc_gen2 (a source checkout)
+pub func lspFindCompiler() -> string {
+    let e = env("SALIVO_STAGE3_COMPILER", "");
+    if (e != "") { return e; }
+    let d = lspExeDir();
+    let mut c = vecNew<string>();
+    c = push<string>(c, pathJoin(d, "salivoc" + lspExeSuffix()));
+    c = push<string>(c, pathJoin(pathJoin(d, ".."), "bootstrap/salivoc_gen2" + lspExeSuffix()));
+    c = push<string>(c, pathJoin(pathJoin(d, "../../../../target"), "bootstrap/salivoc_gen2" + lspExeSuffix()));
+    return lspFirstExisting(c);
+}
+
+func lspFindStage3Dir() -> string {
+    let e = env("SALIVO_STAGE3_DIR", "");
+    if (e != "") { return e; }
+    let d = lspExeDir();
+    let mut c = vecNew<string>();
+    c = push<string>(c, pathJoin(d, "../stage3/compiler/stage3/runtime_shims.c"));
+    c = push<string>(c, pathJoin(d, "../../compiler/stage3/runtime_shims.c"));
+    c = push<string>(c, pathJoin(d, "../../../../compiler/stage3/runtime_shims.c"));
+    let f = lspFirstExisting(c);
+    if (f == "") { return ""; }
+    return parent(f);
+}
+
+func lspFindStdDir() -> string {
+    let e = env("SALIVO_STD_DIR", "");
+    if (e != "") { return e; }
+    let d = lspExeDir();
+    let mut c = vecNew<string>();
+    c = push<string>(c, pathJoin(d, "../std/core.sal"));
+    c = push<string>(c, pathJoin(d, "../lib/salivo/std/core.sal"));
+    c = push<string>(c, pathJoin(d, "../../std/core.sal"));
+    c = push<string>(c, pathJoin(d, "../../../../std/core.sal"));
+    let f = lspFirstExisting(c);
+    if (f == "") { return ""; }
+    return parent(f);
+}
+
+/// Starts a check of text for uri; running is false when no compiler is found or the child fails
+pub func lspCheckStart(uri: string, text: string) -> LspCheck {
+    let compiler = lspFindCompiler();
+    if (compiler == "") { return lspNoCheck(); }
+    let tmp = tempFile("salivo-lsp-");
+    if (tmp == "") { return lspNoCheck(); }
+    let wr = writeFileStr(tmp, text);
+    if (!wr.is_ok) {
+        let _r = removeFile(tmp);
+        return lspNoCheck();
+    }
+    let _e1 = envSet("SALIVO_SOURCE_FILE", tmp);
+    let _e2 = envSet("SALIVO_CHECK_ONLY", "1");
+    let s3 = lspFindStage3Dir();
+    if (s3 != "") { let _e3 = envSet("SALIVO_STAGE3_DIR", s3); }
+    let sd = lspFindStdDir();
+    if (sd != "") { let _e4 = envSet("SALIVO_STD_DIR", sd); }
+    let mut argv = vecNew<string>();
+    argv = push<string>(argv, compiler);
+    let child = childStartArgv(argv);
+    if (child <= 0) {
+        let _r2 = removeFile(tmp);
+        return lspNoCheck();
+    }
+    return LspCheck { running: true, uri: uri, child: child, tmpPath: tmp, out: "" };
+}
+
+/// Reads what the check printed so far; done once it has exited (its pipes are drained so a long
+/// error list cannot block it)
+pub func lspCheckPoll(c: LspCheck) -> LspCheck {
+    if (!c.running) { return c; }
+    c.out = c.out + childRead(c.child, 0) + childReadErr(c.child, 0);
+    let code = childWait(c.child, 0);
+    if (code >= 0) {
+        let mut more = childRead(c.child, 0) + childReadErr(c.child, 0);
+        while (more != "") {
+            c.out = c.out + more;
+            more = childRead(c.child, 0) + childReadErr(c.child, 0);
+        }
+        let _f = childFree(c.child);
+        let _r = removeFile(c.tmpPath);
+        c.running = false;
+        c.child = 0 - 1;
+    }
+    return c;
+}
+
+/// True once lspCheckPoll has seen the child exit
+pub func lspCheckDone(c: LspCheck) -> bool {
+    return !c.running && c.child < 0 && c.uri != "";
+}
+
+/// Stops a running check and removes its temporary file
+pub func lspCheckKill(c: LspCheck) -> LspCheck {
+    if (c.running) {
+        let _k = childKill(c.child);
+        let _f = childFree(c.child);
+        let _r = removeFile(c.tmpPath);
+    }
+    return lspNoCheck();
+}
+
+func lspFindFrom(s: string, sub: string, start: int) -> int {
+    let n = len(s);
+    let m = len(sub);
+    let mut i = start;
+    while (i + m <= n) {
+        if (slice(s, i, i + m) == sub) { return i; }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+func lspRFind(s: string, sub: string) -> int {
+    let n = len(s);
+    let m = len(sub);
+    let mut i = n - m;
+    while (i >= 0) {
+        if (slice(s, i, i + m) == sub) { return i; }
+        i = i - 1;
+    }
+    return 0 - 1;
+}
+
+func lspDigitsAt(s: string, i: int) -> int {
+    let n = len(s);
+    let mut j = i;
+    while (j < n && byteAtUnchecked(s, j) >= 48 && byteAtUnchecked(s, j) <= 57) { j = j + 1; }
+    return j;
+}
+
+/// One `[Stage 3 ... Error] CODE: message (line N, column M)` line as a diagnostic, or "" for any
+/// other line. Lines and columns become 0-based; the range is 10 characters wide like the others.
+pub func lspStage3Diagnostic(line: string) -> string {
+    let a = lspFindFrom(line, "[Stage 3 ", 0);
+    if (a < 0) { return ""; }
+    let b = lspFindFrom(line, " Error] ", a);
+    if (b < 0) { return ""; }
+    let rest = slice(line, b + 8, len(line));
+    let colon = lspFindFrom(rest, ": ", 0);
+    if (colon <= 0) { return ""; }
+    let code = slice(rest, 0, colon);
+    let tail = slice(rest, colon + 2, len(rest));
+    let lp = lspRFind(tail, " (line ");
+    if (lp < 0) { return ""; }
+    let msg = slice(tail, 0, lp);
+    let ls = lp + 7;
+    let le = lspDigitsAt(tail, ls);
+    if (le == ls) { return ""; }
+    if (slice(tail, le, le + 9 ) != ", column ") { return ""; }
+    let cs = le + 9;
+    let ce = lspDigitsAt(tail, cs);
+    if (ce == cs) { return ""; }
+    let ln = strint(slice(tail, ls, le));
+    let cn = strint(slice(tail, cs, ce));
+    let mut l0 = ln - 1;
+    if (l0 < 0) { l0 = 0; }
+    let mut c0 = cn - 1;
+    if (c0 < 0) { c0 = 0; }
+    return lspDiagnostic(l0, c0, c0 + 10, 1, code, "salivoc", msg);
+}
+
+/// Every diagnostic in a check's output
+pub func lspStage3Diagnostics(out: string) -> Vec<string> {
+    let mut diags = vecNew<string>();
+    let n = len(out);
+    let mut start = 0;
+    let mut i = 0;
+    while (i <= n) {
+        if (i == n || byteAtUnchecked(out, i) == 10) {
+            let mut e = i;
+            if (e > start && byteAtUnchecked(out, e - 1) == 13) { e = e - 1; }
+            let d = lspStage3Diagnostic(slice(out, start, e));
+            if (d != "") { diags = push<string>(diags, d); }
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    return diags;
+}

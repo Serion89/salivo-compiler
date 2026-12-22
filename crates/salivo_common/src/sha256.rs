@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: FSL-1.1-ALv2
 //! Standard SHA-256 implementation (FIPS 180-4).
 
+#[derive(Clone)]
 pub struct Sha256 {
     state: [u32; 8],
     buffer: [u8; 64],
@@ -116,7 +117,15 @@ impl Sha256 {
         self.state[7] = self.state[7].wrapping_add(h);
     }
 
-    pub fn finalize(mut self) -> String {
+    pub fn finalize(self) -> String {
+        let mut hex = String::with_capacity(64);
+        for b in self.finalize_bytes() {
+            hex.push_str(&format!("{:02x}", b));
+        }
+        hex
+    }
+
+    pub fn finalize_bytes(mut self) -> [u8; 32] {
         let bit_len = self.total_len * 8;
         self.buffer[self.buf_len] = 0x80;
         self.buf_len += 1;
@@ -135,12 +144,75 @@ impl Sha256 {
         self.buffer[56..64].copy_from_slice(&bit_len.to_be_bytes());
         self.process_block();
 
-        let mut hex = String::with_capacity(64);
-        for &val in &self.state {
-            hex.push_str(&format!("{:08x}", val));
+        let mut out = [0u8; 32];
+        for (i, val) in self.state.iter().enumerate() {
+            out[i * 4..i * 4 + 4].copy_from_slice(&val.to_be_bytes());
         }
-        hex
+        out
     }
+}
+
+/// HMAC-SHA256 (RFC 2104).
+pub fn hmac_sha256(key: &[u8], msg: &[u8]) -> [u8; 32] {
+    let (inner, outer) = hmac_keyed(key);
+    hmac_finish(&inner, &outer, msg)
+}
+
+/// HMAC-SHA256 hashers with the padded key already absorbed (one block each), so repeated
+/// HMACs under one key (PBKDF2) cost two compressions per message instead of four.
+fn hmac_keyed(key: &[u8]) -> (Sha256, Sha256) {
+    let mut k = [0u8; 64];
+    if key.len() > 64 {
+        let mut h = Sha256::new();
+        h.update(key);
+        k[..32].copy_from_slice(&h.finalize_bytes());
+    } else {
+        k[..key.len()].copy_from_slice(key);
+    }
+    let mut inner = Sha256::new();
+    inner.update(&k.map(|b| b ^ 0x36));
+    let mut outer = Sha256::new();
+    outer.update(&k.map(|b| b ^ 0x5c));
+    (inner, outer)
+}
+
+fn hmac_finish(inner: &Sha256, outer: &Sha256, msg: &[u8]) -> [u8; 32] {
+    let mut i = inner.clone();
+    i.update(msg);
+    let mut o = outer.clone();
+    o.update(&i.finalize_bytes());
+    o.finalize_bytes()
+}
+
+/// PBKDF2-HMAC-SHA256 (RFC 8018), `out_len` bytes of derived key.
+pub fn pbkdf2_sha256(password: &[u8], salt: &[u8], iterations: u32, out_len: usize) -> Vec<u8> {
+    let (inner, outer) = hmac_keyed(password);
+    let mut out = Vec::with_capacity(out_len);
+    let mut block = 1u32;
+    while out.len() < out_len {
+        let mut s = salt.to_vec();
+        s.extend_from_slice(&block.to_be_bytes());
+        let mut u = hmac_finish(&inner, &outer, &s);
+        let mut t = u;
+        for _ in 1..iterations {
+            u = hmac_finish(&inner, &outer, &u);
+            for (a, b) in t.iter_mut().zip(u.iter()) {
+                *a ^= b;
+            }
+        }
+        out.extend_from_slice(&t);
+        block += 1;
+    }
+    out.truncate(out_len);
+    out
+}
+
+/// Constant-time equality: a length mismatch fails, equal lengths are compared without early exit.
+pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
 pub fn digest(data: &[u8]) -> String {
@@ -167,5 +239,36 @@ mod tests {
             digest(b"hello world"),
             "b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9"
         );
+    }
+
+    fn hex(b: &[u8]) -> String {
+        b.iter().map(|x| format!("{:02x}", x)).collect()
+    }
+
+    #[test]
+    fn test_hmac_sha256_rfc4231_case1() {
+        assert_eq!(
+            hex(&hmac_sha256(&[0x0b; 20], b"Hi There")),
+            "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"
+        );
+    }
+
+    #[test]
+    fn test_pbkdf2_sha256_vectors() {
+        assert_eq!(
+            hex(&pbkdf2_sha256(b"password", b"salt", 1, 32)),
+            "120fb6cffcf8b32c43e7225256c4f837a86548c92ccc35480805987cb70be17b"
+        );
+        assert_eq!(
+            hex(&pbkdf2_sha256(b"password", b"salt", 4096, 32)),
+            "c5e478d59288c841aa530db6845c4c8d962893a001ce4e11a4963873aa98134a"
+        );
+    }
+
+    #[test]
+    fn test_ct_eq() {
+        assert!(ct_eq(b"abc", b"abc"));
+        assert!(!ct_eq(b"abc", b"abd"));
+        assert!(!ct_eq(b"abc", b"ab"));
     }
 }

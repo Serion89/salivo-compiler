@@ -117,3 +117,36 @@ func main() -> int {
 ### Law 7: Automatic Terminal Flushing
 - All interactive console output (`out`, `outln`) guarantees `stdout` flushing before terminal input (`in()`).
 
+
+---
+
+## 5. Total Functions (`total func`)
+
+A function marked `total` is a compile error (SEM085) if any path in it can panic:
+
+```salivo
+total func safeDiv(a: int, b: int) -> Result<int, string> {
+    let q = checkedDiv(a, b);
+    if (q.is_some) { return ok<int, string>(q.value); }
+    return err<int, string>("division by zero");
+}
+```
+
+`total` is a keyword only directly before `func` (`pub total func`, and methods in an `impl`). A variable, field or function named `total` is an ordinary name.
+
+**The check is a whitelist.** A total function may use: float arithmetic, comparisons, bit operations and shifts, bool logic, string `+` and templates, `if`, `match`, loops, recursion, `?`, struct, enum, `Option` and `Result` constructors, and calls of other total functions. Anything else is an error that names the operation and says what to use instead:
+
+| Rejected | Use instead |
+| :--- | :--- |
+| int `+ - *`, compound forms, unary `-` on an int | `checkedAdd`, `checkedSub`, `checkedMul` (return an `Option`), or `wrappingAdd`, `wrappingSub`, `wrappingMul` |
+| int `/ %` | `checkedDiv`, `checkedRem` |
+| `get`, `set`, slicing | `tryGet` (returns an `Option`) |
+| `panic`, `assert*`, `unwrap`, `:int` and other converters that can fail | return an `Option` or `Result`; `unwrapOr` |
+| a call of a function that is not total, an `extern`, a function value, a trait method on a type parameter | mark the callee `total` (it must then pass the check) |
+| an operand whose type is not certain | write the type on the binding |
+
+A value whose type has an `impl Drop` whose `drop` is not `total` also makes the function non-total. The std total functions are `min`, `max`, `clamp`, `len`, `veclen`, `isEmpty`, `tryGet`, `checkedAdd`, `checkedSub`, `checkedMul`, `checkedDiv`, `checkedRem`, the `wrapping*` family, and the `Option` and `Result` helpers such as `unwrapOr`, `isSome` and `isOk`.
+
+**What `total` does not promise.** Two limits are outside the promise: running out of memory (an allocation can fail), and a loop or recursion that never ends (the function does not return, and a runaway recursion overflows the stack). A total function never panics and does not abort on a bad input, but it can still run forever or run out of memory.
+
+A generic total function is checked for each type it is used with; one that is never called is not checked.

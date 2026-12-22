@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: FSL-1.1-ALv2
 use salivo_common::ed25519::{Ed25519PublicKey, Ed25519Signature};
-use salivo_common::sha256::Sha256;
+use salivo_common::secure::{from_hex, random_bytes, to_hex, write_private};
+use salivo_common::sha256::{ct_eq, pbkdf2_sha256, Sha256};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
@@ -158,10 +159,11 @@ pub fn atomic_write_file(dest_path: &Path, content: &[u8]) -> std::io::Result<()
     let tmp_path = parent.join(format!(".{}.tmp.{}_{}", file_stem, pid, nanos));
 
     {
-        let mut file = fs::File::create(&tmp_path)?;
-        file.write_all(content)?;
-        file.flush()?;
-        file.sync_all()?;
+        write_private(&tmp_path, content)?;
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&tmp_path)?
+            .sync_all()?;
     }
 
     if let Err(_e) = fs::rename(&tmp_path, dest_path) {
@@ -891,6 +893,54 @@ impl AuditLogsStore {
     }
 }
 
+const PBKDF2_ITERATIONS: u32 = 100_000;
+const PBKDF2_PREFIX: &str = "pbkdf2-sha256$";
+
+/// `pbkdf2-sha256$<iterations>$<salt hex>$<hash hex>` with a fresh random 16-byte salt.
+fn hash_password(pass: &str) -> String {
+    let salt = random_bytes::<16>();
+    let hash = pbkdf2_sha256(pass.as_bytes(), &salt, PBKDF2_ITERATIONS, 32);
+    format!(
+        "{}{}${}${}",
+        PBKDF2_PREFIX,
+        PBKDF2_ITERATIONS,
+        to_hex(&salt),
+        to_hex(&hash)
+    )
+}
+
+/// Checks `pass` against a stored hash. `None` = no match (including any unknown format),
+/// `Some(None)` = match, `Some(Some(h))` = match of a legacy unsalted SHA-256 hash; store `h` instead.
+fn verify_password(pass: &str, stored: &str) -> Option<Option<String>> {
+    if let Some(rest) = stored.strip_prefix(PBKDF2_PREFIX) {
+        let mut parts = rest.split('$');
+        let iterations = parts.next()?.parse::<u32>().ok().filter(|&i| i > 0)?;
+        let salt = from_hex(parts.next()?)?;
+        let want = from_hex(parts.next()?)?;
+        if parts.next().is_some() {
+            return None;
+        }
+        let got = pbkdf2_sha256(pass.as_bytes(), &salt, iterations, want.len());
+        return ct_eq(&got, &want).then_some(None);
+    }
+    if stored.len() == 64 && stored.bytes().all(|b| b.is_ascii_hexdigit()) {
+        let mut h = Sha256::new();
+        h.update(b"salivo_pass_salt:");
+        h.update(pass.as_bytes());
+        return ct_eq(
+            h.finalize().as_bytes(),
+            stored.to_ascii_lowercase().as_bytes(),
+        )
+        .then(|| Some(hash_password(pass)));
+    }
+    None
+}
+
+/// `salivo_token_` + 64 hex chars of 32 CSPRNG bytes.
+fn new_token() -> String {
+    format!("salivo_token_{}", to_hex(&random_bytes::<32>()))
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct UsersStore {
     pub users: Vec<RegistryUser>,
@@ -1567,7 +1617,10 @@ impl RegistryServer {
         let _user_lock = USERS_LOCK.lock().unwrap();
         let users = UsersStore::load(db_dir);
 
-        if let Some(user) = users.iter().find(|u| u.token == auth_token) {
+        if let Some(user) = users
+            .iter()
+            .find(|u| ct_eq(u.token.as_bytes(), auth_token.as_bytes()) && !u.token.is_empty())
+        {
             Ok(user.clone())
         } else {
             Err((
@@ -1595,37 +1648,53 @@ impl RegistryServer {
             }
         };
 
-        let raw_pass = req.password.as_deref().unwrap_or("default_pass");
-        let mut pwd_hasher = Sha256::new();
-        pwd_hasher.update(b"salivo_pass_salt:");
-        pwd_hasher.update(raw_pass.as_bytes());
-        let pass_hash = pwd_hasher.finalize();
+        let raw_pass = match req.password.as_deref() {
+            Some(p) if !p.trim().is_empty() => p.trim(),
+            _ => {
+                return (
+                    "400 Bad Request",
+                    b"{\"error\":\"password is required\"}".to_vec(),
+                    "application/json",
+                );
+            }
+        };
 
-        let mut tok_hasher = Sha256::new();
-        tok_hasher.update(req.username.as_bytes());
-        tok_hasher.update(pass_hash.as_bytes());
-        tok_hasher.update(
-            &std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos()
-                .to_be_bytes(),
-        );
-        let token = format!("salivo_token_{}", tok_hasher.finalize());
-
-        let _user_lock = USERS_LOCK.lock().unwrap();
-        let mut users = UsersStore::load(db_dir);
-
-        if let Some(user) = users.iter_mut().find(|u| u.username == req.username) {
-            if user.password_hash != pass_hash && user.password_hash != "hash" {
+        // Hash outside the users lock: PBKDF2 is slow on purpose.
+        let stored_hash = {
+            let _user_lock = USERS_LOCK.lock().unwrap();
+            UsersStore::load(db_dir)
+                .into_iter()
+                .find(|u| u.username == req.username)
+                .map(|u| u.password_hash)
+        };
+        let Some(stored_hash) = stored_hash else {
+            return (
+                "401 Unauthorized",
+                b"{\"error\":\"User does not exist. Please register first.\"}".to_vec(),
+                "application/json",
+            );
+        };
+        // Some(None) = matches, keep the hash; Some(Some(h)) = matches a legacy hash, store `h`.
+        let upgrade = match verify_password(raw_pass, &stored_hash) {
+            Some(upgrade) => upgrade,
+            None => {
                 return (
                     "401 Unauthorized",
                     b"{\"error\":\"Invalid password for user\"}".to_vec(),
                     "application/json",
                 );
             }
+        };
+        let token = new_token();
+
+        let _user_lock = USERS_LOCK.lock().unwrap();
+        let mut users = UsersStore::load(db_dir);
+
+        if let Some(user) = users.iter_mut().find(|u| u.username == req.username) {
             user.token = token.clone();
-            user.password_hash = pass_hash;
+            if let Some(new_hash) = upgrade {
+                user.password_hash = new_hash;
+            }
         } else {
             return (
                 "401 Unauthorized",
@@ -1694,22 +1763,8 @@ impl RegistryServer {
             }
         };
 
-        let mut pwd_hasher = Sha256::new();
-        pwd_hasher.update(b"salivo_pass_salt:");
-        pwd_hasher.update(raw_pass.as_bytes());
-        let pass_hash = pwd_hasher.finalize();
-
-        let mut tok_hasher = Sha256::new();
-        tok_hasher.update(req.username.as_bytes());
-        tok_hasher.update(pass_hash.as_bytes());
-        tok_hasher.update(
-            &std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos()
-                .to_be_bytes(),
-        );
-        let token = format!("salivo_token_{}", tok_hasher.finalize());
+        let pass_hash = hash_password(raw_pass);
+        let token = new_token();
 
         let _user_lock = USERS_LOCK.lock().unwrap();
         let mut users = UsersStore::load(db_dir);
@@ -4811,6 +4866,13 @@ impl RegistryServer {
     }
 
     pub fn get_or_create_registry_keypair(db_dir: &Path) -> salivo_common::ed25519::Ed25519Keypair {
+        Self::try_get_or_create_registry_keypair(db_dir)
+            .expect("failed to persist the registry federation key")
+    }
+
+    fn try_get_or_create_registry_keypair(
+        db_dir: &Path,
+    ) -> std::io::Result<salivo_common::ed25519::Ed25519Keypair> {
         let _guard = FEDERATION_LOCK.lock().unwrap();
         let key_file = db_dir.join("federation_key.json");
         if key_file.exists() {
@@ -4819,7 +4881,7 @@ impl RegistryServer {
                     if let Ok(keypair) =
                         salivo_common::ed25519::Ed25519Keypair::from_secret_hex(&seed_hex)
                     {
-                        return keypair;
+                        return Ok(keypair);
                     }
                 }
             }
@@ -4827,9 +4889,9 @@ impl RegistryServer {
         let keypair = salivo_common::ed25519::Ed25519Keypair::generate();
         let seed_hex = keypair.secret_key.to_hex();
         if let Ok(json) = serde_json::to_string(&seed_hex) {
-            let _ = fs::write(&key_file, json);
+            write_private(&key_file, json.as_bytes())?;
         }
-        keypair
+        Ok(keypair)
     }
 
     /// Records a replication event to the federation journal.
@@ -4870,7 +4932,8 @@ impl RegistryServer {
                     format!("Failed to serialize federation key: {}", e),
                 ))
             })?;
-            fs::write(&key_file, json).map_err(crate::diagnostics::CompilerError::IoError)?;
+            write_private(&key_file, json.as_bytes())
+                .map_err(crate::diagnostics::CompilerError::IoError)?;
             kp
         };
 
@@ -4880,7 +4943,20 @@ impl RegistryServer {
     }
 
     fn handle_federation_identity(db_dir: &Path) -> (&'static str, Vec<u8>, &'static str) {
-        let keypair = Self::get_or_create_registry_keypair(db_dir);
+        let keypair = match Self::try_get_or_create_registry_keypair(db_dir) {
+            Ok(k) => k,
+            Err(e) => {
+                let err_msg = format!(
+                    "{{\"error\":\"Failed to write federation key file: {}\"}}",
+                    e
+                );
+                return (
+                    "500 Internal Server Error",
+                    err_msg.into_bytes(),
+                    "application/json",
+                );
+            }
+        };
         let id_file = db_dir.join("registry_identity.json");
         let identity = if id_file.exists() {
             // FIX #9: If file exists but is corrupted, return 500 — do NOT silently create a new identity
@@ -4921,7 +4997,17 @@ impl RegistryServer {
                 "default",
             );
             if let Ok(json) = serde_json::to_string_pretty(&ident) {
-                let _ = fs::write(&id_file, json);
+                if let Err(e) = write_private(&id_file, json.as_bytes()) {
+                    let err_msg = format!(
+                        "{{\"error\":\"Failed to write registry identity file: {}\"}}",
+                        e
+                    );
+                    return (
+                        "500 Internal Server Error",
+                        err_msg.into_bytes(),
+                        "application/json",
+                    );
+                }
             }
             ident
         };

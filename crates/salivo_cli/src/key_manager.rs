@@ -23,7 +23,8 @@ impl KeyManager {
         let sec_path = dir.join(format!("{}.key", name));
         let pub_path = dir.join(format!("{}.pub", name));
 
-        fs::write(&sec_path, keypair.secret_key.to_hex()).map_err(CompilerError::IoError)?;
+        salivo_common::secure::write_private(&sec_path, keypair.secret_key.to_hex().as_bytes())
+            .map_err(CompilerError::IoError)?;
         fs::write(&pub_path, keypair.public_key.to_hex()).map_err(CompilerError::IoError)?;
 
         println!("   Generated Ed25519 keypair '{}'", name);

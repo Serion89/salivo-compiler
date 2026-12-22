@@ -2362,6 +2362,17 @@ long long salivo_c_file_is_open(long long handle) {
 }
 
 long long salivo_c_file_read(long long handle, char* buf, long long max_bytes) {
+    if (handle == -4) { /* standard input: returns what is there, never in the file table */
+        if (!buf || max_bytes <= 0) return 0;
+        if (max_bytes > 1073741824) max_bytes = 1073741824;
+#ifdef _WIN32
+        return (long long)_read(0, buf, (unsigned int)max_bytes);
+#else
+        ssize_t got;
+        do { got = read(0, buf, (size_t)max_bytes); } while (got < 0 && errno == EINTR);
+        return (long long)got;
+#endif
+    }
     salivo_file_settle(handle);
     if (handle < 1 || handle > MAX_FILES || !g_file_table[handle].is_active || !g_file_table[handle].fp) {
         return -1;
@@ -2377,6 +2388,12 @@ long long salivo_c_file_write(long long handle, const char* buf, long long count
         size_t err_written = fwrite(buf, 1, (size_t)count_bytes, stderr);
         fflush(stderr);
         return (long long)err_written;
+    }
+    if (handle == -3) { /* standard output, after what C stdio still buffers; -1 on error */
+        if (!buf || count_bytes <= 0) return 0;
+        size_t out_written = fwrite(buf, 1, (size_t)count_bytes, stdout);
+        if (fflush(stdout) != 0 || out_written == 0) return -1;
+        return (long long)out_written;
     }
     if (handle < 1 || handle > MAX_FILES || !g_file_table[handle].is_active || !g_file_table[handle].fp) {
         return -1;
@@ -2433,21 +2450,46 @@ long long salivo_c_file_eof(long long handle) {
     return 0;
 }
 
+/* 1 when path names the same file on disk as the open file f (also through a link) */
+static int salivo_c_same_file(FILE* f, const char* path) {
+    int same = 0;
+#ifdef _WIN32
+    FILE* g = fopen(path, "rb");
+    if (!g) return 0;
+    BY_HANDLE_FILE_INFORMATION a, b;
+    if (GetFileInformationByHandle((HANDLE)_get_osfhandle(_fileno(f)), &a) &&
+        GetFileInformationByHandle((HANDLE)_get_osfhandle(_fileno(g)), &b)) {
+        same = a.dwVolumeSerialNumber == b.dwVolumeSerialNumber && a.nFileIndexHigh == b.nFileIndexHigh &&
+               a.nFileIndexLow == b.nFileIndexLow;
+    }
+    fclose(g);
+#else
+    struct stat a, b;
+    if (fstat(fileno(f), &a) == 0 && stat(path, &b) == 0) same = a.st_dev == b.st_dev && a.st_ino == b.st_ino;
+#endif
+    return same;
+}
+
+/* 0, or -1 when either side cannot be opened, read or written completely. A file copied onto itself stays as it is:
+   opening it for writing would empty it before the first read. */
 long long salivo_c_file_copy(const char* src_path, const char* dest_path) {
     salivo_flush_dirty_files();
     if (!src_path || !dest_path) return -1;
     FILE* src = fopen(src_path, "rb");
     if (!src) return -1;
+    if (salivo_c_same_file(src, dest_path)) { fclose(src); return 0; }
     FILE* dest = fopen(dest_path, "wb");
     if (!dest) { fclose(src); return -1; }
     char buf[4096];
     size_t n;
+    long long r = 0;
     while ((n = fread(buf, 1, sizeof(buf), src)) > 0) {
-        fwrite(buf, 1, n, dest);
+        if (fwrite(buf, 1, n, dest) != n) { r = -1; break; }
     }
+    if (ferror(src)) r = -1;
     fclose(src);
-    fclose(dest);
-    return 0;
+    if (fclose(dest) != 0) r = -1;
+    return r;
 }
 
 long long salivo_system(const char* cmd) {

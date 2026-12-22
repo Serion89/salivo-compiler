@@ -1,0 +1,980 @@
+module salivosyntax.linter;
+
+><salivo.std.core::{Result, ok, err};
+><salivo.std.collections::{Vec, vecNew, push, get, set, veclen, HashMap, mapNew, put, has, lookupOr};
+><salivo.std.convert::{intstr};
+><salivo.std.fs::{pathExists};
+><salivo.std.json::{jsonString};
+><salivo.std.text::{byteAtUnchecked, findFrom, sliceUnchecked};
+><salivo.std.toml::{tomlParse, tomlFindTable1, tomlTableKeys, tomlGetStr, tomlGetInt, tomlGetBool};
+><salivosyntax.ast::{
+    AstProgram, ModuleBlockNode, ImportNode, StmtNode, ExprNode, PatNode,
+    ParamNode, EnumVariantNode, MethodDeclNode, FieldInitNode, MatchArmNode,
+    BlockNode, SpanRec,
+    STMT_FUNC, STMT_VAR, STMT_CONST, STMT_STRUCT, STMT_ENUM, STMT_TYPE_ALIAS,
+    STMT_TRAIT, STMT_IMPL, STMT_IF, STMT_WHILE, STMT_FOR, STMT_RETURN,
+    STMT_BREAK, STMT_CONTINUE, STMT_EXPR, STMT_BLOCK,
+    EXPR_BINARY, EXPR_UNARY, EXPR_LIT_INT, EXPR_LIT_FLOAT, EXPR_LIT_BOOL,
+    EXPR_LIT_CHAR, EXPR_LIT_STR, EXPR_IDENT, EXPR_CALL, EXPR_MEMBER,
+    EXPR_ASSIGN, EXPR_STRUCT_CTOR, EXPR_AWAIT, EXPR_MATCH,
+    BIN_EQ,
+    PAT_LIT_INT, PAT_LIT_FLOAT, PAT_LIT_BOOL, PAT_LIT_CHAR, PAT_LIT_STR,
+    PAT_IDENT, PAT_WILDCARD, PAT_STRUCT, PAT_TUPLE, PAT_ENUM, PAT_OR, PAT_RANGE
+};
+><salivosyntax.io_util::{readFileStr};
+><salivosyntax.lexer::{lexSource};
+><salivosyntax.parser::{parseTokens};
+
+pub const LINT_ALLOW = 0;
+pub const LINT_WARN = 1;
+pub const LINT_DENY = 2;
+
+pub struct LintConfig {
+    HashMap<string, int> rules;
+    int maxFunctionLength;
+    int maxNestingDepth;
+    bool enforceSnakeCase;
+    bool enforcePascalCase;
+    bool checkPubDocs;
+}
+
+pub struct LintDiag {
+    string ruleId;
+    int severity;
+    string file;
+    int line;
+    int column;
+    string message;
+    bool hasFix;
+    string suggestedFix;
+    string referenceUrl;
+}
+
+pub struct LintResult {
+    bool ok;
+    string parseError;
+    Vec<LintDiag> diags;
+}
+
+struct LintState {
+    LintConfig config;
+    AstProgram ast;
+    string source;
+    Vec<string> lines;
+    string fileName;
+    Vec<LintDiag> diags;
+}
+
+pub func defaultLintConfig() -> LintConfig {
+    let mut r = mapNew<string, int>();
+    r = put<string, int>(r, "correctness/unused_variable", LINT_WARN);
+    r = put<string, int>(r, "correctness/unused_parameter", LINT_WARN);
+    r = put<string, int>(r, "correctness/unused_import", LINT_WARN);
+    r = put<string, int>(r, "correctness/dead_code", LINT_WARN);
+    r = put<string, int>(r, "correctness/unreachable_code", LINT_WARN);
+    r = put<string, int>(r, "correctness/duplicate_match_arm", LINT_WARN);
+    r = put<string, int>(r, "correctness/redundant_condition", LINT_WARN);
+    r = put<string, int>(r, "correctness/suspicious_assignment", LINT_WARN);
+
+    r = put<string, int>(r, "style/naming_convention", LINT_WARN);
+    r = put<string, int>(r, "style/import_ordering", LINT_WARN);
+    r = put<string, int>(r, "style/long_function", LINT_WARN);
+    r = put<string, int>(r, "style/deep_nesting", LINT_WARN);
+    r = put<string, int>(r, "style/redundant_parentheses", LINT_WARN);
+
+    r = put<string, int>(r, "performance/unnecessary_clone", LINT_WARN);
+    r = put<string, int>(r, "performance/repeated_allocation", LINT_WARN);
+
+    r = put<string, int>(r, "async/missing_await", LINT_WARN);
+    r = put<string, int>(r, "async/unused_async_result", LINT_WARN);
+    r = put<string, int>(r, "async/blocking_in_async", LINT_WARN);
+
+    r = put<string, int>(r, "api/incorrect_visibility", LINT_WARN);
+    r = put<string, int>(r, "api/deprecated_api", LINT_WARN);
+
+    r = put<string, int>(r, "doc/missing_pub_doc", LINT_WARN);
+
+    return LintConfig {
+        rules: r,
+        maxFunctionLength: 50,
+        maxNestingDepth: 4,
+        enforceSnakeCase: true,
+        enforcePascalCase: true,
+        checkPubDocs: true,
+    };
+}
+
+func lintParseSeverity(s: string) -> int {
+    if (s == "allow") { return LINT_ALLOW; }
+    if (s == "warn") { return LINT_WARN; }
+    if (s == "deny") { return LINT_DENY; }
+    return 0 - 1;
+}
+
+/// Loads `salivolint.toml` matching Rust `toml::from_str::<LinterConfig>`:
+/// all required fields must be present with matching types, otherwise defaults.
+pub func loadLintConfig(path: string) -> LintConfig {
+    let def = defaultLintConfig();
+    if (!pathExists(path)) { return def; }
+    let r = readFileStr(path);
+    if (!r.is_ok) { return def; }
+    let pr = tomlParse(r.value);
+    if (!pr.is_ok) { return def; }
+    let doc = pr.value;
+    let maxFn = tomlGetInt(doc, 0, "max_function_length");
+    let maxNest = tomlGetInt(doc, 0, "max_nesting_depth");
+    let eSnake = tomlGetBool(doc, 0, "enforce_snake_case");
+    let ePascal = tomlGetBool(doc, 0, "enforce_pascal_case");
+    let cDocs = tomlGetBool(doc, 0, "check_pub_docs");
+    let rt = tomlFindTable1(doc, "rules");
+    if (rt < 0 || !maxFn.is_some || !maxNest.is_some || !eSnake.is_some || !ePascal.is_some || !cDocs.is_some) {
+        return def;
+    }
+    if (maxFn.value < 0 || maxNest.value < 0) {
+        return def;
+    }
+    let mut rules = mapNew<string, int>();
+    let keys = tomlTableKeys(doc, rt);
+    let nk = veclen<string>(keys);
+    let mut i = 0;
+    while (i < nk) {
+        let k = get<string>(keys, i);
+        let sv = tomlGetStr(doc, rt, k);
+        if (!sv.is_some) { return def; }
+        let code = lintParseSeverity(sv.value);
+        if (code < 0) { return def; }
+        rules = put<string, int>(rules, k, code);
+        i = i + 1;
+    }
+    return LintConfig {
+        rules: rules,
+        maxFunctionLength: maxFn.value,
+        maxNestingDepth: maxNest.value,
+        enforceSnakeCase: eSnake.value,
+        enforcePascalCase: ePascal.value,
+        checkPubDocs: cDocs.value,
+    };
+}
+
+pub func lintGetSeverity(cfg: LintConfig, ruleId: string) -> int {
+    return lookupOr<string, int>(cfg.rules, ruleId, LINT_WARN);
+}
+
+pub func lintSeverityJson(sev: int) -> string {
+    if (sev == LINT_DENY) { return "deny"; }
+    if (sev == LINT_ALLOW) { return "allow"; }
+    return "warn";
+}
+
+pub func lintSeverityText(sev: int) -> string {
+    if (sev == LINT_DENY) { return "error"; }
+    if (sev == LINT_ALLOW) { return "allow"; }
+    return "warning";
+}
+
+/// Splits text like Rust `str::lines()`.
+func lintSplitLines(s: string) -> Vec<string> {
+    let mut out = vecNew<string>();
+    let n = len(s);
+    if (n == 0) { return out; }
+    let mut start = 0;
+    let mut i = 0;
+    while (i < n) {
+        if (byteAtUnchecked(s, i) == 10) {
+            let mut end = i;
+            if (end > start && byteAtUnchecked(s, end - 1) == 13) {
+                end = end - 1;
+            }
+            out = push<string>(out, sliceUnchecked(s, start, end));
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    if (start < n) {
+        out = push<string>(out, sliceUnchecked(s, start, n));
+    }
+    return out;
+}
+
+func lintTrimStr(s: string) -> string {
+    let n = len(s);
+    let mut a = 0;
+    while (a < n) {
+        let b = byteAtUnchecked(s, a);
+        if (b == 32 || b == 9 || b == 13 || b == 10) { a = a + 1; } else { break; }
+    }
+    let mut c = n;
+    while (c > a) {
+        let b = byteAtUnchecked(s, c - 1);
+        if (b == 32 || b == 9 || b == 13 || b == 10) { c = c - 1; } else { break; }
+    }
+    return slice(s, a, c);
+}
+
+func lintReplaceSlash(s: string) -> string {
+    let n = len(s);
+    let mut out = "";
+    let mut start = 0;
+    let mut i = 0;
+    while (i < n) {
+        if (byteAtUnchecked(s, i) == 47) {
+            out = out + slice(s, start, i) + "_";
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    return out + slice(s, start, n);
+}
+
+func lintStrLess(a: string, b: string) -> bool {
+    let na = len(a);
+    let nb = len(b);
+    let mut m = na;
+    if (nb < m) { m = nb; }
+    let mut i = 0;
+    while (i < m) {
+        let ba = byteAtUnchecked(a, i);
+        let bb = byteAtUnchecked(b, i);
+        if (ba != bb) { return ba < bb; }
+        i = i + 1;
+    }
+    return na < nb;
+}
+
+func lintIsUpper(b: int) -> bool { return b >= 65 && b <= 90; }
+func lintIsLower(b: int) -> bool { return b >= 97 && b <= 122; }
+
+func lintIsSnakeCase(s: string) -> bool {
+    let n = len(s);
+    if (n == 0 || byteAtUnchecked(s, 0) == 95) { return true; }
+    let mut i = 0;
+    while (i < n) {
+        let b = byteAtUnchecked(s, i);
+        if (lintIsUpper(b) || b == 45) { return false; }
+        i = i + 1;
+    }
+    return true;
+}
+
+func lintIsPascalCase(s: string) -> bool {
+    let n = len(s);
+    if (n == 0) { return true; }
+    if (!lintIsUpper(byteAtUnchecked(s, 0))) { return false; }
+    let mut i = 0;
+    while (i < n) {
+        let b = byteAtUnchecked(s, i);
+        if (b == 95 || b == 45) { return false; }
+        i = i + 1;
+    }
+    return true;
+}
+
+func lintIsScreamingSnakeCase(s: string) -> bool {
+    let n = len(s);
+    if (n == 0) { return true; }
+    let mut i = 0;
+    while (i < n) {
+        let b = byteAtUnchecked(s, i);
+        if (lintIsLower(b) || b == 45) { return false; }
+        i = i + 1;
+    }
+    return true;
+}
+
+func lintHasLeadingDoc(lines: Vec<string>, itemLine: int) -> bool {
+    if (itemLine <= 1) { return false; }
+    let idx = itemLine - 2;
+    if (idx < veclen<string>(lines)) {
+        let prev = lintTrimStr(get<string>(lines, idx));
+        return startswith(prev, "///") || startswith(prev, "/**");
+    }
+    return false;
+}
+
+func lintAddDiag(st: LintState, ruleId: string, line: int, col: int, message: string, hasFix: bool, fix: string) -> LintState {
+    let sev = lintGetSeverity(st.config, ruleId);
+    if (sev == LINT_ALLOW) { return st; }
+    st.diags = push<LintDiag>(st.diags, LintDiag {
+        ruleId: ruleId,
+        severity: sev,
+        file: st.fileName,
+        line: line,
+        column: col,
+        message: message,
+        hasFix: hasFix,
+        suggestedFix: fix,
+        referenceUrl: "https://salivo.dev/docs/lints/" + lintReplaceSlash(ruleId),
+    });
+    return st;
+}
+
+/// Expands raw import span text (`><a.b::{x, y};` or `><a.b;`) into individual dot-joined paths
+/// matching Rust's parser (which emits one `ImportDecl` per item inside `{...}`).
+func lintExtractImportPaths(src: string, sp: SpanRec) -> Vec<string> {
+    let mut out = vecNew<string>();
+    let mut st = sp.start;
+    let mut en = sp.end;
+    if (st < 0) { st = 0; }
+    if (en > len(src)) { en = len(src); }
+    let raw = lintTrimStr(slice(src, st, en));
+    let mut pos = 0;
+    let n = len(raw);
+    if (n >= 2 && byteAtUnchecked(raw, 0) == 62 && byteAtUnchecked(raw, 1) == 60) {
+        pos = 2;
+    } else if (n >= 6 && slice(raw, 0, 6) == "import") {
+        pos = 6;
+    }
+    let mut base = "";
+    let mut cur = "";
+    let mut hasBrace = false;
+    while (pos < n) {
+        let b = byteAtUnchecked(raw, pos);
+        if (b == 123) { hasBrace = true; pos = pos + 1; break; }
+        if (b == 58) {
+            let t = lintTrimStr(cur);
+            if (t != "") {
+                if (base != "") { base = base + "."; }
+                base = base + t;
+            }
+            cur = "";
+            pos = pos + 1;
+            if (pos < n && byteAtUnchecked(raw, pos) == 58) { pos = pos + 1; }
+            while (pos < n) {
+                let wb = byteAtUnchecked(raw, pos);
+                if (wb == 32 || wb == 9 || wb == 13 || wb == 10) { pos = pos + 1; } else { break; }
+            }
+            if (pos < n && byteAtUnchecked(raw, pos) == 123) { hasBrace = true; pos = pos + 1; }
+            break;
+        }
+        if (b == 59) { break; }
+        if (b == 46) {
+            let t = lintTrimStr(cur);
+            if (t != "") {
+                if (base != "") { base = base + "."; }
+                base = base + t;
+            }
+            cur = "";
+        } else if (b == 32 || b == 9 || b == 13 || b == 10) {
+            let t = lintTrimStr(cur);
+            if (t != "") {
+                let mut next = pos;
+                while (next < n) {
+                    let nb = byteAtUnchecked(raw, next);
+                    if (nb == 32 || nb == 9 || nb == 13 || nb == 10) { next = next + 1; } else { break; }
+                }
+                if (next < n && byteAtUnchecked(raw, next) != 46) {
+                    if (base != "") { base = base + "."; }
+                    base = base + t;
+                    cur = "";
+                    let nb2 = byteAtUnchecked(raw, next);
+                    if (nb2 == 58) { pos = next; continue; }
+                    break;
+                }
+            }
+        } else {
+            cur = cur + slice(raw, pos, pos + 1);
+        }
+        pos = pos + 1;
+    }
+    let tail = lintTrimStr(cur);
+    if (tail != "") {
+        if (base != "") { base = base + "."; }
+        base = base + tail;
+    }
+    if (!hasBrace) {
+        if (base != "") { out = push<string>(out, base); }
+        return out;
+    }
+    let mut item = "";
+    while (pos < n) {
+        let b = byteAtUnchecked(raw, pos);
+        if (b == 44 || b == 125) {
+            let it = lintTrimStr(item);
+            if (it != "") {
+                // Handle `foo as bar`: keep `foo`
+                let spIdx = findFrom(it, " ", 0);
+                let mut cleanIt = it;
+                if (spIdx > 0) { cleanIt = slice(it, 0, spIdx); }
+                if (cleanIt != "") {
+                    if (base != "") { out = push<string>(out, base + "." + cleanIt); }
+                    else { out = push<string>(out, cleanIt); }
+                }
+            }
+            item = "";
+            if (b == 125) { break; }
+        } else if (b != 32 && b != 9 && b != 13 && b != 10) {
+            item = item + slice(raw, pos, pos + 1);
+        } else if (item != "" && !endswith(item, " ")) {
+            item = item + " ";
+        }
+        pos = pos + 1;
+    }
+    return out;
+}
+
+func lintCheckImports(st: LintState, mod: ModuleBlockNode) -> LintState {
+    let ast = st.ast;
+    let mut hasPrev = false;
+    let mut prevPath = "";
+    let mut seen = mapNew<string, bool>();
+    let mut i = 0;
+    while (i < mod.importsLen) {
+        let impIdx = get<int>(ast.intPool, mod.importsStart + i);
+        let imp = get<ImportNode>(ast.imports, impIdx);
+        let paths = lintExtractImportPaths(st.source, imp.span);
+        let np = veclen<string>(paths);
+        let mut j = 0;
+        while (j < np) {
+            let pathStr = get<string>(paths, j);
+            if (has<string, bool>(seen, pathStr)) {
+                st = lintAddDiag(
+                    st,
+                    "correctness/unused_import",
+                    imp.span.line,
+                    imp.span.col,
+                    "Duplicate import of '" + pathStr + "'",
+                    true,
+                    "Remove redundant import '" + pathStr + "'"
+                );
+            } else {
+                seen = put<string, bool>(seen, pathStr, true);
+            }
+            if (hasPrev && lintStrLess(pathStr, prevPath)) {
+                st = lintAddDiag(
+                    st,
+                    "style/import_ordering",
+                    imp.span.line,
+                    imp.span.col,
+                    "Import '" + pathStr + "' is not alphabetically sorted after '" + prevPath + "'",
+                    true,
+                    "Sort import statements alphabetically"
+                );
+            }
+            hasPrev = true;
+            prevPath = pathStr;
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    return st;
+}
+
+func lintStmtSpan(ast: AstProgram, s: StmtNode) -> SpanRec {
+    if (s.kind == STMT_EXPR && s.exprId >= 0) {
+        return get<ExprNode>(ast.exprs, s.exprId).span;
+    }
+    return s.span;
+}
+
+// Matches Rust `format!("{:?}", arm.pattern)` including Span so parity with Rust linter.rs:542 holds.
+func lintPatDebugKey(ast: AstProgram, patId: int) -> string {
+    let p = get<PatNode>(ast.pats, patId);
+    let sp = "@" + intstr(p.span.start) + ":" + intstr(p.span.end);
+    if (p.kind == PAT_LIT_INT || p.kind == PAT_LIT_FLOAT || p.kind == PAT_LIT_BOOL ||
+        p.kind == PAT_LIT_CHAR || p.kind == PAT_LIT_STR) {
+        return "Lit(" + intstr(p.kind) + ":" + p.name + sp + ")";
+    }
+    if (p.kind == PAT_IDENT) { return "Ident(" + p.name + sp + ")"; }
+    if (p.kind == PAT_WILDCARD) { return "Wildcard(" + sp + ")"; }
+    if (p.kind == PAT_STRUCT) { return "Struct(" + p.name + sp + ")"; }
+    if (p.kind == PAT_TUPLE) { return "Tuple(" + intstr(p.listLen) + sp + ")"; }
+    if (p.kind == PAT_ENUM) { return "Enum(" + p.enumName + "::" + p.name + sp + ")"; }
+    if (p.kind == PAT_OR) { return "Or(" + intstr(p.listLen) + sp + ")"; }
+    if (p.kind == PAT_RANGE) { return "Range(" + sp + ")"; }
+    return "Pat(" + intstr(p.kind) + sp + ")";
+}
+
+func lintCheckExpr(st: LintState, exprId: int, inAsync: bool) -> LintState {
+    if (exprId < 0) { return st; }
+    let ast = st.ast;
+    let e = get<ExprNode>(ast.exprs, exprId);
+    let k = e.kind;
+    if (k == EXPR_BINARY) {
+        st = lintCheckExpr(st, e.leftId, inAsync);
+        st = lintCheckExpr(st, e.rightId, inAsync);
+        if (e.op == BIN_EQ) {
+            let l = get<ExprNode>(ast.exprs, e.leftId);
+            let r = get<ExprNode>(ast.exprs, e.rightId);
+            if (l.kind == EXPR_IDENT && r.kind == EXPR_IDENT && l.text == r.text) {
+                st = lintAddDiag(
+                    st,
+                    "correctness/redundant_condition",
+                    e.span.line,
+                    e.span.col,
+                    "Self-comparison of identifier '" + l.text + "' is always true",
+                    true,
+                    "Remove redundant self-comparison"
+                );
+            }
+        }
+        return st;
+    }
+    if (k == EXPR_UNARY) {
+        return lintCheckExpr(st, e.leftId, inAsync);
+    }
+    if (k == EXPR_CALL) {
+        st = lintCheckExpr(st, e.leftId, inAsync);
+        let mut i = 0;
+        while (i < e.listLen) {
+            let argId = get<int>(ast.intPool, e.listStart + i);
+            st = lintCheckExpr(st, argId, inAsync);
+            i = i + 1;
+        }
+        let callee = get<ExprNode>(ast.exprs, e.leftId);
+        if (inAsync && callee.kind == EXPR_MEMBER) {
+            if (callee.text == "file_read_sync" || callee.text == "file_write_sync" || callee.text == "thread_sleep") {
+                let obj = get<ExprNode>(ast.exprs, callee.leftId);
+                let mut objName = "expr";
+                if (obj.kind == EXPR_IDENT) { objName = obj.text; }
+                st = lintAddDiag(
+                    st,
+                    "async/blocking_in_async",
+                    e.span.line,
+                    e.span.col,
+                    "Synchronous blocking operation '" + objName + "." + callee.text + "' invoked inside async context",
+                    true,
+                    "Use non-blocking async operations instead"
+                );
+            }
+        }
+        if (callee.kind == EXPR_IDENT) {
+            if (findFrom(callee.text, "deprecated", 0) >= 0 || startswith(callee.text, "legacy_")) {
+                st = lintAddDiag(
+                    st,
+                    "api/deprecated_api",
+                    e.span.line,
+                    e.span.col,
+                    "Call to deprecated API '" + callee.text + "'",
+                    true,
+                    "Replace deprecated function with modern API equivalent"
+                );
+            }
+        }
+        return st;
+    }
+    if (k == EXPR_MATCH) {
+        st = lintCheckExpr(st, e.leftId, inAsync);
+        let mut seen = mapNew<string, bool>();
+        let mut i = 0;
+        while (i < e.listLen) {
+            let armIdx = get<int>(ast.intPool, e.listStart + i);
+            let arm = get<MatchArmNode>(ast.matchArms, armIdx);
+            let key = lintPatDebugKey(ast, arm.patId);
+            if (has<string, bool>(seen, key)) {
+                st = lintAddDiag(
+                    st,
+                    "correctness/duplicate_match_arm",
+                    arm.span.line,
+                    arm.span.col,
+                    "Duplicate pattern match arm detected",
+                    true,
+                    "Remove duplicate match arm"
+                );
+            } else {
+                seen = put<string, bool>(seen, key, true);
+            }
+            st = lintCheckExpr(st, arm.bodyExprId, inAsync);
+            i = i + 1;
+        }
+        return st;
+    }
+    if (k == EXPR_ASSIGN) {
+        st = lintCheckExpr(st, e.leftId, inAsync);
+        return lintCheckExpr(st, e.rightId, inAsync);
+    }
+    if (k == EXPR_MEMBER) {
+        return lintCheckExpr(st, e.leftId, inAsync);
+    }
+    if (k == EXPR_STRUCT_CTOR) {
+        let mut i = 0;
+        while (i < e.listLen) {
+            let fiIdx = get<int>(ast.intPool, e.listStart + i);
+            let fi = get<FieldInitNode>(ast.fieldInits, fiIdx);
+            st = lintCheckExpr(st, fi.exprId, inAsync);
+            i = i + 1;
+        }
+        return st;
+    }
+    if (k == EXPR_AWAIT) {
+        return lintCheckExpr(st, e.leftId, inAsync);
+    }
+    return st;
+}
+
+func lintCheckBlock(st: LintState, blockId: int, nesting: int, inAsync: bool) -> LintState {
+    if (blockId < 0) { return st; }
+    let ast = st.ast;
+    let blk = get<BlockNode>(ast.blocks, blockId);
+    let mut returned = false;
+    let mut i = 0;
+    while (i < blk.stmtsLen) {
+        let stmtId = get<int>(ast.intPool, blk.stmtsStart + i);
+        let s = get<StmtNode>(ast.stmts, stmtId);
+        if (returned) {
+            let sp = lintStmtSpan(ast, s);
+            st = lintAddDiag(
+                st,
+                "correctness/dead_code",
+                sp.line,
+                sp.col,
+                "Unreachable statement following `return`, `break`, or `continue`",
+                true,
+                "Remove unreachable dead code"
+            );
+        }
+        st = lintCheckStmt(st, stmtId, nesting, inAsync);
+        if (s.kind == STMT_RETURN || s.kind == STMT_BREAK || s.kind == STMT_CONTINUE) {
+            returned = true;
+        }
+        i = i + 1;
+    }
+    return st;
+}
+
+func lintCheckStmt(st: LintState, stmtId: int, nesting: int, inAsync: bool) -> LintState {
+    if (stmtId < 0) { return st; }
+    let ast = st.ast;
+    let s = get<StmtNode>(ast.stmts, stmtId);
+    if (nesting > st.config.maxNestingDepth) {
+        let sp = lintStmtSpan(ast, s);
+        st = lintAddDiag(
+            st,
+            "style/deep_nesting",
+            sp.line,
+            sp.col,
+            "Block nesting level (" + intstr(nesting) + ") exceeds maximum threshold (" + intstr(st.config.maxNestingDepth) + ")",
+            true,
+            "Refactor logic into helper functions to reduce nesting depth"
+        );
+    }
+    let k = s.kind;
+    if (k == STMT_FUNC) {
+        if (st.config.enforceSnakeCase && !lintIsSnakeCase(s.name)) {
+            st = lintAddDiag(
+                st,
+                "style/naming_convention",
+                s.span.line,
+                s.span.col,
+                "Function name '" + s.name + "' should use snake_case",
+                true,
+                "Rename '" + s.name + "' to snake_case"
+            );
+        }
+        if (s.hasPub && st.config.checkPubDocs && !lintHasLeadingDoc(st.lines, s.span.line)) {
+            st = lintAddDiag(
+                st,
+                "doc/missing_pub_doc",
+                s.span.line,
+                s.span.col,
+                "Public function '" + s.name + "' is missing a leading documentation comment (`///`)",
+                true,
+                "Add documentation comment `/// ...` above `pub func " + s.name + "`"
+            );
+        }
+        let mut lineCount = 1;
+        if (s.blockId >= 0) {
+            let blk = get<BlockNode>(ast.blocks, s.blockId);
+            if (blk.stmtsLen > 0) {
+                let lastId = get<int>(ast.intPool, blk.stmtsStart + blk.stmtsLen - 1);
+                let lastSp = lintStmtSpan(ast, get<StmtNode>(ast.stmts, lastId));
+                let mut diff = lastSp.line - s.span.line;
+                if (diff < 0) { diff = 0; }
+                lineCount = diff + 1;
+            }
+        }
+        if (lineCount > st.config.maxFunctionLength) {
+            st = lintAddDiag(
+                st,
+                "style/long_function",
+                s.span.line,
+                s.span.col,
+                "Function '" + s.name + "' length (" + intstr(lineCount) + " lines) exceeds maximum allowed (" + intstr(st.config.maxFunctionLength) + " lines)",
+                true,
+                "Extract code blocks into smaller helper functions"
+            );
+        }
+        let mut i = 0;
+        while (i < s.paramsLen) {
+            let pIdx = get<int>(ast.intPool, s.paramsStart + i);
+            let p = get<ParamNode>(ast.params, pIdx);
+            if (st.config.enforceSnakeCase && !lintIsSnakeCase(p.name)) {
+                st = lintAddDiag(
+                    st,
+                    "style/naming_convention",
+                    p.span.line,
+                    p.span.col,
+                    "Parameter name '" + p.name + "' should use snake_case",
+                    true,
+                    "Rename parameter to snake_case"
+                );
+            }
+            i = i + 1;
+        }
+        return lintCheckBlock(st, s.blockId, nesting + 1, s.isAsync);
+    }
+    if (k == STMT_VAR) {
+        if (st.config.enforceSnakeCase && !lintIsSnakeCase(s.name) && !startswith(s.name, "_")) {
+            st = lintAddDiag(
+                st,
+                "style/naming_convention",
+                s.span.line,
+                s.span.col,
+                "Variable name '" + s.name + "' should use snake_case",
+                true,
+                "Rename '" + s.name + "' to snake_case or prefix with '_'"
+            );
+        }
+        if (s.exprId >= 0) {
+            st = lintCheckExpr(st, s.exprId, false);
+            let init = get<ExprNode>(ast.exprs, s.exprId);
+            if (init.kind == EXPR_IDENT && init.text == s.name) {
+                st = lintAddDiag(
+                    st,
+                    "correctness/suspicious_assignment",
+                    s.span.line,
+                    s.span.col,
+                    "Suspicious self-assignment of variable '" + s.name + "'",
+                    true,
+                    "Remove redundant self-assignment"
+                );
+            }
+        }
+        return st;
+    }
+    if (k == STMT_CONST) {
+        if (!lintIsScreamingSnakeCase(s.name)) {
+            st = lintAddDiag(
+                st,
+                "style/naming_convention",
+                s.span.line,
+                s.span.col,
+                "Constant name '" + s.name + "' should use SCREAMING_SNAKE_CASE",
+                true,
+                "Rename '" + s.name + "' to uppercase SCREAMING_SNAKE_CASE"
+            );
+        }
+        return lintCheckExpr(st, s.exprId, false);
+    }
+    if (k == STMT_STRUCT) {
+        if (st.config.enforcePascalCase && !lintIsPascalCase(s.name)) {
+            st = lintAddDiag(
+                st,
+                "style/naming_convention",
+                s.span.line,
+                s.span.col,
+                "Struct name '" + s.name + "' should use PascalCase",
+                true,
+                "Rename struct '" + s.name + "' to PascalCase"
+            );
+        }
+        if (s.hasPub && st.config.checkPubDocs && !lintHasLeadingDoc(st.lines, s.span.line)) {
+            st = lintAddDiag(
+                st,
+                "doc/missing_pub_doc",
+                s.span.line,
+                s.span.col,
+                "Public struct '" + s.name + "' is missing a leading documentation comment (`///`)",
+                true,
+                "Add documentation comment `/// ...` above `pub struct " + s.name + "`"
+            );
+        }
+        return st;
+    }
+    if (k == STMT_ENUM) {
+        if (st.config.enforcePascalCase && !lintIsPascalCase(s.name)) {
+            st = lintAddDiag(
+                st,
+                "style/naming_convention",
+                s.span.line,
+                s.span.col,
+                "Enum name '" + s.name + "' should use PascalCase",
+                true,
+                "Rename enum '" + s.name + "' to PascalCase"
+            );
+        }
+        let mut i = 0;
+        while (i < s.paramsLen) {
+            let evIdx = get<int>(ast.intPool, s.paramsStart + i);
+            let ev = get<EnumVariantNode>(ast.enumVariants, evIdx);
+            if (st.config.enforcePascalCase && !lintIsPascalCase(ev.name)) {
+                st = lintAddDiag(
+                    st,
+                    "style/naming_convention",
+                    ev.span.line,
+                    ev.span.col,
+                    "Enum variant '" + ev.name + "' should use PascalCase",
+                    true,
+                    "Rename variant '" + ev.name + "' to PascalCase"
+                );
+            }
+            i = i + 1;
+        }
+        return st;
+    }
+    if (k == STMT_TRAIT) {
+        if (st.config.enforcePascalCase && !lintIsPascalCase(s.name)) {
+            st = lintAddDiag(
+                st,
+                "style/naming_convention",
+                s.span.line,
+                s.span.col,
+                "Trait name '" + s.name + "' should use PascalCase",
+                true,
+                "Rename trait '" + s.name + "' to PascalCase"
+            );
+        }
+        return st;
+    }
+    if (k == STMT_IMPL) {
+        let mut i = 0;
+        while (i < s.paramsLen) {
+            let mdIdx = get<int>(ast.intPool, s.paramsStart + i);
+            let m = get<MethodDeclNode>(ast.methodDecls, mdIdx);
+            st = lintCheckBlock(st, m.bodyBlockId, nesting + 1, m.isAsync);
+            i = i + 1;
+        }
+        return st;
+    }
+    if (k == STMT_IF) {
+        if (s.exprId >= 0) {
+            let cond = get<ExprNode>(ast.exprs, s.exprId);
+            if (cond.kind == EXPR_LIT_BOOL) {
+                if (cond.flag) {
+                    st = lintAddDiag(
+                        st,
+                        "correctness/redundant_condition",
+                        cond.span.line,
+                        cond.span.col,
+                        "Condition is statically `true`",
+                        true,
+                        "Remove redundant boolean condition"
+                    );
+                } else {
+                    st = lintAddDiag(
+                        st,
+                        "correctness/unreachable_code",
+                        cond.span.line,
+                        cond.span.col,
+                        "Condition is statically `false`, making `then` block unreachable",
+                        true,
+                        "Remove redundant boolean condition"
+                    );
+                }
+            }
+        }
+        st = lintCheckExpr(st, s.exprId, inAsync);
+        st = lintCheckBlock(st, s.blockId, nesting + 1, inAsync);
+        if (s.elseStmtId >= 0) {
+            st = lintCheckStmt(st, s.elseStmtId, nesting + 1, inAsync);
+        }
+        return st;
+    }
+    if (k == STMT_WHILE) {
+        if (s.exprId >= 0) {
+            let cond = get<ExprNode>(ast.exprs, s.exprId);
+            if (cond.kind == EXPR_LIT_BOOL && !cond.flag) {
+                st = lintAddDiag(
+                    st,
+                    "correctness/unreachable_code",
+                    cond.span.line,
+                    cond.span.col,
+                    "Loop condition is statically `false`, loop body is unreachable",
+                    true,
+                    "Remove unreachable `while (false)` loop"
+                );
+            }
+        }
+        st = lintCheckExpr(st, s.exprId, inAsync);
+        return lintCheckBlock(st, s.blockId, nesting + 1, inAsync);
+    }
+    if (k == STMT_FOR) {
+        if (s.initStmtId >= 0) {
+            st = lintCheckStmt(st, s.initStmtId, nesting, inAsync);
+        }
+        if (s.exprId >= 0) {
+            st = lintCheckExpr(st, s.exprId, inAsync);
+        }
+        if (s.exprId2 >= 0) {
+            st = lintCheckExpr(st, s.exprId2, inAsync);
+        }
+        return lintCheckBlock(st, s.blockId, nesting + 1, inAsync);
+    }
+    if (k == STMT_RETURN) {
+        if (s.exprId >= 0) { return lintCheckExpr(st, s.exprId, inAsync); }
+        return st;
+    }
+    if (k == STMT_EXPR) {
+        return lintCheckExpr(st, s.exprId, inAsync);
+    }
+    if (k == STMT_BLOCK) {
+        return lintCheckBlock(st, s.blockId, nesting + 1, inAsync);
+    }
+    return st;
+}
+
+/// Runs all lint rules against an already-parsed `AstProgram`.
+pub func lintProgram(cfg: LintConfig, ast: AstProgram, source: string, fileName: string) -> Vec<LintDiag> {
+    let mut st = LintState {
+        config: cfg,
+        ast: ast,
+        source: source,
+        lines: lintSplitLines(source),
+        fileName: fileName,
+        diags: vecNew<LintDiag>(),
+    };
+    let nm = veclen<ModuleBlockNode>(ast.modules);
+    let mut mi = 0;
+    while (mi < nm) {
+        let mod = get<ModuleBlockNode>(ast.modules, mi);
+        st = lintCheckImports(st, mod);
+        let mut si = 0;
+        while (si < mod.stmtsLen) {
+            let stmtId = get<int>(ast.intPool, mod.stmtsStart + si);
+            st = lintCheckStmt(st, stmtId, 0, false);
+            si = si + 1;
+        }
+        mi = mi + 1;
+    }
+    return st.diags;
+}
+
+/// Lexes, parses, and lints source text.
+pub func lintSource(cfg: LintConfig, source: string, fileName: string) -> LintResult {
+    let lr = lexSource(source);
+    if (!lr.isOk) {
+        return LintResult { ok: false, parseError: lr.errMsg, diags: vecNew<LintDiag>() };
+    }
+    let pr = parseTokens(lr.tokens);
+    if (!pr.isOk) {
+        return LintResult { ok: false, parseError: pr.errMsg, diags: vecNew<LintDiag>() };
+    }
+    let diags = lintProgram(cfg, pr.program, source, fileName);
+    return LintResult { ok: true, parseError: "", diags: diags };
+}
+
+/// Formats diagnostics matching `serde_json::to_string_pretty(&Vec<LintDiagnostic>)`.
+pub func lintDiagsToJson(diags: Vec<LintDiag>) -> string {
+    let n = veclen<LintDiag>(diags);
+    if (n == 0) { return "[]"; }
+    let mut out = "[\n";
+    let mut i = 0;
+    while (i < n) {
+        let d = get<LintDiag>(diags, i);
+        let mut fixJson = "null";
+        if (d.hasFix) { fixJson = jsonString(d.suggestedFix); }
+        out = out + "  {\n";
+        out = out + "    \"rule_id\": " + jsonString(d.ruleId) + ",\n";
+        out = out + "    \"severity\": " + jsonString(lintSeverityJson(d.severity)) + ",\n";
+        out = out + "    \"file\": " + jsonString(d.file) + ",\n";
+        out = out + "    \"line\": " + intstr(d.line) + ",\n";
+        out = out + "    \"column\": " + intstr(d.column) + ",\n";
+        out = out + "    \"message\": " + jsonString(d.message) + ",\n";
+        out = out + "    \"suggested_fix\": " + fixJson + ",\n";
+        out = out + "    \"reference_url\": " + jsonString(d.referenceUrl) + "\n";
+        out = out + "  }";
+        if (i + 1 < n) { out = out + ","; }
+        out = out + "\n";
+        i = i + 1;
+    }
+    return out + "]";
+}

@@ -1085,18 +1085,50 @@ impl RegistryHttpClient {
     }
 }
 
+const MAX_RESPONSE_BYTES: usize = 256 * 1024 * 1024;
+
+fn registry_error(msg: String) -> CompilerError {
+    CompilerError::IoError(std::io::Error::new(std::io::ErrorKind::InvalidInput, msg))
+}
+
 fn parse_url(url: &str) -> Result<(String, u16), CompilerError> {
-    let clean = url
-        .trim_start_matches("http://")
-        .trim_start_matches("https://");
-    let parts: Vec<&str> = clean.split(':').collect();
-    let host = parts[0].to_string();
-    let port = if parts.len() > 1 {
-        parts[1].trim_matches('/').parse::<u16>().unwrap_or(80)
+    if url
+        .get(..8)
+        .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+    {
+        return Err(registry_error(format!(
+            "registry URL '{}' uses https, which spm does not support yet (no TLS); use an http:// URL for a local or trusted registry",
+            url
+        )));
+    }
+    let rest = if url
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+    {
+        &url[7..]
     } else {
-        80
+        url
     };
-    Ok((host, port))
+    let authority = rest.split('/').next().unwrap_or("");
+    let (host, port) = match authority.split_once(':') {
+        Some((h, p)) => (
+            h,
+            p.parse::<u16>().map_err(|_| {
+                registry_error(format!(
+                    "registry URL '{}' has an invalid port '{}'",
+                    url, p
+                ))
+            })?,
+        ),
+        None => (authority, 80),
+    };
+    if host.is_empty() {
+        return Err(registry_error(format!(
+            "registry URL '{}' has no host",
+            url
+        )));
+    }
+    Ok((host.to_string(), port))
 }
 
 fn send_http_request(
@@ -1121,7 +1153,12 @@ fn send_http_request(
 
     let mut req_str = format!(
         "{} {} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
-        method, path, host, body.len()
+        method,
+        path,
+        // RFC 9110: the port is part of Host unless it is the scheme default (the server builds
+        // archive URLs from it, so leaving it out breaks registries on other ports).
+        if port == 80 { host.to_string() } else { addr.clone() },
+        body.len()
     );
 
     if let Some(token) = token_opt {
@@ -1137,10 +1174,16 @@ fn send_http_request(
     }
     stream.flush().map_err(CompilerError::IoError)?;
 
+    let too_big = || registry_error("registry response larger than 256 MiB".to_string());
     let mut buffer = Vec::new();
     let mut temp = [0u8; 4096];
     let mut header_end = None;
-    let mut content_length = 0usize;
+    // None = the response carried no Content-Length: the body runs to EOF (connection close).
+    let mut content_length: Option<usize> = None;
+    // The body is complete only at EOF when there is no Content-Length, or once Content-Length
+    // bytes past the headers have arrived. A read error or timeout before that, or EOF short of
+    // Content-Length, is a truncated response and never a short body.
+    let mut read_failed = false;
 
     loop {
         match stream.read(&mut temp) {
@@ -1153,20 +1196,38 @@ fn send_http_request(
                         let header_text = String::from_utf8_lossy(&buffer[..pos]);
                         for line in header_text.lines() {
                             if line.to_lowercase().starts_with("content-length:") {
-                                if let Ok(len) = line[15..].trim().parse::<usize>() {
-                                    content_length = len;
+                                let cl = line[15..].trim().parse::<usize>().map_err(|_| {
+                                    registry_error(format!(
+                                        "registry response has a malformed Content-Length: '{}'",
+                                        line[15..].trim()
+                                    ))
+                                })?;
+                                if cl > MAX_RESPONSE_BYTES {
+                                    return Err(too_big());
                                 }
+                                content_length = Some(cl);
                             }
                         }
                     }
                 }
                 if let Some(h_end) = header_end {
-                    if buffer.len() >= h_end + content_length {
-                        break;
+                    if buffer.len() - h_end > MAX_RESPONSE_BYTES {
+                        return Err(too_big());
                     }
+                    if let Some(cl) = content_length {
+                        if buffer.len() >= h_end + cl {
+                            break;
+                        }
+                    }
+                } else if buffer.len() > MAX_RESPONSE_BYTES {
+                    return Err(too_big());
                 }
             }
-            Err(_) => break,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => {
+                read_failed = true;
+                break;
+            }
         }
     }
 
@@ -1176,15 +1237,41 @@ fn send_http_request(
             "Empty response from registry server",
         )));
     }
+    let truncated = |msg: String| {
+        CompilerError::IoError(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, msg))
+    };
+    match (header_end, content_length) {
+        (Some(h_end), Some(cl)) if buffer.len() < h_end + cl => {
+            return Err(truncated(format!(
+                "registry response truncated: {} of {} bytes",
+                buffer.len() - h_end,
+                cl
+            )));
+        }
+        _ if read_failed => {
+            return Err(truncated(
+                "registry response truncated before end of stream".to_string(),
+            ));
+        }
+        _ => {}
+    }
 
     let h_end = header_end.unwrap_or(buffer.len());
     let header_text = String::from_utf8_lossy(&buffer[..h_end]);
     let status_line = header_text.lines().next().unwrap_or("HTTP/1.1 500 Error");
-    let status_parts: Vec<&str> = status_line.split_whitespace().collect();
-    let status_code = if status_parts.len() >= 2 {
-        format!("{} {}", status_parts[1], status_parts.get(2).unwrap_or(&""))
-    } else {
-        "500 Internal Error".to_string()
+    // "HTTP/1.1 400 Bad Request" -> "400 Bad Request": keep the whole reason phrase, which may
+    // hold spaces. A status line with no reason phrase gives "400 " as before.
+    let status_line = status_line.trim();
+    let status_code = match status_line.split_once(' ') {
+        Some((_, rest)) if !rest.trim().is_empty() => {
+            let rest = rest.trim();
+            if rest.contains(' ') {
+                rest.to_string()
+            } else {
+                format!("{} ", rest)
+            }
+        }
+        _ => "500 Internal Error".to_string(),
     };
 
     let body_bytes = if h_end < buffer.len() {

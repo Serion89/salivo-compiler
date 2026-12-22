@@ -1,0 +1,477 @@
+module sf.package;
+
+// sf check, and sf build / sf run of a package directory (commands.rs check, the salivo.toml branch of build).
+// A binary package is compiled as one source: its dependencies' modules, then its own, into
+// <root>/target/debug/<name>; a library package has no code of its own and is checked instead. A binary whose
+// <output>.stamp holds the fingerprint of everything the build reads is up to date and skipped.
+
+><salivo.std.collections::{Vec, vecNew, push, get, veclen};
+><salivo.std.text::{byteAtUnchecked, findFrom};
+><salivo.std.process::{envSet, envUnset};
+><salivo.std.fs::{tempDir};
+><salivo.std.crypto::{sha256Hex};
+><salivo.std.sys::{fileSize, fileTime, sysInfoInt};
+><sf.util::{
+    sfExeSuffix, sfJoin, sfAbs, sfParent, sfStem, sfWithExt, sfIsFile, sfIsDir, sfReadSource, sfRead, sfWrite, sfRemove,
+    sfMkdirAll, sfErrln, sfListDir, sfSelfExe, sfDisplayPath, sfLines, sfPid, sfNativeJoin
+};
+><sf.driver::{
+    SfToolchain, SfLineMap, sfLocateToolchain, sfCompile, sfRunCompiler, SfCompileResult, sfPrintDiagnostics,
+    sfCapabilityPolicy, sfMapIdentity, sfToolFingerprint
+};
+><sf.source::{
+    SfChunk, SfJoined, sfHeaderImports, sfHasModuleDecl, sfOwnPackageModules, sfPackageChunks, sfJoinedNew, sfJoinedAdd,
+    sfJoinedMap, sfJoinedText
+};
+><sf.project::{SfPackage, SfWorkspace, SF_PKG_BIN, SF_PKG_LIB, sfLoadWorkspace, sfFindPackage};
+><sf.build::{SfBuildOpts, sfFail, sfFindStdDir, sfRequireMain, sfPrecheck, sfBuildFile, sfOutPath, sfRunProgram};
+><sf.cache::{sfCacheKey, sfCacheUsable, sfCachedExe, sfCacheStore};
+
+/// The joined source of a package: each dependency that is a workspace package, then the package itself
+func pkgJoined(ws: SfWorkspace, p: SfPackage, display: string) -> SfJoined {
+    let mut j: SfJoined = sfJoinedNew();
+    let mut d = 0;
+    while (d < veclen<string>(p.deps)) {
+        let di = sfFindPackage(ws, get<string>(p.deps, d));
+        if (di >= 0) {
+            let dp = get<SfPackage>(ws.packages, di);
+            j = pkgAddChunks(j, sfPackageChunks(dp.path, pkgShown(dp.path, display)));
+        }
+        d = d + 1;
+    }
+    return pkgAddChunks(j, sfPackageChunks(p.path, pkgShown(p.path, display)));
+}
+
+/// How a package directory is named in diagnostics: relative to the current directory when under it
+func pkgShown(path: string, display: string) -> string {
+    return sfDisplayPath(sfAbs(path));
+}
+
+func pkgAddChunks(j0: SfJoined, cs: Vec<SfChunk>) -> SfJoined {
+    let mut j = j0;
+    let mut i = 0;
+    while (i < veclen<SfChunk>(cs)) {
+        j = sfJoinedAdd(j, get<SfChunk>(cs, i), "\n\n");
+        i = i + 1;
+    }
+    return j;
+}
+
+/// Runs salivoc with SALIVO_CHECK_ONLY=1 on source: its front end only, one line per error, nothing written.
+/// The output path is a temporary file that is removed afterwards (a salivoc without check-only builds it).
+/// true when there were no errors; otherwise the errors are printed, mapped through m.
+pub func sfCheckOnly(t: SfToolchain, source: string, stdDir: string, m: SfLineMap) -> bool {
+    let out = sfJoin(tempDir(), "sf_check_" + sfPid() + "_" + sfStem(source));
+    let e = envSet("SALIVO_CHECK_ONLY", "1");
+    let r = sfRunCompiler(t, source, sfAbs(out), stdDir, "0", false);
+    let u = envUnset("SALIVO_CHECK_ONLY");
+    sfRemove(out);
+    sfRemove(out + ".ll");
+    sfRemove(out + ".exe");
+    if (!r.started) {
+        sfErrln("could not start the Stage 3 compiler " + t.compiler);
+        return false;
+    }
+    if (r.code == 0) { return true; }
+    sfPrintDiagnostics(m, r.stdout + r.stderr);
+    return false;
+}
+
+/// Checks one joined package source written next to out
+func pkgCheckJoined(t: SfToolchain, stdDir: string, j: SfJoined, path: string) -> bool {
+    let mk = sfMkdirAll(sfParent(path));
+    if (!sfWrite(path, sfJoinedText(j))) {
+        sfErrln("File Error: cannot write " + path);
+        return false;
+    }
+    let ok = sfCheckOnly(t, path, stdDir, sfJoinedMap(j));
+    sfRemove(path);
+    return ok;
+}
+
+/// sf check FILE|PACKAGE
+pub func sfCheck(file: string, verbose: bool, prog: string) -> int {
+    let t = sfLocateToolchain(prog);
+    if (!t.found) {
+        return sfFail("Build", "the Stage 3 compiler (salivoc) was not found next to sf or through SALIVO_STAGE3_COMPILER / SALIVO_STAGE3_DIR; reinstall the SDK");
+    }
+    let stdDir = sfFindStdDir(prog);
+    if (sfIsDir(file) && sfIsFile(sfJoin(file, "salivo.toml"))) {
+        let ws = sfLoadWorkspace(file);
+        if (!ws.ok) { return sfFail("File", ws.error); }
+        let mut i = 0;
+        while (i < veclen<string>(ws.buildOrder)) {
+            let pi = sfFindPackage(ws, get<string>(ws.buildOrder, i));
+            if (pi >= 0) {
+                let p = get<SfPackage>(ws.packages, pi);
+                let j = pkgJoined(ws, p, file);
+                let path = sfJoin(tempDir(), "sf_check_" + sfPid() + "_" + p.name + ".sal");
+                if (!pkgCheckJoined(t, stdDir, j, path)) { return 1; }
+            }
+            i = i + 1;
+        }
+    } else {
+        if (!sfIsFile(file)) { return sfFail("File", "No such file or directory (os error 2)"); }
+        let src = sfReadSource(file);
+        let own = sfOwnPackageModules(sfAbs(file), sfHeaderImports(src), "");
+        if (veclen<SfChunk>(own) == 0) {
+            if (!sfCheckOnly(t, file, stdDir, sfMapIdentity(file))) { return 1; }
+        } else {
+            let mut j: SfJoined = sfJoinedNew();
+            j = pkgAddChunks(j, own);
+            let mut ml = "";
+            if (!sfHasModuleDecl(src)) { ml = "module main;\n"; }
+            j = sfJoinedAdd(j, SfChunk { text: src, file: file, moduleLine: ml }, "");
+            let path = sfJoin(tempDir(), "sf_check_" + sfPid() + "_" + sfStem(file) + ".stage3.sal");
+            if (!pkgCheckJoined(t, stdDir, j, path)) { return 1; }
+        }
+    }
+    if (verbose) { outln("Check Successful."); }
+    return 0;
+}
+
+/// Path, size and modification time: changes when the file is replaced
+func pkgIdentity(path: string) -> string {
+    return path + ":" + str(fileSize(path)) + ":" + str(fileTime(path));
+}
+
+/// .sal files, salivo.toml and salivo.lock under dir, skipping target/ and hidden folders, sorted
+func pkgBuildInputs(dir: string) -> Vec<string> {
+    let mut out = vecNew<string>();
+    let names = sfListDir(dir);
+    let mut i = 0;
+    while (i < veclen<string>(names)) {
+        let nm = get<string>(names, i);
+        let path = sfJoin(dir, nm);
+        if (sfIsDir(path)) {
+            if (nm != "target" && !startswith(nm, ".")) {
+                let sub = pkgBuildInputs(path);
+                let mut k = 0;
+                while (k < veclen<string>(sub)) { out = push<string>(out, get<string>(sub, k)); k = k + 1; }
+            }
+        } else if (endswith(nm, ".sal") || nm == "salivo.toml" || nm == "salivo.lock") {
+            out = push<string>(out, path);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+/// package_build_fingerprint: the settings, the environment that changes the binary, sf itself, and every input file
+/// of the package, of the dependencies joined into it and of std
+func pkgFingerprint(ws: SfWorkspace, p: SfPackage, stdDir: string, settings: string, prog: string) -> string {
+    let mut h = settings;
+    let keys = "SALIVO_BACKEND SALIVO_COMPILER SALIVO_DEBUG SALIVO_STRIP SALIVO_OPTIMIZE SALIVO_DENY SALIVO_TARGET_TRIPLE SALIVO_SYSROOT SALIVO_REPRODUCIBLE";
+    let ks = sfLines(replace(keys, " ", "\n"));
+    let mut i = 0;
+    while (i < veclen<string>(ks)) {
+        let k = get<string>(ks, i);
+        h = h + "\n" + k + "=" + env(k, "");
+        i = i + 1;
+    }
+    h = h + pkgIdentity(sfSelfExe(prog));
+    let mut dirs = vecNew<string>();
+    dirs = push<string>(dirs, p.path);
+    let mut d = 0;
+    while (d < veclen<string>(p.deps)) {
+        let di = sfFindPackage(ws, get<string>(p.deps, d));
+        if (di >= 0) { dirs = push<string>(dirs, get<SfPackage>(ws.packages, di).path); }
+        d = d + 1;
+    }
+    dirs = push<string>(dirs, stdDir);
+    let mut k = 0;
+    while (k < veclen<string>(dirs)) {
+        let files = pkgBuildInputs(get<string>(dirs, k));
+        let mut f = 0;
+        while (f < veclen<string>(files)) {
+            let path = get<string>(files, f);
+            let body = sfRead(path);
+            h = h + "\n" + path + ":" + str(len(body)) + "\n" + sha256Hex(body);
+            f = f + 1;
+        }
+        k = k + 1;
+    }
+    return sha256Hex(h);
+}
+
+/// The binary a package build writes: <root>/target/debug/<name>
+pub func sfPackageOutput(root: string, name: string) -> string {
+    return sfJoin(sfJoin(root, "target/debug"), name + sfExeSuffix());
+}
+
+/// The last binary package in build order ("" when there is none): what sf run runs
+pub func sfLastBin(ws: SfWorkspace) -> string {
+    let mut last = "";
+    let mut i = 0;
+    while (i < veclen<string>(ws.buildOrder)) {
+        let pi = sfFindPackage(ws, get<string>(ws.buildOrder, i));
+        if (pi >= 0 && get<SfPackage>(ws.packages, pi).kind == SF_PKG_BIN) { last = get<SfPackage>(ws.packages, pi).name; }
+        i = i + 1;
+    }
+    return last;
+}
+
+/// sf build PACKAGE: 0 when every binary is built or up to date
+pub func sfBuildPackage(o: SfBuildOpts, prog: string) -> int {
+    let t = sfLocateToolchain(prog);
+    let pre = sfPrecheck(o, t);
+    if (pre >= 0) { return pre; }
+    let root = o.file;
+    let ws = sfLoadWorkspace(root);
+    if (!ws.ok) { return sfFail("File", ws.error); }
+    if (o.verbose) {
+        let mut names = "";
+        let mut q = 0;
+        while (q < veclen<string>(ws.buildOrder)) {
+            if (q > 0) { names = names + ", "; }
+            names = names + "\"" + get<string>(ws.buildOrder, q) + "\"";
+            q = q + 1;
+        }
+        outln("Found workspace/package. Build order: [" + names + "]");
+    }
+    let stdDir = sfFindStdDir(prog);
+    let policy = sfCapabilityPolicy();
+    let manifest = env("SALIVO_CAP_MANIFEST", "");
+    let mut bins = 0;
+    let mut b = 0;
+    while (b < veclen<SfPackage>(ws.packages)) {
+        if (get<SfPackage>(ws.packages, b).kind == SF_PKG_BIN) { bins = bins + 1; }
+        b = b + 1;
+    }
+    let mut native = "false";
+    if (o.native) { native = "true"; }
+    let settings = o.optDigit + "|" + native + "|Stage3|" + pkgIdentity(t.compiler);
+    let mut i = 0;
+    while (i < veclen<string>(ws.buildOrder)) {
+        let pi = sfFindPackage(ws, get<string>(ws.buildOrder, i));
+        i = i + 1;
+        if (pi < 0) { continue; }
+        let p = get<SfPackage>(ws.packages, pi);
+        let outBin = sfPackageOutput(root, p.name);
+        let stamp = outBin + ".stamp";
+        if (p.kind != SF_PKG_BIN) {
+            // a library has no code of its own: check it (its source is compiled into every binary that uses it)
+            let j = pkgJoined(ws, p, root);
+            if (!pkgCheckJoined(t, stdDir, j, sfJoin(tempDir(), "sf_check_" + sfPid() + "_" + p.name + ".sal"))) { return 1; }
+            continue;
+        }
+        let fp = pkgFingerprint(ws, p, stdDir, settings, prog);
+        if (!policy && sfIsFile(outBin) && fileSize(outBin) > 0 && sfRead(stamp) == fp) {
+            if (o.verbose) { outln("Skipping package " + p.name + " (up to date)"); }
+            continue;
+        }
+        sfRemove(stamp);
+        let j = pkgJoined(ws, p, root);
+        let why = sfRequireMain(sfJoinedText(j), p.name);
+        if (why != "") { return sfFail("Build", why); }
+        let joined = sfJoin(sfParent(outBin), p.name + ".stage3.sal");
+        let mk = sfMkdirAll(sfParent(outBin));
+        if (!sfWrite(joined, sfJoinedText(j))) { return sfFail("File", "cannot write " + joined); }
+        if (manifest != "" && bins > 1) { let e = envSet("SALIVO_CAP_MANIFEST", manifest + "." + p.name); }
+        if (o.verbose) { outln("Compiling package " + p.name + "..."); }
+        let ok = sfCompile(t, joined, outBin, stdDir, o.optDigit, o.native, o.keepTemp, o.verbose, sfJoinedMap(j));
+        if (!o.keepTemp) { sfRemove(joined); }
+        if (!ok) { return 1; }
+        let w = sfWrite(stamp, fp);
+    }
+    return 0;
+}
+
+/// What a run's binary is built from, for the cache key: a package's sources in build order, or a file joined after
+/// the own-package modules it imports
+func pkgRunSource(file: string) -> string {
+    if (sfIsDir(file)) {
+        let ws = sfLoadWorkspace(file);
+        let mut text = "";
+        let mut i = 0;
+        while (i < veclen<string>(ws.buildOrder)) {
+            let pi = sfFindPackage(ws, get<string>(ws.buildOrder, i));
+            if (pi >= 0) {
+                let cs = sfPackageChunks(get<SfPackage>(ws.packages, pi).path, "");
+                let mut k = 0;
+                while (k < veclen<SfChunk>(cs)) {
+                    let c = get<SfChunk>(cs, k);
+                    text = text + c.moduleLine + c.text + "\n\n";
+                    k = k + 1;
+                }
+            }
+            i = i + 1;
+        }
+        return text;
+    }
+    let src = sfReadSource(file);
+    let own = sfOwnPackageModules(sfAbs(file), sfHeaderImports(src), "");
+    let mut text = "";
+    let mut k = 0;
+    while (k < veclen<SfChunk>(own)) {
+        let c = get<SfChunk>(own, k);
+        text = text + c.moduleLine + c.text + "\n\n";
+        k = k + 1;
+    }
+    return text + src;
+}
+
+/// sf run FILE|PACKAGE [-- ARGS]: the cached binary when its key matches, else build, cache and run
+pub func sfRunCommand(o: SfBuildOpts, prog: string, args: Vec<string>) -> int {
+    let file = o.file;
+    let isPackage = sfIsDir(file) && sfIsFile(sfJoin(file, "salivo.toml"));
+    let t = sfLocateToolchain(prog);
+    let usable = sfCacheUsable() && (sfIsFile(file) || isPackage) && t.found;
+    let mut key = "";
+    if (usable) {
+        key = sfCacheKey(pkgRunSource(file), file, o.optDigit, o.native, sfFindStdDir(prog), sfToolFingerprint(t));
+        let hit = sfCachedExe(key);
+        if (hit != "") {
+            if (o.verbose) { outln("Cache hit! Executing cached binary " + hit + "..."); }
+            return sfRunProgram(hit, args);
+        }
+    }
+    let mut out = "";
+    if (isPackage) {
+        let b = sfBuildPackage(o, prog);
+        if (b != 0) { return b; }
+        let ws = sfLoadWorkspace(file);
+        let last = sfLastBin(ws);
+        if (last == "") { return sfFail("File", "No executable package found in workspace to run"); }
+        out = sfPackageOutput(file, last);
+    } else {
+        let b = sfBuildFile(o, prog);
+        if (b != 0) { return b; }
+        out = sfOutPath(file);
+    }
+    if (usable) { sfCacheStore(key, out); }
+    if (o.verbose) { outln("Executing " + out + "..."); }
+    return sfRunProgram(out, args);
+}
+
+/// sf build --target TARGET FILE|PACKAGE: only wasm32 exists, and only Stage 3 builds it (build_target)
+pub func sfBuildTarget(o: SfBuildOpts, target: string, prog: string) -> int {
+    let file = o.file;
+    if (target != "wasm32") { return sfFail("File", "unknown target '" + target + "' (supported: native, wasm32)"); }
+    let isPackage = sfIsDir(file) && sfIsFile(sfJoin(file, "salivo.toml"));
+    if (!sfIsFile(file) && !isPackage) {
+        return sfFail("File", file + " is neither a source file nor a package directory (salivo.toml)");
+    }
+    let t = sfLocateToolchain(prog);
+    if (!t.found) { return sfFail("File", "Stage 3 compiler not found"); }
+    let stdDir = sfFindStdDir(prog);
+    // the check runs for the target too (a salivoc without check-only builds it)
+    let e = envSet("SALIVO_TARGET_TRIPLE", "wasm32-unknown-unknown");
+    let c = sfCheck(file, false, prog);
+    if (c != 0) { return c; }
+    let mut src = file;
+    let mut out = "";
+    if (!isPackage) {
+        // build/<stem>.wasm, printed as the Rust sf's Path::join wrote it (build\<stem>.wasm on Windows)
+        let mkb = sfMkdirAll("build");
+        out = sfNativeJoin("build", sfStem(file) + ".wasm");
+    }
+    let mut joined = "";
+    let mut m = sfMapIdentity(file);
+    if (isPackage) {
+        let ws = sfLoadWorkspace(file);
+        if (!ws.ok) { return sfFail("File", ws.error); }
+        let here = sfAbs(file);
+        let mut pick = 0 - 1;
+        let mut bins = 0;
+        let mut only = 0 - 1;
+        let mut i = 0;
+        while (i < veclen<SfPackage>(ws.packages)) {
+            let p = get<SfPackage>(ws.packages, i);
+            if (p.kind == SF_PKG_BIN) {
+                bins = bins + 1;
+                only = i;
+                if (sfAbs(p.path) == here) { pick = i; }
+            }
+            i = i + 1;
+        }
+        if (pick < 0 && bins == 1) { pick = only; }
+        if (pick < 0) { return sfFail("File", file + ": the wasm32 target builds one binary package (type = \"bin\")"); }
+        let p = get<SfPackage>(ws.packages, pick);
+        let j = pkgJoined(ws, p, file);
+        let bdir = sfJoin(p.path, "build");
+        let mk = sfMkdirAll(bdir);
+        joined = sfJoin(bdir, p.name + ".stage3.sal");
+        if (!sfWrite(joined, sfJoinedText(j))) { return sfFail("File", "cannot write " + joined); }
+        src = joined;
+        out = sfNativeJoin(sfNativeJoin(p.path, "build"), p.name + ".wasm");
+        m = sfJoinedMap(j);
+    }
+    sfRemove(out);
+    let r = sfRunCompiler(t, src, sfAbs(out), stdDir, o.optDigit, false);
+    sfRemove(sfAbs(out) + ".ll");
+    if (joined != "") { sfRemove(joined); }
+    if (r.ok && sfIsFile(out)) {
+        outln("wasm32 module: " + out);
+        return 0;
+    }
+    let text = r.stdout + r.stderr;
+    sfPrintDiagnostics(m, text);
+    let at = findFrom(text, "undefined symbol: ", 0);
+    if (at >= 0) {
+        let rest = slice(text, at + 18, len(text));
+        let mut k = 0;
+        while (k < len(rest) && byteAtUnchecked(rest, k) != 10 && byteAtUnchecked(rest, k) != 13) { k = k + 1; }
+        return sfFail("File", file + " uses '" + trim(slice(rest, 0, k)) + "', a runtime API not available on wasm32");
+    }
+    return sfFail("File", "wasm32 compilation of " + file + " failed");
+}
+
+/// sf tokens|ast|hir|ssa|ir FILE|PACKAGE: SALIVO_DUMP=<name> makes salivoc print that stage on stdout and exit
+/// (Stage 3 has no MIR: sf mir is an error pointing to sf ssa)
+pub func sfDump(stage: string, file: string, prog: string) -> int {
+    if (stage == "mir") {
+        return sfFail("Build", "Stage 3 has no MIR: use `sf ssa` for the SSA form, or `sf hir` for the stage before it");
+    }
+    let t = sfLocateToolchain(prog);
+    if (!t.found) {
+        return sfFail("Build", "the Stage 3 compiler (salivoc) was not found next to sf or through SALIVO_STAGE3_COMPILER / SALIVO_STAGE3_DIR; reinstall the SDK");
+    }
+    let stdDir = sfFindStdDir(prog);
+    let mut src = file;
+    let mut temp = "";
+    let mut m = sfMapIdentity(file);
+    let isPackage = sfIsDir(file) && sfIsFile(sfJoin(file, "salivo.toml"));
+    if (isPackage) {
+        let ws = sfLoadWorkspace(file);
+        if (!ws.ok) { return sfFail("File", ws.error); }
+        let last = sfLastBin(ws);
+        if (last == "") { return sfFail("File", "No executable package found in workspace to dump"); }
+        let p = get<SfPackage>(ws.packages, sfFindPackage(ws, last));
+        let j = pkgJoined(ws, p, file);
+        temp = sfJoin(tempDir(), "sf_dump_" + sfPid() + "_" + p.name + ".stage3.sal");
+        if (!sfWrite(temp, sfJoinedText(j))) { return sfFail("File", "cannot write " + temp); }
+        src = temp;
+        m = sfJoinedMap(j);
+    } else {
+        if (!sfIsFile(file)) { return sfFail("File", "No such file or directory (os error 2)"); }
+        let text = sfReadSource(file);
+        let own = sfOwnPackageModules(sfAbs(file), sfHeaderImports(text), "");
+        if (veclen<SfChunk>(own) > 0) {
+            let mut j: SfJoined = sfJoinedNew();
+            j = pkgAddChunks(j, own);
+            let mut ml = "";
+            if (!sfHasModuleDecl(text)) { ml = "module main;\n"; }
+            j = sfJoinedAdd(j, SfChunk { text: text, file: file, moduleLine: ml }, "");
+            temp = sfJoin(tempDir(), "sf_dump_" + sfPid() + "_" + sfStem(file) + ".stage3.sal");
+            if (!sfWrite(temp, sfJoinedText(j))) { return sfFail("File", "cannot write " + temp); }
+            src = temp;
+            m = sfJoinedMap(j);
+        }
+    }
+    let dout = sfJoin(tempDir(), "sf_dump_" + sfPid() + "_out");
+    let e = envSet("SALIVO_DUMP", stage);
+    let r = sfRunCompiler(t, src, sfAbs(dout), stdDir, "0", false);
+    let u = envUnset("SALIVO_DUMP");
+    sfRemove(dout);
+    sfRemove(dout + ".ll");
+    sfRemove(dout + ".exe");
+    if (temp != "") { sfRemove(temp); }
+    if (!r.started) { return sfFail("Build", "could not start the Stage 3 compiler " + t.compiler); }
+    if (r.code == 0) {
+        out(r.stdout);
+        return 0;
+    }
+    sfPrintDiagnostics(m, r.stdout + r.stderr);
+    return 1;
+}

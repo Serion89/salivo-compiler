@@ -1344,8 +1344,20 @@ impl<'a> Parser<'a> {
                     TokenKind::MinusMinus => UnaryOperator::PreDecrement,
                     _ => unreachable!(),
                 };
+                let i64_min_literal = (operator == UnaryOperator::Negate
+                    && self.check(TokenKind::Integer)
+                    && is_i64_min_magnitude(self.peek().lexeme))
+                .then(|| self.peek().span);
                 let right = self.parse_precedence(Precedence::Unary)?;
                 let span = token.span.merge(right.span());
+                // `-9223372036854775808` is one literal, i64::MIN (its digits alone overflow)
+                if let (Some(lit_span), Expression::Literal(Literal::Integer(_, s))) =
+                    (i64_min_literal, &right)
+                {
+                    if *s == lit_span {
+                        return Ok(Expression::Literal(Literal::Integer(i64::MIN, span)));
+                    }
+                }
                 Ok(Expression::Unary(UnaryExpression {
                     operator,
                     right: Box::new(right),
@@ -2574,7 +2586,11 @@ impl<'a> Parser<'a> {
                 self.advance();
                 let mut val = parse_int_literal(next.lexeme);
                 if is_negative {
-                    val = -val;
+                    val = if is_i64_min_magnitude(next.lexeme) {
+                        i64::MIN
+                    } else {
+                        -val
+                    };
                 }
                 Ok(Pattern::Literal(Literal::Integer(
                     val,
@@ -3255,6 +3271,21 @@ fn parse_int_literal(lexeme: &str) -> i64 {
     }
 }
 
+/// True for an integer literal whose value is 2^63: too large for i64, but `-` before it is i64::MIN
+fn is_i64_min_magnitude(lexeme: &str) -> bool {
+    let clean: String = lexeme.chars().filter(|&c| c != '_').collect();
+    let (digits, radix) = if clean.starts_with("0x") || clean.starts_with("0X") {
+        (&clean[2..], 16)
+    } else if clean.starts_with("0b") || clean.starts_with("0B") {
+        (&clean[2..], 2)
+    } else if clean.starts_with("0o") || clean.starts_with("0O") {
+        (&clean[2..], 8)
+    } else {
+        (&clean[..], 10)
+    };
+    u64::from_str_radix(digits, radix) == Ok(1u64 << 63)
+}
+
 pub fn parse_float_literal(lexeme: &str) -> f64 {
     let clean: String = lexeme.chars().filter(|&c| c != '_').collect();
     clean.parse().unwrap_or(0.0)
@@ -3606,6 +3637,60 @@ mod tests {
                 _ => panic!("Expected variable declaration"),
             },
             _ => panic!("Expected Function"),
+        }
+    }
+
+    fn let_init<'a>(program: &'a Program<'a>) -> &'a Expression<'a> {
+        match &program.modules[0].statements[0] {
+            Statement::VariableDeclaration(v) => v.initializer.as_ref().unwrap(),
+            _ => panic!("expected a let"),
+        }
+    }
+
+    #[test]
+    fn test_i64_min_literal() {
+        // 9223372036854775808 does not fit in i64, but its negation is i64::MIN
+        for src in [
+            "let v = -9223372036854775808;",
+            "let v = -9_223_372_036_854_775_808;",
+            "let v = -0x8000000000000000;",
+        ] {
+            let program = parse(src);
+            match let_init(&program) {
+                Expression::Literal(Literal::Integer(v, span)) => {
+                    assert_eq!(*v, i64::MIN, "{}", src);
+                    assert_eq!(
+                        &src[span.start..span.end],
+                        src[8..src.len() - 1].trim(),
+                        "{}",
+                        src
+                    );
+                }
+                other => panic!("{}: expected an integer literal, got {:?}", src, other),
+            }
+        }
+        // A smaller literal stays a negation
+        let program = parse("let v = -5;");
+        assert!(matches!(let_init(&program), Expression::Unary(_)));
+        // The literal binds before a postfix operator: -9223372036854775808 * 2 multiplies i64::MIN
+        let program = parse("let v = -9223372036854775808 * 2;");
+        match let_init(&program) {
+            Expression::Binary(b) => {
+                assert!(matches!(
+                    *b.left,
+                    Expression::Literal(Literal::Integer(i64::MIN, _))
+                ))
+            }
+            other => panic!("expected a product, got {:?}", other),
+        }
+        // As a pattern
+        let program = parse("let v = match (x) { -9223372036854775808 => 1, _ => 0, };");
+        match let_init(&program) {
+            Expression::Match(m) => assert!(matches!(
+                m.arms[0].pattern,
+                Pattern::Literal(Literal::Integer(i64::MIN, _))
+            )),
+            other => panic!("expected a match, got {:?}", other),
         }
     }
 }

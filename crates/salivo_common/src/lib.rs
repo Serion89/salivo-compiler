@@ -11,6 +11,7 @@
 pub mod aio_abi;
 pub mod ed25519;
 pub mod error;
+pub mod secure;
 pub mod sha256;
 pub mod span;
 

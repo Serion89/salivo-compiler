@@ -22,6 +22,9 @@ def compute_sha256(file_path: Path) -> str:
     return hasher.hexdigest().upper()
 
 def main():
+    # tools/sf/src/version.sal (SF_VERSION) comes from editors/vscode/package.json
+    subprocess.run([sys.executable, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "scripts", "gen_sf_version.py")],
+                   check=True, stdout=sys.stderr)  # stdout carries only the --json report
     parser = argparse.ArgumentParser(description="Salivo Stage-3 Compiler Bootstrap and Freeze Verification")
     parser.add_argument("--clean", action="store_true", help="Perform clean bootstrap, removing previous bootstrap artifacts")
     parser.add_argument("--verify", action="store_true", help="Verify existing bootstrap chain without rebuilding")

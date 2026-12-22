@@ -1,0 +1,417 @@
+module sf.bsio;
+
+// What sf bootstrap needs beyond the other modules: a growable byte buffer for binary files, running a compiler with
+// environment overrides in a given directory, a pretty JSON writer that sorts object keys as serde_json did, and a
+// ustar + gzip writer and reader for the release bundle (spm has its own tar module in tools/spm; a binary package
+// cannot import another's modules, so the small part sf needs is here).
+
+><salivo.std.core::{Result, ok, err};
+><salivo.std.collections::{Vec, vecNew, vecCap, push, get, veclen};
+><salivo.std.text::{byteAtUnchecked, chr};
+><salivo.std.mem::{allocate, deallocate, reallocate, readbyte, writebyte};
+><salivo.std.fs::{File, open, isOpen, close, read, writeBuf};
+><salivo.std.io::{cd};
+><salivo.std.process::{ProcessResult, exec, envSet, envUnset, cwd};
+><salivo.std.sys::{fileSize, fileTime};
+><salivo.std.compress::{compress, decompress, GZIP, AUTO};
+><salivo.std.digest::{sha256Buf};
+><salivo.std.json::{Json, JSON_OBJECT, JSON_ARRAY, JSON_STRING, jsonKeys, jsonGet, jsonItems, jsonRaw, jsonStr};
+><sf.util::{sfIsWindows, sfIsDir, sfIsFile, sfJoin, sfListDir, sfSort};
+
+// ---------------------------------------------------------------------------------------------------------------
+// Byte buffer
+// ---------------------------------------------------------------------------------------------------------------
+
+pub struct BsBuf {
+    int ptr;
+    int size;
+    int cap;
+}
+
+pub func bsBufNew(cap0: int) -> BsBuf {
+    let mut cap = cap0;
+    if (cap < 64) { cap = 64; }
+    return BsBuf { ptr: allocate(cap, 8), size: 0, cap: cap };
+}
+
+pub func bsBufFree(b: BsBuf) {
+    if (b.ptr != 0) { deallocate(b.ptr, b.cap, 8); }
+}
+
+func bsReserve(b0: BsBuf, extra: int) -> BsBuf {
+    let mut b = b0;
+    if (b.size + extra <= b.cap) { return b; }
+    let mut nc = b.cap * 2;
+    while (nc < b.size + extra) { nc = nc * 2; }
+    b.ptr = reallocate(b.ptr, b.cap, nc, 8);
+    b.cap = nc;
+    return b;
+}
+
+pub func bsBufByte(b0: BsBuf, v: int) -> BsBuf {
+    let mut b = bsReserve(b0, 1);
+    writebyte(b.ptr, b.size, v & 255);
+    b.size = b.size + 1;
+    return b;
+}
+
+pub func bsBufStr(b0: BsBuf, s: string) -> BsBuf {
+    let n = len(s);
+    let mut b = bsReserve(b0, n);
+    let mut i = 0;
+    while (i < n) {
+        writebyte(b.ptr, b.size + i, byteAtUnchecked(s, i));
+        i = i + 1;
+    }
+    b.size = b.size + n;
+    return b;
+}
+
+pub func bsBufZeros(b0: BsBuf, n: int) -> BsBuf {
+    let mut b = bsReserve(b0, n);
+    let mut i = 0;
+    while (i < n) { writebyte(b.ptr, b.size + i, 0); i = i + 1; }
+    b.size = b.size + n;
+    return b;
+}
+
+/// Appends a whole file; ok false when it cannot be read
+pub struct BsAppend {
+    bool ok;
+    BsBuf buf;
+}
+
+pub func bsBufFile(b0: BsBuf, path: string) -> BsAppend {
+    let n = fileSize(path);
+    if (n < 0) { return BsAppend { ok: false, buf: b0 }; }
+    let f = open(path, "rb");
+    if (!isOpen(f)) { return BsAppend { ok: false, buf: b0 }; }
+    let mut b = bsReserve(b0, n + 1);
+    let mut got = 0;
+    while (got < n) {
+        let k = read(f, b.ptr + b.size + got, n - got);
+        if (k <= 0) { break; }
+        got = got + k;
+    }
+    close(f);
+    b.size = b.size + got;
+    return BsAppend { ok: got == n, buf: b };
+}
+
+pub func bsByteAt(b: BsBuf, i: int) -> int {
+    let mut v = readbyte(b.ptr, i);
+    if (v < 0) { v = v + 256; }
+    return v;
+}
+
+/// SHA-256 of buffer bytes [start, start + n), uppercase hex
+pub func bsSha(b: BsBuf, start: int, n: int) -> string {
+    return upper(sha256Buf(b.ptr + start, n));
+}
+
+pub func bsBufToVec(b: BsBuf) -> Vec<int> {
+    let mut v = vecCap<int>(b.size);
+    let mut i = 0;
+    while (i < b.size) { v = push<int>(v, bsByteAt(b, i)); i = i + 1; }
+    return v;
+}
+
+pub func bsVecToBuf(v: Vec<int>) -> BsBuf {
+    let n = veclen<int>(v);
+    let mut b = bsBufNew(n + 1);
+    let mut i = 0;
+    while (i < n) { writebyte(b.ptr, i, get<int>(v, i) & 255); i = i + 1; }
+    b.size = n;
+    return b;
+}
+
+/// Writes the buffer to path; true on success
+pub func bsBufWrite(b: BsBuf, path: string) -> bool {
+    let f = open(path, "wb");
+    if (!isOpen(f)) { return false; }
+    let mut done = 0;
+    let mut okw = true;
+    while (done < b.size) {
+        let k = writeBuf(f, b.ptr + done, b.size - done);
+        if (k <= 0) { okw = false; break; }
+        done = done + k;
+    }
+    close(f);
+    return okw;
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Running a compiler with environment overrides
+// ---------------------------------------------------------------------------------------------------------------
+
+pub struct BsEnv {
+    Vec<string> keys;
+    Vec<string> vals;
+}
+
+pub func bsEnvNew() -> BsEnv {
+    return BsEnv { keys: vecNew<string>(), vals: vecNew<string>() };
+}
+
+pub func bsEnvSet(e0: BsEnv, k: string, v: string) -> BsEnv {
+    let mut e = e0;
+    e.keys = push<string>(e.keys, k);
+    e.vals = push<string>(e.vals, v);
+    return e;
+}
+
+pub func bsEnvDel(e0: BsEnv, k: string) -> BsEnv {
+    return bsEnvSet(e0, k, "<sf-unset>");
+}
+
+/// Runs argv[0] in directory dir (the current one when "") with e applied to the environment for this run only
+pub func bsRunIn(argv: Vec<string>, e: BsEnv, dir: string) -> ProcessResult {
+    let mut olds = vecNew<string>();
+    let mut i = 0;
+    while (i < veclen<string>(e.keys)) {
+        let k = get<string>(e.keys, i);
+        olds = push<string>(olds, env(k, "<sf-unset>"));
+        let v = get<string>(e.vals, i);
+        if (v == "<sf-unset>") { let u = envUnset(k); } else { let s = envSet(k, v); }
+        i = i + 1;
+    }
+    let here = cwd();
+    if (dir != "") { let c = cd(dir); }
+    let r = exec(argv);
+    if (dir != "") { let c2 = cd(here); }
+    let mut j = veclen<string>(e.keys) - 1;
+    while (j >= 0) {
+        let k = get<string>(e.keys, j);
+        let o = get<string>(olds, j);
+        if (o == "<sf-unset>") { let u = envUnset(k); } else { let s = envSet(k, o); }
+        j = j - 1;
+    }
+    return r;
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// JSON written as serde_json::to_string_pretty wrote a serde_json::Value: keys sorted, two-space indent
+// ---------------------------------------------------------------------------------------------------------------
+
+/// s as a JSON string literal with serde_json's escapes
+pub func bsJsonStr(s: string) -> string {
+    let hex = "0123456789abcdef";
+    let n = len(s);
+    let mut out = "\"";
+    let mut start = 0;
+    let mut i = 0;
+    while (i < n) {
+        let c = byteAtUnchecked(s, i) & 255;
+        if (c == 34 || c == 92 || c < 32) {
+            out = out + slice(s, start, i);
+            if (c == 34) { out = out + "\\\""; }
+            else if (c == 92) { out = out + "\\\\"; }
+            else if (c == 10) { out = out + "\\n"; }
+            else if (c == 13) { out = out + "\\r"; }
+            else if (c == 9) { out = out + "\\t"; }
+            else if (c == 8) { out = out + "\\b"; }
+            else if (c == 12) { out = out + "\\f"; }
+            else { out = out + "\\u00" + slice(hex, c / 16, c / 16 + 1) + slice(hex, c % 16, c % 16 + 1); }
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    return out + slice(s, start, n) + "\"";
+}
+
+/// A parsed JSON value written pretty with sorted object keys; level is the current indentation depth
+pub func bsJsonPretty(j: Json, level: int) -> string {
+    let pad = repeat("  ", level + 1);
+    let endPad = repeat("  ", level);
+    if (j.kind == JSON_OBJECT) {
+        let keys = sfSort(jsonKeys(j));
+        let n = veclen<string>(keys);
+        if (n == 0) { return "{}"; }
+        let mut out = "{\n";
+        let mut i = 0;
+        while (i < n) {
+            let k = get<string>(keys, i);
+            out = out + pad + bsJsonStr(k) + ": " + bsJsonPretty(jsonGet(j, k), level + 1);
+            if (i + 1 < n) { out = out + ","; }
+            out = out + "\n";
+            i = i + 1;
+        }
+        return out + endPad + "}";
+    }
+    if (j.kind == JSON_ARRAY) {
+        let items = jsonItems(j);
+        let n = veclen<Json>(items);
+        if (n == 0) { return "[]"; }
+        let mut out = "[\n";
+        let mut i = 0;
+        while (i < n) {
+            out = out + pad + bsJsonPretty(get<Json>(items, i), level + 1);
+            if (i + 1 < n) { out = out + ","; }
+            out = out + "\n";
+            i = i + 1;
+        }
+        return out + endPad + "]";
+    }
+    if (j.kind == JSON_STRING) { return bsJsonStr(jsonStr(j)); }
+    return jsonRaw(j);
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// ustar + gzip
+// ---------------------------------------------------------------------------------------------------------------
+
+func bsOctal(v: int, width: int) -> string {
+    let mut s = "";
+    let mut x = v;
+    if (x == 0) { s = "0"; }
+    while (x > 0) {
+        s = str(x % 8) + s;
+        x = x / 8;
+    }
+    while (len(s) < width - 1) { s = "0" + s; }
+    return s;
+}
+
+func bsField(b0: BsBuf, s: string, width: int) -> BsBuf {
+    let mut b = bsBufStr(b0, slice(s, 0, width));
+    let pad = width - len(s);
+    if (pad > 0) { b = bsBufZeros(b, pad); }
+    return b;
+}
+
+/// Appends one regular file member: a ustar header (long names split into prefix/name), the data, padding
+pub func bsTarAdd(b0: BsBuf, member: string, path: string) -> BsAppend {
+    let mut name = member;
+    let mut prefix = "";
+    if (len(member) > 100) {
+        let mut cut = len(member) - 101;
+        while (cut < len(member) && byteAtUnchecked(member, cut) != 47) { cut = cut + 1; }
+        if (cut >= len(member) || cut > 155) { return BsAppend { ok: false, buf: b0 }; }
+        prefix = slice(member, 0, cut);
+        name = slice(member, cut + 1, len(member));
+    }
+    let size = fileSize(path);
+    if (size < 0) { return BsAppend { ok: false, buf: b0 }; }
+    let start = b0.size;
+    let mut b = bsField(b0, name, 100);
+    b = bsField(b, "0000755", 8);
+    b = bsField(b, "0000000", 8);
+    b = bsField(b, "0000000", 8);
+    b = bsField(b, bsOctal(size, 12), 12);
+    b = bsField(b, bsOctal(fileTime(path), 12), 12);
+    b = bsBufStr(b, "        ");
+    b = bsBufStr(b, "0");
+    b = bsBufZeros(b, 100);
+    b = bsBufStr(b, "ustar");
+    b = bsBufByte(b, 0);
+    b = bsBufStr(b, "00");
+    b = bsBufZeros(b, 32 + 32 + 8 + 8);
+    b = bsField(b, prefix, 155);
+    b = bsBufZeros(b, 12);
+    let mut sum = 0;
+    let mut i = 0;
+    while (i < 512) { sum = sum + bsByteAt(b, start + i); i = i + 1; }
+    let ck = bsOctal(sum, 7);
+    let mut k = 0;
+    while (k < 6) { writebyte(b.ptr, start + 148 + k, byteAtUnchecked(ck, k)); k = k + 1; }
+    writebyte(b.ptr, start + 154, 0);
+    writebyte(b.ptr, start + 155, 32);
+    let a = bsBufFile(b, path);
+    if (!a.ok) { return a; }
+    let mut c = a.buf;
+    let rem = (512 - (size % 512)) % 512;
+    c = bsBufZeros(c, rem);
+    return BsAppend { ok: true, buf: c };
+}
+
+/// Every regular file under dir as (member, path) pairs, members prefixed with prefix and sorted
+pub func bsTreeFiles(dir: string, prefix: string) -> Vec<string> {
+    let mut out = vecNew<string>();
+    let names = sfListDir(dir);
+    let mut i = 0;
+    while (i < veclen<string>(names)) {
+        let nm = get<string>(names, i);
+        let p = sfJoin(dir, nm);
+        if (sfIsDir(p)) {
+            let sub = bsTreeFiles(p, prefix + nm + "/");
+            let mut k = 0;
+            while (k < veclen<string>(sub)) { out = push<string>(out, get<string>(sub, k)); k = k + 1; }
+        } else if (sfIsFile(p)) {
+            out = push<string>(out, prefix + nm);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+/// The gzip of a tar buffer (two zero blocks end it)
+pub func bsGzip(tar: BsBuf) -> BsBuf {
+    let t = bsBufZeros(tar, 1024);
+    let gz = compress(bsBufToVec(t), GZIP, 6);
+    bsBufFree(t);
+    return bsVecToBuf(gz);
+}
+
+/// One member of an unpacked tar: its name and where its data sits in the buffer
+pub struct BsMember {
+    string name;
+    int start;
+    int size;
+}
+
+pub struct BsTar {
+    bool ok;
+    string error;
+    BsBuf buf;
+    Vec<BsMember> members;
+}
+
+func bsCStr(b: BsBuf, start: int, width: int) -> string {
+    let mut s = "";
+    let mut i = 0;
+    while (i < width) {
+        let c = bsByteAt(b, start + i);
+        if (c == 0) { break; }
+        s = s + chr(c);
+        i = i + 1;
+    }
+    return s;
+}
+
+func bsParseOctal(s: string) -> int {
+    let mut v = 0;
+    let mut i = 0;
+    while (i < len(s)) {
+        let c = byteAtUnchecked(s, i);
+        if (c >= 48 && c <= 55) { v = v * 8 + (c - 48); }
+        i = i + 1;
+    }
+    return v;
+}
+
+/// Reads a .tar.gz file into its members (regular files only)
+pub func bsUntarGz(path: string) -> BsTar {
+    let empty = bsBufNew(64);
+    let a = bsBufFile(empty, path);
+    if (!a.ok) { return BsTar { ok: false, error: "re-open bundle: cannot read " + path, buf: a.buf, members: vecNew<BsMember>() }; }
+    let dr = decompress(bsBufToVec(a.buf), AUTO, 1073741824);
+    bsBufFree(a.buf);
+    if (!dr.is_ok) { return BsTar { ok: false, error: "read bundle: " + dr.error, buf: bsBufNew(64), members: vecNew<BsMember>() }; }
+    let b = bsVecToBuf(dr.value);
+    let mut ms = vecNew<BsMember>();
+    let mut off = 0;
+    while (off + 512 <= b.size) {
+        if (bsByteAt(b, off) == 0) { break; }
+        let name = bsCStr(b, off, 100);
+        let size = bsParseOctal(bsCStr(b, off + 124, 12));
+        let flag = bsByteAt(b, off + 156);
+        let prefix = bsCStr(b, off + 345, 155);
+        let mut full = name;
+        if (prefix != "") { full = prefix + "/" + name; }
+        let dataStart = off + 512;
+        if (dataStart + size > b.size) { return BsTar { ok: false, error: "read bundle entry: truncated " + full, buf: b, members: ms }; }
+        if (flag == 48 || flag == 0) { ms = push<BsMember>(ms, BsMember { name: full, start: dataStart, size: size }); }
+        off = dataStart + ((size + 511) / 512) * 512;
+    }
+    return BsTar { ok: true, error: "", buf: b, members: ms };
+}

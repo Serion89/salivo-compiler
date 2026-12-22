@@ -1,0 +1,255 @@
+module sf.build;
+
+// sf build and sf run (commands.rs build/run, main.rs's flag handling): every program goes to Stage 3. A single file is
+// compiled as it is, or joined after the modules of its own package that it imports; a package directory is built by
+// sf.package. There is no Rust pipeline any more.
+
+><salivo.std.collections::{Vec, vecNew, push, get, veclen};
+><salivo.std.text::{byteAtUnchecked, findFrom};
+><salivo.std.process::{envSet, system};
+><sf.cli::{SfArgs, sfOpt, sfHas, sfFileArg, sfProgName};
+><sf.util::{
+    sfIsWindows, sfExeSuffix, sfJoin, sfFwd, sfAbs, sfParent, sfStem, sfBase, sfWithExt, sfIsFile, sfIsDir,
+    sfReadSource, sfRead, sfWrite, sfRemove, sfMkdirAll, sfErrln, sfSelfExe, sfListDir
+};
+><salivo.std.fs::{rmdir};
+><sf.driver::{
+    SfToolchain, SfLineMap, sfLocateToolchain, sfCompile, sfCapabilityPolicy, sfOptDigit, sfMapIdentity
+};
+><sf.source::{
+    SfChunk, SfJoined, sfHeaderImports, sfHasModuleDecl, sfSourceHasMain, sfBrowserApiUse, sfOwnPackageModules,
+    sfJoinedNew, sfJoinedAdd, sfJoinedMap, sfJoinedText
+};
+
+/// The options of one build or run
+pub struct SfBuildOpts {
+    string file;
+    bool keepTemp;
+    bool verbose;
+    string optDigit;
+    bool native;
+}
+
+/// Prints "<Kind> Error: msg" on stderr and gives exit code 1
+pub func sfFail(kind: string, msg: string) -> int {
+    sfErrln(kind + " Error: " + msg);
+    return 1;
+}
+
+/// --compiler / SALIVO_COMPILER: only stage3 exists. "" when fine, else the error text.
+pub func sfCheckCompilerChoice(flag: string) -> string {
+    let mut choice = flag;
+    if (choice == "") { choice = env("SALIVO_COMPILER", ""); }
+    choice = lower(trim(choice));
+    if (choice == "" || choice == "stage3") { return ""; }
+    if (choice == "rust") {
+        return "the Rust pipeline is gone: Stage 3 (salivoc) compiles every program; remove --compiler rust / SALIVO_COMPILER=rust";
+    }
+    return "unknown compiler '" + choice + "' (expected 'stage3')";
+}
+
+/// --backend/--deny/--caps/--budget/--certify/--sla into the environment Stage 3 reads; "" when fine, else the error
+pub func sfApplyBackendFlags(a: SfArgs) -> string {
+    let backend = sfOpt(a, "backend", "");
+    let policy = sfHas(a, "deny") || sfHas(a, "caps") || sfHas(a, "budget") || sfHas(a, "certify") || sfHas(a, "sla");
+    if (sfHas(a, "backend") && backend != "kiln" && !(backend == "llvm" && !policy)) {
+        if (policy) {
+            return "--deny/--caps/--budget/--certify/--sla come from Kiln; they cannot be used with --backend " + backend;
+        }
+        return "unknown backend '" + backend + "' (expected llvm or kiln)";
+    }
+    if (policy || backend == "kiln") { let e = envSet("SALIVO_BACKEND", "kiln"); }
+    if (sfHas(a, "deny")) { let e = envSet("SALIVO_DENY", sfOpt(a, "deny", "")); }
+    if (sfHas(a, "caps")) { let e = envSet("SALIVO_CAP_MANIFEST", sfAbs(sfOpt(a, "caps", ""))); }
+    if (sfHas(a, "budget")) { let e = envSet("SALIVO_BUDGET", sfAbs(sfOpt(a, "budget", ""))); }
+    if (sfHas(a, "certify") || sfHas(a, "sla")) { let e = envSet("SALIVO_CERTIFY", "1"); }
+    if (sfHas(a, "sla")) { let e = envSet("SALIVO_SLA_INSNS", sfOpt(a, "sla", "")); }
+    if (sfHas(a, "debug")) { let e = envSet("SALIVO_DEBUG", "1"); }
+    if (sfHas(a, "strip")) { let e = envSet("SALIVO_STRIP", "1"); }
+    if (sfHas(a, "optimize")) {
+        let o = sfOpt(a, "optimize", "");
+        if (o != "speed" && o != "cost") { return "--optimize takes speed or cost, not '" + o + "'"; }
+        let e = envSet("SALIVO_OPTIMIZE", o);
+    }
+    return "";
+}
+
+/// The build or run options from the parsed command line
+pub func sfBuildOptsFrom(a: SfArgs) -> SfBuildOpts {
+    return SfBuildOpts {
+        file: sfFileArg(a),
+        keepTemp: sfHas(a, "keep-temp"),
+        verbose: sfHas(a, "verbose"),
+        optDigit: sfOptDigit(sfOpt(a, "opt-level", "default")),
+        native: sfOpt(a, "native", "true") == "true",
+    };
+}
+
+/// build/<stem> (build/<stem>.exe on Windows), relative to the current directory; creates build/
+pub func sfOutPath(file: string) -> string {
+    let mk = sfMkdirAll("build");
+    return sfJoin("build", sfStem(file) + sfExeSuffix());
+}
+
+/// The std directory (find_std_dir): SALIVO_STD_PATH, next to sf or above it, above the current directory, ~/.salivo
+pub func sfFindStdDir(prog: string) -> string {
+    let p = env("SALIVO_STD_PATH", "");
+    if (p != "" && sfIsDir(p)) { return p; }
+    let exeSelf = sfFwd(sfParent(sfSelfExe(prog)));
+    let c1 = sfJoin(exeSelf, "../lib/salivo/std");
+    let c2 = sfJoin(exeSelf, "std");
+    let c3 = sfJoin(exeSelf, "../std");
+    if (sfIsDir(c1)) { return c1; }
+    if (sfIsDir(c2)) { return c2; }
+    if (sfIsDir(c3)) { return c3; }
+    let mut climb = exeSelf;
+    while (climb != "" && climb != "/") {
+        if (sfIsDir(sfJoin(climb, "std"))) { return sfJoin(climb, "std"); }
+        if (sfIsDir(sfJoin(climb, "lib/salivo/std"))) { return sfJoin(climb, "lib/salivo/std"); }
+        let up = sfParent(climb);
+        if (up == climb) { break; }
+        climb = up;
+    }
+    let mut cur = sfAbs(".");
+    while (cur != "") {
+        if (sfIsDir(sfJoin(cur, "std"))) { return sfJoin(cur, "std"); }
+        let up = sfParent(cur);
+        if (up == cur || up == "") { break; }
+        cur = up;
+    }
+    let mut home = env("USERPROFILE", "");
+    if (home == "") { home = env("HOME", "."); }
+    let u1 = sfJoin(home, ".salivo/lib/salivo/std");
+    if (sfIsDir(u1)) { return u1; }
+    let u2 = sfJoin(home, ".salivo/std");
+    if (sfIsDir(u2)) { return u2; }
+    return "std";
+}
+
+/// A program without main is an error ("" when it has one)
+pub func sfRequireMain(src: string, what: string) -> string {
+    if (sfSourceHasMain(src)) { return ""; }
+    return what + " has no 'main' function: a program needs 'func main() -> int' (a library has no main: build it as a library package)";
+}
+
+/// Builds one source file with Stage 3 to out; 0 when built, else 1 (diagnostics printed)
+pub func sfBuildFileTo(t: SfToolchain, o: SfBuildOpts, prog: string, out: string) -> int {
+    let file = o.file;
+    let src = sfReadSource(file);
+    let entryAbs = sfAbs(file);
+    let own = sfOwnPackageModules(entryAbs, sfHeaderImports(src), "");
+    let stdDir = sfFindStdDir(prog);
+    if (veclen<SfChunk>(own) == 0) {
+        if (sfCompile(t, file, out, stdDir, o.optDigit, o.native, o.keepTemp, o.verbose, sfMapIdentity(file))) { return 0; }
+        return 1;
+    }
+    // a file that imports its own package's modules is compiled joined with them, as a package build does
+    let mut j: SfJoined = sfJoinedNew();
+    let mut i = 0;
+    while (i < veclen<SfChunk>(own)) {
+        j = sfJoinedAdd(j, get<SfChunk>(own, i), "\n\n");
+        i = i + 1;
+    }
+    let mut ml = "";
+    if (!sfHasModuleDecl(src)) { ml = "module main;\n"; }
+    j = sfJoinedAdd(j, SfChunk { text: src, file: file, moduleLine: ml }, "");
+    let joined = sfWithExt(out, "stage3.sal");
+    if (!sfWrite(joined, sfJoinedText(j))) { return sfFail("File", "cannot write " + joined); }
+    let ok = sfCompile(t, joined, out, stdDir, o.optDigit, o.native, o.keepTemp, o.verbose, sfJoinedMap(j));
+    if (!o.keepTemp) { sfRemove(joined); }
+    if (ok) { return 0; }
+    return 1;
+}
+
+/// The checks build() made before compiling a single file or package: -1 when it may go on, else the exit code (error printed)
+pub func sfPrecheck(o: SfBuildOpts, t: SfToolchain) -> int {
+    let file = o.file;
+    if (sfIsFile(file)) {
+        let api = sfBrowserApiUse(sfReadSource(file));
+        if (api != "") {
+            return sfFail("File", file + " uses " + api + ", which is only available in the browser: build it with --target wasm32");
+        }
+    }
+    let isPackage = sfIsDir(file) && sfIsFile(sfJoin(file, "salivo.toml"));
+    if (sfCapabilityPolicy() && (!(sfIsFile(file) || isPackage) || !t.found)) {
+        return sfFail("Linker", "--deny/--caps/--budget/--certify/--sla need the Stage 3 compiler with the Kiln backend and a source file or package");
+    }
+    if (!t.found) {
+        return sfFail("Build", "the Stage 3 compiler (salivoc) was not found next to sf or through SALIVO_STAGE3_COMPILER / SALIVO_STAGE3_DIR; reinstall the SDK");
+    }
+    if (sfIsDir(file) && !isPackage) {
+        return sfFail("Build", file + " has no salivo.toml: create a package with `spm new`");
+    }
+    if (!sfIsFile(file) && !isPackage) {
+        return sfFail("File", "No such file or directory (os error 2)");
+    }
+    return 0 - 1;
+}
+
+/// sf build FILE (single files; packages go to sf.package)
+pub func sfBuildFile(o: SfBuildOpts, prog: string) -> int {
+    let t = sfLocateToolchain(prog);
+    let pre = sfPrecheck(o, t);
+    if (pre >= 0) { return pre; }
+    let why = sfRequireMain(sfReadSource(o.file), o.file);
+    if (why != "") { return sfFail("Build", why); }
+    let hadBuildDir = sfIsDir("build");
+    let out = sfOutPath(o.file);
+    let r = sfBuildFileTo(t, o, prog, out);
+    // like the Rust sf, a failed build leaves no build/ behind when there was none
+    if (r != 0 && !hadBuildDir && veclen<string>(sfListDir("build")) == 0) { rmdir("build"); }
+    if (r == 0 && o.verbose) { outln("Compilation Successful. Executable at " + out); }
+    return r;
+}
+
+/// One argument quoted for the system shell (/bin/sh -c, or cmd.exe on Windows)
+pub func sfShellQuote(s: string) -> string {
+    if (sfIsWindows()) {
+        // CommandLineToArgvW rules: backslashes before a quote are doubled, the quote escaped; cmd.exe metacharacters
+        // stay inside the quotes. A '%' can still be expanded by cmd.exe (no escape exists inside quotes).
+        let mut out = "\"";
+        let n = len(s);
+        let mut bs = 0;
+        let mut i = 0;
+        while (i < n) {
+            let c = byteAtUnchecked(s, i);
+            if (c == 92) {
+                bs = bs + 1;
+            } else if (c == 34) {
+                out = out + repeat("\\", bs * 2 + 1) + "\"";
+                bs = 0;
+            } else {
+                out = out + repeat("\\", bs) + slice(s, i, i + 1);
+                bs = 0;
+            }
+            i = i + 1;
+        }
+        return out + repeat("\\", bs * 2) + "\"";
+    }
+    return "'" + replace(s, "'", "'\\''") + "'";
+}
+
+/// The exit code of a system() result: the wait status on POSIX (128 + signal when killed), the code on Windows
+pub func sfSystemCode(st: int) -> int {
+    if (sfIsWindows()) { return st; }
+    if (st < 0) { return 1; }
+    let sig = st & 127;
+    if (sig == 0) { return (st >> 8) & 255; }
+    return 128 + sig;
+}
+
+/// Runs exe with args, its stdin, stdout and stderr this process's; the program's exit code
+pub func sfRunProgram(exe: string, args: Vec<string>) -> int {
+    let mut path = exe;
+    if (!startswith(path, "/") && !(len(path) > 1 && byteAtUnchecked(path, 1) == 58)) {
+        if (sfIsWindows()) { path = ".\\" + replace(path, "/", "\\"); } else { path = "./" + path; }
+    }
+    let mut cmd = sfShellQuote(path);
+    let mut i = 0;
+    while (i < veclen<string>(args)) {
+        cmd = cmd + " " + sfShellQuote(get<string>(args, i));
+        i = i + 1;
+    }
+    if (sfIsWindows()) { cmd = "\"" + cmd + "\""; }
+    return sfSystemCode(system(cmd));
+}

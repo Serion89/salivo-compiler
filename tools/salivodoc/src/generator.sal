@@ -1,0 +1,739 @@
+module salivodoc.generator;
+
+><salivo.std.core::{Result, ok, err};
+><salivo.std.collections::{Vec, vecNew, push, get, veclen, HashMap, mapNew, put, lookupOr};
+><salivo.std.convert::{intstr};
+><salivo.std.fs::{pathExists, pathJoin, mkdir};
+><salivo.std.json::{jsonString};
+><salivo.std.text::{byteAtUnchecked, findFrom};
+><salivo.std.toml::{tomlParse, tomlGetStr, tomlGetBool};
+><salivosyntax.ast::{
+    AstProgram, ModuleBlockNode, StmtNode, TypeNode, ParamNode,
+    EnumVariantNode, MethodSigNode,
+    STMT_FUNC, STMT_STRUCT, STMT_ENUM, STMT_TRAIT, STMT_CONST
+};
+><salivosyntax.io_util::{readFileStr, writeFileStr};
+
+pub struct DocConfig {
+    string theme;
+    string format;
+    bool includePrivate;
+    string outputDir;
+}
+
+pub func defaultDocConfig() -> DocConfig {
+    return DocConfig {
+        theme: "auto",
+        format: "all",
+        includePrivate: false,
+        outputDir: "target/doc",
+    };
+}
+
+/// Loads `salivodoc.toml` matching Rust `toml::from_str::<DocConfig>`.
+pub func loadDocConfig(path: string) -> DocConfig {
+    let def = defaultDocConfig();
+    if (!pathExists(path)) { return def; }
+    let r = readFileStr(path);
+    if (!r.is_ok) { return def; }
+    let pr = tomlParse(r.value);
+    if (!pr.is_ok) { return def; }
+    let doc = pr.value;
+    let th = tomlGetStr(doc, 0, "theme");
+    let fm = tomlGetStr(doc, 0, "format");
+    let ip = tomlGetBool(doc, 0, "include_private");
+    let od = tomlGetStr(doc, 0, "output_dir");
+    if (!th.is_some || !fm.is_some || !ip.is_some || !od.is_some) {
+        return def;
+    }
+    return DocConfig {
+        theme: th.value,
+        format: fm.value,
+        includePrivate: ip.value,
+        outputDir: od.value,
+    };
+}
+
+pub const DSYM_MODULE = 0;
+pub const DSYM_FUNCTION = 1;
+pub const DSYM_STRUCT = 2;
+pub const DSYM_ENUM = 3;
+pub const DSYM_TRAIT = 4;
+pub const DSYM_IMPL = 5;
+pub const DSYM_CONSTANT = 6;
+pub const DSYM_TYPE_ALIAS = 7;
+
+pub func docKindName(kind: int) -> string {
+    if (kind == DSYM_MODULE) { return "Module"; }
+    if (kind == DSYM_FUNCTION) { return "Function"; }
+    if (kind == DSYM_STRUCT) { return "Struct"; }
+    if (kind == DSYM_ENUM) { return "Enum"; }
+    if (kind == DSYM_TRAIT) { return "Trait"; }
+    if (kind == DSYM_IMPL) { return "Impl"; }
+    if (kind == DSYM_CONSTANT) { return "Constant"; }
+    return "TypeAlias";
+}
+
+// Flat-pool doc model (no Vec fields inside structs held in Vecs).
+pub struct DocSym {
+    string name;
+    int kind;
+    string signature;
+    string docComment;
+    bool isPub;
+    int line;
+    string modulePath;
+    int fieldsStart;
+    int fieldsLen;
+    int variantsStart;
+    int variantsLen;
+    int methodsStart;
+    int methodsLen;
+}
+
+pub struct DocMod {
+    string name;
+    string docComment;
+    int symsStart;
+    int symsLen;
+}
+
+pub struct DocPkg {
+    string name;
+    string version;
+    Vec<DocMod> modules;
+    Vec<DocSym> syms;
+    Vec<string> strPool;
+}
+
+func docTrim(s: string) -> string {
+    let n = len(s);
+    let mut a = 0;
+    while (a < n) {
+        let b = byteAtUnchecked(s, a);
+        if (b == 32 || b == 9 || b == 13 || b == 10) { a = a + 1; } else { break; }
+    }
+    let mut c = n;
+    while (c > a) {
+        let b = byteAtUnchecked(s, c - 1);
+        if (b == 32 || b == 9 || b == 13 || b == 10) { c = c - 1; } else { break; }
+    }
+    return slice(s, a, c);
+}
+
+func docSplitLines(s: string) -> Vec<string> {
+    let mut out = vecNew<string>();
+    let n = len(s);
+    if (n == 0) { return out; }
+    let mut start = 0;
+    let mut i = 0;
+    while (i < n) {
+        if (byteAtUnchecked(s, i) == 10) {
+            let mut end = i;
+            if (end > start && byteAtUnchecked(s, end - 1) == 13) { end = end - 1; }
+            out = push<string>(out, slice(s, start, end));
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    if (start < n) { out = push<string>(out, slice(s, start, n)); }
+    return out;
+}
+
+func docJoinLines(items: Vec<string>) -> string {
+    let n = veclen<string>(items);
+    let mut out = "";
+    let mut i = 0;
+    while (i < n) {
+        if (i > 0) { out = out + "\n"; }
+        out = out + get<string>(items, i);
+        i = i + 1;
+    }
+    return out;
+}
+
+/// Strips repeated leading `///` matching Rust `str::trim_start_matches("///").trim()`.
+func docStripTripleSlash(line: string) -> string {
+    let mut s = docTrim(line);
+    while (len(s) >= 3 && slice(s, 0, 3) == "///") {
+        s = slice(s, 3, len(s));
+    }
+    return docTrim(s);
+}
+
+pub func docEscapeHtml(s: string) -> string {
+    let n = len(s);
+    let mut out = "";
+    let mut start = 0;
+    let mut i = 0;
+    while (i < n) {
+        let b = byteAtUnchecked(s, i);
+        let mut rep = "";
+        if (b == 38) { rep = "&amp;"; }
+        else if (b == 60) { rep = "&lt;"; }
+        else if (b == 62) { rep = "&gt;"; }
+        else if (b == 34) { rep = "&quot;"; }
+        if (rep != "") {
+            out = out + slice(s, start, i) + rep;
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    return out + slice(s, start, n);
+}
+
+func docExtractComments(source: string) -> HashMap<int, string> {
+    let mut map = mapNew<int, string>();
+    let lines = docSplitLines(source);
+    let n = veclen<string>(lines);
+    let mut i = 0;
+    while (i < n) {
+        let lt = docTrim(get<string>(lines, i));
+        if (startswith(lt, "///")) {
+            let mut cl = vecNew<string>();
+            while (i < n && startswith(docTrim(get<string>(lines, i)), "///")) {
+                cl = push<string>(cl, docStripTripleSlash(get<string>(lines, i)));
+                i = i + 1;
+            }
+            map = put<int, string>(map, i + 1, docJoinLines(cl));
+        } else if (startswith(lt, "/**")) {
+            let mut cl = vecNew<string>();
+            let mut stop = false;
+            while (i < n && !stop) {
+                let text = docTrim(get<string>(lines, i));
+                cl = push<string>(cl, text);
+                i = i + 1;
+                if (findFrom(text, "*/", 0) >= 0) { stop = true; }
+            }
+            map = put<int, string>(map, i + 1, docJoinLines(cl));
+        } else {
+            i = i + 1;
+        }
+    }
+    return map;
+}
+
+func docLookup(docMap: HashMap<int, string>, line: int) -> string {
+    return lookupOr<int, string>(docMap, line, "");
+}
+
+func docTypeName(ast: AstProgram, typeId: int) -> string {
+    if (typeId < 0) { return ""; }
+    return get<TypeNode>(ast.types, typeId).name;
+}
+
+func docMkdirAll(dir: string) -> bool {
+    if (dir == "" || dir == ".") { return true; }
+    let n = len(dir);
+    let mut cur = "";
+    let mut i = 0;
+    while (i < n) {
+        let b = byteAtUnchecked(dir, i);
+        if (b == 47 || b == 92) {
+            if (cur != "" && !(len(cur) == 2 && byteAtUnchecked(cur, 1) == 58)) {
+                let _mk = mkdir(cur);
+            }
+        }
+        cur = cur + slice(dir, i, i + 1);
+        i = i + 1;
+    }
+    if (cur != "" && !(len(cur) == 2 && byteAtUnchecked(cur, 1) == 58)) {
+        let _mk = mkdir(cur);
+    }
+    return pathExists(dir);
+}
+
+pub func docGenerate(cfg: DocConfig, pkgName: string, ast: AstProgram, source: string) -> DocPkg {
+    let docMap = docExtractComments(source);
+    let mut pkg = DocPkg {
+        name: pkgName,
+        version: "1.0.0",
+        modules: vecNew<DocMod>(),
+        syms: vecNew<DocSym>(),
+        strPool: vecNew<string>(),
+    };
+
+    let nm = veclen<ModuleBlockNode>(ast.modules);
+    let mut mi = 0;
+    while (mi < nm) {
+        let mod = get<ModuleBlockNode>(ast.modules, mi);
+        let mut modName = pkgName;
+        if (mod.hasDecl) {
+            let mut mn = "";
+            let mut di = 0;
+            while (di < mod.declNameLen) {
+                if (di > 0) { mn = mn + "."; }
+                mn = mn + get<string>(ast.strPool, mod.declNameStart + di);
+                di = di + 1;
+            }
+            modName = mn;
+        }
+
+        let mut modSyms = vecNew<DocSym>();
+        let mut si = 0;
+        while (si < mod.stmtsLen) {
+            let stmtId = get<int>(ast.intPool, mod.stmtsStart + si);
+            let st = get<StmtNode>(ast.stmts, stmtId);
+            let k = st.kind;
+            let mut emit = false;
+            let mut sym = DocSym {
+                name: "",
+                kind: DSYM_FUNCTION,
+                signature: "",
+                docComment: "",
+                isPub: st.hasPub,
+                line: st.span.line,
+                modulePath: modName,
+                fieldsStart: 0,
+                fieldsLen: 0,
+                variantsStart: 0,
+                variantsLen: 0,
+                methodsStart: 0,
+                methodsLen: 0,
+            };
+
+            if (k == STMT_FUNC) {
+                emit = true;
+                sym.name = st.name;
+                sym.kind = DSYM_FUNCTION;
+                sym.docComment = docLookup(docMap, st.span.line);
+                let mut pStr = "";
+                let mut pi = 0;
+                while (pi < st.paramsLen) {
+                    if (pi > 0) { pStr = pStr + ", "; }
+                    let pIdx = get<int>(ast.intPool, st.paramsStart + pi);
+                    let p = get<ParamNode>(ast.params, pIdx);
+                    pStr = pStr + docTypeName(ast, p.typeId) + " " + p.name;
+                    pi = pi + 1;
+                }
+                let mut retStr = "";
+                if (st.typeId >= 0) { retStr = " -> " + docTypeName(ast, st.typeId); }
+                sym.signature = "func " + st.name + "(" + pStr + ")" + retStr;
+            } else if (k == STMT_STRUCT) {
+                emit = true;
+                sym.name = st.name;
+                sym.kind = DSYM_STRUCT;
+                sym.docComment = docLookup(docMap, st.span.line);
+                sym.signature = "struct " + st.name + " { ... }";
+                sym.fieldsStart = veclen<string>(pkg.strPool);
+                sym.fieldsLen = st.paramsLen;
+                let mut fi = 0;
+                while (fi < st.paramsLen) {
+                    let fIdx = get<int>(ast.intPool, st.paramsStart + fi);
+                    let fld = get<ParamNode>(ast.params, fIdx);
+                    pkg.strPool = push<string>(pkg.strPool, docTypeName(ast, fld.typeId) + " " + fld.name + ";");
+                    fi = fi + 1;
+                }
+            } else if (k == STMT_ENUM) {
+                emit = true;
+                sym.name = st.name;
+                sym.kind = DSYM_ENUM;
+                sym.docComment = docLookup(docMap, st.span.line);
+                sym.signature = "enum " + st.name + " { ... }";
+                sym.variantsStart = veclen<string>(pkg.strPool);
+                sym.variantsLen = st.paramsLen;
+                let mut vi = 0;
+                while (vi < st.paramsLen) {
+                    let evIdx = get<int>(ast.intPool, st.paramsStart + vi);
+                    let ev = get<EnumVariantNode>(ast.enumVariants, evIdx);
+                    pkg.strPool = push<string>(pkg.strPool, ev.name);
+                    vi = vi + 1;
+                }
+            } else if (k == STMT_TRAIT) {
+                emit = true;
+                sym.name = st.name;
+                sym.kind = DSYM_TRAIT;
+                sym.docComment = docLookup(docMap, st.span.line);
+                sym.signature = "trait " + st.name + " { ... }";
+                if (st.hasPub || cfg.includePrivate) {
+                    sym.methodsStart = veclen<DocSym>(pkg.syms);
+                    let mut mti = 0;
+                    while (mti < st.paramsLen) {
+                        let msIdx = get<int>(ast.intPool, st.paramsStart + mti);
+                        let ms = get<MethodSigNode>(ast.methodSigs, msIdx);
+                        pkg.syms = push<DocSym>(pkg.syms, DocSym {
+                            name: ms.name,
+                            kind: DSYM_FUNCTION,
+                            signature: "func " + ms.name + "(...)",
+                            docComment: "",
+                            isPub: true,
+                            line: ms.span.line,
+                            modulePath: modName,
+                            fieldsStart: 0,
+                            fieldsLen: 0,
+                            variantsStart: 0,
+                            variantsLen: 0,
+                            methodsStart: 0,
+                            methodsLen: 0,
+                        });
+                        mti = mti + 1;
+                    }
+                    sym.methodsLen = st.paramsLen;
+                }
+            } else if (k == STMT_CONST) {
+                emit = true;
+                sym.name = st.name;
+                sym.kind = DSYM_CONSTANT;
+                sym.docComment = docLookup(docMap, st.span.line);
+                sym.signature = "const " + st.name + ";";
+            }
+
+            if (emit && (sym.isPub || cfg.includePrivate)) {
+                modSyms = push<DocSym>(modSyms, sym);
+            }
+            si = si + 1;
+        }
+
+        let sStart = veclen<DocSym>(pkg.syms);
+        let nms = veclen<DocSym>(modSyms);
+        let mut msi = 0;
+        while (msi < nms) {
+            pkg.syms = push<DocSym>(pkg.syms, get<DocSym>(modSyms, msi));
+            msi = msi + 1;
+        }
+        pkg.modules = push<DocMod>(pkg.modules, DocMod {
+            name: modName,
+            docComment: docLookup(docMap, 1),
+            symsStart: sStart,
+            symsLen: nms,
+        });
+        mi = mi + 1;
+    }
+
+    return pkg;
+}
+
+func docJsonStrList(items: Vec<string>, start: int, count: int, indent: string) -> string {
+    if (count == 0) { return "[]"; }
+    let mut out = "[\n";
+    let mut i = 0;
+    while (i < count) {
+        out = out + indent + "  " + jsonString(get<string>(items, start + i));
+        if (i + 1 < count) { out = out + ","; }
+        out = out + "\n";
+        i = i + 1;
+    }
+    return out + indent + "]";
+}
+
+func docJsonSym(pkg: DocPkg, sym: DocSym, indent: string) -> string {
+    let mut fieldsStr = docJsonStrList(pkg.strPool, sym.fieldsStart, sym.fieldsLen, indent + "  ");
+    let mut varsStr = docJsonStrList(pkg.strPool, sym.variantsStart, sym.variantsLen, indent + "  ");
+    let mut methStr = "[]";
+    if (sym.methodsLen > 0) {
+        methStr = "[\n";
+        let mut i = 0;
+        while (i < sym.methodsLen) {
+            let ms = get<DocSym>(pkg.syms, sym.methodsStart + i);
+            methStr = methStr + docJsonSym(pkg, ms, indent + "    ");
+            if (i + 1 < sym.methodsLen) { methStr = methStr + ","; }
+            methStr = methStr + "\n";
+            i = i + 1;
+        }
+        methStr = methStr + indent + "  ]";
+    }
+    let mut pubStr = "false";
+    if (sym.isPub) { pubStr = "true"; }
+    let mut out = indent + "{\n";
+    out = out + indent + "  \"name\": " + jsonString(sym.name) + ",\n";
+    out = out + indent + "  \"kind\": " + jsonString(docKindName(sym.kind)) + ",\n";
+    out = out + indent + "  \"signature\": " + jsonString(sym.signature) + ",\n";
+    out = out + indent + "  \"doc_comment\": " + jsonString(sym.docComment) + ",\n";
+    out = out + indent + "  \"is_pub\": " + pubStr + ",\n";
+    out = out + indent + "  \"line\": " + intstr(sym.line) + ",\n";
+    out = out + indent + "  \"module_path\": " + jsonString(sym.modulePath) + ",\n";
+    out = out + indent + "  \"fields\": " + fieldsStr + ",\n";
+    out = out + indent + "  \"variants\": " + varsStr + ",\n";
+    out = out + indent + "  \"methods\": " + methStr + ",\n";
+    out = out + indent + "  \"cross_refs\": []\n";
+    out = out + indent + "}";
+    return out;
+}
+
+pub func docRenderJsonStr(pkg: DocPkg) -> string {
+    let mut out = "{\n";
+    out = out + "  \"name\": " + jsonString(pkg.name) + ",\n";
+    out = out + "  \"version\": " + jsonString(pkg.version) + ",\n";
+    let nm = veclen<DocMod>(pkg.modules);
+    if (nm == 0) {
+        out = out + "  \"modules\": []\n";
+    } else {
+        out = out + "  \"modules\": [\n";
+        let mut mi = 0;
+        while (mi < nm) {
+            let m = get<DocMod>(pkg.modules, mi);
+            out = out + "    {\n";
+            out = out + "      \"name\": " + jsonString(m.name) + ",\n";
+            out = out + "      \"doc_comment\": " + jsonString(m.docComment) + ",\n";
+            if (m.symsLen == 0) {
+                out = out + "      \"symbols\": []\n";
+            } else {
+                out = out + "      \"symbols\": [\n";
+                let mut si = 0;
+                while (si < m.symsLen) {
+                    let sym = get<DocSym>(pkg.syms, m.symsStart + si);
+                    out = out + docJsonSym(pkg, sym, "        ");
+                    if (si + 1 < m.symsLen) { out = out + ","; }
+                    out = out + "\n";
+                    si = si + 1;
+                }
+                out = out + "      ]\n";
+            }
+            out = out + "    }";
+            if (mi + 1 < nm) { out = out + ","; }
+            out = out + "\n";
+            mi = mi + 1;
+        }
+        out = out + "  ]\n";
+    }
+    return out + "}";
+}
+
+pub func docRenderMarkdownStr(pkg: DocPkg) -> string {
+    let mut md = "# " + pkg.name + " Documentation\n\n";
+    let nm = veclen<DocMod>(pkg.modules);
+    let mut mi = 0;
+    while (mi < nm) {
+        let m = get<DocMod>(pkg.modules, mi);
+        md = md + "## Module `" + m.name + "`\n\n";
+        if (m.docComment != "") {
+            md = md + m.docComment + "\n\n";
+        }
+        let mut si = 0;
+        while (si < m.symsLen) {
+            let sym = get<DocSym>(pkg.syms, m.symsStart + si);
+            md = md + "### " + docKindName(sym.kind) + " `" + sym.name + "`\n\n";
+            md = md + "```salivo\n" + sym.signature + "\n```\n\n";
+            if (sym.docComment != "") {
+                md = md + sym.docComment + "\n\n";
+            }
+            if (sym.fieldsLen > 0) {
+                md = md + "**Fields:**\n";
+                let mut fi = 0;
+                while (fi < sym.fieldsLen) {
+                    md = md + "- `" + get<string>(pkg.strPool, sym.fieldsStart + fi) + "`\n";
+                    fi = fi + 1;
+                }
+                md = md + "\n";
+            }
+            if (sym.variantsLen > 0) {
+                md = md + "**Variants:**\n";
+                let mut vi = 0;
+                while (vi < sym.variantsLen) {
+                    md = md + "- `" + get<string>(pkg.strPool, sym.variantsStart + vi) + "`\n";
+                    vi = vi + 1;
+                }
+                md = md + "\n";
+            }
+            si = si + 1;
+        }
+        mi = mi + 1;
+    }
+    return md;
+}
+
+func docRenderSearchIndex(pkg: DocPkg) -> string {
+    let mut items = vecNew<string>();
+    let nm = veclen<DocMod>(pkg.modules);
+    let mut mi = 0;
+    while (mi < nm) {
+        let m = get<DocMod>(pkg.modules, mi);
+        let mh = "  {\n    \"href\": " + jsonString("#module-" + m.name) + ",\n    \"kind\": \"Module\",\n    \"name\": " + jsonString(m.name) + "\n  }";
+        items = push<string>(items, mh);
+        let mut si = 0;
+        while (si < m.symsLen) {
+            let sym = get<DocSym>(pkg.syms, m.symsStart + si);
+            let sh = "  {\n    \"href\": " + jsonString("#sym-" + sym.name) + ",\n    \"kind\": " + jsonString(docKindName(sym.kind)) + ",\n    \"name\": " + jsonString(sym.name) + "\n  }";
+            items = push<string>(items, sh);
+            si = si + 1;
+        }
+        mi = mi + 1;
+    }
+    let ni = veclen<string>(items);
+    if (ni == 0) { return "[]"; }
+    let mut out = "[\n";
+    let mut i = 0;
+    while (i < ni) {
+        out = out + get<string>(items, i);
+        if (i + 1 < ni) { out = out + ","; }
+        out = out + "\n";
+        i = i + 1;
+    }
+    return out + "]";
+}
+
+pub func docRenderHtmlStr(pkg: DocPkg) -> string {
+    let mut html = "<!DOCTYPE html>\n<html>\n<head>\n";
+    html = html + "<title>" + pkg.name + " Documentation</title>\n";
+    html = html + "<link rel=\"stylesheet\" href=\"style.css\">\n";
+    html = html + "<script src=\"search.js\"></script>\n";
+    html = html + "</head>\n<body>\n";
+
+    html = html + "<div id=\"sidebar\">\n";
+    html = html + "<h2>" + pkg.name + " v" + pkg.version + "</h2>\n";
+    html = html + "<input type=\"text\" id=\"search-input\" class=\"search-input\" placeholder=\"Search documentation...\">\n";
+    html = html + "<ul id=\"search-results\"></ul>\n";
+    html = html + "<h3>Modules</h3>\n<ul>\n";
+    let nm = veclen<DocMod>(pkg.modules);
+    let mut mi = 0;
+    while (mi < nm) {
+        let m = get<DocMod>(pkg.modules, mi);
+        html = html + "<li><a href=\"#module-" + m.name + "\">" + m.name + "</a></li>\n";
+        mi = mi + 1;
+    }
+    html = html + "</ul>\n</div>\n";
+
+    html = html + "<div id=\"main\">\n";
+    html = html + "<h1>Package " + pkg.name + "</h1>\n";
+
+    mi = 0;
+    while (mi < nm) {
+        let m = get<DocMod>(pkg.modules, mi);
+        html = html + "<h2 id=\"module-" + m.name + "\">Module " + m.name + "</h2>\n";
+        if (m.docComment != "") {
+            html = html + "<p>" + docEscapeHtml(m.docComment) + "</p>\n";
+        }
+        let mut si = 0;
+        while (si < m.symsLen) {
+            let sym = get<DocSym>(pkg.syms, m.symsStart + si);
+            html = html + "<div id=\"sym-" + sym.name + "\">\n";
+            html = html + "<h3>" + docKindName(sym.kind) + " <code>" + sym.name + "</code></h3>\n";
+            html = html + "<pre><code>" + docEscapeHtml(sym.signature) + "</code></pre>\n";
+            if (sym.docComment != "") {
+                html = html + "<p>" + docEscapeHtml(sym.docComment) + "</p>\n";
+            }
+            if (sym.fieldsLen > 0) {
+                html = html + "<p><strong>Fields:</strong></p><ul>\n";
+                let mut fi = 0;
+                while (fi < sym.fieldsLen) {
+                    html = html + "<li><code>" + docEscapeHtml(get<string>(pkg.strPool, sym.fieldsStart + fi)) + "</code></li>\n";
+                    fi = fi + 1;
+                }
+                html = html + "</ul>\n";
+            }
+            if (sym.variantsLen > 0) {
+                html = html + "<p><strong>Variants:</strong></p><ul>\n";
+                let mut vi = 0;
+                while (vi < sym.variantsLen) {
+                    html = html + "<li><code>" + docEscapeHtml(get<string>(pkg.strPool, sym.variantsStart + vi)) + "</code></li>\n";
+                    vi = vi + 1;
+                }
+                html = html + "</ul>\n";
+            }
+            html = html + "</div>\n";
+            si = si + 1;
+        }
+        mi = mi + 1;
+    }
+
+    html = html + "</div>\n</body>\n</html>";
+    return html;
+}
+
+func docCssContent() -> string {
+    return "\n:root {\n" +
+        "    --bg-color: #ffffff;\n" +
+        "    --text-color: #1a1a1a;\n" +
+        "    --sidebar-bg: #f8f9fa;\n" +
+        "    --border-color: #e9ecef;\n" +
+        "    --code-bg: #f1f3f5;\n" +
+        "    --link-color: #1c7ed6;\n" +
+        "}\n" +
+        "@media (prefers-color-scheme: dark) {\n" +
+        "    :root {\n" +
+        "        --bg-color: #121212;\n" +
+        "        --text-color: #e0e0e0;\n" +
+        "        --sidebar-bg: #1e1e1e;\n" +
+        "        --border-color: #2d2d2d;\n" +
+        "        --code-bg: #2b2b2b;\n" +
+        "        --link-color: #4dabf7;\n" +
+        "    }\n" +
+        "}\n" +
+        "body {\n" +
+        "    margin: 0;\n" +
+        "    font-family: -apple-system, BlinkMacSystemFont, \"Segoe UI\", Roboto, sans-serif;\n" +
+        "    background: var(--bg-color);\n" +
+        "    color: var(--text-color);\n" +
+        "    display: flex;\n" +
+        "}\n" +
+        "#sidebar {\n" +
+        "    width: 280px;\n" +
+        "    background: var(--sidebar-bg);\n" +
+        "    border-right: 1px solid var(--border-color);\n" +
+        "    height: 100vh;\n" +
+        "    padding: 20px;\n" +
+        "    box-sizing: border-box;\n" +
+        "    overflow-y: auto;\n" +
+        "}\n" +
+        "#main {\n" +
+        "    flex: 1;\n" +
+        "    padding: 40px;\n" +
+        "    max-width: 900px;\n" +
+        "}\n" +
+        "h1, h2, h3 { color: var(--text-color); }\n" +
+        "a { color: var(--link-color); text-decoration: none; }\n" +
+        "a:hover { text-decoration: underline; }\n" +
+        "pre {\n" +
+        "    background: var(--code-bg);\n" +
+        "    padding: 12px;\n" +
+        "    border-radius: 6px;\n" +
+        "    overflow-x: auto;\n" +
+        "}\n" +
+        ".search-input {\n" +
+        "    width: 100%;\n" +
+        "    padding: 8px 12px;\n" +
+        "    border-radius: 4px;\n" +
+        "    border: 1px solid var(--border-color);\n" +
+        "    margin-bottom: 20px;\n" +
+        "    box-sizing: border-box;\n" +
+        "}\n";
+}
+
+func docSearchJsContent() -> string {
+    return "\ndocument.addEventListener(\"DOMContentLoaded\", () => {\n" +
+        "    const input = document.getElementById(\"search-input\");\n" +
+        "    const results = document.getElementById(\"search-results\");\n" +
+        "    if (!input || !results) return;\n" +
+        "\n" +
+        "    fetch(\"search_index.json\")\n" +
+        "        .then(r => r.json())\n" +
+        "        .then(items => {\n" +
+        "            input.addEventListener(\"input\", (e) => {\n" +
+        "                const query = e.target.value.toLowerCase().trim();\n" +
+        "                results.innerHTML = \"\";\n" +
+        "                if (!query) return;\n" +
+        "                const matched = items.filter(i => i.name.toLowerCase().includes(query));\n" +
+        "                matched.forEach(i => {\n" +
+        "                    const li = document.createElement(\"li\");\n" +
+        "                    li.innerHTML = `<a href=\"${i.href}\">[${i.kind}] ${i.name}</a>`;\n" +
+        "                    results.appendChild(li);\n" +
+        "                });\n" +
+        "            });\n" +
+        "        });\n" +
+        "});\n";
+}
+
+pub func docRender(cfg: DocConfig, pkg: DocPkg, outDir: string) -> Result<bool, string> {
+    if (!docMkdirAll(outDir)) {
+        return err<bool, string>("Failed to create output dir: " + outDir);
+    }
+    if (cfg.format == "all" || cfg.format == "json") {
+        let jr = writeFileStr(pathJoin(outDir, "docs.json"), docRenderJsonStr(pkg));
+        if (!jr.is_ok) { return err<bool, string>("Failed to write docs.json: " + jr.error); }
+    }
+    if (cfg.format == "all" || cfg.format == "markdown") {
+        let mr = writeFileStr(pathJoin(outDir, "API.md"), docRenderMarkdownStr(pkg));
+        if (!mr.is_ok) { return err<bool, string>("Failed to write API.md: " + mr.error); }
+    }
+    if (cfg.format == "all" || cfg.format == "html") {
+        let sr = writeFileStr(pathJoin(outDir, "search_index.json"), docRenderSearchIndex(pkg));
+        if (!sr.is_ok) { return err<bool, string>("Failed to write search_index.json: " + sr.error); }
+        let cr = writeFileStr(pathJoin(outDir, "style.css"), docCssContent());
+        if (!cr.is_ok) { return err<bool, string>("Failed to write style.css: " + cr.error); }
+        let jsr = writeFileStr(pathJoin(outDir, "search.js"), docSearchJsContent());
+        if (!jsr.is_ok) { return err<bool, string>("Failed to write search.js: " + jsr.error); }
+        let hr = writeFileStr(pathJoin(outDir, "index.html"), docRenderHtmlStr(pkg));
+        if (!hr.is_ok) { return err<bool, string>("Failed to write index.html: " + hr.error); }
+    }
+    return ok<bool, string>(true);
+}

@@ -104,7 +104,7 @@ denied capability 'net': inet_pton (WS2_32.dll), reached via main -> tcpRoot -> 
 - **Private names are not module-scoped.** In a directory build, two modules each declaring a private `const` of the same name silently replaced one another. Private helpers carry a module prefix.
 - **Borrowed gets.** `let x = get<T>(v, i)` does not copy the element when `x` is only read, `v` is a read-only parameter, and nothing in the function can remove or replace elements. A whole-program fixpoint finds the read-only parameters. A differential run of every test, example and benchmark program (373 programs) matched the old compiler on both backends.
 - **Compile speed.** Stage 3 compiling itself, measured in one session on the maintainer's machine: Kiln 6.03 s, LLVM with a cold ThinLTO cache 30.8 s, LLVM with a warm cache 8.6 s; peak memory 2.41 GB for Kiln and 2.78 GB for LLVM. The margin over a cold cache is large, over a warm cache it is thin, and machine state moves both. The first cut of this work took 16 s: the time was in the front end (a file reopened for every 4 KB chunk, a scan of the whole function for each binary operation's operands, per-block predecessor lists rebuilt on every iteration), not in Kiln.
-- **Bootstrap.** The compiler is built in three generations; C2 and C3 must be bit-identical (`sf bootstrap --clean --freeze`). With Kiln, C1 can be built by the installed Stage 3 compiler (`--seed PATH`) or by the Rust pipeline (`--seed rust`).
+- **Bootstrap.** The compiler is built in three generations; C2 and C3 must be bit-identical (`sf bootstrap --clean --freeze`). C1 is built by an existing Stage 3 compiler: the installed one, or `--seed PATH`.
 
 ## 9. How Kiln is tested
 

@@ -257,3 +257,354 @@ fn test_sec_5_hardened_mode_blocks_auto_admin_bootstrap() {
     std::env::remove_var("SALIVO_DISABLE_AUTO_ADMIN_BOOTSTRAP");
     running.store(false, Ordering::Relaxed);
 }
+
+// ---- D9.5 registry security: password, token, https, file-permission behaviour ----
+
+fn raw_post(port: u16, path: &str, body: &str) -> String {
+    use std::io::{Read, Write};
+    let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    write!(
+        s,
+        "POST {} HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        path,
+        body.len(),
+        body
+    )
+    .unwrap();
+    let mut out = String::new();
+    s.read_to_string(&mut out).unwrap();
+    out
+}
+
+fn register_user(url: &str, name: &str, pass: &str) -> String {
+    let kp = KeyManager::generate_key(Some(name)).unwrap();
+    RegistryHttpClient::register(url, name, pass, &kp.public_key.to_hex()).unwrap()
+}
+
+#[test]
+fn test_sec_6_login_wrong_and_missing_password() {
+    let (tmp_dir, port, running) = setup_sec_env("sec_login_pw");
+    let url = format!("http://127.0.0.1:{}", port);
+    register_user(&url, "pw_user", "RightPass1!");
+
+    let wrong = RegistryHttpClient::login(&url, "pw_user", "WrongPass1!").unwrap_err();
+    assert!(format!("{:?}", wrong).contains("401"), "{:?}", wrong);
+    assert!(RegistryHttpClient::login(&url, "pw_user", "RightPass1!").is_ok());
+
+    let empty = RegistryHttpClient::login(&url, "pw_user", "").unwrap_err();
+    assert!(format!("{:?}", empty).contains("400"), "{:?}", empty);
+    let missing = raw_post(port, "/api/v1/auth/login", "{\"username\":\"pw_user\"}");
+    assert!(missing.starts_with("HTTP/1.1 400"), "{}", missing);
+    assert!(missing.contains("password is required"), "{}", missing);
+
+    running.store(false, Ordering::Relaxed);
+    let _ = fs::remove_dir_all(tmp_dir);
+}
+
+#[test]
+fn test_sec_7_literal_hash_never_matches() {
+    let (tmp_dir, port, running) = setup_sec_env("sec_literal_hash");
+    let url = format!("http://127.0.0.1:{}", port);
+    let users = serde_json::json!([{
+        "username": "seeded", "password_hash": "hash", "token": "salivo_token_seed",
+        "pubkeys": [], "role": "Developer"
+    }]);
+    fs::write(
+        tmp_dir.join("db").join("users.json"),
+        serde_json::to_vec(&users).unwrap(),
+    )
+    .unwrap();
+    for pass in ["hash", "anything", "default_pass"] {
+        let err = RegistryHttpClient::login(&url, "seeded", pass).unwrap_err();
+        assert!(format!("{:?}", err).contains("401"), "{:?}", err);
+    }
+    running.store(false, Ordering::Relaxed);
+    let _ = fs::remove_dir_all(tmp_dir);
+}
+
+#[test]
+fn test_sec_8_tokens_are_random_and_hashes_are_pbkdf2() {
+    let (tmp_dir, port, running) = setup_sec_env("sec_tokens");
+    let url = format!("http://127.0.0.1:{}", port);
+    let t1 = register_user(&url, "tok_a", "PassOne123!");
+    let t2 = register_user(&url, "tok_b", "PassOne123!");
+    for t in [&t1, &t2] {
+        let hex = t.strip_prefix("salivo_token_").expect("token prefix");
+        assert_eq!(hex.len(), 64, "{}", t);
+        assert!(hex.bytes().all(|b| b.is_ascii_hexdigit()), "{}", t);
+    }
+    assert_ne!(t1, t2);
+    let login1 = RegistryHttpClient::login(&url, "tok_a", "PassOne123!").unwrap();
+    assert_ne!(login1, t1, "login must issue a fresh token");
+
+    let stored = fs::read_to_string(tmp_dir.join("db").join("users.json")).unwrap();
+    let users: serde_json::Value = serde_json::from_str(&stored).unwrap();
+    let hashes: Vec<&str> = users
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|u| u["password_hash"].as_str().unwrap())
+        .collect();
+    for h in &hashes {
+        let parts: Vec<&str> = h.split('$').collect();
+        assert_eq!(parts.len(), 4, "{}", h);
+        assert_eq!(parts[0], "pbkdf2-sha256");
+        assert_eq!(parts[1], "100000");
+        assert_eq!(parts[2].len(), 32);
+        assert_eq!(parts[3].len(), 64);
+    }
+    assert_ne!(
+        hashes[0], hashes[1],
+        "same password must get different salts"
+    );
+    running.store(false, Ordering::Relaxed);
+    let _ = fs::remove_dir_all(tmp_dir);
+}
+
+#[test]
+fn test_sec_9_legacy_sha256_hash_logs_in_once_and_is_upgraded() {
+    let (tmp_dir, port, running) = setup_sec_env("sec_legacy_hash");
+    let url = format!("http://127.0.0.1:{}", port);
+    let legacy = salivo_common::sha256::digest(b"salivo_pass_salt:LegacyPass1!");
+    let users = serde_json::json!([{
+        "username": "old_user", "password_hash": legacy, "token": "salivo_token_old",
+        "pubkeys": [], "role": "Developer"
+    }]);
+    let file = tmp_dir.join("db").join("users.json");
+    fs::write(&file, serde_json::to_vec(&users).unwrap()).unwrap();
+
+    let bad = RegistryHttpClient::login(&url, "old_user", "nope").unwrap_err();
+    assert!(format!("{:?}", bad).contains("401"), "{:?}", bad);
+    assert!(fs::read_to_string(&file).unwrap().contains(&legacy));
+
+    assert!(RegistryHttpClient::login(&url, "old_user", "LegacyPass1!").is_ok());
+    let after = fs::read_to_string(&file).unwrap();
+    assert!(after.contains("pbkdf2-sha256$100000$"), "{}", after);
+    assert!(!after.contains(&legacy));
+    // the upgraded hash still verifies, and a wrong password still fails
+    assert!(RegistryHttpClient::login(&url, "old_user", "LegacyPass1!").is_ok());
+    assert!(RegistryHttpClient::login(&url, "old_user", "nope").is_err());
+    running.store(false, Ordering::Relaxed);
+    let _ = fs::remove_dir_all(tmp_dir);
+}
+
+#[test]
+fn test_sec_10_https_registry_url_refused_without_connecting() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let url = format!(
+        "https://127.0.0.1:{}",
+        listener.local_addr().unwrap().port()
+    );
+    let err = RegistryHttpClient::login(&url, "u", "p").unwrap_err();
+    assert!(
+        format!("{:?}", err).contains("uses https, which spm does not support yet (no TLS)"),
+        "{:?}",
+        err
+    );
+    let err = RegistryHttpClient::register(&url, "u", "p", "00").unwrap_err();
+    assert!(format!("{:?}", err).contains("uses https"), "{:?}", err);
+    assert!(
+        listener.accept().is_err(),
+        "https URL must not open a connection"
+    );
+}
+
+#[test]
+fn test_sec_11_bad_port_rejected() {
+    let err = RegistryHttpClient::login("http://127.0.0.1:notaport", "u", "p").unwrap_err();
+    assert!(format!("{:?}", err).contains("invalid port"), "{:?}", err);
+}
+
+#[cfg(unix)]
+#[test]
+fn test_sec_12_secret_files_are_private() {
+    use std::os::unix::fs::PermissionsExt;
+    let (tmp_dir, port, running) = setup_sec_env("sec_private_files");
+    let url = format!("http://127.0.0.1:{}", port);
+    let home = tmp_dir.join("home");
+    fs::create_dir_all(&home).unwrap();
+    let old = (std::env::var("HOME"), std::env::var("USERPROFILE"));
+    std::env::set_var("HOME", &home);
+    std::env::set_var("USERPROFILE", &home);
+
+    KeyManager::generate_key(Some("priv_key")).unwrap();
+    salivo_cli::registry::UserCredentials {
+        username: "u".into(),
+        token: "t".into(),
+        registry: url.clone(),
+    }
+    .save()
+    .unwrap();
+    let mode = |p: std::path::PathBuf| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(home.join(".salivo/keys/priv_key.key")), 0o600);
+    assert_eq!(mode(home.join(".salivo/credentials.toml")), 0o600);
+    // an existing world-readable file is tightened on rewrite
+    fs::set_permissions(
+        home.join(".salivo/credentials.toml"),
+        fs::Permissions::from_mode(0o644),
+    )
+    .unwrap();
+    salivo_cli::registry::UserCredentials {
+        username: "u".into(),
+        token: "t2".into(),
+        registry: url.clone(),
+    }
+    .save()
+    .unwrap();
+    assert_eq!(mode(home.join(".salivo/credentials.toml")), 0o600);
+
+    register_user(&url, "priv_user", "PrivPass123!");
+    assert_eq!(mode(tmp_dir.join("db/users.json")), 0o600);
+
+    match old.0 {
+        Ok(v) => std::env::set_var("HOME", v),
+        Err(_) => std::env::remove_var("HOME"),
+    }
+    match old.1 {
+        Ok(v) => std::env::set_var("USERPROFILE", v),
+        Err(_) => std::env::remove_var("USERPROFILE"),
+    }
+    running.store(false, Ordering::Relaxed);
+}
+
+// ---------------------------------------------------------------------------
+// HTTP response parsing against a mock registry (no RegistryServer): the client must keep the
+// whole reason phrase, and read a body with no Content-Length until the server closes.
+// ---------------------------------------------------------------------------
+
+/// Serves one connection: reads the request head, then writes each part with a pause after it,
+/// then closes. The pauses make the client see the head before the body.
+fn spawn_mock_http(parts: Vec<(Vec<u8>, u64)>) -> (u16, std::thread::JoinHandle<()>) {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let handle = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut req = Vec::new();
+        let mut buf = [0u8; 1024];
+        while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+            match stream.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => req.extend_from_slice(&buf[..n]),
+            }
+        }
+        for (bytes, pause_ms) in parts {
+            if stream.write_all(&bytes).is_err() {
+                return;
+            }
+            let _ = stream.flush();
+            std::thread::sleep(std::time::Duration::from_millis(pause_ms));
+        }
+    });
+    (port, handle)
+}
+
+#[test]
+fn test_sec_13_http_status_keeps_whole_reason_phrase() {
+    let (port, handle) = spawn_mock_http(vec![(
+        b"HTTP/1.1 400 Bad Request\r\nContent-Length: 11\r\nConnection: close\r\n\r\nbad payload"
+            .to_vec(),
+        0,
+    )]);
+    let url = format!("http://127.0.0.1:{}", port);
+    let err = RegistryHttpClient::get_health(&url)
+        .expect_err("a 400 response must fail the health check")
+        .to_string();
+    handle.join().unwrap();
+    assert!(
+        err.contains("Health check failed (400 Bad Request): bad payload"),
+        "the whole reason phrase must be kept, got: {}",
+        err
+    );
+}
+
+#[test]
+fn test_sec_14_http_body_without_content_length_read_to_eof() {
+    let body = br#"{"status":"ok","database":"up","redis":"up","storage":"up","worker_queue":"idle","uptime_seconds":42}"#;
+    let (port, handle) = spawn_mock_http(vec![
+        (
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n"
+                .to_vec(),
+            300,
+        ),
+        (body[..20].to_vec(), 200),
+        (body[20..].to_vec(), 0),
+    ]);
+    let url = format!("http://127.0.0.1:{}", port);
+    let health = RegistryHttpClient::get_health(&url);
+    handle.join().unwrap();
+    let health =
+        health.expect("a body with no Content-Length must be read until the server closes");
+    assert_eq!(health.status, "ok");
+    assert_eq!(health.worker_queue, "idle");
+    assert_eq!(health.uptime_seconds, 42);
+}
+
+#[test]
+fn test_sec_15_http_body_without_content_length_still_capped() {
+    // 256 MiB + 1 byte of body, no Content-Length: the read-to-EOF path keeps the size cap.
+    let chunk = vec![b'x'; 1024 * 1024];
+    let mut parts = vec![(
+        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n".to_vec(),
+        300,
+    )];
+    for _ in 0..256 {
+        parts.push((chunk.clone(), 0));
+    }
+    parts.push((b"x".to_vec(), 0));
+    let (port, handle) = spawn_mock_http(parts);
+    let url = format!("http://127.0.0.1:{}", port);
+    let err = RegistryHttpClient::get_health(&url)
+        .expect_err("a body over 256 MiB must be refused")
+        .to_string();
+    handle.join().unwrap();
+    assert!(
+        err.contains("registry response larger than 256 MiB"),
+        "expected the size cap error, got: {}",
+        err
+    );
+}
+
+#[test]
+fn test_sec_16_http_body_shorter_than_content_length_is_an_error() {
+    let (port, handle) = spawn_mock_http(vec![(
+        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 100\r\nConnection: close\r\n\r\n{\"status\":"
+            .to_vec(),
+        0,
+    )]);
+    let url = format!("http://127.0.0.1:{}", port);
+    let err = RegistryHttpClient::get_health(&url)
+        .expect_err("a body cut short of its Content-Length must fail")
+        .to_string();
+    handle.join().unwrap();
+    assert!(
+        err.contains("registry response truncated: 10 of 100 bytes"),
+        "expected the truncation error, got: {}",
+        err
+    );
+}
+
+#[test]
+fn test_sec_17_http_body_without_content_length_stalled_past_timeout_is_an_error() {
+    // No Content-Length, part of a body, then the server holds the connection open past the
+    // client's 10 s read timeout: that is a truncated response, not a short body.
+    let (port, handle) = spawn_mock_http(vec![
+        (
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n"
+                .to_vec(),
+            200,
+        ),
+        (b"{\"status\":\"ok\"".to_vec(), 12_000),
+    ]);
+    let url = format!("http://127.0.0.1:{}", port);
+    let err = RegistryHttpClient::get_health(&url)
+        .expect_err("a body that stalls past the read timeout must fail")
+        .to_string();
+    handle.join().unwrap();
+    assert!(
+        err.contains("registry response truncated before end of stream"),
+        "expected the truncation error, got: {}",
+        err
+    );
+}

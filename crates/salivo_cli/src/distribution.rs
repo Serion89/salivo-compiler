@@ -2532,7 +2532,10 @@ impl ToolchainArchive {
                 .map_err(CompilerError::IoError)?
                 .to_string_lossy()
                 .to_string();
-            let norm_path = raw_path.replace('\\', "/");
+            // Reject a climbing or absolute entry, or a link, before its bytes, the manifest or
+            // any checksum
+            let norm_path = validate_archive_entry_path(&raw_path)?;
+            reject_link_entry(&entry, &raw_path)?;
             let mut buf = Vec::new();
             entry
                 .read_to_end(&mut buf)
@@ -2599,6 +2602,70 @@ impl ToolchainArchive {
         archive.verify_integrity()?;
         Ok(archive)
     }
+}
+
+/// The entry name with each backslash turned into `/`, or the security error when it climbs out
+/// of the install root or is absolute: a `..` anywhere, a `:` (Windows drive or stream), a leading
+/// slash or backslash, or an empty name (the same rule as the Salivo port's `archValidateRelPath`).
+fn validate_archive_entry_path(raw: &str) -> Result<String, CompilerError> {
+    let norm = raw.replace('\\', "/");
+    if norm.is_empty() || norm.contains("..") || norm.contains(':') || norm.starts_with('/') {
+        return Err(CompilerError::IoError(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "Security violation: Path traversal or absolute path in archive file: '{}'",
+                raw
+            ),
+        )));
+    }
+    Ok(norm)
+}
+
+/// Checks every entry name of a `.tar.gz` with `validate_archive_entry_path`. An archive that
+/// cannot be read passes here, so `ToolchainArchive::load_from_file` reports that error as before.
+fn scan_archive_entry_paths(archive_path: &Path) -> Result<(), CompilerError> {
+    let Ok(file) = File::open(archive_path) else {
+        return Ok(());
+    };
+    let mut tar_archive = tar::Archive::new(GzDecoder::new(file));
+    let Ok(entries) = tar_archive.entries() else {
+        return Ok(());
+    };
+    for entry in entries {
+        let Ok(entry) = entry else {
+            return Ok(());
+        };
+        let Ok(path) = entry.path() else {
+            return Ok(());
+        };
+        let raw = path.to_string_lossy().to_string();
+        validate_archive_entry_path(&raw)?;
+        reject_link_entry(&entry, &raw)?;
+    }
+    Ok(())
+}
+
+/// Refuses a symlink or hardlink entry. A toolchain archive holds none (`save_to_dir` writes
+/// regular files only), and a link such as `tc/x -> ../../..` followed by `tc/x/evil` would let a
+/// later entry write outside the install root although every entry name passes.
+fn reject_link_entry<R: Read>(entry: &tar::Entry<'_, R>, raw: &str) -> Result<(), CompilerError> {
+    let kind = entry.header().entry_type();
+    if kind.is_symlink() || kind.is_hard_link() {
+        let target = entry
+            .link_name()
+            .ok()
+            .flatten()
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_default();
+        return Err(CompilerError::IoError(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "Security violation: symlink or hardlink entry in archive file: '{}' -> '{}'",
+                raw, target
+            ),
+        )));
+    }
+    Ok(())
 }
 
 /// Installation configuration options
@@ -2904,6 +2971,10 @@ impl ToolchainInstaller {
         archive_path: &Path,
         opts: &InstallOptions,
     ) -> Result<InstallReport, CompilerError> {
+        // A path-traversal or absolute entry is refused before the companion checksum, the
+        // manifest or any per-file checksum is looked at
+        scan_archive_entry_paths(archive_path)?;
+
         // If checksum verification is enabled, inspect and consume companion .sha256 file if present
         if opts.verify_checksums && archive_path.exists() {
             let companion_candidates = [

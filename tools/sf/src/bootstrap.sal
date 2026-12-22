@@ -1,0 +1,1408 @@
+module sf.bootstrap;
+
+// sf bootstrap (bootstrap.rs): the C0 -> C1 -> C2 -> C3 Stage 3 chain and the 16 freeze gates, the report (text or
+// --json), STAGE_3_FREEZE_REPORT.json and the release bundle. With no Rust pipeline, C0 is always a Stage 3 seed:
+// --seed PATH, SALIVO_BOOTSTRAP_SEED, SALIVO_STAGE3_COMPILER, ~/.salivo/bin/salivoc or the salivoc next to sf.
+// --seed rust is an error. --verify and --compare are accepted and, as in the Rust sf, change nothing.
+
+><salivo.std.collections::{Vec, vecNew, push, get, veclen};
+><salivo.std.text::{byteAtUnchecked, findFrom, isDigit, words};
+><salivo.std.process::{ProcessResult, exec, envSet, cwd};
+><salivo.std.fs::{copyFile, removeFile, chmod, isSymlink, rmdir};
+><salivo.std.sys::{fileSize, fileTime, uptimeMs};
+><salivo.std.time::{epoch};
+><salivo.std.json::{Json, JSON_OBJECT, JSON_ARRAY, JSON_STRING, JSON_NUMBER, JSON_MISSING, jsonParse, jsonGet, jsonItems,
+    jsonStr, jsonRaw, jsonKeys, jsonInt};
+><salivo.std.toml::{TomlDoc, TomlVal, TOML_STR, TOML_INT, TOML_ARR, tomlParse, tomlFindTable, tomlFindTable1, tomlFindTable2,
+    tomlGetVal, tomlGetStr, tomlArrLen, tomlArrStr};
+><salivo.std.digest::{sha256File};
+><sf.version::{SF_VERSION}; // generated: run `python scripts/gen_sf_version.py` if this import fails
+><sf.util::{sfIsWindows, sfExeSuffix, sfJoin, sfAbs, sfFwd, sfParent, sfBase, sfIsFile, sfIsDir, sfRead,
+    sfWrite, sfRemove, sfMkdirAll, sfListDir, sfSort, sfLines, sfSelfExe, sfPid, sfContains, sfErrln};
+><sf.driver::{sfLocateToolchain, SfToolchain};
+><sf.bsio::{BsBuf, BsAppend, BsEnv, BsTar, BsMember, bsBufNew, bsBufFree, bsBufStr, bsBufByte, bsBufFile, bsSha, bsBufWrite,
+    bsEnvNew, bsEnvSet, bsEnvDel, bsRunIn, bsJsonStr, bsJsonPretty, bsTarAdd, bsTreeFiles, bsGzip, bsUntarGz};
+><sf.bootsrc::{bsG9Source, bsG10Head, bsG11Source};
+
+pub struct BsOpts {
+    bool clean;
+    bool freeze;
+    bool json;
+    string outDir;
+    string seed;
+}
+
+struct BsGate {
+    string id;
+    string name;
+    bool passed;
+    string details;
+}
+
+struct BsGen {
+    int generation;
+    string name;
+    string path;
+    int size;
+    string sha;
+    bool execOk;
+    string execOut;
+}
+
+/// Everything a gate after G5 needs from the chain
+struct BsChain {
+    string root;
+    string outDir;
+    string s3;
+    string os;
+    string triple;
+    string gen2;
+}
+
+func gate(id: string, name: string, passed: bool, details: string) -> BsGate {
+    return BsGate { id: id, name: name, passed: passed, details: details };
+}
+
+/// Uppercase SHA-256 of a file, "" when it cannot be read
+func bsShaFile(path: string) -> string {
+    if (!sfIsFile(path)) { return ""; }
+    return upper(sha256File(path));
+}
+
+func bsSize(path: string) -> int {
+    let n = fileSize(path);
+    if (n < 0) { return 0; }
+    return n;
+}
+
+/// The repository whose compiler/stage3 this sf bootstraps: SALIVO_REPO_ROOT, else the nearest ancestor of sf's own
+/// executable, else of the current directory, that holds compiler/stage3/main.sal
+func bsRepoRoot(prog: string) -> string {
+    let forced = env("SALIVO_REPO_ROOT", "");
+    if (forced != "") { return sfAbs(forced); }
+    let starts = vecNew<string>();
+    let mut st = push<string>(starts, sfParent(sfSelfExe(prog)));
+    st = push<string>(st, sfAbs("."));
+    let mut s = 0;
+    while (s < veclen<string>(st)) {
+        let mut dir = get<string>(st, s);
+        while (dir != "") {
+            if (sfIsFile(sfJoin(dir, "compiler/stage3/main.sal"))) { return dir; }
+            let up = sfParent(dir);
+            if (up == dir || up == "") { break; }
+            dir = up;
+        }
+        s = s + 1;
+    }
+    return sfAbs(".");
+}
+
+/// The seed compiler path, "" when none; error text in seedError when an explicit seed is unusable
+struct BsSeed {
+    string path;
+    string error;
+}
+
+func bsResolveSeed(seed: string, prog: string) -> BsSeed {
+    let mut explicit = seed;
+    if (explicit == "") { explicit = env("SALIVO_BOOTSTRAP_SEED", ""); }
+    if (explicit != "") {
+        if (lower(explicit) == "rust") {
+            return BsSeed { path: "", error: "the Rust pipeline is gone: --seed rust (or SALIVO_BOOTSTRAP_SEED=rust) cannot build C1; pass a Stage 3 compiler" };
+        }
+        if (!sfIsFile(explicit)) { return BsSeed { path: "", error: "seed " + explicit + " is not a file" }; }
+        return BsSeed { path: explicit, error: "" };
+    }
+    let mut cands = vecNew<string>();
+    let sc = env("SALIVO_STAGE3_COMPILER", "");
+    if (sc != "") { cands = push<string>(cands, sc); }
+    let mut home = env("USERPROFILE", "");
+    if (home == "") { home = env("HOME", ""); }
+    if (home != "") { cands = push<string>(cands, sfJoin(home, ".salivo/bin/salivoc" + sfExeSuffix())); }
+    let t = sfLocateToolchain(prog);
+    if (t.found) { cands = push<string>(cands, t.compiler); }
+    let mut i = 0;
+    while (i < veclen<string>(cands)) {
+        if (sfIsFile(get<string>(cands, i))) { return BsSeed { path: get<string>(cands, i), error: "" }; }
+        i = i + 1;
+    }
+    return BsSeed { path: "", error: "no Stage 3 seed compiler: pass --seed PATH or set SALIVO_BOOTSTRAP_SEED (the Rust pipeline that used to build C1 is gone)" };
+}
+
+func bsWithLlvmPath(e0: BsEnv) -> BsEnv {
+    let mut e = e0;
+    if (sfIsWindows()) { e = bsEnvSet(e, "PATH", env("PATH", "") + ";C:\\Program Files\\LLVM\\bin"); }
+    return e;
+}
+
+/// A Stage 3 compiler in self-build mode, writing the next generation to output (stage3_self_build)
+func bsSelfBuild(compiler: string, output: string, c: BsChain, llvmOnly: bool) -> ProcessResult {
+    let mut e = bsEnvNew();
+    e = bsEnvDel(e, "SALIVO_SOURCE_FILE");
+    e = bsEnvDel(e, "SALIVO_RT_OBJ");
+    if (llvmOnly) { e = bsEnvDel(e, "SALIVO_BACKEND"); }
+    e = bsWithLlvmPath(e);
+    e = bsEnvSet(e, "SALIVO_BOOTSTRAP_OUTPUT", output);
+    e = bsEnvSet(e, "SALIVO_BOOTSTRAP_SELF", compiler);
+    e = bsEnvSet(e, "SALIVO_STAGE3_DIR", c.s3);
+    e = bsEnvSet(e, "SALIVO_TARGET_OS", c.os);
+    e = bsEnvSet(e, "SALIVO_TARGET_TRIPLE", c.triple);
+    let mut argv = vecNew<string>();
+    argv = push<string>(argv, compiler);
+    return bsRunIn(argv, e, c.root);
+}
+
+/// Runs a binary with no arguments: success and its trimmed stdout and stderr (execute_binary)
+struct BsExec {
+    bool ok;
+    string out;
+}
+
+func bsExecute(path: string) -> BsExec {
+    let mut argv = vecNew<string>();
+    argv = push<string>(argv, path);
+    let r = exec(argv);
+    if (!r.started) { return BsExec { ok: false, out: "Execution failed" }; }
+    return BsExec { ok: r.code == 0, out: trim(trim(r.stdout) + "\n" + trim(r.stderr)) };
+}
+
+/// C2 compiles one program (compile_with_gen2); no host-compiler fallback
+func bsCompileWithGen2(c: BsChain, src: string, out: string) -> bool {
+    if (!sfIsFile(c.gen2)) { return false; }
+    let mut e = bsEnvNew();
+    e = bsWithLlvmPath(e);
+    e = bsEnvDel(e, "SALIVO_RT_OBJ");
+    e = bsEnvSet(e, "SALIVO_SOURCE_FILE", src);
+    e = bsEnvSet(e, "SALIVO_BOOTSTRAP_OUTPUT", out);
+    e = bsEnvSet(e, "SALIVO_STAGE3_DIR", c.s3);
+    e = bsEnvSet(e, "SALIVO_TARGET_OS", c.os);
+    e = bsEnvSet(e, "SALIVO_TARGET_TRIPLE", c.triple);
+    let mut argv = vecNew<string>();
+    argv = push<string>(argv, c.gen2);
+    let r = bsRunIn(argv, e, c.root);
+    return r.started && r.code == 0 && sfIsFile(out);
+}
+
+func bsDiag(r: ProcessResult) -> string {
+    if (!r.started) { return "Spawn error: could not start"; }
+    return "Exit: Some(" + str(r.code) + "), Stdout: " + trim(r.stdout) + ", Stderr: " + trim(r.stderr);
+}
+
+func bsLastLine(s: string) -> string {
+    let ls = sfLines(s);
+    if (veclen<string>(ls) == 0) { return ""; }
+    return get<string>(ls, veclen<string>(ls) - 1);
+}
+
+// ------------------------------------------------------------------------------------------------------------
+// Freeze helpers (formatting, sources, documentation, manifests)
+// ------------------------------------------------------------------------------------------------------------
+
+func bsGateSummary(passed: int, total: int) -> string {
+    let mut pct = 0;
+    if (total > 0) { pct = passed * 100 / total; }
+    return str(passed) + "/" + str(total) + " Passed (" + str(pct) + "%)";
+}
+
+func bsVerdict(all: bool, passed: int, total: int) -> string {
+    if (all && total > 0 && passed == total) { return "FINAL VERDICT: 🟢 STAGE 35.4 — VERIFIED COMPLETE / STAGE 3 FROZEN"; }
+    let mut failed = total - passed;
+    if (failed < 0) { failed = 0; }
+    return "FINAL VERDICT: 🔴 STAGE 35.4 — NOT FROZEN (" + str(failed) + " of " + str(total) + " gates failed)";
+}
+
+func bsCollectSal(dir: string, prefix: string, acc0: Vec<string>) -> Vec<string> {
+    let mut acc = acc0;
+    let names = sfListDir(dir);
+    let mut i = 0;
+    while (i < veclen<string>(names)) {
+        let nm = get<string>(names, i);
+        let p = sfJoin(dir, nm);
+        if (sfIsDir(p)) { acc = bsCollectSal(p, prefix + nm + "/", acc); }
+        else if (endswith(nm, ".sal")) { acc = push<string>(acc, prefix + nm); }
+        i = i + 1;
+    }
+    return acc;
+}
+
+/// Sorted .sal paths under the Stage 3 source directory, relative and '/'-separated
+func bsStage3Sources(dir: string) -> Vec<string> {
+    return sfSort(bsCollectSal(dir, "", vecNew<string>()));
+}
+
+/// SHA-256 over every Stage 3 source (name, 0, contents, 0 for each, sorted by name), uppercase
+func bsSourceFingerprint(dir: string) -> string {
+    let names = bsStage3Sources(dir);
+    if (veclen<string>(names) == 0) { return ""; }
+    let mut b = bsBufNew(1048576);
+    let mut i = 0;
+    while (i < veclen<string>(names)) {
+        let nm = get<string>(names, i);
+        b = bsBufStr(b, nm);
+        b = bsBufByte(b, 0);
+        let a = bsBufFile(b, sfJoin(dir, nm));
+        b = a.buf;
+        b = bsBufByte(b, 0);
+        i = i + 1;
+    }
+    let s = bsSha(b, 0, b.size);
+    bsBufFree(b);
+    return s;
+}
+
+/// The file names bootstrapCompiler in main.sal compiles (`file_names = push<string>(file_names, "...")`)
+func bsBootstrapSourceList(mainSal: string) -> Vec<string> {
+    let marker = "file_names = push<string>(file_names, \"";
+    let mut names = vecNew<string>();
+    let ls = sfLines(mainSal);
+    let mut i = 0;
+    while (i < veclen<string>(ls)) {
+        let l = get<string>(ls, i);
+        let at = findFrom(l, marker, 0);
+        if (at >= 0) {
+            let rest = slice(l, at + len(marker), len(l));
+            let q = findFrom(rest, "\"", 0);
+            if (q >= 0) {
+                let nm = slice(rest, 0, q);
+                if (!sfContains(names, nm)) { names = push<string>(names, nm); }
+            }
+        }
+        i = i + 1;
+    }
+    return sfSort(names);
+}
+
+/// The freeze state a Markdown line claims: 1 frozen/passed, 0 pending/not frozen, -1 no claim
+func bsLineClaim(line: string) -> int {
+    let lw = lower(line);
+    let about = findFrom(lw, "freeze", 0) >= 0 || findFrom(lw, "frozen", 0) >= 0 || findFrom(lw, "35.4", 0) >= 0 ||
+        findFrom(lw, "c_2", 0) >= 0 || findFrom(lw, "c_3", 0) >= 0 || findFrom(lw, "bootstrap", 0) >= 0 ||
+        findFrom(lw, "convergence", 0) >= 0 || findFrom(lw, "self-host", 0) >= 0;
+    if (!about) { return 0 - 1; }
+    if (findFrom(lw, "not frozen", 0) >= 0 || findFrom(line, "PENDING", 0) >= 0 || findFrom(line, "UNVERIFIED", 0) >= 0) { return 0; }
+    let frozen = findFrom(line, "Officially Frozen", 0) >= 0 || findFrom(line, "FROZEN & VERIFIED", 0) >= 0 ||
+        findFrom(line, "16/16 Mandatory Freeze Gates Passed", 0) >= 0 || findFrom(line, "VERIFIED COMPLETE", 0) >= 0 ||
+        findFrom(lw, "freeze complete", 0) >= 0 || (findFrom(line, "35.4", 0) >= 0 && findFrom(line, "PASSED", 0) >= 0);
+    if (frozen) { return 1; }
+    return 0 - 1;
+}
+
+/// Root *.md and every .md under docs/ (names relative, '/'-separated), in the Rust sf's order
+func bsCollectDocs(root: string, dir: string, recurse: bool, acc0: Vec<string>) -> Vec<string> {
+    let mut acc = acc0;
+    let names = sfListDir(dir);
+    let mut i = 0;
+    while (i < veclen<string>(names)) {
+        let nm = get<string>(names, i);
+        let p = sfJoin(dir, nm);
+        if (sfIsDir(p)) {
+            if (recurse) { acc = bsCollectDocs(root, p, true, acc); }
+        } else if (endswith(nm, ".md")) {
+            acc = push<string>(acc, slice(p, len(root) + 1, len(p)));
+        }
+        i = i + 1;
+    }
+    return acc;
+}
+
+func bsIsHex(c: int) -> bool {
+    return (c >= 48 && c <= 57) || (c >= 65 && c <= 70) || (c >= 97 && c <= 102);
+}
+
+/// 64-hex-digit runs on a line, uppercased
+func bsShaTokens(line: string) -> Vec<string> {
+    let mut out = vecNew<string>();
+    let n = len(line);
+    let mut i = 0;
+    while (i < n) {
+        if (bsIsHex(byteAtUnchecked(line, i))) {
+            let st = i;
+            while (i < n && bsIsHex(byteAtUnchecked(line, i))) { i = i + 1; }
+            if (i - st == 64) { out = push<string>(out, upper(slice(line, st, i))); }
+        } else {
+            i = i + 1;
+        }
+    }
+    return out;
+}
+
+func bsDebugList(v: Vec<string>) -> string {
+    let mut s = "[";
+    let mut i = 0;
+    while (i < veclen<string>(v)) {
+        if (i > 0) { s = s + ", "; }
+        s = s + bsJsonStr(get<string>(v, i));
+        i = i + 1;
+    }
+    return s + "]";
+}
+
+func bsVecEq(a: Vec<string>, b: Vec<string>) -> bool {
+    if (veclen<string>(a) != veclen<string>(b)) { return false; }
+    let mut i = 0;
+    while (i < veclen<string>(a)) {
+        if (get<string>(a, i) != get<string>(b, i)) { return false; }
+        i = i + 1;
+    }
+    return true;
+}
+
+/// G16's checks; the inconsistencies found (empty when the gate passes)
+func bsDocIssues(root: string, disk: Vec<string>, boot: Vec<string>, manifestText: string, docs: Vec<string>,
+                 freezeEstablished: bool, c2: string) -> Vec<string> {
+    let mut issues = vecNew<string>();
+    if (veclen<string>(disk) == 0) { issues = push<string>(issues, "no Stage 3 sources found"); }
+    if (!bsVecEq(boot, disk)) {
+        issues = push<string>(issues, "bootstrap compiles " + bsDebugList(boot) + " but the source tree contains " + bsDebugList(disk));
+    }
+    let mp = jsonParse(manifestText);
+    let mut manifestFrozen = false;
+    if (mp.is_ok && mp.value.kind == JSON_OBJECT) {
+        let m = mp.value;
+        let mut inv = vecNew<string>();
+        let items = jsonItems(jsonGet(m, "self_hosting_inventory"));
+        let mut i = 0;
+        while (i < veclen<Json>(items)) {
+            let sp = jsonGet(get<Json>(items, i), "source_path");
+            if (sp.kind == JSON_STRING) {
+                let p = jsonStr(sp);
+                if (startswith(p, "compiler/stage3/")) {
+                    let rel = slice(p, 16, len(p));
+                    if (!sfContains(inv, rel)) { inv = push<string>(inv, rel); }
+                }
+            }
+            i = i + 1;
+        }
+        inv = sfSort(inv);
+        if (!bsVecEq(inv, disk)) {
+            issues = push<string>(issues, "manifest inventory lists " + bsDebugList(inv) + " but the source tree contains " + bsDebugList(disk));
+        }
+        let st = jsonGet(m, "status");
+        manifestFrozen = st.kind == JSON_STRING && jsonStr(st) == "FROZEN";
+        if (manifestFrozen && !freezeEstablished) {
+            issues = push<string>(issues, "manifest status is FROZEN but the freeze gates have not passed");
+        }
+    } else {
+        issues = push<string>(issues, "manifest is missing or not valid JSON");
+    }
+    let frozen = manifestFrozen && freezeEstablished;
+    let mut d = 0;
+    while (d < veclen<string>(docs)) {
+        let name = get<string>(docs, d);
+        let ls = sfLines(sfRead(sfJoin(root, name)));
+        let mut i = 0;
+        while (i < veclen<string>(ls)) {
+            let cl = bsLineClaim(get<string>(ls, i));
+            if (cl == 1 && !frozen) {
+                issues = push<string>(issues, name + ":" + str(i + 1) + " claims Stage 3 is frozen/passed but the manifest and gates do not establish a freeze");
+            } else if (cl == 0 && frozen) {
+                issues = push<string>(issues, name + ":" + str(i + 1) + " claims Stage 3 is pending/not frozen but STAGE_3_MANIFEST is FROZEN");
+            }
+            i = i + 1;
+        }
+        let mut k = 0;
+        while (k < veclen<string>(ls)) {
+            let l = get<string>(ls, k);
+            if (findFrom(l, "C2", 0) >= 0 || findFrom(l, "C3", 0) >= 0 || findFrom(l, "c2_sha", 0) >= 0 || findFrom(l, "c3_sha", 0) >= 0) {
+                let toks = bsShaTokens(l);
+                let mut t = 0;
+                while (t < veclen<string>(toks)) {
+                    if (get<string>(toks, t) != upper(c2)) {
+                        issues = push<string>(issues, name + ":" + str(k + 1) + " quotes C2/C3 hash " + get<string>(toks, t) + " but this run's C2 is " + c2);
+                    }
+                    t = t + 1;
+                }
+            }
+            k = k + 1;
+        }
+        d = d + 1;
+    }
+    return issues;
+}
+
+/// The target this host certifies (host_target_triple)
+func bsHostTriple() -> string {
+    if (sfIsWindows()) { return "x86_64-pc-windows-msvc"; }
+    if (sfIsFile("/System/Library/CoreServices/SystemVersion.plist")) {
+        if (bsArm()) { return "aarch64-apple-darwin"; }
+        return "x86_64-apple-darwin";
+    }
+    if (bsArm()) { return "aarch64-unknown-linux-gnu"; }
+    return "x86_64-unknown-linux-gnu";
+}
+
+func bsArm() -> bool {
+    if (sfIsWindows()) { return lower(env("PROCESSOR_ARCHITECTURE", "")) == "arm64"; }
+    let info = sfRead("/proc/cpuinfo");
+    if (info == "") { return false; }
+    return findFrom(info, "vendor_id", 0) < 0;
+}
+
+func bsTargetOs() -> string {
+    if (sfIsWindows()) { return "windows"; }
+    if (sfIsFile("/System/Library/CoreServices/SystemVersion.plist")) { return "macos"; }
+    return "linux";
+}
+
+/// The triple every generation is built for (macOS arm64 is arm64-apple-darwin here, as in the Rust sf)
+func bsBuildTriple() -> string {
+    let t = bsHostTriple();
+    if (t == "aarch64-apple-darwin") { return "arm64-apple-darwin"; }
+    return t;
+}
+
+func bsJsonStrField(m: Json, a: string) -> string {
+    let v = jsonGet(m, a);
+    if (v.kind == JSON_STRING) { return jsonStr(v); }
+    return "";
+}
+
+/// Option-like: ok and the TOML table index of a dotted path
+func bsTomlTable(doc: TomlDoc, a: string, b: string) -> int {
+    return tomlFindTable2(doc, a, b);
+}
+
+/// G15: "" when the manifest is FROZEN and bound to this run, else why not (validate_freeze_manifest)
+func bsValidateFreeze(manifestText: string, tomlText: string, tomlPresent: bool, c2: string, c3: string, src: string,
+                      rt: string, prerequisites: bool) -> string {
+    let mp = jsonParse(manifestText);
+    if (!mp.is_ok) { return "manifest is missing or not valid JSON"; }
+    let m = mp.value;
+    if (bsJsonStrField(m, "stage") != "35.4") { return "manifest stage is not 35.4"; }
+    if (bsJsonStrField(jsonGet(m, "metadata"), "compiler_version") != "0.1.0") { return "manifest compiler_version is not 0.1.0"; }
+    if (!prerequisites) { return "prerequisite gates (G1-G14, G16) have not all passed"; }
+    if (bsJsonStrField(m, "status") != "FROZEN") {
+        let mut raw = jsonRaw(jsonGet(m, "status"));
+        if (raw == "") { raw = "null"; }
+        return "manifest status is " + raw;
+    }
+    if (c2 == "" || c2 != c3) { return "C2 and C3 are missing or not bit-for-bit identical"; }
+    if (src == "" || rt == "") { return "source or runtime fingerprint could not be computed"; }
+    let triple = bsHostTriple();
+    let rec = jsonGet(jsonGet(m, "freeze_evidence"), triple);
+    if (rec.kind != JSON_OBJECT) { return "manifest records no freeze evidence for " + triple + "; this target is not certified"; }
+    let fields = sfLines("c2_sha256\nc3_sha256\nsource_fingerprint\nruntime_fingerprint");
+    let mut want = vecNew<string>();
+    want = push<string>(want, c2);
+    want = push<string>(want, c3);
+    want = push<string>(want, src);
+    want = push<string>(want, rt);
+    let mut i = 0;
+    while (i < 4) {
+        let f = get<string>(fields, i);
+        let v = jsonGet(rec, f);
+        if (v.kind != JSON_STRING || jsonStr(v) != get<string>(want, i)) {
+            return "recorded freeze_evidence." + triple + "." + f + " does not match this run";
+        }
+        i = i + 1;
+    }
+    let ts = bsJsonStrField(m, "freeze_timestamp_utc");
+    if (ts == "") { return "manifest freeze_timestamp_utc is not recorded"; }
+    if (!tomlPresent) { return "TOML manifest is missing"; }
+    let tp = tomlParse(tomlText);
+    if (!tp.is_ok) { return "TOML manifest is not valid TOML: " + tp.error; }
+    let doc = tp.value;
+    let mt = tomlFindTable1(doc, "manifest");
+    let mut tstatus = "";
+    let mut tts = "";
+    if (mt >= 0) {
+        let s1 = tomlGetStr(doc, mt, "status");
+        if (s1.is_some) { tstatus = s1.value; }
+        let s2 = tomlGetStr(doc, mt, "freeze_timestamp_utc");
+        if (s2.is_some) { tts = s2.value; }
+    }
+    if (tstatus != "FROZEN") { return "TOML manifest status is not FROZEN"; }
+    if (tts != ts) { return "TOML freeze_timestamp_utc disagrees with the JSON manifest"; }
+    let et = tomlFindTable2(doc, "freeze_evidence", triple);
+    let mut k = 0;
+    while (k < 4) {
+        let f = get<string>(fields, k);
+        let mut got = "";
+        if (et >= 0) {
+            let v = tomlGetStr(doc, et, f);
+            if (v.is_some) { got = v.value; }
+        }
+        if (et < 0 || got != get<string>(want, k)) { return "TOML freeze_evidence." + triple + "." + f + " does not match this run"; }
+        k = k + 1;
+    }
+    return "";
+}
+
+/// Unix seconds as an RFC 3339 UTC timestamp
+func bsUtc(secs: int) -> string {
+    let days = secs / 86400;
+    let sod = secs % 86400;
+    let z = days + 719468;
+    let mut era = z / 146097;
+    if (z < 0 && z % 146097 != 0) { era = era - 1; }
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let mut month = mp - 9;
+    if (mp < 10) { month = mp + 3; }
+    let mut year = yoe + era * 400;
+    if (month <= 2) { year = year + 1; }
+    return padstart(str(year), 4, "0") + "-" + padstart(str(month), 2, "0") + "-" + padstart(str(day), 2, "0") + "T" +
+        padstart(str(sod / 3600), 2, "0") + ":" + padstart(str((sod % 3600) / 60), 2, "0") + ":" + padstart(str(sod % 60), 2, "0") + "Z";
+}
+
+func bsAllDigits(s: string) -> bool {
+    if (s == "") { return false; }
+    let mut i = 0;
+    while (i < len(s)) {
+        if (!isDigit(byteAtUnchecked(s, i))) { return false; }
+        i = i + 1;
+    }
+    return true;
+}
+
+/// The freeze time: the caller's SOURCE_DATE_EPOCH, else the commit time when compiler/stage3 is committed, else now
+func bsFreezeEpoch(callerEpoch: string, root: string) -> int {
+    let t = trim(callerEpoch);
+    if (bsAllDigits(t)) { return strint(t); }
+    let mut st = vecNew<string>();
+    st = push<string>(st, "git");
+    st = push<string>(st, "status");
+    st = push<string>(st, "--porcelain");
+    st = push<string>(st, "--");
+    st = push<string>(st, "compiler/stage3");
+    let s = bsRunIn(st, bsEnvNew(), root);
+    let committed = s.started && s.code == 0 && trim(s.stdout) == "";
+    if (committed) {
+        let mut lg = vecNew<string>();
+        lg = push<string>(lg, "git");
+        lg = push<string>(lg, "log");
+        lg = push<string>(lg, "-1");
+        lg = push<string>(lg, "--format=%ct");
+        let l = bsRunIn(lg, bsEnvNew(), root);
+        if (l.started && l.code == 0 && bsAllDigits(trim(l.stdout))) { return strint(trim(l.stdout)); }
+    }
+    return epoch();
+}
+
+/// The TOML manifest with status FROZEN, the timestamp, and this target's [freeze_evidence.<triple>] replaced
+func bsRewriteToml(toml: string, c2: string, c3: string, src: string, rt: string, ts: string, triple: string) -> string {
+    let ours = "[freeze_evidence." + triple + "]";
+    let mut out = "";
+    let mut statusDone = false;
+    let mut tsDone = false;
+    let mut skipping = false;
+    let ls = sfLines(toml);
+    let mut i = 0;
+    while (i < veclen<string>(ls)) {
+        let line = get<string>(ls, i);
+        i = i + 1;
+        let t = trim(line);
+        if (startswith(t, "[")) { skipping = t == "[freeze_evidence]" || t == ours; }
+        if (skipping) { continue; }
+        if (!statusDone && startswith(t, "status = ")) { out = out + "status = \"FROZEN\"\n"; statusDone = true; continue; }
+        if (!tsDone && startswith(t, "freeze_timestamp_utc = ")) {
+            out = out + "freeze_timestamp_utc = \"" + ts + "\"\n";
+            tsDone = true;
+            continue;
+        }
+        out = out + line + "\n";
+    }
+    while (endswith(out, "\n\n")) { out = slice(out, 0, len(out) - 1); }
+    return out + "\n" + ours + "\nc2_sha256 = \"" + c2 + "\"\nc3_sha256 = \"" + c3 + "\"\nsource_fingerprint = \"" + src +
+        "\"\nruntime_fingerprint = \"" + rt + "\"\n";
+}
+
+/// Records the freeze evidence in both manifests; "" on success, else the error
+func bsWriteFreeze(jsonPath: string, tomlPath: string, c2: string, c3: string, src: string, rt: string, ts: string) -> string {
+    let text = sfRead(jsonPath);
+    let mp = jsonParse(text);
+    if (!mp.is_ok) { return mp.error; }
+    let m = mp.value;
+    let triple = bsHostTriple();
+    let rec = "{\"c2_sha256\":" + bsJsonStr(c2) + ",\"c3_sha256\":" + bsJsonStr(c3) + ",\"runtime_fingerprint\":" + bsJsonStr(rt) +
+        ",\"source_fingerprint\":" + bsJsonStr(src) + "}";
+    // only this target's entry is rewritten; a legacy flat table is replaced outright
+    let fe = jsonGet(m, "freeze_evidence");
+    let mut feText = "{" + bsJsonStr(triple) + ":" + rec + "}";
+    if (fe.kind == JSON_OBJECT) {
+        let keys = jsonKeys(fe);
+        let mut allObj = true;
+        let mut k = 0;
+        while (k < veclen<string>(keys)) {
+            if (jsonGet(fe, get<string>(keys, k)).kind != JSON_OBJECT) { allObj = false; }
+            k = k + 1;
+        }
+        if (allObj) {
+            feText = "{";
+            let mut first = true;
+            let mut j = 0;
+            while (j < veclen<string>(keys)) {
+                let key = get<string>(keys, j);
+                if (key != triple) {
+                    if (!first) { feText = feText + ","; }
+                    feText = feText + bsJsonStr(key) + ":" + jsonRaw(jsonGet(fe, key));
+                    first = false;
+                }
+                j = j + 1;
+            }
+            if (!first) { feText = feText + ","; }
+            feText = feText + bsJsonStr(triple) + ":" + rec + "}";
+        }
+    }
+    let keys = jsonKeys(m);
+    let mut obj = "{";
+    let mut first = true;
+    let mut seenStatus = false;
+    let mut seenTs = false;
+    let mut seenFe = false;
+    let mut i = 0;
+    while (i < veclen<string>(keys)) {
+        let key = get<string>(keys, i);
+        let mut raw = jsonRaw(jsonGet(m, key));
+        if (key == "status") { raw = "\"FROZEN\""; seenStatus = true; }
+        if (key == "freeze_timestamp_utc") { raw = bsJsonStr(ts); seenTs = true; }
+        if (key == "freeze_evidence") { raw = feText; seenFe = true; }
+        if (!first) { obj = obj + ","; }
+        obj = obj + bsJsonStr(key) + ":" + raw;
+        first = false;
+        i = i + 1;
+    }
+    if (!seenStatus) { obj = obj + ",\"status\":\"FROZEN\""; }
+    if (!seenTs) { obj = obj + ",\"freeze_timestamp_utc\":" + bsJsonStr(ts); }
+    if (!seenFe) { obj = obj + ",\"freeze_evidence\":" + feText; }
+    obj = obj + "}";
+    let np = jsonParse(obj);
+    if (!np.is_ok) { return np.error; }
+    if (!sfWrite(jsonPath, bsJsonPretty(np.value, 0) + "\n")) { return "cannot write " + jsonPath; }
+    if (!sfIsFile(tomlPath)) { return "cannot read " + tomlPath; }
+    if (!sfWrite(tomlPath, bsRewriteToml(sfRead(tomlPath), c2, c3, src, rt, ts, triple))) { return "cannot write " + tomlPath; }
+    return "";
+}
+
+// ------------------------------------------------------------------------------------------------------------
+// Manifest pieces the gates read
+// ------------------------------------------------------------------------------------------------------------
+
+/// A string array from JSON at a value, "" marker in ok false when it is not an array of strings
+struct BsList {
+    bool ok;
+    Vec<string> items;
+}
+
+func bsJsonList(v: Json) -> BsList {
+    if (v.kind != JSON_ARRAY) { return BsList { ok: false, items: vecNew<string>() }; }
+    let mut out = vecNew<string>();
+    let items = jsonItems(v);
+    let mut i = 0;
+    while (i < veclen<Json>(items)) {
+        let it = get<Json>(items, i);
+        if (it.kind == JSON_STRING) { out = push<string>(out, jsonStr(it)); }
+        i = i + 1;
+    }
+    return BsList { ok: true, items: out };
+}
+
+func bsTomlList(doc: TomlDoc, table: int, key: string) -> BsList {
+    if (table < 0) { return BsList { ok: false, items: vecNew<string>() }; }
+    let v = tomlGetVal(doc, table, key);
+    if (!v.is_some || v.value.kind != TOML_ARR) { return BsList { ok: false, items: vecNew<string>() }; }
+    let mut out = vecNew<string>();
+    let n = tomlArrLen(v.value);
+    let mut i = 0;
+    while (i < n) { out = push<string>(out, tomlArrStr(doc, v.value, i)); i = i + 1; }
+    return BsList { ok: true, items: out };
+}
+
+/// The JSON and TOML lists when both exist and agree (sorted), else ok false
+func bsAgree(a: BsList, b: BsList) -> BsList {
+    if (!a.ok || !b.ok) { return BsList { ok: false, items: vecNew<string>() }; }
+    let x = sfSort(a.items);
+    let y = sfSort(b.items);
+    if (!bsVecEq(x, y)) { return BsList { ok: false, items: vecNew<string>() }; }
+    return BsList { ok: true, items: x };
+}
+
+func bsTomlPath3(doc: TomlDoc, a: string, b: string, c: string) -> int {
+    let mut p = vecNew<string>();
+    p = push<string>(p, a);
+    p = push<string>(p, b);
+    p = push<string>(p, c);
+    return tomlFindTable(doc, p);
+}
+
+func bsTomlInt(doc: TomlDoc, t: int, key: string) -> int {
+    if (t < 0) { return 0 - 1; }
+    let v = tomlGetVal(doc, t, key);
+    if (!v.is_some || v.value.kind != TOML_INT) { return 0 - 1; }
+    return v.value.intVal;
+}
+
+func bsDedupSorted(v: Vec<string>) -> Vec<string> {
+    let s = sfSort(v);
+    let mut out = vecNew<string>();
+    let mut i = 0;
+    while (i < veclen<string>(s)) {
+        let x = get<string>(s, i);
+        if (veclen<string>(out) == 0 || get<string>(out, veclen<string>(out) - 1) != x) { out = push<string>(out, x); }
+        i = i + 1;
+    }
+    return out;
+}
+
+// ------------------------------------------------------------------------------------------------------------
+// The run
+// ------------------------------------------------------------------------------------------------------------
+
+func bsGenJson(g: BsGen) -> string {
+    return "    {\n      \"generation\": " + str(g.generation) + ",\n      \"name\": " + bsJsonStr(g.name) + ",\n      \"path\": " +
+        bsJsonStr(g.path) + ",\n      \"size_bytes\": " + str(g.size) + ",\n      \"sha256\": " + bsJsonStr(g.sha) +
+        ",\n      \"execution_passed\": " + bsBool(g.execOk) + ",\n      \"execution_output\": " + bsJsonStr(g.execOut) + "\n    }";
+}
+
+func bsBool(b: bool) -> string {
+    if (b) { return "true"; }
+    return "false";
+}
+
+func bsGateJson(g: BsGate) -> string {
+    return "    {\n      \"id\": " + bsJsonStr(g.id) + ",\n      \"name\": " + bsJsonStr(g.name) + ",\n      \"passed\": " +
+        bsBool(g.passed) + ",\n      \"details\": " + bsJsonStr(g.details) + "\n    }";
+}
+
+func bsPadRight(s: string, w: int) -> string {
+    // width counts characters; every gate name is ASCII
+    return padend(s, w, " ");
+}
+
+/// Writes the release manifest and the bundle, then re-reads the bundle and checks every member ("" when it all holds)
+func bsWriteRelease(status: string, c: BsChain, ts: string, converged: bool, bitForBit: bool, gens: Vec<BsGen>,
+                    gen2: string, gen3: string, manJson: string, manToml: string, runtimeC: string) -> string {
+    let g1 = get<BsGen>(gens, 0);
+    let g2 = get<BsGen>(gens, 1);
+    let g3 = get<BsGen>(gens, 2);
+    let artifactPath = sfJoin(c.outDir, "salivo_stage3_bootstrap_manifest.json");
+    let bundle = sfJoin(c.outDir, "salivo_stage3_release_bundle.tar.gz");
+    let rel = "{\"schema_version\":\"1.0.0\",\"stage\":\"Stage 35.4\",\"status\":" + bsJsonStr(status) + ",\"target_triple\":" +
+        bsJsonStr(bsHostTriple()) + ",\"timestamp_utc\":" + bsJsonStr(ts) + ",\"bootstrap_chain\":[\"C0\",\"C1\",\"C2\",\"C3\"]," +
+        "\"convergence\":{\"converged\":" + bsBool(converged) + ",\"bit_for_bit_identical\":" + bsBool(bitForBit) +
+        ",\"c2_sha256\":" + bsJsonStr(g2.sha) + ",\"c3_sha256\":" + bsJsonStr(g3.sha) + "},\"artifacts\":[" +
+        "{\"name\":\"salivoc_gen1\",\"path\":" + bsJsonStr(g1.path) + ",\"size\":" + str(g1.size) + ",\"sha256\":" + bsJsonStr(g1.sha) + "}," +
+        "{\"name\":\"salivoc_gen2\",\"path\":" + bsJsonStr(g2.path) + ",\"size\":" + str(g2.size) + ",\"sha256\":" + bsJsonStr(g2.sha) + "}," +
+        "{\"name\":\"salivoc_gen3\",\"path\":" + bsJsonStr(g3.path) + ",\"size\":" + str(g3.size) + ",\"sha256\":" + bsJsonStr(g3.sha) + "}]}";
+    let rp = jsonParse(rel);
+    if (!rp.is_ok) { return "release manifest: " + rp.error; }
+    if (!sfWrite(artifactPath, bsJsonPretty(rp.value, 0))) { return "write release manifest: cannot write " + artifactPath; }
+    let sfx = sfExeSuffix();
+    let mut srcs = vecNew<string>();
+    let mut mems = vecNew<string>();
+    srcs = push<string>(srcs, gen2); mems = push<string>(mems, "bin/salivoc_gen2" + sfx);
+    srcs = push<string>(srcs, gen3); mems = push<string>(mems, "bin/salivoc_gen3" + sfx);
+    srcs = push<string>(srcs, artifactPath); mems = push<string>(mems, "salivo_stage3_bootstrap_manifest.json");
+    srcs = push<string>(srcs, manJson); mems = push<string>(mems, "STAGE_3_MANIFEST.json");
+    srcs = push<string>(srcs, manToml); mems = push<string>(mems, "STAGE_3_MANIFEST.toml");
+    srcs = push<string>(srcs, runtimeC); mems = push<string>(mems, "runtime/salivo_task_runtime.c");
+    let mut b = bsBufNew(16777216);
+    let mut i = 0;
+    while (i < veclen<string>(srcs)) {
+        let a = bsTarAdd(b, get<string>(mems, i), get<string>(srcs, i));
+        b = a.buf;
+        if (!a.ok) { bsBufFree(b); return "pack " + get<string>(mems, i) + ": cannot read " + get<string>(srcs, i); }
+        i = i + 1;
+    }
+    let stdDir = sfJoin(c.root, "std");
+    let stdFiles = bsTreeFiles(stdDir, "");
+    let mut s = 0;
+    while (s < veclen<string>(stdFiles)) {
+        let rel2 = get<string>(stdFiles, s);
+        let a = bsTarAdd(b, "std/" + rel2, sfJoin(stdDir, rel2));
+        b = a.buf;
+        if (!a.ok) { bsBufFree(b); return "pack std: cannot read std/" + rel2; }
+        s = s + 1;
+    }
+    let gz = bsGzip(b);
+    if (!bsBufWrite(gz, bundle)) { bsBufFree(gz); return "create bundle: cannot write " + bundle; }
+    bsBufFree(gz);
+    let t = bsUntarGz(bundle);
+    if (!t.ok) { return t.error; }
+    let mut hasStd = false;
+    let mut k = 0;
+    while (k < veclen<BsMember>(t.members)) {
+        let m = get<BsMember>(t.members, k);
+        if (startswith(m.name, "std/") && endswith(m.name, ".sal")) { hasStd = true; }
+        k = k + 1;
+    }
+    if (!hasStd) { bsBufFree(t.buf); return "bundle has no std/*.sal sources"; }
+    let mut f = 0;
+    while (f < veclen<string>(mems)) {
+        let want = get<string>(mems, f);
+        let mut found = 0 - 1;
+        let mut q = 0;
+        while (q < veclen<BsMember>(t.members)) {
+            if (get<BsMember>(t.members, q).name == want) { found = q; }
+            q = q + 1;
+        }
+        if (found < 0) { bsBufFree(t.buf); return "bundle is missing " + want; }
+        let m = get<BsMember>(t.members, found);
+        let got = bsSha(t.buf, m.start, m.size);
+        let mut expected = "";
+        if (f == 0) { expected = g2.sha; }
+        else if (f == 1) { expected = g3.sha; }
+        if (f <= 1) {
+            if (expected == "" || got != expected) { bsBufFree(t.buf); return "bundle " + want + " SHA " + got + " != run SHA " + expected; }
+        } else if (got != bsShaFile(get<string>(srcs, f)) || m.size != bsSize(get<string>(srcs, f))) {
+            bsBufFree(t.buf);
+            return "bundle " + want + " differs from " + get<string>(srcs, f);
+        }
+        f = f + 1;
+    }
+    bsBufFree(t.buf);
+    return "";
+}
+
+/// sf bootstrap
+pub func sfBootstrap(o: BsOpts, prog: string) -> int {
+    let startedMs = uptimeMs();
+    let callerEpoch = env("SOURCE_DATE_EPOCH", "");
+    let e1 = envSet("SALIVO_REPRODUCIBLE", "1");
+    let e2 = envSet("SOURCE_DATE_EPOCH", "1700000000");
+    let e3 = envSet("LC_ALL", "C");
+    let e4 = envSet("LANG", "C");
+    let e5 = envSet("TZ", "UTC");
+    let e6 = envSet("ZERO_AR_DATE", "1");
+    let root = bsRepoRoot(prog);
+    let mut outDir = sfJoin(root, "target/bootstrap");
+    if (o.outDir != "") { outDir = sfAbs(o.outDir); }
+    let sfx = sfExeSuffix();
+    // the seed is copied first: it may live in out_dir, which --clean removes
+    let seedRes = bsResolveSeed(o.seed, prog);
+    let seedCopy = sfJoin(root, "target/bootstrap_seed" + sfx);
+    let mut seed = "";
+    if (seedRes.path != "") {
+        let mk = sfMkdirAll(sfJoin(root, "target"));
+        if (sfAbs(seedRes.path) == seedCopy || copyFile(seedRes.path, seedCopy) == 0) {
+            let ch = chmod(seedCopy, 493);
+            seed = seedCopy;
+        }
+    }
+    if (o.clean && sfIsDir(outDir)) { bsRemoveTree(outDir); }
+    if (!sfMkdirAll(outDir)) {
+        sfErrln("File Error: cannot create " + outDir);
+        return 1;
+    }
+    let mut gates = vecNew<BsGate>();
+    let mut gens = vecNew<BsGen>();
+    let me = sfSelfExe(prog);
+    gates = push<BsGate>(gates, gate("G1", "Bootstrap 0 is valid", sfIsFile(me),
+        "Trusted Host Compiler C0: " + me + bsSeedNote(seed, seedRes)));
+    let s3 = sfJoin(root, "compiler/stage3");
+    gates = push<BsGate>(gates, gate("G2", "Stage-3 source tree present", sfIsFile(sfJoin(s3, "main.sal")),
+        "Stage-3 source tree located at: " + s3));
+    let os = bsTargetOs();
+    let triple = bsBuildTriple();
+    let gen1 = sfJoin(outDir, "salivoc_gen1" + sfx);
+    let gen2 = sfJoin(outDir, "salivoc_gen2" + sfx);
+    let gen3 = sfJoin(outDir, "salivoc_gen3" + sfx);
+    let c = BsChain { root: root, outDir: outDir, s3: s3, os: os, triple: triple, gen2: gen2 };
+
+    // G3: C0 (the seed) -> C1 through LLVM
+    sfRemove(gen1);
+    let mut seedDiag = "";
+    if (seed != "") {
+        let r = bsSelfBuild(seed, gen1, c, true);
+        if (!(r.started && r.code == 0 && sfIsFile(gen1))) {
+            sfRemove(gen1);
+            seedDiag = "; seed " + seedRes.path + " failed (" + bsLastLine(r.stderr) + ")";
+        }
+    } else {
+        seedDiag = "; " + seedRes.error;
+    }
+    let gen1Sha = bsShaFile(gen1);
+    gates = push<BsGate>(gates, gate("G3", "Bootstrap 1 builds", sfIsFile(gen1),
+        "Built Generation 1 compiler C1 with seed " + seedRes.path + ": " + gen1 + " (SHA: " + gen1Sha + ")" + seedDiag));
+    // G4
+    let mut x1 = BsExec { ok: false, out: "Binary does not exist" };
+    if (sfIsFile(gen1)) { x1 = bsExecute(gen1); }
+    gens = push<BsGen>(gens, BsGen { generation: 1, name: "salivoc_gen1", path: gen1, size: bsSize(gen1), sha: gen1Sha, execOk: x1.ok, execOut: x1.out });
+    gates = push<BsGate>(gates, gate("G4", "Bootstrap 1 self-compiles", x1.ok, "C1 executed self-compilation pipeline successfully"));
+    // G5: C1 -> C2
+    sfRemove(gen2);
+    let mut r2 = ProcessResult { code: 0 - 1, stdout: "", stderr: "", started: false };
+    if (sfIsFile(gen1)) { r2 = bsSelfBuild(gen1, gen2, c, false); }
+    let gen2Sha = bsShaFile(gen2);
+    let mut x2 = BsExec { ok: false, out: "Binary does not exist" };
+    if (sfIsFile(gen2)) { x2 = bsExecute(gen2); }
+    gens = push<BsGen>(gens, BsGen { generation: 2, name: "salivoc_gen2", path: gen2, size: bsSize(gen2), sha: gen2Sha, execOk: x2.ok, execOut: x2.out });
+    gates = push<BsGate>(gates, gate("G5", "Bootstrap 2 builds", r2.started && r2.code == 0 && sfIsFile(gen2) && bsSize(gen2) > 0,
+        "C1 compiled Stage-3 sources to Generation 2 compiler C2: " + gen2 + " (SHA: " + gen2Sha + ")\n[" + bsDiag(r2) + "]"));
+    // C2 -> C3
+    sfRemove(gen3);
+    let mut r3 = ProcessResult { code: 0 - 1, stdout: "", stderr: "", started: false };
+    if (sfIsFile(gen2)) { r3 = bsSelfBuild(gen2, gen3, c, false); }
+    let gen3Sha = bsShaFile(gen3);
+    let mut x3 = BsExec { ok: false, out: "Binary does not exist" };
+    if (sfIsFile(gen3)) { x3 = bsExecute(gen3); }
+    gens = push<BsGen>(gens, BsGen { generation: 3, name: "salivoc_gen3", path: gen3, size: bsSize(gen3), sha: gen3Sha, execOk: x3.ok, execOut: x3.out });
+    // G6
+    let bitForBit = gen2Sha == gen3Sha && gen2Sha != "";
+    let converged = bitForBit;
+    gates = push<BsGate>(gates, gate("G6", "Bootstrap convergence verified", converged,
+        "Three-generation fixed point: SHA(C2 built by C1) == SHA(C3 built by C2): Bit-for-Bit Identical = " + bsBool(bitForBit) +
+        ", C2 SHA = " + gen2Sha + ", C3 SHA = " + gen3Sha + "\n[" + bsDiag(r3) + "]"));
+    // G7
+    gates = push<BsGate>(gates, gate("G7", "Native self-hosted compiler executes",
+        x2.ok && findFrom(x2.out, "PASSED", 0) >= 0 && x3.ok && findFrom(x3.out, "PASSED", 0) >= 0,
+        "C2 and C3 native binaries executed and passed all self-compilation assertions"));
+    // G8
+    let mut g8 = true;
+    let suites = sfLines("test_stage35_1_arrays\ntest_stage35_2_strings\ntest_std_collections");
+    let markers = sfLines("ALL STAGE 35.1 DYNAMIC HEAP ARRAYS & SLICES CERTIFICATION TESTS PASSED\nALL STAGE 35.2 RICH STRING PRIMITIVES & FORMATTING CERTIFICATION TESTS PASSED\nALL STAGE 35.3 STANDARD COLLECTIONS CERTIFICATION TESTS PASSED");
+    let mut si = 0;
+    while (si < 3) {
+        let nm = get<string>(suites, si);
+        let tf = sfJoin(root, "tests/" + nm + ".sal");
+        let exe = sfJoin(outDir, nm + sfx);
+        sfRemove(exe);
+        if (!sfIsFile(tf) || !bsCompileWithGen2(c, tf, exe)) { g8 = false; sfRemove(exe); break; }
+        let xr = bsExecute(exe);
+        sfRemove(exe);
+        if (!(xr.ok && findFrom(xr.out, get<string>(markers, si), 0) >= 0)) { g8 = false; break; }
+        si = si + 1;
+    }
+    let mut g8d = "Not certified: the C2 self-hosted compiler is missing, failed to compile a Stage 35 regression, or the compiled test failed (host-compiler results are not accepted)";
+    if (g8) { g8d = "Stage 35 complete regression compiled and verified via C2 self-hosted native compiler: 35.1 (dynamic arrays/slices), 35.2 (rich strings), and 35.3 (standard collections)"; }
+    gates = push<BsGate>(gates, gate("G8", "Stage 35 regression passes", g8, g8d));
+    // G9
+    let pid = sfPid();
+    let g9src = sfJoin(outDir, "g9_regression_" + pid + ".sal");
+    let g9exe = sfJoin(outDir, "g9_regression_" + pid + sfx);
+    let mut g9 = false;
+    if (sfWrite(g9src, bsG9Source())) {
+        sfRemove(g9exe);
+        g9 = bsCompileWithGen2(c, g9src, g9exe) && bsExecute(g9exe).ok;
+        sfRemove(g9src);
+        sfRemove(g9exe);
+    }
+    let mut g9d = "Not certified: the C2 self-hosted compiler failed to build the drop regression, or it reported a leak (host-compiler results are not accepted)";
+    if (g9) { g9d = "Instrumented heap tracking verified via C2 self-hosted native compiler: zero-leak RAII drop cleanup across compiler symbol tables & nested collections"; }
+    gates = push<BsGate>(gates, gate("G9", "Ownership/drop regression passes", g9, g9d));
+    // G10
+    let mut manJson = env("SALIVO_MANIFEST_PATH", "");
+    if (manJson == "") { manJson = sfJoin(root, "STAGE_3_MANIFEST.json"); }
+    let mut manToml = manJson + ".toml";
+    if (endswith(manJson, ".json")) { manToml = slice(manJson, 0, len(manJson) - 5) + ".toml"; }
+    let jsonText = sfRead(manJson);
+    let jp = jsonParse(jsonText);
+    let jsonOk = sfIsFile(manJson) && jp.is_ok;
+    let tp = tomlParse(sfRead(manToml));
+    let tomlOk = sfIsFile(manToml) && tp.is_ok;
+    let tomlKeys = sfLines("String\nStrSlice\nVec\nHashMap\nHashSet\nDeque\nOption\nResult");
+    let jsonKeysAbi = sfLines("String\nStrSlice\nVec<T>\nHashMap<K, V>\nHashSet<T>\nDeque<T>\nOption<T>\nResult<T, E>");
+    let probeTys = sfLines("String\nStrSlice\nVec<int>\nHashMap<int, int>\nHashSet<int>\nDeque<int>\nOption<int>\nResult<int, int>");
+    let mut layoutsOk = jsonOk && tomlOk;
+    let mut probe = bsG10Head();
+    let mut ai = 0;
+    while (layoutsOk && ai < 8) {
+        let jst = jsonGet(jsonGet(jsonGet(jp.value, "frozen_abi"), "structures"), get<string>(jsonKeysAbi, ai));
+        let tt = bsTomlPath3(tp.value, "abi", "structures", get<string>(tomlKeys, ai));
+        let js = jsonGet(jst, "size_bytes");
+        let ja = jsonGet(jst, "align_bytes");
+        let ts = bsTomlInt(tp.value, tt, "size_bytes");
+        let ta = bsTomlInt(tp.value, tt, "align_bytes");
+        if (js.kind != JSON_NUMBER || ja.kind != JSON_NUMBER || jsonInt(js) != ts || jsonInt(ja) != ta || ts <= 0 || ta <= 0) {
+            layoutsOk = false;
+        } else {
+            let ty = get<string>(probeTys, ai);
+            probe = probe + "    if (size_of<" + ty + ">() != " + str(ts) + ") { return " + str(ai + 10) + "; }\n    if (align_of<" + ty +
+                ">() != " + str(ta) + ") { return " + str(ai + 30) + "; }\n";
+        }
+        ai = ai + 1;
+    }
+    probe = probe + "    return 0;\n}\n";
+    let mut g10 = false;
+    if (layoutsOk) {
+        let pf = sfJoin(outDir, "g10_probe_" + pid + ".sal");
+        let pe = sfJoin(outDir, "g10_probe_" + pid + sfx);
+        sfRemove(pe);
+        if (sfWrite(pf, probe)) { g10 = bsCompileWithGen2(c, pf, pe) && bsExecute(pe).ok; }
+        sfRemove(pf);
+        sfRemove(pe);
+    }
+    let mut g10d = "Not certified: the C2 self-hosted compiler failed to build the ABI probe, or its size_of results differ from the frozen manifest layouts";
+    if (g10) { g10d = "JSON and TOML frozen layouts agree, and a C2-compiled size_of probe generated from them matches for String, StrSlice, Vec, HashMap, HashSet, Deque, Option, Result"; }
+    else if (!layoutsOk) { g10d = "Not certified: frozen ABI layouts are missing, non-positive, or differ between STAGE_3_MANIFEST.json and STAGE_3_MANIFEST.toml"; }
+    gates = push<BsGate>(gates, gate("G10", "ABI is frozen and verified", g10, g10d));
+    // G11
+    let runtimeC = sfJoin(root, "crates/salivo_backend/src/salivo_task_runtime.c");
+    let g11tmp = sfJoin(outDir, "g11_runtime_probe_" + pid + ".tmp");
+    let g11src = sfJoin(outDir, "g11_runtime_probe_" + pid + ".sal");
+    let g11exe = sfJoin(outDir, "g11_runtime_probe_" + pid + sfx);
+    sfRemove(g11exe);
+    sfRemove(g11tmp);
+    let mut g11 = false;
+    if (sfWrite(g11src, bsG11Source(sfFwd(g11tmp)))) {
+        let ran = bsCompileWithGen2(c, g11src, g11exe) && bsExecute(g11exe).ok;
+        sfRemove(g11src);
+        sfRemove(g11exe);
+        g11 = ran && !sfIsFile(g11tmp);
+    }
+    sfRemove(g11tmp);
+    let mut g11d = "Not certified: the C2 self-hosted compiler failed to build the runtime probe, or the probe failed an allocator or file API check";
+    if (g11) { g11d = "C2-compiled runtime probe passed: salivo_alloc/salivo_deallocate with activeAllocations balance, writeStr, readStr round-trip, pathExists, removeFile"; }
+    gates = push<BsGate>(gates, gate("G11", "Runtime/stdlib compatibility verified", g11, g11d));
+    // G12
+    gates = push<BsGate>(gates, bsGate12(c, jp.value, jsonOk, tp.value, tomlOk, sfBase(gen2)));
+    // G13
+    gates = push<BsGate>(gates, bsGate13(c, seed, gen2Sha));
+    // G14
+    let releaseTs = bsUtc(bsFreezeEpoch(callerEpoch, root));
+    let bundle = sfJoin(outDir, "salivo_stage3_release_bundle.tar.gz");
+    let mut relStatus = "UNVERIFIED";
+    if (converged) { relStatus = "CANDIDATE"; }
+    let g14err = bsWriteRelease(relStatus, c, releaseTs, converged, bitForBit, gens, gen2, gen3, manJson, manToml, runtimeC);
+    let mut g14d = "Release bundle failed: " + g14err;
+    if (g14err == "") {
+        g14d = "Published " + bundle + " and re-verified it: C2/C3 members hash to this run's SHA " + gen2Sha + ", manifests, runtime and std match their sources";
+    }
+    gates = push<BsGate>(gates, gate("G14", "Release artifact succeeds", g14err == "", g14d));
+    // G16 (before G15, which depends on it)
+    let mut g1to14 = true;
+    let mut gi = 0;
+    while (gi < veclen<BsGate>(gates)) { if (!get<BsGate>(gates, gi).passed) { g1to14 = false; } gi = gi + 1; }
+    let docs0 = bsCollectDocs(root, root, false, vecNew<string>());
+    let docs = bsCollectDocs(root, sfJoin(root, "docs"), true, docs0);
+    let issues = bsDocIssues(root, bsStage3Sources(s3), bsBootstrapSourceList(sfRead(sfJoin(s3, "main.sal"))), sfRead(manJson),
+        docs, g1to14, gen2Sha);
+    let g16 = veclen<string>(issues) == 0;
+    // G15
+    let srcFp = bsSourceFingerprint(s3);
+    let rtFp = bsShaFile(runtimeC);
+    let prereq = g1to14 && g16;
+    let mut g15d = "";
+    let already = sfIsFile(manJson) && bsValidateFreeze(sfRead(manJson), sfRead(manToml), sfIsFile(manToml), gen2Sha, gen3Sha, srcFp, rtFp, prereq) == "";
+    if (o.freeze && already) {
+        g15d = g15d + "Freeze evidence already recorded for this run; manifest left unchanged. ";
+    } else if (o.freeze && prereq && sfIsFile(manJson)) {
+        let fts = bsUtc(bsFreezeEpoch(callerEpoch, root));
+        let we = bsWriteFreeze(manJson, manToml, gen2Sha, gen3Sha, srcFp, rtFp, fts);
+        if (we == "") { g15d = g15d + "Freeze evidence recorded in manifest. "; }
+        else { g15d = g15d + "Failed to record freeze evidence: " + we + ". "; }
+    }
+    let mut g15why = "manifest " + manJson + " is missing or not valid JSON";
+    if (sfIsFile(manJson) && jsonParse(sfRead(manJson)).is_ok) {
+        g15why = bsValidateFreeze(sfRead(manJson), sfRead(manToml), sfIsFile(manToml), gen2Sha, gen3Sha, srcFp, rtFp, prereq);
+    }
+    let mut g15 = g15why == "";
+    if (g15) {
+        let fe = bsWriteRelease("FROZEN", c, releaseTs, converged, bitForBit, gens, gen2, gen3, manJson, manToml, runtimeC);
+        if (fe != "") { g15d = g15d + "Frozen release bundle failed: " + fe + ". "; g15 = false; }
+    }
+    if (o.freeze && g15) {
+        let dir = sfJoin(sfParent(manJson), "release");
+        let published = sfJoin(dir, "salivo_stage3_release_bundle.tar.gz");
+        let mk2 = sfMkdirAll(dir);
+        if (copyFile(bundle, published) == 0 && bsShaFile(published) == bsShaFile(bundle)) {
+            let w = sfWrite(sfJoin(dir, "salivo_stage3_release_bundle.tar.gz.sha256"), bsShaFile(published) + "  salivo_stage3_release_bundle.tar.gz\n");
+            g15d = g15d + "Published frozen evidence bundle " + published + ". ";
+        } else {
+            g15d = g15d + "Publishing the frozen bundle failed: publish bundle: cannot copy " + bundle + ". ";
+            g15 = false;
+        }
+    }
+    if (g15why == "") {
+        g15d = g15d + "Manifest " + manJson + " is FROZEN and bound to this run (C2 = C3 = " + gen2Sha + ", sources " + srcFp + ", runtime " + rtFp + ")";
+    } else {
+        g15d = g15d + "Not frozen: " + g15why;
+    }
+    gates = push<BsGate>(gates, gate("G15", "Freeze manifest validates", g15, g15d));
+    let mut g16d = "";
+    if (g16) {
+        g16d = "Bootstrap source list and manifest inventory match the Stage 3 source tree; all " + str(veclen<string>(docs)) +
+            " repository documents (root *.md, docs/**) make no unverified freeze claim and quote no C2/C3 hash other than " + gen2Sha;
+    } else {
+        let mut q = 0;
+        while (q < veclen<string>(issues)) {
+            if (q > 0) { g16d = g16d + "; "; }
+            g16d = g16d + get<string>(issues, q);
+            q = q + 1;
+        }
+    }
+    gates = push<BsGate>(gates, gate("G16", "Documentation matches source", g16, g16d));
+    return bsReport(o, outDir, gates, gens, converged, bitForBit, releaseTs, startedMs);
+}
+
+func bsSeedNote(seed: string, s: BsSeed) -> string {
+    if (seed == "") { return " (no Stage 3 seed: " + s.error + ")"; }
+    return " with Stage 3 seed " + s.path;
+}
+
+func bsRemoveTree(dir: string) {
+    let names = sfListDir(dir);
+    let mut i = 0;
+    while (i < veclen<string>(names)) {
+        let p = sfJoin(dir, get<string>(names, i));
+        if (sfIsDir(p) && !isSymlink(p)) { bsRemoveTree(p); } else { let r = removeFile(p); }
+        i = i + 1;
+    }
+    rmdir(dir);
+}
+
+/// G12: external C symbols in C2's IR, the link driver and libraries against stage3_host_boundary, and imports of
+/// compiler/stage3 bounded to salivo.std.* and compiler.stage3.*
+func bsGate12(c: BsChain, mj: Json, jsonOk: bool, mt: TomlDoc, tomlOk: bool, gen2Name: string) -> BsGate {
+    let mut undeclared = vecNew<string>();
+    let srcs = bsStage3Sources(c.s3);
+    let mut i = 0;
+    while (i < veclen<string>(srcs)) {
+        let nm = get<string>(srcs, i);
+        let ls = sfLines(sfRead(sfJoin(c.s3, nm)));
+        let mut k = 0;
+        while (k < veclen<string>(ls)) {
+            let t = trim(get<string>(ls, k));
+            if (startswith(t, "><")) {
+                let target = slice(t, 2, len(t));
+                if (!(startswith(target, "salivo.std.") || startswith(target, "compiler.stage3."))) {
+                    undeclared = push<string>(undeclared, nm + ":" + target);
+                }
+            }
+            k = k + 1;
+        }
+        i = i + 1;
+    }
+    let hb = jsonGet(mj, "stage3_host_boundary");
+    let tb = tomlFindTable1(mt, "stage3_host_boundary");
+    let tpb = tomlFindTable2(mt, "stage3_host_boundary", "platform_symbols");
+    let ext = bsAgree(bsJsonList(jsonGet(hb, "external_symbols")), bsTomlList(mt, tb, "external_symbols"));
+    let libs = bsAgree(bsJsonList(jsonGet(hb, "link_libraries")), bsTomlList(mt, tb, "link_libraries"));
+    let tools = bsAgree(bsJsonList(jsonGet(hb, "toolchain")), bsTomlList(mt, tb, "toolchain"));
+    let pk = bsTargetOs();
+    let pj = bsJsonList(jsonGet(jsonGet(hb, "platform_symbols"), pk));
+    let pt = bsTomlList(mt, tpb, pk);
+    let mut plat = BsList { ok: false, items: vecNew<string>() };
+    if (!pj.ok && !pt.ok) { plat = BsList { ok: true, items: vecNew<string>() }; } else { plat = bsAgree(pj, pt); }
+    let mut declaredOk = jsonOk && tomlOk && ext.ok && plat.ok;
+    let mut declared = vecNew<string>();
+    if (declaredOk) {
+        let mut all = ext.items;
+        let mut p = 0;
+        while (p < veclen<string>(plat.items)) { all = push<string>(all, get<string>(plat.items, p)); p = p + 1; }
+        declared = bsDedupSorted(all);
+    }
+    let ir = sfRead(sfJoin(c.outDir, gen2Name + ".ll"));
+    let lines = sfLines(ir);
+    let mut syms = vecNew<string>();
+    let mut ltools = vecNew<string>();
+    let mut llibs = vecNew<string>();
+    let mut li = 0;
+    while (li < veclen<string>(lines)) {
+        let l = get<string>(lines, li);
+        if (startswith(l, "declare ")) {
+            let at = findFrom(l, "@", 0);
+            if (at >= 0) {
+                let rest = slice(l, at + 1, len(l));
+                let mut endp = findFrom(rest, "(", 0);
+                let at2 = findFrom(rest, "@", 0);
+                if (at2 >= 0 && (endp < 0 || at2 < endp)) { endp = at2; }
+                if (endp < 0) { endp = len(rest); }
+                let mut name = slice(rest, 0, endp);
+                while (startswith(name, "\"")) { name = slice(name, 1, len(name)); }
+                while (endswith(name, "\"")) { name = slice(name, 0, len(name) - 1); }
+                if (name != "" && !startswith(name, "llvm.")) { syms = push<string>(syms, name); }
+            }
+        }
+        if (startswith(l, "@.str")) {
+            let st = findFrom(l, "c\"", 0);
+            if (st >= 0) {
+                let mut body = slice(l, st + 2, len(l));
+                let z = findFrom(body, "\\00", 0);
+                if (z >= 0) { body = slice(body, 0, z); }
+                if (startswith(body, "clang ")) { ltools = push<string>(ltools, "clang"); }
+                let toks = words(body);
+                let mut t = 0;
+                while (t < veclen<string>(toks)) {
+                    let tok = get<string>(toks, t);
+                    if (startswith(tok, "-l") && len(tok) > 2 && bsLibName(slice(tok, 2, len(tok)))) { llibs = push<string>(llibs, slice(tok, 2, len(tok))); }
+                    t = t + 1;
+                }
+            }
+        }
+        li = li + 1;
+    }
+    syms = bsDedupSorted(syms);
+    ltools = bsDedupSorted(ltools);
+    llibs = bsDedupSorted(llibs);
+    let symbolsMatch = declaredOk && bsVecEq(declared, syms);
+    let mut toolsOk = veclen<string>(ltools) > 0 && tools.ok;
+    let mut a = 0;
+    while (toolsOk && a < veclen<string>(ltools)) { if (!sfContains(tools.items, get<string>(ltools, a))) { toolsOk = false; } a = a + 1; }
+    let mut libsOk = libs.ok;
+    let mut b = 0;
+    while (libsOk && b < veclen<string>(llibs)) { if (!sfContains(libs.items, get<string>(llibs, b))) { libsOk = false; } b = b + 1; }
+    let passed = ir != "" && veclen<string>(undeclared) == 0 && symbolsMatch && toolsOk && libsOk;
+    let mut d = "";
+    if (passed) {
+        d = "C2 IR declares exactly the " + str(veclen<string>(syms)) + " manifest-declared external C symbols; link driver (" +
+            bsJoinComma(ltools) + ") and libraries (" + bsJoinComma(llibs) + ") are declared; imports bounded to salivo.std.* and compiler.stage3.*";
+    } else if (ir == "") {
+        d = "Not certified: the C2 LLVM IR is missing, so host dependencies cannot be derived";
+    } else if (veclen<string>(undeclared) > 0) {
+        d = "Undeclared imports: " + bsJoinComma(undeclared);
+    } else if (!symbolsMatch) {
+        let mut und = vecNew<string>();
+        let mut unused = vecNew<string>();
+        let mut s = 0;
+        while (s < veclen<string>(syms)) { if (!sfContains(declared, get<string>(syms, s))) { und = push<string>(und, get<string>(syms, s)); } s = s + 1; }
+        let mut s2 = 0;
+        while (s2 < veclen<string>(declared)) { if (!sfContains(syms, get<string>(declared, s2))) { unused = push<string>(unused, get<string>(declared, s2)); } s2 = s2 + 1; }
+        d = "External C symbols differ from stage3_host_boundary (or JSON and TOML disagree): undeclared " + bsDebugList(und) +
+            ", declared but unused " + bsDebugList(unused);
+    } else {
+        d = "Link command uses undeclared tools or libraries (or JSON and TOML disagree): tools " + bsDebugList(ltools) + ", libraries " + bsDebugList(llibs);
+    }
+    return gate("G12", "Host dependencies are declared", passed, d);
+}
+
+func bsLibName(s: string) -> bool {
+    let mut i = 0;
+    while (i < len(s)) {
+        let ch = byteAtUnchecked(s, i);
+        if (!((ch >= 48 && ch <= 57) || (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122) || ch == 95)) { return false; }
+        i = i + 1;
+    }
+    return true;
+}
+
+func bsJoinComma(v: Vec<string>) -> string {
+    let mut s = "";
+    let mut i = 0;
+    while (i < veclen<string>(v)) {
+        if (i > 0) { s = s + ", "; }
+        s = s + get<string>(v, i);
+        i = i + 1;
+    }
+    return s;
+}
+
+/// G13: the whole chain again in an empty directory; passes when clean C2 = clean C3 = the main chain's C2
+func bsGate13(c: BsChain, seed: string, gen2Sha: string) -> BsGate {
+    let sfx = sfExeSuffix();
+    let dir = sfJoin(c.outDir, "clean_verification_test");
+    if (sfIsDir(dir)) { bsRemoveTree(dir); }
+    let lto = sfJoin(c.root, "target/ltocache");
+    if (sfIsDir(lto)) { bsRemoveTree(lto); }
+    let mut why = "";
+    let mut okText = "";
+    if (!sfMkdirAll(dir)) { why = "cannot create " + dir; }
+    else if (veclen<string>(sfListDir(dir)) > 0) { why = "clean directory is not empty"; }
+    else if (seed == "") { why = "no Stage 3 seed to build the clean C1 (the Rust pipeline is gone)"; }
+    else {
+        let c1 = sfJoin(dir, "salivoc_clean_gen1" + sfx);
+        let c2 = sfJoin(dir, "salivoc_clean_gen2" + sfx);
+        let c3 = sfJoin(dir, "salivoc_clean_gen3" + sfx);
+        let mut comps = vecNew<string>();
+        let mut outs = vecNew<string>();
+        comps = push<string>(comps, seed); outs = push<string>(outs, c1);
+        comps = push<string>(comps, c1); outs = push<string>(outs, c2);
+        comps = push<string>(comps, c2); outs = push<string>(outs, c3);
+        let mut i = 0;
+        while (i < 3 && why == "") {
+            let comp = get<string>(comps, i);
+            let out = get<string>(outs, i);
+            let r = bsSelfBuild(comp, out, c, i == 0);
+            if (!r.started) { why = comp + " failed to start"; }
+            else if (r.code != 0 || !sfIsFile(out)) {
+                why = comp + " failed to build " + out + ": exit=Some(" + str(r.code) + "), stdout=" + trim(r.stdout) + ", stderr=" + trim(r.stderr);
+            }
+            i = i + 1;
+        }
+        if (why == "") {
+            let s2 = bsShaFile(c2);
+            let s3 = bsShaFile(c3);
+            if (s2 != s3) { why = "clean chain did not converge: C2 " + s2 + " != C3 " + s3; }
+            else if (s2 != gen2Sha) { why = "clean chain C2 " + s2 + " differs from main chain C2 " + gen2Sha; }
+            else { okText = "Clean C0 -> C1 -> C2 -> C3 rebuild converged to the main chain: C2 = C3 = " + s2; }
+        }
+    }
+    if (sfIsDir(dir)) { bsRemoveTree(dir); }
+    if (why == "") { return gate("G13", "Clean bootstrap succeeds", true, okText); }
+    return gate("G13", "Clean bootstrap succeeds", false, "Clean bootstrap failed: " + why);
+}
+
+func bsElapsed(ms: int) -> string {
+    let cs = ms / 10;
+    return str(cs / 100) + "." + padstart(str(cs % 100), 2, "0") + "s";
+}
+
+func bsReport(o: BsOpts, outDir: string, gates: Vec<BsGate>, gens: Vec<BsGen>, converged: bool, bitForBit: bool,
+              ts: string, startedMs: int) -> int {
+    let total = veclen<BsGate>(gates);
+    let mut passed = 0;
+    let mut i = 0;
+    while (i < total) { if (get<BsGate>(gates, i).passed) { passed = passed + 1; } i = i + 1; }
+    let all = passed == total;
+    let mut gj = "";
+    let mut k = 0;
+    while (k < veclen<BsGen>(gens)) {
+        if (k > 0) { gj = gj + ",\n"; }
+        gj = gj + bsGenJson(get<BsGen>(gens, k));
+        k = k + 1;
+    }
+    let mut gtj = "";
+    let mut q = 0;
+    while (q < total) {
+        if (q > 0) { gtj = gtj + ",\n"; }
+        gtj = gtj + bsGateJson(get<BsGate>(gates, q));
+        q = q + 1;
+    }
+    let triple = bsHostTriple();
+    let report = "{\n  \"stage\": \"Stage 35.4 — Self-Hosting Bootstrap Stage 3 Freeze\",\n  \"compiler_version\": \"0.1.0\",\n" +
+        "  \"language_version\": \"1.0.0-stage3\",\n  \"stdlib_version\": \"1.0.0-stage3\",\n  \"runtime_abi_version\": \"1.0.0\",\n" +
+        "  \"target_triple\": " + bsJsonStr(triple) + ",\n  \"timestamp_utc\": " + bsJsonStr(ts) + ",\n  \"bootstrap_converged\": " +
+        bsBool(converged) + ",\n  \"bit_for_bit_identical\": " + bsBool(bitForBit) + ",\n  \"generations\": [\n" + gj + "\n  ],\n" +
+        "  \"gates\": [\n" + gtj + "\n  ],\n  \"all_gates_passed\": " + bsBool(all) + ",\n  \"total_gates\": " + str(total) +
+        ",\n  \"passed_gates\": " + str(passed) + "\n}";
+    if (!sfWrite(sfJoin(outDir, "STAGE_3_FREEZE_REPORT.json"), report)) {
+        sfErrln("File Error: cannot write " + sfJoin(outDir, "STAGE_3_FREEZE_REPORT.json"));
+        return 1;
+    }
+    let line = "===============================================================================";
+    let dash = "-------------------------------------------------------------------------------";
+    if (o.json) {
+        outln(report);
+    } else {
+        outln(line);
+        outln("       SALIVO STAGE 35.4 — SELF-HOSTING BOOTSTRAP STAGE 3 FREEZE REPORT        ");
+        outln(line);
+        outln("Target Triple         : " + triple);
+        outln("Compiler Version      : 0.1.0");
+        outln("Language / Stdlib ABI : 1.0.0-stage3 / 1.0.0-stage3");
+        let mut yes = "NO";
+        if (converged) { yes = "YES"; }
+        outln("Bootstrap Convergence : " + yes + " (Bit-for-Bit Identical: " + bsBool(bitForBit) + ")");
+        outln("Total Gates Evaluated : " + bsGateSummary(passed, total));
+        outln(dash);
+        outln("GATES BREAKDOWN:");
+        let mut g = 0;
+        while (g < total) {
+            let x = get<BsGate>(gates, g);
+            let mut st = "🔴 FAIL";
+            if (x.passed) { st = "🟢 PASS"; }
+            outln("  [" + x.id + "] " + bsPadRight(x.name, 38) + " : " + st + " | " + x.details);
+            g = g + 1;
+        }
+        outln(dash);
+        outln("GENERATIONS SUMMARY:");
+        let mut n = 0;
+        while (n < veclen<BsGen>(gens)) {
+            let ge = get<BsGen>(gens, n);
+            outln("  Gen " + str(ge.generation) + ": " + bsPadRight(ge.name, 16) + " Size: " + bsPadRight(str(ge.size), 8) + " bytes | SHA: " + ge.sha);
+            n = n + 1;
+        }
+        outln(line);
+        outln(bsVerdict(all, passed, total));
+        outln("Elapsed Time : " + bsElapsed(uptimeMs() - startedMs));
+        outln(line);
+    }
+    if (!all) {
+        sfErrln("Semantic Error(s):\n  Stage 35.4 Bootstrap Freeze Gate Failure: Not all mandatory gates passed\n");
+        return 1;
+    }
+    return 0;
+}

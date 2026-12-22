@@ -1176,9 +1176,12 @@ static fsx_child_t* fsx_child_get(long long h) {
 #define FSX_CHILD_UNLOCK() pthread_mutex_unlock(&fsx_child_mtx)
 #endif
 
-/* Starts cmd; a handle (> 0) or -1 */
-long long salivo_child_open(const char* cmd) {
-    if (!cmd || !*cmd) return -1;
+#if !defined(_WIN32)
+#include "salivo_posix_exec.inc"
+#endif
+
+/* Starts cmd through the shell, or argv without one when it is not NULL (POSIX only); a handle (> 0) or -1 */
+static long long fsx_child_start(const char* cmd, char** argv) {
     fsx_child_t c;
     memset(&c, 0, sizeof c);
 #if defined(_WIN32)
@@ -1241,7 +1244,7 @@ win_fail:
 #else
     int pin[2] = { -1, -1 }, pout[2] = { -1, -1 }, perr[2] = { -1, -1 };
     if (fsx_pipe_cloexec(pin) || fsx_pipe_cloexec(pout) || fsx_pipe_cloexec(perr)) goto posix_fail;
-    pid_t pid = fork();
+    pid_t pid = argv ? posix_argv_spawn(argv, pin[0], pout[1], perr[1]) : fork();
     if (pid < 0) goto posix_fail;
     if (pid == 0) {
         /* dup2 clears close-on-exec on 0, 1 and 2; every other pipe end closes at exec */
@@ -1295,6 +1298,25 @@ have_child:
         return -1;
     }
     return (long long)(slot + 1);
+}
+
+long long salivo_child_open(const char* cmd) {
+    if (!cmd || !*cmd) return -1;
+    return fsx_child_start(cmd, NULL);
+}
+
+/* Like salivo_child_open, for an encoded argument vector and no shell. On Windows only the Stage 3 runtime has it. */
+long long salivo_sys_child_argv(const char* enc) {
+#if defined(_WIN32)
+    (void)enc;
+    return -1;
+#else
+    char** argv = posix_argv_decode(enc);
+    if (!argv) return -1;
+    long long h = fsx_child_start(NULL, argv);
+    free(argv);
+    return h;
+#endif
 }
 
 /* Writes text to the child's stdin; bytes written, or -1 (closed input, or the child is gone) */

@@ -36,6 +36,11 @@ impl<'a> Lexer<'a> {
                 break;
             }
             let token = self.next_token()?;
+            // `total func` (1.2) is checked by the Stage 3 front end only: here it is an ordinary function
+            let last = tokens.last().map_or("", |t: &Token<'a>| t.lexeme);
+            if token.kind == TokenKind::Func && last == "total" {
+                tokens.pop();
+            }
             tokens.push(token);
         }
         Ok(tokens)

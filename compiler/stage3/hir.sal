@@ -5,7 +5,7 @@ module compiler.stage3.hir;
 ><salivo.std.collections::{Vec, vecNew, veccap, push, get, veclen, HashMap, mapNew, put, lookup, lookupOr, has};
 ><compiler.stage3.ast::{AstNode, AstNodeKind, createAstNodeFull};
 ><compiler.stage3.tokens::{intToStr};
-><compiler.stage3.semantic::{SemanticModel, isCStringAssertion, inferExprType, isDropType, dropFlagUserImpl, dropFlagOwnsFields, FieldDef, StructDef, findStructDef, findFieldDefIndex, makeFunctionSymbolKey, resolveNodeExprType, resolveMemberAccessType, resolveCollectionCallee, collectionDropSuffix, isCollectionBuiltinCall, findSubtreeStartIndex, extractBaseType, getPrimitiveTypeSize, getPrimitiveTypeAlign, lowerBuiltinFields, StructLayout, builtinStructDefs, splitGenericArgs};
+><compiler.stage3.semantic::{SemanticModel, isCStringAssertion, inferExprType, isDropType, dropFlagUserImpl, dropFlagOwnsFields, FieldDef, StructDef, findStructDef, findFieldDefIndex, makeFunctionSymbolKey, resolveNodeExprType, resolveMemberAccessType, resolveCollectionCallee, collectionDropSuffix, isCollectionBuiltinCall, findSubtreeStartIndex, isSlotCloneStruct, canonicalTypeName, lastGenericArg, mangleTypeForSymbol, extractBaseType, getPrimitiveTypeSize, getPrimitiveTypeAlign, lowerBuiltinFields, StructLayout, builtinStructDefs, splitGenericArgs};
 
 /// HIR Item classification enum
 pub enum HirItemKind {
@@ -314,6 +314,205 @@ func hirConvItem(node: AstNode, fn_id: int, operand_id: int, callee: string) -> 
     };
 }
 
+/// B7: node indexes of the functions that manage an arena (call arenaMark or arenaReset). arenaReset reclaims
+/// everything allocated since its mark, so a copy such a function makes after the mark would be reclaimed
+/// while still in use: its reads of slot structs stay views and its stores stay as they were.
+func hirArenaNodes(nodes: Vec<AstNode>) -> HashMap<int, int> {
+    let mut out = mapNew<int, int>();
+    let n = veclen<AstNode>(nodes);
+    let mut start = 0;
+    let mut uses = false;
+    let mut i = 0;
+    while (i <= n) {
+        let mut boundary = (i == n);
+        if (!boundary) { boundary = get<AstNode>(nodes, i).kind == AstNodeKind::FunctionDecl; }
+        if (boundary) {
+            if (uses) {
+                let mut k = start;
+                while (k < i) { out = put<int, int>(out, k, 1); k = k + 1; }
+            }
+            start = i;
+            uses = false;
+        } else {
+            let node = get<AstNode>(nodes, i);
+            if (node.kind == AstNodeKind::CallExpr && (node.name == "arenaMark" || node.name == "arenaReset" || node.name == "arenamark" || node.name == "arenareset")) { uses = true; }
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+/// The element type of a Vec `get<S>(v, i)` whose result is a value the reader owns, else "": S is a slot
+/// struct with a deep copy (isSlotCloneStruct) and the call is not just reached into (`get<S>(v, i).f`)
+func hirSlotCloneElem(model: SemanticModel, nodes: Vec<AstNode>, arena: HashMap<int, int>, i: int, node: AstNode) -> string {
+    if (has<int, int>(arena, i)) { return ""; }
+    if (node.name != "get" || node.child_count != 2) { return ""; }
+    if (node.value_text == "") { return ""; }
+    if (i + 1 < veclen<AstNode>(nodes) && get<AstNode>(nodes, i + 1).kind == AstNodeKind::MemberAccessExpr) { return ""; }
+    let elem = canonicalTypeName(lastGenericArg(node.value_text));
+    if (elem == "" || !isSlotCloneStruct(elem, model.struct_defs, model.drop_types, "")) { return ""; }
+    return elem;
+}
+
+/// Operand index of the value an element-storing call keeps (push, set, insert, pushBack, pushFront, put), or -1
+func hirInsertOperand(name: string) -> int {
+    if (name == "push" || name == "pushBack" || name == "pushFront" || name == "pushback" || name == "pushfront") { return 1; }
+    if (name == "set" || name == "insert" || name == "put") { return 2; }
+    return 0 - 1;
+}
+
+/// The nodes (indexes) of a call's `count` operands in written order
+func hirOperandNodes(nodes: Vec<AstNode>, call_idx: int, count: int) -> Vec<int> {
+    let mut rev = vecNew<int>();
+    let mut cur = call_idx - 1;
+    let mut c = 0;
+    while (c < count && cur >= 0) {
+        rev = push<int>(rev, cur);
+        let start = findSubtreeStartIndex(nodes, cur);
+        if (start >= cur + 1) { return vecNew<int>(); }
+        cur = start - 1;
+        c = c + 1;
+    }
+    let mut out = vecNew<int>();
+    let mut k = veclen<int>(rev) - 1;
+    while (k >= 0) {
+        out = push<int>(out, get<int>(rev, k));
+        k = k - 1;
+    }
+    return out;
+}
+
+/// B7, owned operands: a value stored into a container of slot structs, or into an owning field (a Vec or a
+/// slot struct) of a slot struct literal, is the new holder's own: `rtnown__T` after the operand moves it in
+/// when it is owned and copies it when it is borrowed (a parameter, a view, a field of one), decided by
+/// MIR. Returns operand node index -> T.
+func hirOwnedOperandWraps(model: SemanticModel, nodes: Vec<AstNode>, arena: HashMap<int, int>) -> HashMap<int, string> {
+    let mut wraps = mapNew<int, string>();
+    let n = veclen<AstNode>(nodes);
+    let mut i = 0;
+    while (i < n) {
+        let node = get<AstNode>(nodes, i);
+        if (node.kind == AstNodeKind::CallExpr && node.child_count > 0 && !has<int, int>(arena, i)) {
+            if (node.op == "struct") {
+                let sname = canonicalTypeName(node.name);
+                if (isSlotCloneStruct(sname, model.struct_defs, model.drop_types, "")) {
+                    let sidx = findStructDef(model.struct_defs, sname);
+                    let colon = hirBarIndexChar(node.str_val, ":");
+                    if (sidx >= 0 && colon >= 0) {
+                        let sd = get<StructDef>(model.struct_defs, sidx);
+                        let mut fn_text = slice(node.str_val, colon + 1, len(node.str_val));
+                        if (len(fn_text) > 0 && slice(fn_text, len(fn_text) - 1, len(fn_text)) == ",") { fn_text = slice(fn_text, 0, len(fn_text) - 1); }
+                        let fnames = hirSplitChar(fn_text, ",");
+                        let roots = hirOperandNodes(nodes, i, node.child_count);
+                        if (veclen<int>(roots) == node.child_count && veclen<string>(fnames) == node.child_count) {
+                            let mut f = 0;
+                            while (f < node.child_count) {
+                                let fi = findFieldDefIndex(sd, get<string>(fnames, f));
+                                if (fi >= 0) {
+                                    let fty = canonicalTypeName(get<FieldDef>(sd.fields, fi).type_name);
+                                    let owning_field = extractBaseType(fty) == "Vec" || (findStructDef(model.struct_defs, fty) >= 0 && isDropType(fty, model.drop_types));
+                                    if (owning_field) {
+                                        wraps = put<int, string>(wraps, get<int>(roots, f), fty);
+                                    }
+                                }
+                                f = f + 1;
+                            }
+                        }
+                    }
+                }
+            } else {
+                let pos = hirInsertOperand(node.name);
+                if (pos >= 0 && node.child_count == pos + 1 && node.value_text != "") {
+                    let elem = canonicalTypeName(lastGenericArg(node.value_text));
+                    if (elem != "" && isSlotCloneStruct(elem, model.struct_defs, model.drop_types, "")) {
+                        let roots = hirOperandNodes(nodes, i, node.child_count);
+                        if (veclen<int>(roots) == node.child_count) {
+                            let r = get<int>(roots, pos);
+                            let rn = get<AstNode>(nodes, r);
+                            // a literal is a fresh value; a slot struct read out is already a copy (hirSlotCloneElem)
+                            if (!(rn.kind == AstNodeKind::CallExpr && rn.op == "struct") && hirSlotCloneElem(model, nodes, arena, r, rn) == "") {
+                                wraps = put<int, string>(wraps, r, elem);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        i = i + 1;
+    }
+    return wraps;
+}
+
+/// "" for a struct literal that names its fields in declaration order, else "|" and the declared position of each written
+/// field ("|1,0,"): the values are evaluated as written and stored where their fields are (ssa.sal, struct_alloc)
+func hirLiteralFieldOrder(model: SemanticModel, node: AstNode) -> string {
+    let sidx = findStructDef(model.struct_defs, canonicalTypeName(node.name));
+    let colon = hirBarIndexChar(node.str_val, ":");
+    if (sidx < 0 || colon < 0 || node.child_count < 2) { return ""; }
+    let sd = get<StructDef>(model.struct_defs, sidx);
+    let names = hirSplitChar(slice(node.str_val, colon + 1, len(node.str_val)), ",");
+    let mut order = "|";
+    let mut in_order = true;
+    let mut k = 0;
+    while (k < node.child_count && k < veclen<string>(names)) {
+        let at = findFieldDefIndex(sd, get<string>(names, k));
+        if (at < 0) { return ""; }
+        if (at != k) { in_order = false; }
+        order = order + intToStr(at) + ",";
+        k = k + 1;
+    }
+    if (in_order) { return ""; }
+    return order;
+}
+
+/// Index of the first `ch` in text, or -1
+func hirBarIndexChar(text: string, ch: string) -> int {
+    let mut i = 0;
+    while (i < len(text)) {
+        if (slice(text, i, i + 1) == ch) { return i; }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+/// text split at every `ch`
+func hirSplitChar(text: string, ch: string) -> Vec<string> {
+    let mut out = vecNew<string>();
+    let mut start = 0;
+    let mut i = 0;
+    while (i <= len(text)) {
+        if (i == len(text) || slice(text, i, i + 1) == ch) {
+            out = push<string>(out, slice(text, start, i));
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+/// A deep copy of the value just produced (B7): owned by whoever receives it
+func hirCloneItem(node: AstNode, fn_id: int, operand_id: int, ty: string, prefix: string) -> HirItem {
+    return HirItem {
+        id: node.id,
+        kind: HirItemKind::Expression,
+        name: prefix + mangleTypeForSymbol(ty),
+        item_type: "call",
+        is_desugared: true,
+        parent_fn_id: fn_id,
+        op: "call",
+        int_val: 1,
+        str_val: "",
+        left_id: operand_id,
+        right_id: 0,
+        target_type: ty,
+        is_lvalue: false,
+        is_move: false,
+        is_borrow: false,
+        requires_drop: true,
+        line: node.line,
+    };
+}
+
 /// Index of the first `|` in text, or -1
 func hirBarIndex(text: string) -> int {
     let mut i = 0;
@@ -495,6 +694,22 @@ pub func layoutOf(model: SemanticModel, ty: string, want_align: bool) -> int {
     return natural.size_bytes;
 }
 
+/// Full type of an Option/Result value written without type arguments (`Option::Some(5)`, `ok(x)`):
+/// read from its payload, so the value gets a destructor. The side that is never filled is described as int.
+func hirWrapperType(nodes: Vec<AstNode>, idx: int, model: SemanticModel, bare: string) -> string {
+    if (idx <= 0) { return bare; }
+    let node = get<AstNode>(nodes, idx);
+    if (node.kind != AstNodeKind::CallExpr) { return bare; }
+    if (node.name == "none") { return "Option<int>"; }
+    if (node.name != "some" && node.name != "ok" && node.name != "err") { return bare; }
+    let mut payload = resolveNodeExprType(nodes, idx - 1, model.symbol_types, model.func_ret_types);
+    if (payload == "Option" || payload == "Result") { payload = hirWrapperType(nodes, idx - 1, model, payload); }
+    if (payload == "" || payload == "Any" || payload == "Option" || payload == "Result") { return bare; }
+    if (node.name == "some") { return "Option<" + payload + ">"; }
+    if (node.name == "ok") { return "Result<" + payload + ", int>"; }
+    return "Result<int, " + payload + ">";
+}
+
 pub func lowerToHir(model: SemanticModel, source_nodes: Vec<AstNode>) -> HirProgram {
     let nodes = lowerBuiltinFields(source_nodes, model);
     let n_len = veclen<AstNode>(nodes);
@@ -515,6 +730,8 @@ pub func lowerToHir(model: SemanticModel, source_nodes: Vec<AstNode>) -> HirProg
     let mut binding_depth = 0;
     let mut declared_names = mapNew<string, int>();
     let concat_conversions = collectConcatConversions(model, nodes);
+    let arena_nodes = hirArenaNodes(nodes);
+    let owned_wraps = hirOwnedOperandWraps(model, nodes, arena_nodes);
 
     while (i < n_len) {
         let node = get<AstNode>(nodes, i);
@@ -549,6 +766,7 @@ pub func lowerToHir(model: SemanticModel, source_nodes: Vec<AstNode>) -> HirProg
             binding_scope = scopeDeclareBinding(binding_scope, node.name, binding_name, binding_depth);
         }
         let mut target_ty = inferExprType(node, model.symbol_types, model.func_ret_types);
+        if (target_ty == "Option" || target_ty == "Result") { target_ty = hirWrapperType(nodes, i, model, target_ty); }
         if (k == AstNodeKind::BinaryExpr) {
             target_ty = resolveNodeExprType(nodes, i, model.symbol_types, model.func_ret_types);
         }
@@ -838,7 +1056,7 @@ pub func lowerToHir(model: SemanticModel, source_nodes: Vec<AstNode>) -> HirProg
                 }
             }
             let mut move_var_name = node.str_val;
-            if (c_op == "struct") { move_var_name = node.name; }
+            if (c_op == "struct") { move_var_name = node.name + hirLiteralFieldOrder(model, node); }
             if (is_move_call) {
                 let h_len = veclen<HirItem>(items);
                 if (h_len > 0) {
@@ -869,6 +1087,12 @@ pub func lowerToHir(model: SemanticModel, source_nodes: Vec<AstNode>) -> HirProg
             };
             items = push<HirItem>(items, item);
             last_expr_id = node.id;
+            let clone_elem = hirSlotCloneElem(model, nodes, arena_nodes, i, node);
+            if (clone_elem != "") {
+                // B7: an element read out of a Vec by value is a deep copy the reader owns (rtnclone__S);
+                // the backend turns it back into a borrow where nothing can change the element meanwhile
+                items = push<HirItem>(items, hirCloneItem(node, current_fn_id, last_expr_id, clone_elem, "rtnclone__"));
+            }
             if (node.name == "fmtDebugArg" && len(call_name) > 6 && slice(call_name, len(call_name) - 6, len(call_name)) == ".debug" &&
                 extractBaseType(lookupOr<string, string>(model.func_ret_types, call_name, "")) != "string") {
                 // a user `debug` returning a String: the format text reads its bytes, not the header
@@ -947,6 +1171,10 @@ pub func lowerToHir(model: SemanticModel, source_nodes: Vec<AstNode>) -> HirProg
             };
             items = push<HirItem>(items, item);
             last_expr_id = node.id;
+        }
+
+        if (has<int, string>(owned_wraps, i)) {
+            items = push<HirItem>(items, hirCloneItem(node, current_fn_id, last_expr_id, lookupOr<int, string>(owned_wraps, i, ""), "rtnown__"));
         }
 
         if (has<int, string>(concat_conversions, i)) {

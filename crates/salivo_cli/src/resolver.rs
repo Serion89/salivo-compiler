@@ -90,6 +90,10 @@ pub fn resolve_workspace_dependencies_with_options(
     };
 
     let mut queue = VecDeque::new();
+    let mut root_names: Vec<String> = Vec::new();
+    // Re-expansions per node, bounded so a version that keeps flipping reports a conflict.
+    let mut requeues: HashMap<String, usize> = HashMap::new();
+    const MAX_REEXPANSIONS: usize = 64;
     let mut visited_paths = HashSet::new();
     let mut required_by: HashMap<String, Vec<(String, String)>> = HashMap::new();
     let mut parent_chains: HashMap<String, String> = HashMap::new();
@@ -120,6 +124,7 @@ pub fn resolve_workspace_dependencies_with_options(
                 is_dev_dependency: false,
             },
         );
+        root_names.push(pkg.name.clone());
         queue.push_back((
             pkg.name.clone(),
             root_dir.to_path_buf(),
@@ -176,6 +181,7 @@ pub fn resolve_workspace_dependencies_with_options(
                             is_dev_dependency: false,
                         },
                     );
+                    root_names.push(pkg.name.clone());
                     queue.push_back((pkg.name.clone(), member_path, manifest, true));
                 }
             }
@@ -567,9 +573,36 @@ pub fn resolve_workspace_dependencies_with_options(
                             .unwrap_or(true);
 
                         if all_satisfied {
+                            // The new version has its own dependencies: recompute them from its
+                            // manifest (the node may already have been expanded from the old one).
+                            let n = requeues.entry(dep_name.clone()).or_insert(0);
+                            *n += 1;
+                            if *n > MAX_REEXPANSIONS {
+                                return Err(CompilerError::IoError(std::io::Error::new(
+                                    std::io::ErrorKind::InvalidData,
+                                    format!(
+                                        "Dependency conflict for package '{}': resolution does not settle on one version",
+                                        dep_name
+                                    ),
+                                )));
+                            }
                             existing_node.version = selected_version.clone();
                             existing_node.path = pkg_path.clone();
                             existing_node.manifest = dep_manifest.clone();
+                            existing_node.active_features = resolve_active_features_for_dep(
+                                &dep_manifest,
+                                dep_spec.get_features(),
+                                opts.all_features,
+                                !dep_spec.get_default_features(),
+                            );
+                            if !queue.iter().any(|(q, ..)| q == &dep_name) {
+                                queue.push_back((
+                                    dep_name.clone(),
+                                    pkg_path.clone(),
+                                    dep_manifest.clone(),
+                                    false,
+                                ));
+                            }
                         } else {
                             let mut conflict_prov = String::new();
                             if let Some(reqs) = required_by.get(&dep_name) {
@@ -621,6 +654,18 @@ pub fn resolve_workspace_dependencies_with_options(
 
         path_stack.pop();
     }
+
+    // A downgrade can orphan nodes only the old version needed: keep what the roots still reach.
+    let mut reachable: HashSet<String> = HashSet::new();
+    let mut stack: Vec<String> = root_names.clone();
+    while let Some(name) = stack.pop() {
+        if let Some(node) = nodes.get(&name) {
+            if reachable.insert(name) {
+                stack.extend(node.dependencies.iter().cloned());
+            }
+        }
+    }
+    nodes.retain(|name, _| reachable.contains(name));
 
     let build_order = topological_sort_nodes(&nodes)?;
 

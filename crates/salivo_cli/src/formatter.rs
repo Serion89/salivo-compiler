@@ -940,6 +940,31 @@ impl Formatter {
         s
     }
 
+    /// A character literal as written (`'\n'` stays an escape); one without source text is
+    /// escaped so it reads back as the same character
+    fn char_text(&self, v: char, span: Span) -> String {
+        if let Some(text) = self.source.get(span.start..span.end) {
+            // The span must hold this literal's token: `'c'`, or an escape `'\x'`
+            let inner = text
+                .strip_prefix('\'')
+                .and_then(|t| t.strip_suffix('\''))
+                .unwrap_or("");
+            let plain = inner.chars().count() == 1 && inner.starts_with(v);
+            if plain || (inner.len() >= 2 && inner.starts_with('\\')) {
+                return text.to_string();
+            }
+        }
+        match v {
+            '\n' => "'\\n'".to_string(),
+            '\r' => "'\\r'".to_string(),
+            '\t' => "'\\t'".to_string(),
+            '\0' => "'\\0'".to_string(),
+            '\\' => "'\\\\'".to_string(),
+            '\'' => "'\\''".to_string(),
+            c => format!("'{}'", c),
+        }
+    }
+
     fn precedence(op: BinaryOperator) -> u8 {
         match op {
             BinaryOperator::Or => 1,
@@ -958,10 +983,18 @@ impl Formatter {
         }
     }
 
-    fn format_expr_with_prec(&mut self, expr: &Expression, parent_prec: u8) -> String {
+    /// A binary operand keeps its parentheses when dropping them would change the tree: a lower-precedence
+    /// child, or a right child of equal precedence (`a - (b + c)`, `a * (b / c)`; operators are left-associative,
+    /// and even `a + (b + c)` is kept because float addition is not associative).
+    fn format_expr_with_prec(
+        &mut self,
+        expr: &Expression,
+        parent_prec: u8,
+        is_right: bool,
+    ) -> String {
         if let Expression::Binary(b) = expr {
             let child_prec = Self::precedence(b.operator);
-            if child_prec < parent_prec {
+            if child_prec < parent_prec || (is_right && child_prec == parent_prec) {
                 return format!("({})", self.format_expr(expr));
             }
         }
@@ -1003,14 +1036,22 @@ impl Formatter {
                     BinaryOperator::Shr => ">>",
                 };
                 let prec = Self::precedence(b.operator);
-                let left = self.format_expr_with_prec(&b.left, prec);
-                let right = self.format_expr_with_prec(&b.right, prec);
+                let left = self.format_expr_with_prec(&b.left, prec, false);
+                let right = self.format_expr_with_prec(&b.right, prec, true);
                 format!("{} {} {}", left, op, right)
             }
             Expression::Unary(u) => {
-                // A binary operand keeps its parentheses: !(a == b) is not !a == b
+                // A binary operand keeps its parentheses: !(a == b) is not !a == b. So does a
+                // unary one (and a negative literal): -(-a) is not --a
                 let mut operand = self.format_expr(&u.right);
-                if matches!(*u.right, Expression::Binary(_)) {
+                let negative_literal = match &*u.right {
+                    Expression::Literal(Literal::Integer(v, _)) => *v < 0,
+                    Expression::Literal(Literal::Float(v, _)) => v.is_sign_negative(),
+                    _ => false,
+                };
+                if matches!(*u.right, Expression::Binary(_) | Expression::Unary(_))
+                    || negative_literal
+                {
                     operand = format!("({})", operand);
                 }
                 match u.operator {
@@ -1034,7 +1075,7 @@ impl Formatter {
                     }
                 }
                 Literal::Boolean(v, _) => format!("{}", v),
-                Literal::Character(v, _) => format!("'{}'", v),
+                Literal::Character(v, span) => self.char_text(*v, *span),
                 Literal::String(v, _) => format!("\"{}\"", v),
             },
             Expression::Identifier(id) => id.name.to_string(),
@@ -1162,24 +1203,31 @@ impl Formatter {
                 }
             }
             Expression::Format(f) => {
-                let mut s = String::new();
-                s.push_str("format!(\"");
+                // `format!("x={} {{y}}", a)` as written: the holes become `{}` / `{:?}` again, a
+                // literal brace is doubled, and the hole expressions follow as arguments
+                let mut text = String::new();
+                let mut args = Vec::new();
                 for seg in &f.segments {
                     match seg {
-                        salivo_frontend::ast::FormatSegment::Literal(lit) => s.push_str(lit),
+                        salivo_frontend::ast::FormatSegment::Literal(lit) => {
+                            text.push_str(&lit.replace('{', "{{").replace('}', "}}"))
+                        }
                         salivo_frontend::ast::FormatSegment::Expression(e) => {
-                            s.push_str("{");
-                            s.push_str(&self.format_expr(e));
-                            s.push_str("}");
+                            text.push_str("{}");
+                            args.push(self.format_expr(e));
                         }
                         salivo_frontend::ast::FormatSegment::DebugExpression(e) => {
-                            s.push_str("{");
-                            s.push_str(&self.format_expr(e));
-                            s.push_str(":?}");
+                            text.push_str("{:?}");
+                            args.push(self.format_expr(e));
                         }
                     }
                 }
-                s.push_str("\")");
+                let mut s = format!("format!(\"{}\"", text);
+                for a in args {
+                    s.push_str(", ");
+                    s.push_str(&a);
+                }
+                s.push(')');
                 s
             }
             Expression::Try(t) => {
@@ -1187,16 +1235,31 @@ impl Formatter {
                 format!("{}?", inner)
             }
             Expression::Block(b) => {
-                let stmts: Vec<String> = b
-                    .block
-                    .statements
-                    .iter()
-                    .map(|s| self.format_stmt_inline(s))
-                    .collect();
-                if stmts.is_empty() {
+                // `{ a; let x = 1; }` on one line when every statement is a let or an expression;
+                // any other statement (return, if, ...) puts the block on its own lines
+                let inline = b.block.statements.iter().all(|s| {
+                    matches!(
+                        s,
+                        Statement::Expression(_) | Statement::VariableDeclaration(_)
+                    )
+                });
+                if b.block.statements.is_empty() {
                     "{}".to_string()
-                } else {
+                } else if inline {
+                    let stmts: Vec<String> = b
+                        .block
+                        .statements
+                        .iter()
+                        .map(|s| format!("{};", self.format_stmt_inline(s)))
+                        .collect();
                     format!("{{ {} }}", stmts.join(" "))
+                } else {
+                    let outer = std::mem::take(&mut self.output);
+                    self.indent_level += 1;
+                    self.format_body(&b.block);
+                    self.indent_level -= 1;
+                    let inner = std::mem::replace(&mut self.output, outer);
+                    format!("{{\n{}{}}}", inner, self.indent())
                 }
             }
         }
@@ -1236,7 +1299,7 @@ impl Formatter {
                     }
                 }
                 Literal::Boolean(v, _) => format!("{}", v),
-                Literal::Character(v, _) => format!("'{}'", v),
+                Literal::Character(v, span) => self.char_text(*v, *span),
                 Literal::String(v, _) => format!("\"{}\"", v),
             },
             Pattern::Identifier(id) => id.name.to_string(),
@@ -1323,5 +1386,133 @@ impl Formatter {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod round_trip_tests {
+    use super::*;
+
+    fn fmt(src: &str) -> String {
+        Formatter::format_source(src, FormatterConfig::default())
+            .unwrap_or_else(|e| panic!("format failed: {}\n{}", e, src))
+    }
+
+    /// Formats `src`, checks the text is `expected`, then re-parses and formats the output
+    /// again: the second pass must give the same text
+    fn round_trip(src: &str, expected: &str) {
+        let first = fmt(src);
+        assert_eq!(first, expected, "first pass");
+        let second = fmt(&first);
+        assert_eq!(second, first, "second pass changed the output");
+    }
+
+    fn body(lines: &str) -> String {
+        format!("func main() -> int {{\n{}    return 0;\n}}\n", lines)
+    }
+
+    #[test]
+    fn char_escapes_are_printed_as_written() {
+        let src = body(concat!(
+            "    let a = '\\n';\n",
+            "    let b = '\\t';\n",
+            "    let c = '\\\\';\n",
+            "    let d = '\\'';\n",
+            "    let e = match (a) {\n",
+            "        '\\n' => 1,\n",
+            "        '\\'' => 2,\n",
+            "        _ => 0,\n",
+            "    };\n",
+        ));
+        round_trip(&src, &src);
+    }
+
+    #[test]
+    fn i64_min_literal_round_trips() {
+        let src = body(concat!(
+            "    let m = -9223372036854775808;\n",
+            "    let n = m - -9223372036854775808;\n",
+            "    let p = match (m) {\n",
+            "        -9223372036854775808 => 1,\n",
+            "        _ => 0,\n",
+            "    };\n",
+        ));
+        round_trip(&src, &src);
+    }
+
+    #[test]
+    fn unary_operand_of_unary_is_parenthesized() {
+        let src = body(concat!(
+            "    let a = 1;\n",
+            "    let b = -(-a);\n",
+            "    let c = !(!true);\n",
+            "    let d = ~(-a);\n",
+            "    let e = -(-9223372036854775808);\n",
+        ));
+        round_trip(&src, &src);
+    }
+
+    #[test]
+    fn block_arm_statements_keep_semicolons() {
+        let src = body(concat!(
+            "    let m = 1;\n",
+            "    match (m) {\n",
+            "        1 => { outln(\"a\"); outln(\"b\"); },\n",
+            "        _ => { let mut z = 1; z += 2; },\n",
+            "    };\n",
+        ));
+        round_trip(&src, &src);
+    }
+
+    #[test]
+    fn block_arm_with_other_statements_keeps_them() {
+        let src = concat!(
+            "func f(int m) -> int {\n",
+            "    match (m) {\n",
+            "        1 => {\n",
+            "            return 5;\n",
+            "        },\n",
+            "        2 => {\n",
+            "            if (m > 1) {\n",
+            "                outln(\"x\");\n",
+            "            }\n",
+            "        },\n",
+            "        _ => { outln(\"y\"); },\n",
+            "    };\n",
+            "    return 0;\n",
+            "}\n",
+        );
+        round_trip(src, src);
+    }
+
+    #[test]
+    fn format_macro_is_printed_as_written() {
+        let src = body(concat!(
+            "    let m = 1;\n",
+            "    let s = format!(\"x={} y={:?} {{lit}}\", m, m + 1);\n",
+            "    let t = format!(\"{{}}\");\n",
+            "    let u = format!(\"{}\", format!(\"{}\", m));\n",
+            "    let v = format!(\"a\\n{}\\t\", m);\n",
+            "    let w = $\"a{m}b {{c}}\";\n",
+        ));
+        round_trip(&src, &src);
+    }
+}
+
+#[cfg(test)]
+mod paren_tests {
+    use super::*;
+
+    /// Formatting must never change what an expression computes: equal-precedence right operands keep their parentheses.
+    #[test]
+    fn right_operand_parentheses_are_kept() {
+        let src = "func main() -> int {\n    let a = 10 - (4 + 3);\n    let b = 2 * (3 / 2);\n    let c = 9 % (2 * 4);\n    let d = (10 - 4) + 3;\n    return a + b + c + d;\n}\n";
+        let out = Formatter::format_source(src, FormatterConfig::default()).unwrap();
+        assert!(out.contains("10 - (4 + 3)"), "{}", out);
+        assert!(out.contains("2 * (3 / 2)"), "{}", out);
+        assert!(out.contains("9 % (2 * 4)"), "{}", out);
+        assert!(out.contains("10 - 4 + 3"), "{}", out);
+        let again = Formatter::format_source(&out, FormatterConfig::default()).unwrap();
+        assert_eq!(out, again);
     }
 }

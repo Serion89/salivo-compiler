@@ -13,7 +13,7 @@ was packaged (`npx @vscode/vsce package --no-dependencies` in editors/vscode).
   python scripts/build_sdk.py            build the SDK archive
   python scripts/build_sdk.py --verify   also install it into a scratch home and build a program with it
 """
-import glob, json, os, platform, re, shutil, subprocess, sys, tarfile, tempfile, zipfile
+import argparse, glob, hashlib, json, os, platform, re, shutil, subprocess, sys, tarfile, tempfile, zipfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 WINDOWS = os.name == "nt"
@@ -40,16 +40,96 @@ def run(cmd, **kw):
     return r.stdout
 
 
-def build():
+def sha256_file(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def check_no_llvm_dll(bin_dir):
+    """Stops the build when a packaged .exe imports LLVM-C.dll. verify() puts the LLVM bin directory on PATH (Stage 3
+    calls clang), so a missing LLVM-C.dll would be found there and the install test could not notice it."""
+    readobj = os.path.join(LLVM_BIN, "llvm-readobj.exe")
+    for f in sorted(glob.glob(os.path.join(bin_dir, "*.exe"))):
+        if "llvm-c.dll" in run([readobj, "--coff-imports", f]).lower():
+            sys.exit("%s imports LLVM-C.dll, which is not packaged with --salivo-tools: a Rust-built binary got in" % os.path.basename(f))
+
+
+def build_salivo_tools(builder_sf, salivoc, staging_dir):
+    """Builds every tool in TOOLS from tools/<name> with builder_sf and Stage 3 into staging_dir.
+    Missing or failed tools stop the build with an error naming the tool; never falls back to Rust."""
+    if not builder_sf or not os.path.isfile(builder_sf):
+        sys.exit("salivo-tools: --builder-sf binary not found: %s" % builder_sf)
+    if not os.path.isfile(salivoc):
+        sys.exit("salivo-tools: Stage 3 compiler not found: %s" % salivoc)
+    builder_sf = os.path.abspath(builder_sf)
+    salivoc = os.path.abspath(salivoc)
+    std_dir = os.path.abspath(os.environ.get("SALIVO_STD_DIR") or os.path.join(ROOT, "std")).replace("\\", "/")
+    stage3_dir = os.path.abspath(os.environ.get("SALIVO_STAGE3_DIR") or os.path.join(ROOT, "compiler", "stage3")).replace("\\", "/")
+    env = dict(os.environ,
+               SALIVO_STAGE3_COMPILER=salivoc.replace("\\", "/"),
+               SALIVO_STAGE3_DIR=stage3_dir,
+               SALIVO_STD_DIR=std_dir,
+               SALIVO_STD_PATH=std_dir)
+    if WINDOWS:
+        env["PATH"] = env["PATH"] + os.pathsep + LLVM_BIN
+    if os.path.exists(staging_dir):
+        shutil.rmtree(staging_dir)
+    os.makedirs(staging_dir)
+    hashes = {}
+    for t in TOOLS:
+        pkg_dir = os.path.join(ROOT, "tools", t)
+        if not os.path.isfile(os.path.join(pkg_dir, "salivo.toml")):
+            sys.exit("salivo-tools: missing tool package '%s' at %s (refusing to fall back to a Rust binary)" % (t, pkg_dir))
+        # sf tunes for the building machine's CPU unless told not to: such a tool dies with an illegal instruction elsewhere
+        r = subprocess.run([builder_sf, "build", "--native=false", pkg_dir], capture_output=True, text=True, env=env)
+        if r.returncode != 0:
+            sys.exit("salivo-tools: failed to build '%s' from %s (exit %d)\n%s%s" % (t, pkg_dir, r.returncode, r.stdout, r.stderr))
+        built = os.path.join(pkg_dir, "target", "debug", t + EXE)
+        if not os.path.isfile(built):
+            sys.exit("salivo-tools: build of '%s' succeeded but did not produce %s" % (t, built))
+        if t == "sf" and os.path.samefile(built, builder_sf):
+            sys.exit("salivo-tools: refusing to package builder sf (%s) as tools/sf" % builder_sf)
+        dst = os.path.join(staging_dir, t + EXE)
+        copy(built, dst)
+        hashes[t] = sha256_file(dst)
+        print("built salivo tool %s (%s)" % (t, hashes[t]))
+    return hashes
+
+
+def build(salivo_tools=False, builder_sf=None):
+    # tools/sf/src/version.sal (SF_VERSION) comes from editors/vscode/package.json
+    subprocess.run([sys.executable, os.path.join(ROOT, "scripts", "gen_sf_version.py")], check=True)
     if os.path.exists(STAGE):
         shutil.rmtree(STAGE)
     os.makedirs(STAGE)
 
-    # Binaries: the tools, the frozen Stage 3 compiler as salivoc, and on Windows the LLVM library sf was built against
-    for t in TOOLS:
-        copy(os.path.join(ROOT, "target", "release", t + EXE), os.path.join(STAGE, "bin", t + EXE))
-    if sys.platform.startswith("linux") and "libLLVM" in run(["ldd", os.path.join(STAGE, "bin", "sf")]):
-        sys.exit("sf links libLLVM dynamically, which users do not have: build with SALIVO_LLVM_STATIC=1 cargo build --release")
+    # Binaries: the tools (from tools/ with --salivo-tools, else target/release), the frozen Stage 3 compiler as salivoc,
+    # and on Windows the LLVM library sf was built against
+    tool_hashes = {}
+    if salivo_tools:
+        salivoc_src = os.path.abspath(os.environ.get("SALIVO_STAGE3_COMPILER") or os.path.join(ROOT, "target", "bootstrap", "salivoc_gen2" + EXE))
+        tools_stage = tempfile.mkdtemp(prefix="salivo-tools-")
+        try:
+            tool_hashes = build_salivo_tools(builder_sf, salivoc_src, tools_stage)
+            for t in TOOLS:
+                dst = os.path.join(STAGE, "bin", t + EXE)
+                copy(os.path.join(tools_stage, t + EXE), dst)
+                if sha256_file(dst) != tool_hashes[t]:
+                    sys.exit("salivo-tools: staged binary hash mismatch for '%s'" % t)
+        finally:
+            shutil.rmtree(tools_stage, ignore_errors=True)
+    else:
+        salivoc_src = os.path.join(ROOT, "target", "bootstrap", "salivoc_gen2" + EXE)
+        for t in TOOLS:
+            copy(os.path.join(ROOT, "target", "release", t + EXE), os.path.join(STAGE, "bin", t + EXE))
+    if sys.platform.startswith("linux"):
+        for t in (TOOLS + ("salivoc",) if salivo_tools else ("sf",)):
+            p = os.path.join(STAGE, "bin", t) if t != "salivoc" else salivoc_src
+            if "libLLVM" in run(["ldd", p]):
+                sys.exit("%s links libLLVM dynamically, which users do not have: build with SALIVO_LLVM_STATIC=1 cargo build --release" % t)
     # Ubuntu 22.04 has glibc 2.35; a newer symbol version stops every tool there with "GLIBC_2.36 not found"
     if sys.platform.startswith("linux"):
         for t in TOOLS:
@@ -57,8 +137,11 @@ def build():
             newest = max([int(v) for v in re.findall(rb"GLIBC_2\.(\d+)", data)] or [0])
             if newest > 35:
                 sys.exit("%s needs glibc 2.%d (Ubuntu 22.04 has 2.35): build in scripts/docker/Dockerfile.linux-sdk" % (t, newest))
-    copy(os.path.join(ROOT, "target", "bootstrap", "salivoc_gen2" + EXE), os.path.join(STAGE, "bin", "salivoc" + EXE))
-    if WINDOWS:
+    copy(salivoc_src, os.path.join(STAGE, "bin", "salivoc" + EXE))
+    # Salivo-built tools and Stage 3 call clang directly and do not import LLVM-C.dll
+    if WINDOWS and salivo_tools:
+        check_no_llvm_dll(os.path.join(STAGE, "bin"))
+    elif WINDOWS:
         copy(os.path.join(LLVM_BIN, "LLVM-C.dll"), os.path.join(STAGE, "bin", "LLVM-C.dll"))
 
     shutil.copytree(os.path.join(ROOT, "std"), os.path.join(STAGE, "std"))
@@ -71,7 +154,7 @@ def build():
     for pat in ("*.c", "*.h", "*.inc", "*.def"):
         for f in glob.glob(os.path.join(ROOT, "crates", "salivo_backend", "src", pat)):
             copy(f, os.path.join(src3, "crates", "salivo_backend", "src", os.path.basename(f)))
-    prebuild_runtime_objects(src3)
+    prebuild_runtime_objects(src3, salivoc_src)
     prebuild_wasm_runtime_objects(src3)
     for f in glob.glob(os.path.join(src3, "target", "stage3_*.o")):
         copy(f, os.path.join(s3, "target", os.path.basename(f)))
@@ -123,10 +206,10 @@ def build():
         archive = os.path.join(DIST, NAME + ".tar.gz")
         with tarfile.open(archive, "w:gz") as t:
             t.add(STAGE, arcname=NAME)
-    return archive
+    return archive, tool_hashes
 
 
-def prebuild_runtime_objects(s3):
+def prebuild_runtime_objects(s3, salivoc=None):
     """Compiles the Stage 3 runtime objects into the staged tree (Stage 3 caches them in <stage3>/target)."""
     work = tempfile.mkdtemp(prefix="salivo-sdk-")
     src = os.path.join(work, "warm.sal")
@@ -139,7 +222,7 @@ def prebuild_runtime_objects(s3):
                SALIVO_STD_DIR=os.path.join(ROOT, "std").replace("\\", "/"))
     if WINDOWS:
         env["PATH"] = env["PATH"] + os.pathsep + LLVM_BIN
-    run([os.path.join(ROOT, "target", "bootstrap", "salivoc_gen2" + EXE)], env=env)
+    run([salivoc or os.path.join(ROOT, "target", "bootstrap", "salivoc_gen2" + EXE)], env=env)
     shutil.rmtree(work, ignore_errors=True)
     shutil.rmtree(os.path.join(s3, "target", "ltocache"), ignore_errors=True)
     objs = sorted(os.path.basename(f) for f in glob.glob(os.path.join(s3, "target", "stage3_*.o")))
@@ -195,7 +278,24 @@ def build_launcher(out):
     shutil.rmtree(work, ignore_errors=True)
 
 
-def verify(archive):
+def verify_tool_hashes(bin_dir, expected_hashes):
+    """Compares sha256 of every tool in TOOLS inside bin_dir against expected_hashes."""
+    if not expected_hashes:
+        return False, "no recorded tool hashes to verify against"
+    for t in TOOLS:
+        if t not in expected_hashes:
+            return False, "missing recorded sha256 for tool '%s'" % t
+        path = os.path.join(bin_dir, t + EXE)
+        if not os.path.isfile(path):
+            return False, "installed tool '%s' missing at %s" % (t, path)
+        got = sha256_file(path)
+        want = expected_hashes[t]
+        if got != want:
+            return False, "sha256 mismatch for tool '%s': expected %s, got %s" % (t, want, got)
+    return True, "all %d Salivo-built tool hashes match" % len(TOOLS)
+
+
+def verify(archive, salivo_tools=False, tool_hashes=None, builder_sf=None, tamper_tool=None):
     """Installs the archive into a scratch home (no PATH/registry/VS Code changes) and builds a program with it."""
     work = tempfile.mkdtemp(prefix="salivo-sdk-verify-")
     if WINDOWS:
@@ -212,6 +312,12 @@ def verify(archive):
                                   if ".salivo" not in p.lower() and os.path.join("salivo", "target") not in p.lower())
     for k in [k for k in env if k.startswith("SALIVO_")]:
         del env[k]
+    wasm_env = env
+    if sys.platform == "darwin":
+        # CI puts Homebrew's llvm@16 first on PATH, but a user's Mac has Apple's clang: install and build with that one.
+        # Only the wasm32 link needs the Homebrew clang (Apple's has no WebAssembly target).
+        wasm_env = dict(env)
+        env["PATH"] = os.pathsep.join(p for p in env["PATH"].split(os.pathsep) if "llvm" not in p.lower())
     if WINDOWS:
         cmd = ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
                os.path.join(work, NAME, "install.ps1"), "-Quiet", "-NoSystemChanges", "-TargetHome", home]
@@ -222,22 +328,59 @@ def verify(archive):
     r = subprocess.run(cmd, capture_output=True, text=True, env=env)
     print(r.stdout[-2500:], r.stderr[-1500:])
     ok = r.returncode == 0 and "compiled with the Stage 3 compiler" in r.stdout
-    # The Rust pipeline (packages, fallback builds) must work from the installed SDK too
-    prog = os.path.join(work, "rust_check.sal")
-    with open(prog, "w") as fh:
-        fh.write('module rustcheck;\n\n><salivo.std.core::{outln};\n\nfunc main() -> int {\n    outln("rust pipeline ok");\n    return 0;\n}\n')
+    bin_dir = os.path.join(home, ".salivo", "bin")
     if WINDOWS:
         env["PATH"] = env["PATH"] + os.pathsep + LLVM_BIN
-    rr = subprocess.run([os.path.join(home, ".salivo", "bin", "sf" + EXE), "run", "--compiler", "rust", "rust_check.sal"],
-                        capture_output=True, text=True, env=env, cwd=work)
-    print("rust pipeline:", (rr.stdout + rr.stderr).strip()[-300:])
-    ok = ok and "rust pipeline ok" in rr.stdout
+    if salivo_tools:
+        if tamper_tool:
+            if "=" not in tamper_tool:
+                shutil.rmtree(work, ignore_errors=True)
+                sys.exit("invalid --tamper-tool (expected TOOL=PATH): %s" % tamper_tool)
+            t_name, t_src = tamper_tool.split("=", 1)
+            if t_name not in TOOLS or not os.path.isfile(t_src):
+                shutil.rmtree(work, ignore_errors=True)
+                sys.exit("invalid --tamper-tool target '%s' or source '%s'" % (t_name, t_src))
+            shutil.copy2(t_src, os.path.join(bin_dir, t_name + EXE))
+            print("tamper check: replaced installed %s with %s" % (t_name, t_src))
+        hash_ok, hash_msg = verify_tool_hashes(bin_dir, tool_hashes)
+        print("tool hash check:", hash_msg)
+        ok = ok and hash_ok
+        if ok:
+            # Both LLVM and Kiln backends must build and run from the installed SDK
+            for backend in ("llvm", "kiln"):
+                prog = os.path.join(work, "%s_check.sal" % backend)
+                with open(prog, "w") as fh:
+                    fh.write('module %scheck;\n\n><salivo.std.core::{outln};\n\nfunc main() -> int {\n    outln("%s backend ok");\n    return 0;\n}\n' % (backend, backend))
+                rb = subprocess.run([os.path.join(bin_dir, "sf" + EXE), "run", "--backend", backend, os.path.basename(prog)],
+                                    capture_output=True, text=True, env=env, cwd=work)
+                msg = (rb.stdout + rb.stderr).strip()[-300:]
+                print("%s backend:" % backend, msg)
+                ok = ok and rb.returncode == 0 and ("%s backend ok" % backend) in rb.stdout
+        if ok and not tamper_tool and builder_sf and os.path.isfile(builder_sf):
+            if sha256_file(builder_sf) != tool_hashes.get("sf"):
+                neg_dir = os.path.join(work, "neg_bin")
+                shutil.copytree(bin_dir, neg_dir)
+                shutil.copy2(builder_sf, os.path.join(neg_dir, "sf" + EXE))
+                neg_ok, neg_msg = verify_tool_hashes(neg_dir, tool_hashes)
+                print("negative hash check (rust sf swapped in):", "PASS (rejected)" if not neg_ok else "FAIL (accepted!)", "-", neg_msg)
+                ok = ok and (not neg_ok)
+            else:
+                print("negative hash check: skipped (builder_sf matches packaged sf sha256)")
+    else:
+        # The Rust pipeline (packages, fallback builds) must work from the installed SDK too
+        prog = os.path.join(work, "rust_check.sal")
+        with open(prog, "w") as fh:
+            fh.write('module rustcheck;\n\n><salivo.std.core::{outln};\n\nfunc main() -> int {\n    outln("rust pipeline ok");\n    return 0;\n}\n')
+        rr = subprocess.run([os.path.join(bin_dir, "sf" + EXE), "run", "--compiler", "rust", "rust_check.sal"],
+                            capture_output=True, text=True, env=env, cwd=work)
+        print("rust pipeline:", (rr.stdout + rr.stderr).strip()[-300:])
+        ok = ok and "rust pipeline ok" in rr.stdout
     # wasm32 links the prebuilt wasm runtime objects (the SDK has no runtime sources)
     wasm = os.path.join(work, "wasm_check.sal")
     with open(wasm, "w") as fh:
         fh.write('module wasmcheck;\n\n><salivo.std.core::{outln};\n\npub func main() -> int {\n    outln("wasm ok");\n    return 0;\n}\n')
-    rw = subprocess.run([os.path.join(home, ".salivo", "bin", "sf" + EXE), "build", "wasm_check.sal", "--target", "wasm32"],
-                        capture_output=True, text=True, env=env, cwd=work)
+    rw = subprocess.run([os.path.join(bin_dir, "sf" + EXE), "build", "wasm_check.sal", "--target", "wasm32"],
+                        capture_output=True, text=True, env=wasm_env, cwd=work)
     built = any(f.endswith(".wasm") for _, _, fs in os.walk(work) for f in fs)
     print("wasm32 build:", "ok" if built else (rw.stdout + rw.stderr).strip()[-400:])
     ok = ok and built
@@ -312,12 +455,19 @@ def build_linux_packages():
 
 
 if __name__ == "__main__":
-    z = build()
+    ap = argparse.ArgumentParser(description="Build the distributable Salivo SDK")
+    ap.add_argument("--verify", action="store_true", help="install into a scratch home and test building with it")
+    ap.add_argument("--salivo-tools", action="store_true", help="build and package tools from tools/ with Stage 3 instead of target/release")
+    ap.add_argument("--builder-sf", default=None, help="sf binary used to build tools/ when --salivo-tools is set")
+    ap.add_argument("--tamper-tool", default=None, help="negative test: replace installed TOOL with PATH (TOOL=PATH) before hash verification")
+    args = ap.parse_args()
+    z, tool_hashes = build(salivo_tools=args.salivo_tools, builder_sf=args.builder_sf)
     print("built", z, "%.1f MB" % (os.path.getsize(z) / 2**20))
     for pkg in [build_windows_setup()] if WINDOWS else (build_linux_packages() if sys.platform.startswith("linux") else []):
         if pkg:
             print("built", pkg, "%.1f MB" % (os.path.getsize(pkg) / 2**20))
-    if "--verify" in sys.argv:
-        good = verify(z)
+    if args.verify:
+        good = verify(z, salivo_tools=args.salivo_tools, tool_hashes=tool_hashes,
+                      builder_sf=args.builder_sf, tamper_tool=args.tamper_tool)
         print("VERIFY", "PASSED" if good else "FAILED")
         sys.exit(0 if good else 1)

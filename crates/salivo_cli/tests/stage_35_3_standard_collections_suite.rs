@@ -1997,7 +1997,9 @@ pub func main() -> int {
     );
     let stderr_vec = String::from_utf8_lossy(&check_invalid_vec.stderr);
     assert!(
-        stderr_vec.contains("Cannot mutate collection 'v' while borrowed by active iterator 'it'"),
+        stderr_vec.contains(
+            "SEM076: cannot change collection 'v' while iterator 'it' over it is still used"
+        ) && stderr_vec.contains("test_28_invalid_vec.sal:9:5)"),
         "Expected Lifetime violation error message, got: {}",
         stderr_vec
     );
@@ -2023,7 +2025,9 @@ pub func main() -> int {
     );
     let stderr_map = String::from_utf8_lossy(&check_invalid_map.stderr);
     assert!(
-        stderr_map.contains("Cannot mutate collection 'm' while borrowed by active iterator 'it'"),
+        stderr_map.contains(
+            "SEM076: cannot change collection 'm' while iterator 'it' over it is still used"
+        ) && stderr_map.contains("test_28_invalid_map.sal:9:5)"),
         "Expected Lifetime violation error message, got: {}",
         stderr_map
     );

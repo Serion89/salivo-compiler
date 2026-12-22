@@ -98,6 +98,12 @@ fn run_test_with(
                 .env("PATH", &llvm_path)
                 .arg(cmd_str)
                 .arg(&test_file)
+                // Stage 3 has no MIR dump
+                .args(if *cmd_str == "mir" {
+                    &["--compiler", "rust"][..]
+                } else {
+                    &[]
+                })
                 .output()
                 .unwrap();
             if !output.status.success() {
@@ -201,12 +207,13 @@ fn assert_compile_error(test_name: &str, source: &str) {
         "Missing 'Error' in output: {}",
         stderr
     );
+    // Stage 3 reports `(path/to/<name>.sal:LINE:COLUMN)`
+    let loc = format!("{}.sal:", test_name);
     assert!(
+        stderr.find(&loc).map_or(false, |i| stderr[i + loc.len()..]
+            .starts_with(|c: char| c.is_ascii_digit())),
+        "Missing source location in diagnostic: {}",
         stderr
-            .to_lowercase()
-            .contains(&test_file.display().to_string().to_lowercase())
-            || stderr.to_lowercase().contains("line"),
-        "Missing source location in diagnostic"
     );
 }
 
@@ -954,7 +961,7 @@ func main() -> int {
     run_test_with_error(
         "recursive_associated_types",
         src,
-        "Cycle detected resolving",
+        "SEM081: associated type 'Item' refers to itself: it is defined as Self::Item",
     );
 }
 
@@ -1114,7 +1121,7 @@ func main() -> int { return 0; }
     run_test_with_error(
         "module_cycles",
         src,
-        "Circular module dependency detected: ",
+        "SEM044: circular module dependency: a -> b -> c -> a",
     );
 }
 
@@ -1129,7 +1136,7 @@ func main() -> int { return 0; }
     run_test_with_error(
         "duplicate_modules",
         src,
-        "Duplicate module declaration 'data'",
+        "SEM043: duplicate module declaration 'data'",
     );
 }
 
@@ -1145,7 +1152,7 @@ func main() -> int { return 0; }
     run_test_with_error(
         "duplicate_imports",
         src,
-        "Ambiguous or duplicate import alias 'm'",
+        "SEM082: duplicate import alias 'm' in this module",
     );
 }
 
@@ -1162,7 +1169,7 @@ func main() -> int { return secret.hidden(); }
     run_test_with_error(
         "private_access",
         src,
-        "Cannot access private symbol 'hidden' from module 'secret'",
+        "SEM075: 'hidden' is private in module 'secret'",
     );
 }
 
@@ -1433,7 +1440,7 @@ func f(a: int) -> int {
 }
 func main() -> int { return f(5); }
 "#;
-    run_test_with_error("missing_return", src, "Missing return statement");
+    run_test_with_error("missing_return", src, "SEM056");
 }
 
 #[test]
@@ -1446,7 +1453,7 @@ func main() -> int { return 0; }
     run_test_with_error(
         "import_unknown_module",
         src,
-        "Unresolved import 'salivo.std.nothere.foo'",
+        "SEM047: unresolved import 'salivo.std.nothere': there is no standard library module 'nothere'",
     );
 }
 
@@ -1478,7 +1485,7 @@ func main() -> int { return hidden() + shown(); }
     run_test_with_error(
         "import_private_symbol",
         src,
-        "Cannot import private symbol 'hidden' from module 'secret'",
+        "SEM075: cannot import private symbol 'hidden' from module 'secret'",
     );
 }
 
@@ -1746,7 +1753,11 @@ func main() -> int {
     return 0;
 }
 "#;
-    run_test_with_error("edge_a_missing_field", src, "Missing struct field 'b'");
+    run_test_with_error(
+        "edge_a_missing_field",
+        src,
+        "SEM025: struct literal 'Pair' is missing field 'b'",
+    );
 }
 
 #[test]
@@ -1761,7 +1772,7 @@ func main() -> int {
     run_test_with_error(
         "edge_a_duplicate_variant",
         src,
-        "Duplicate variant 'Red' in enum 'Color'",
+        "SEM026: duplicate variant 'Red' in enum 'Color'",
     );
 }
 
@@ -2643,5 +2654,280 @@ func main() -> int {
         src,
         "Failed to open file\n",
         0,
+    );
+}
+
+#[test]
+fn test_79_vec_of_structs_with_owned_fields_get_set_do_not_alias() {
+    // A struct element with owning fields (here two Vec<string>) is a value in its Vec: a get is a copy the
+    // reader owns, so a struct built from it and set back into the same slot (case A), or a slot shifted
+    // into another (case B, insertion sort), neither frees a buffer a live value still holds nor leaves a
+    // dangling view (B7)
+    let src = r#"
+module main;
+><salivo.std.core::{outln};
+><salivo.std.collections::{Vec, vecNew, push, get, set};
+
+struct Node {
+    string name;
+    Vec<string> deps;
+    Vec<string> feats;
+}
+
+func main() -> int {
+    // Case A: get + set aliasing the same Vec<string> field back into the same slot
+    let mut nodes = vecNew<Node>();
+    let mut fs = vecNew<string>();
+    fs = push<string>(fs, "extra");
+    nodes = push<Node>(nodes, Node { name: "root", deps: vecNew<string>(), feats: fs });
+    let nd = get<Node>(nodes, 0);
+    let mut ds = vecNew<string>();
+    ds = push<string>(ds, "left");
+    set<Node>(nodes, 0, Node { name: nd.name, deps: ds, feats: nd.feats });
+    let nd2 = get<Node>(nodes, 0);
+    outln("A:" + get<string>(nd2.feats, 0));
+
+    // Case B: insertion-sort shift set<Node>(v, 1, get<Node>(v, 0))
+    let mut list = vecNew<Node>();
+    let mut f0 = vecNew<string>(); f0 = push<string>(f0, "z_feat");
+    let mut f1 = vecNew<string>(); f1 = push<string>(f1, "a_feat");
+    list = push<Node>(list, Node { name: "z", deps: vecNew<string>(), feats: f0 });
+    list = push<Node>(list, Node { name: "a", deps: vecNew<string>(), feats: f1 });
+    let key = get<Node>(list, 1);
+    set<Node>(list, 1, get<Node>(list, 0));
+    set<Node>(list, 0, key);
+    outln("B:" + get<string>(get<Node>(list, 0).feats, 0) + "," + get<string>(get<Node>(list, 1).feats, 0));
+    return 0;
+}
+"#;
+    run_test_stage3_both_backends(
+        "vec_of_owning_structs_get_set",
+        src,
+        "A:extra\nB:a_feat,z_feat\n",
+        0,
+    );
+}
+
+#[test]
+fn test_80_vec_of_structs_with_owned_fields_get_set_do_not_leak() {
+    // The cases of test 79 in a loop, with an allocation probe: copies made by get are owned and freed
+    // (activeAllocations delta 0 over 1000 iterations, twice), and no value is corrupted on the way
+    let src = r#"
+module main;
+><salivo.std.core::{outln};
+><salivo.std.convert::{intstr};
+><salivo.std.mem::{activeAllocations};
+><salivo.std.collections::{Vec, vecNew, push, get, set, veclen};
+
+struct Node {
+    string name;
+    Vec<string> deps;
+    Vec<string> feats;
+}
+
+func caseA() -> int {
+    let mut nodes = vecNew<Node>();
+    let mut fs = vecNew<string>();
+    fs = push<string>(fs, "extra");
+    nodes = push<Node>(nodes, Node { name: "root", deps: vecNew<string>(), feats: fs });
+    let nd = get<Node>(nodes, 0);
+    let mut ds = vecNew<string>();
+    ds = push<string>(ds, "left");
+    set<Node>(nodes, 0, Node { name: nd.name, deps: ds, feats: nd.feats });
+    let nd2 = get<Node>(nodes, 0);
+    if (get<string>(nd2.feats, 0) != "extra") { return 1; }
+    if (get<string>(nd2.deps, 0) != "left") { return 1; }
+    if (nd2.name != "root") { return 1; }
+    return 0;
+}
+
+func caseB() -> int {
+    let mut list = vecNew<Node>();
+    let mut f0 = vecNew<string>(); f0 = push<string>(f0, "z_feat");
+    let mut f1 = vecNew<string>(); f1 = push<string>(f1, "a_feat");
+    list = push<Node>(list, Node { name: "z", deps: vecNew<string>(), feats: f0 });
+    list = push<Node>(list, Node { name: "a", deps: vecNew<string>(), feats: f1 });
+    let key = get<Node>(list, 1);
+    set<Node>(list, 1, get<Node>(list, 0));
+    set<Node>(list, 0, key);
+    if (get<string>(get<Node>(list, 0).feats, 0) != "a_feat") { return 1; }
+    if (get<string>(get<Node>(list, 1).feats, 0) != "z_feat") { return 1; }
+    return 0;
+}
+
+// a read-only scan over a parameter: borrowed, no copy
+func totalFeats(nodes: Vec<Node>) -> int {
+    let mut total = 0;
+    let mut i = 0;
+    while (i < veclen<Node>(nodes)) {
+        let n = get<Node>(nodes, i);
+        total = total + veclen<string>(n.feats);
+        i = i + 1;
+    }
+    return total;
+}
+
+func main() -> int {
+    let mut bad = 0;
+    let mut round = 0;
+    let mut b0 = 0;
+    while (round < 2) {
+        b0 = activeAllocations();
+        let mut i = 0;
+        while (i < 1000) {
+            bad = bad + caseA() + caseB();
+            i = i + 1;
+        }
+        round = round + 1;
+    }
+    let delta = activeAllocations() - b0;
+    let mut all = vecNew<Node>();
+    let mut f = vecNew<string>(); f = push<string>(f, "x"); f = push<string>(f, "y");
+    all = push<Node>(all, Node { name: "n", deps: vecNew<string>(), feats: f });
+    if (totalFeats(all) != 2) { bad = bad + 1; }
+    outln("bad " + intstr(bad));
+    if (delta != 0) { outln("leak"); return 1; }
+    return 0;
+}
+"#;
+    run_test_stage3_both_backends("vec_of_owning_structs_no_leak", src, "bad 0\n", 0);
+}
+
+#[test]
+fn test_81_slot_struct_reads_in_arena_functions_stay_views() {
+    // arenaReset reclaims everything allocated since its mark: a function managing an arena keeps reading a
+    // slot struct element after a reset, so the read must not be a copy made after the mark (B7)
+    let src = r#"
+module main;
+><salivo.std.core::{outln};
+><salivo.std.convert::{intstr};
+><salivo.std.mem::{arenaMark, arenaReset};
+><salivo.std.collections::{Vec, vecNew, push, get, veclen};
+
+struct Node {
+    string name;
+    Vec<string> deps;
+    Vec<string> feats;
+}
+
+func scan() -> int {
+    let mut items = vecNew<Node>();
+    let mut k = 0;
+    while (k < 50) {
+        let mut fs = vecNew<string>();
+        fs = push<string>(fs, "f" + intstr(k));
+        items = push<Node>(items, Node { name: "n" + intstr(k), deps: vecNew<string>(), feats: fs });
+        k = k + 1;
+    }
+    let mut bad = 0;
+    let mut i = 0;
+    let mut m = arenaMark();
+    while (i < veclen<Node>(items)) {
+        let n = get<Node>(items, i);
+        let junk = "junk" + intstr(i);
+        arenaReset(m);
+        m = arenaMark();
+        let churn = "yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy" + intstr(i);
+        let churn2 = "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz" + intstr(i);
+        if (n.name != "n" + intstr(i)) { bad = bad + 1; }
+        if (get<string>(n.feats, 0) != "f" + intstr(i)) { bad = bad + 1; }
+        if (len(churn) + len(churn2) < 0) { bad = bad + 1; }
+        i = i + 1;
+    }
+    arenaReset(m);
+    return bad;
+}
+
+func main() -> int {
+    outln("bad " + intstr(scan()));
+    return 0;
+}
+"#;
+    run_test_stage3_both_backends("arena_slot_struct_reads", src, "bad 0\n", 0);
+}
+
+#[test]
+fn test_82_read_only_get_of_slot_struct_borrows_instead_of_copying() {
+    // `let f = get<Fn>(functions, i); f.name` only reads, so the binding borrows the slot struct: its own
+    // drop glue is not a use of a deep copy. A deep copy per iteration (`__salivo_nclone_Fn`, a Vec field
+    // makes Fn a slot struct) was quadratic in the compiler's own lookups (B7)
+    let src = r#"
+module main;
+><salivo.std.core::{outln};
+><salivo.std.collections::{Vec, vecNew, push, get, veclen};
+
+struct Fn { name: string, insts: Vec<string> }
+
+func findIdx(functions: Vec<Fn>, name: string) -> int {
+    let n = veclen<Fn>(functions);
+    let mut i = 0;
+    while (i < n) {
+        let f = get<Fn>(functions, i);
+        if (f.name == name) { return i; }
+        i = i + 1;
+    }
+    return -1;
+}
+
+func main() -> int {
+    let mut v = vecNew<Fn>();
+    v = push<Fn>(v, Fn { name: "a", insts: vecNew<string>() });
+    v = push<Fn>(v, Fn { name: "b", insts: vecNew<string>() });
+    outln($"{findIdx(v, "b")}");
+    outln($"{findIdx(v, "zz")}");
+    return 0;
+}
+"#;
+    run_test_stage3_both_backends("borrowed_slot_struct_get", src, "1\n-1\n", 0);
+
+    // the emitted LLVM IR of findIdx must not call a deep-copy helper: run the Stage 3 compiler directly,
+    // it leaves `<output>.ll` next to the output
+    let compiler = std::env::var_os("SALIVO_STAGE3_COMPILER")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            // the installed SDK: %USERPROFILE%\.salivo\bin on Windows, $HOME/.salivo/bin elsewhere
+            let home_var = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+            PathBuf::from(
+                std::env::var_os(home_var).unwrap_or_else(|| panic!("{} is not set", home_var)),
+            )
+            .join(".salivo")
+            .join("bin")
+            .join(format!("salivoc{}", std::env::consts::EXE_SUFFIX))
+        });
+    let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..");
+    let dir = std::env::temp_dir().join(format!(
+        "salivo_test_dir_{}_borrowed_ll",
+        std::process::id()
+    ));
+    fs::create_dir_all(&dir).unwrap();
+    let source_file = dir.join("probe.sal");
+    let out = dir.join("probe.exe");
+    fs::write(&source_file, src).unwrap();
+    let output = Command::new(&compiler)
+        .env("SALIVO_SOURCE_FILE", &source_file)
+        .env("SALIVO_BOOTSTRAP_OUTPUT", &out)
+        .env("SALIVO_STAGE3_DIR", repo.join("compiler").join("stage3"))
+        .env("SALIVO_STD_DIR", repo.join("std"))
+        .output()
+        .expect("failed to run the Stage 3 compiler");
+    let ll = fs::read_to_string(dir.join("probe.exe.ll")).unwrap_or_else(|_| {
+        panic!(
+            "no .ll emitted\nSTDOUT: {}\nSTDERR: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        )
+    });
+    let _ = fs::remove_dir_all(&dir);
+    let start = ll
+        .find("define i64 @findIdx(")
+        .expect("findIdx not in the .ll");
+    let body = &ll[start..];
+    let body = &body[..body.find("\n}").expect("findIdx body unterminated")];
+    assert!(
+        !body.contains("__salivo_nclone_"),
+        "findIdx deep-copies the slot struct it only reads:\n{}",
+        body
     );
 }

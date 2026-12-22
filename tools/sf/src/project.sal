@@ -1,0 +1,287 @@
+module sf.project;
+
+// A package or workspace (project.rs load_workspace): the root salivo.toml with [workspace] members or one [package],
+// the path dependencies and packages/<name> installs it reaches, and a build order with dependencies first. The
+// order is deterministic: members and dependencies in manifest order (the Rust sf iterated a HashMap).
+
+><salivo.std.core::{Option};
+><salivo.std.collections::{Vec, vecNew, push, get, veclen};
+><salivo.std.toml::{TomlDoc, TomlVal, TOML_STR, TOML_ARR, TOML_INLINE, tomlParse, tomlFindTable1, tomlGetStr, tomlGetVal,
+    tomlTableKeys, tomlArrLen, tomlArrStr, tomlInlineGet, tomlTableCount, tomlTablePath};
+><sf.util::{sfJoin, sfIsFile, sfIsDir, sfRead, sfAbs, sfNormalize, sfContains};
+
+pub const SF_PKG_BIN = 0;
+pub const SF_PKG_LIB = 1;
+
+pub struct SfPackage {
+    string name;
+    string path;
+    int kind;
+    string entry;
+    Vec<string> deps;
+    Vec<string> depPaths;
+}
+
+pub struct SfWorkspace {
+    bool ok;
+    string error;
+    string root;
+    Vec<SfPackage> packages;
+    Vec<string> buildOrder;
+}
+
+func prjFail(msg: string) -> SfWorkspace {
+    return SfWorkspace { ok: false, error: msg, root: "", packages: vecNew<SfPackage>(), buildOrder: vecNew<string>() };
+}
+
+/// The package named name, or -1
+pub func sfFindPackage(ws: SfWorkspace, name: string) -> int {
+    return prjIndexOf(ws.packages, name);
+}
+
+func prjIndexOf(pkgs: Vec<SfPackage>, name: string) -> int {
+    let mut i = 0;
+    while (i < veclen<SfPackage>(pkgs)) {
+        if (get<SfPackage>(pkgs, i).name == name) { return i; }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+/// One parsed package, or an error text in name "" and the message in entry
+struct PrjParsed {
+    bool ok;
+    string error;
+    SfPackage pkg;
+}
+
+func prjParsedFail(msg: string) -> PrjParsed {
+    return PrjParsed { ok: false, error: msg, pkg: SfPackage { name: "", path: "", kind: 0, entry: "", deps: vecNew<string>(), depPaths: vecNew<string>() } };
+}
+
+/// parse_package: the type from [package] type or from src/main.sal / src/lib.sal, and the dependency names with their
+/// paths ("" for a registry dependency)
+func prjParsePackage(name: string, dir: string, doc: TomlDoc) -> PrjParsed {
+    let src = sfJoin(dir, "src");
+    if (!sfIsDir(src)) { return prjParsedFail("Missing src directory in package " + name); }
+    let mainSal = sfJoin(src, "main.sal");
+    let libSal = sfJoin(src, "lib.sal");
+    let pt = tomlFindTable1(doc, "package");
+    if (pt < 0) { return prjParsedFail("Package manifest missing [package] section"); }
+    let ty = tomlGetStr(doc, pt, "type");
+    let mut kind = SF_PKG_BIN;
+    let mut entry = mainSal;
+    if (ty.is_some && ty.value == "bin") {
+        if (!sfIsFile(mainSal)) { return prjParsedFail("Package " + name + " is type 'bin' but missing src/main.sal"); }
+    } else if (ty.is_some && ty.value == "lib") {
+        if (!sfIsFile(libSal)) { return prjParsedFail("Package " + name + " is type 'lib' but missing src/lib.sal"); }
+        if (sfIsFile(mainSal)) {
+            return prjParsedFail("Package " + name + " is type 'lib' but contains multiple executable entry points (main.sal)");
+        }
+        kind = SF_PKG_LIB;
+        entry = libSal;
+    } else if (ty.is_some) {
+        return prjParsedFail("Failed to parse salivo.toml: unknown variant `" + ty.value + "`, expected `lib` or `bin`");
+    } else if (sfIsFile(mainSal) && sfIsFile(libSal)) {
+        return prjParsedFail("Package " + name + " contains multiple entry points (main.sal and lib.sal) but no type is specified");
+    } else if (sfIsFile(mainSal)) {
+        kind = SF_PKG_BIN;
+    } else if (sfIsFile(libSal)) {
+        kind = SF_PKG_LIB;
+        entry = libSal;
+    } else {
+        return prjParsedFail("Package " + name + " missing entry point (src/main.sal or src/lib.sal)");
+    }
+    let mut deps = vecNew<string>();
+    let mut depPaths = vecNew<string>();
+    let dt = tomlFindTable1(doc, "dependencies");
+    if (dt >= 0) {
+        let keys = tomlTableKeys(doc, dt);
+        let mut i = 0;
+        while (i < veclen<string>(keys)) {
+            let k = get<string>(keys, i);
+            let mut path = "";
+            let v = tomlGetVal(doc, dt, k);
+            if (v.is_some && v.value.kind == TOML_INLINE) {
+                let pv = tomlInlineGet(doc, v.value, "path");
+                if (pv.is_some && pv.value.kind == TOML_STR) { path = pv.value.strVal; }
+            }
+            deps = push<string>(deps, k);
+            depPaths = push<string>(depPaths, path);
+            i = i + 1;
+        }
+    }
+    // [dependencies.name] tables
+    let tc = tomlTableCount(doc);
+    let mut t = 0;
+    while (t < tc) {
+        let tp = tomlTablePath(doc, t);
+        if (veclen<string>(tp) == 2 && get<string>(tp, 0) == "dependencies") {
+            let dn = get<string>(tp, 1);
+            if (!sfContains(deps, dn)) {
+                let pv = tomlGetStr(doc, t, "path");
+                let mut path = "";
+                if (pv.is_some) { path = pv.value; }
+                deps = push<string>(deps, dn);
+                depPaths = push<string>(depPaths, path);
+            }
+        }
+        t = t + 1;
+    }
+    return PrjParsed { ok: true, error: "", pkg: SfPackage { name: name, path: dir, kind: kind, entry: entry, deps: deps, depPaths: depPaths } };
+}
+
+/// The manifest of dir parsed, or an error
+struct PrjManifest {
+    bool ok;
+    string error;
+    TomlDoc doc;
+}
+
+func prjReadManifest(tomlPath: string, what: string) -> PrjManifest {
+    let r = tomlParse(sfRead(tomlPath));
+    if (!r.is_ok) {
+        let e = tomlParse("");
+        return PrjManifest { ok: false, error: "Failed to parse " + what + ": " + r.error, doc: e.value };
+    }
+    return PrjManifest { ok: true, error: "", doc: r.value };
+}
+
+/// Loads the package or workspace at root
+pub func sfLoadWorkspace(root: string) -> SfWorkspace {
+    let tomlPath = sfJoin(root, "salivo.toml");
+    if (!sfIsFile(tomlPath)) { return prjFail("salivo.toml not found in " + root); }
+    let m = prjReadManifest(tomlPath, "salivo.toml");
+    if (!m.ok) { return prjFail(m.error); }
+    let doc = m.doc;
+    let mut pkgs = vecNew<SfPackage>();
+    let wt = tomlFindTable1(doc, "workspace");
+    let pt = tomlFindTable1(doc, "package");
+    if (wt >= 0) {
+        let mv = tomlGetVal(doc, wt, "members");
+        if (mv.is_some && mv.value.kind == TOML_ARR) {
+            let n = tomlArrLen(mv.value);
+            let mut i = 0;
+            while (i < n) {
+                let member = tomlArrStr(doc, mv.value, i);
+                let mpath = sfJoin(root, member);
+                if (!sfIsDir(mpath)) { return prjFail("Workspace member '" + member + "' must be a valid directory"); }
+                let mt = sfJoin(mpath, "salivo.toml");
+                if (sfIsFile(mt)) {
+                    let mm = prjReadManifest(mt, "member salivo.toml in " + mpath);
+                    if (!mm.ok) { return prjFail(mm.error); }
+                    let mpt = tomlFindTable1(mm.doc, "package");
+                    if (mpt >= 0) {
+                        let nm = tomlGetStr(mm.doc, mpt, "name");
+                        if (nm.is_some) {
+                            let pp = prjParsePackage(nm.value, mpath, mm.doc);
+                            if (!pp.ok) { return prjFail(pp.error); }
+                            if (prjIndexOf(pkgs, nm.value) >= 0) {
+                                return prjFail("Duplicate package name '" + nm.value + "' in workspace");
+                            }
+                            pkgs = push<SfPackage>(pkgs, pp.pkg);
+                        }
+                    }
+                }
+                i = i + 1;
+            }
+        }
+    } else if (pt >= 0) {
+        let nm = tomlGetStr(doc, pt, "name");
+        if (!nm.is_some) { return prjFail("Failed to parse salivo.toml: missing field `name`"); }
+        let pp = prjParsePackage(nm.value, root, doc);
+        if (!pp.ok) { return prjFail(pp.error); }
+        pkgs = push<SfPackage>(pkgs, pp.pkg);
+    } else {
+        return prjFail("salivo.toml must contain [package] or [workspace]");
+    }
+    // path dependencies that are not members, and registry dependencies installed in <root>/packages/<name>
+    let mut changed = true;
+    while (changed) {
+        changed = false;
+        let mut i = 0;
+        while (i < veclen<SfPackage>(pkgs)) {
+            let p = get<SfPackage>(pkgs, i);
+            let mut d = 0;
+            while (d < veclen<string>(p.deps)) {
+                let dn = get<string>(p.deps, d);
+                let dp = get<string>(p.depPaths, d);
+                if (prjIndexOf(pkgs, dn) < 0) {
+                    let mut dir = "";
+                    if (dp != "") { dir = sfJoin(p.path, dp); }
+                    else if (sfIsFile(sfJoin(root, "packages/" + dn + "/salivo.toml"))) { dir = sfJoin(root, "packages/" + dn); }
+                    if (dir != "") {
+                        let dt = sfJoin(dir, "salivo.toml");
+                        if (!sfIsFile(dt)) {
+                            return prjFail("path dependency '" + dn + "': cannot read " + dt + ": No such file or directory (os error 2)");
+                        }
+                        let dm = prjReadManifest(dt, dt);
+                        if (!dm.ok) { return prjFail(dm.error); }
+                        let pp = prjParsePackage(dn, dir, dm.doc);
+                        if (!pp.ok) { return prjFail(pp.error); }
+                        pkgs = push<SfPackage>(pkgs, pp.pkg);
+                        changed = true;
+                    }
+                }
+                d = d + 1;
+            }
+            i = i + 1;
+        }
+    }
+    let ws = SfWorkspace { ok: true, error: "", root: root, packages: pkgs, buildOrder: vecNew<string>() };
+    return prjTopoSort(ws);
+}
+
+struct PrjVisit {
+    Vec<string> visited;
+    Vec<string> stack;
+    Vec<string> order;
+    string error;
+}
+
+func prjDfs(ws: SfWorkspace, node: string, v0: PrjVisit) -> PrjVisit {
+    let mut v = v0;
+    v.visited = push<string>(v.visited, node);
+    v.stack = push<string>(v.stack, node);
+    let pi = sfFindPackage(ws, node);
+    if (pi >= 0) {
+        let p = get<SfPackage>(ws.packages, pi);
+        let mut d = 0;
+        while (d < veclen<string>(p.deps)) {
+            let dn = get<string>(p.deps, d);
+            if (!sfContains(v.visited, dn)) {
+                v = prjDfs(ws, dn, v);
+                if (v.error != "") { return v; }
+            } else if (sfContains(v.stack, dn)) {
+                v.error = "Circular dependency detected involving package " + node;
+                return v;
+            }
+            d = d + 1;
+        }
+    }
+    let mut st = vecNew<string>();
+    let mut k = 0;
+    while (k < veclen<string>(v.stack)) {
+        if (get<string>(v.stack, k) != node) { st = push<string>(st, get<string>(v.stack, k)); }
+        k = k + 1;
+    }
+    v.stack = st;
+    v.order = push<string>(v.order, node);
+    return v;
+}
+
+func prjTopoSort(ws: SfWorkspace) -> SfWorkspace {
+    let mut v = PrjVisit { visited: vecNew<string>(), stack: vecNew<string>(), order: vecNew<string>(), error: "" };
+    let mut i = 0;
+    while (i < veclen<SfPackage>(ws.packages)) {
+        let nm = get<SfPackage>(ws.packages, i).name;
+        if (!sfContains(v.visited, nm)) {
+            v = prjDfs(ws, nm, v);
+            if (v.error != "") { return prjFail(v.error); }
+        }
+        i = i + 1;
+    }
+    let mut r = ws;
+    r.buildOrder = v.order;
+    return r;
+}

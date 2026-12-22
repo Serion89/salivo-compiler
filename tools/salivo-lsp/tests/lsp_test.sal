@@ -1,0 +1,160 @@
+module lsp_test;
+
+// End-to-end tests of the salivo-lsp binary (build it first: sf build .). Package tests cannot
+// import the package's own modules here: sf finds those by the package name as module prefix, and a
+// module cannot be named salivo-lsp. So every test drives target/debug/salivo-lsp over stdin/stdout.
+
+><salivo.std.core::{assert, assertEq, assertStrEq, outln};
+><salivo.std.collections::{Vec, vecNew, push, get, veclen};
+><salivo.std.json::{jsonString};
+><salivo.std.fs::{pathExists};
+><salivo.std.process::{envSet, envUnset, childStartArgv, childWrite, childCloseInput, childRead, childDone, childWait, childFree};
+><salivo.std.time::{sleep};
+><salivo.std.args::{programName};
+
+func exePath() -> string {
+    if (pathExists("target/debug/salivo-lsp.exe")) { return "target/debug/salivo-lsp.exe"; }
+    return "target/debug/salivo-lsp";
+}
+
+func frame(body: string) -> string {
+    return "Content-Length: " + intstr(len(body)) + "\r\n\r\n" + body;
+}
+
+func openDoc(uri: string, text: string) -> string {
+    return frame("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":" + jsonString(uri) + ",\"version\":1,\"text\":" + jsonString(text) + "}}}");
+}
+
+func changeDoc(uri: string, text: string, v: int) -> string {
+    return frame("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\",\"params\":{\"textDocument\":{\"uri\":" + jsonString(uri) + ",\"version\":" + intstr(v) + "},\"contentChanges\":[{\"text\":" + jsonString(text) + "}]}}");
+}
+
+func req(id: int, method: string, params: string) -> string {
+    return frame("{\"jsonrpc\":\"2.0\",\"id\":" + intstr(id) + ",\"method\":" + jsonString(method) + ",\"params\":" + params + "}");
+}
+
+func exitNote() -> string {
+    return frame("{\"jsonrpc\":\"2.0\",\"method\":\"exit\"}");
+}
+
+/// Runs the server on input, waiting waitMs after writing it before closing stdin; stdout and the exit code
+struct Run {
+    string out;
+    int code;
+}
+
+func run(input: string, waitMs: int) -> Run {
+    let mut argv = vecNew<string>();
+    argv = push<string>(argv, exePath());
+    let ch = childStartArgv(argv);
+    assert(ch > 0, "start " + exePath() + " (build it first with sf build .)");
+    let _w = childWrite(ch, input);
+    let mut out = "";
+    let mut waited = 0;
+    while (waited < waitMs) {
+        out = out + childRead(ch, 10);
+        waited = waited + 10;
+    }
+    let _c = childCloseInput(ch);
+    let mut k = 0;
+    while (!childDone(ch) && k < 2000) {
+        out = out + childRead(ch, 10);
+        k = k + 1;
+    }
+    let code = childWait(ch, 5000);
+    let _f = childFree(ch);
+    return Run { out: out, code: code };
+}
+
+func has(r: Run, s: string) -> bool {
+    return find(r.out, s) >= 0;
+}
+
+func countOf(s: string, sub: string) -> int {
+    let mut n = 0;
+    let mut i = find(s, sub);
+    while (i >= 0) {
+        n = n + 1;
+        let rest = slice(s, i + len(sub), len(s));
+        let j = find(rest, sub);
+        if (j < 0) { break; }
+        i = i + len(sub) + j;
+    }
+    return n;
+}
+
+/// Stand-in for salivoc in cases 5 and 6, on every OS: the server starts this test binary as its Stage 3
+/// compiler (SALIVO_STAGE3_COMPILER), and SALIVO_LSP_FAKE_COMPILER plus the server's SALIVO_CHECK_ONLY select
+/// this mode. It prints one diagnostic in the issue's line format and fails; SALIVO_LSP_TEST_SLOW makes it hang.
+func fakeCompiler() -> int {
+    outln("[Stage 3 Semantic Error] SEM099: checked " + env("SALIVO_CHECK_ONLY", "") + " (line 2, column 3)");
+    if (env("SALIVO_LSP_TEST_SLOW", "") != "") { sleep(30000); }
+    return 1;
+}
+
+pub func main() -> int {
+    if (env("SALIVO_LSP_FAKE_COMPILER", "") == "1" && env("SALIVO_CHECK_ONLY", "") != "") { return fakeCompiler(); }
+    let doc = "module m.n;\npub func add(a: int, b: Vec<int>) -> int { return a; }\nstruct P { int x; }\n";
+    let pos = "{\"textDocument\":{\"uri\":\"file:///a.sal\"},\"position\":{\"line\":1,\"character\":0}}";
+
+    // 1. initialize, requests on an open document, shutdown and exit
+    let r1 = run(req(1, "initialize", "{}") + openDoc("file:///a.sal", doc)
+        + req(2, "textDocument/hover", pos) + req(3, "textDocument/definition", pos)
+        + req(4, "textDocument/signatureHelp", pos) + req(5, "nope/nope", "{}")
+        + req(6, "shutdown", "null") + exitNote(), 300);
+    assertEq(r1.code, 0, "exit after shutdown and exit is 0");
+    assert(has(r1, "\"serverInfo\":{\"name\":\"salivo-lsp\",\"version\":\"1.0.0\"}"), "initialize result");
+    assert(has(r1, "\"textDocumentSync\":1"), "full document sync");
+    // the lint the Rust server publishes for this document: add is pub and has no /// comment
+    assert(has(r1, "{\"uri\":\"file:///a.sal\",\"diagnostics\":[{\"range\":{\"start\":{\"line\":1,\"character\":4},\"end\":{\"line\":1,\"character\":14}},\"severity\":2,\"code\":\"doc/missing_pub_doc\",\"source\":\"salivolint\""), "didOpen publishes the salivolint diagnostics");
+    assertEq(countOf(r1.out, "\"source\":\"salivolint\""), 1, "one lint diagnostic");
+    let clean = run(openDoc("file:///c.sal", "module m.c;\n/// Adds.\npub func add(a: int) -> int { return a; }\n") + exitNote(), 300);
+    assert(has(clean, "{\"uri\":\"file:///c.sal\",\"diagnostics\":[]}"), "didOpen publishes no diagnostics for a clean file");
+    assert(has(r1, "func add(int a, Vec b) -> int\\n```\\n\\n*Function declaration in module `m.n`*"), "hover: parameter type names, module");
+    assert(has(r1, "\"id\":3,\"result\":{\"uri\":\"file:///a.sal\",\"range\":{\"start\":{\"line\":1,\"character\":4},\"end\":{\"line\":1,\"character\":8}}}"), "definition range: column - 1 .. column + name bytes");
+    assert(has(r1, "\"label\":\"func add(int a, Vec b)\""), "signature label");
+    assert(has(r1, "\"active_signature\":0,\"active_parameter\":0"), "snake_case fields as the Rust server's serde structs");
+    assert(has(r1, "\"id\":5,\"error\":{\"code\":-32601,\"message\":\"Method not found\"}"), "unknown method");
+    assert(has(r1, "\"id\":6,\"result\":null"), "shutdown");
+
+    // 2. malformed input is skipped; a request after it is still answered
+    let r2 = run(frame("{not json") + frame("[1]") + "Content-Length: abc\r\n\r\n" + "Content-Length: 0\r\n\r\n"
+        + req(9, "shutdown", "null") + exitNote(), 200);
+    assertEq(r2.code, 0, "no crash on malformed messages");
+    assert(has(r2, "\"id\":9,\"result\":null"), "answered after malformed input");
+    assertEq(countOf(r2.out, "Content-Length:"), 1, "nothing answers the malformed messages");
+
+    // 3. didChange is debounced: one publish after typing pauses, with the syntax error at line 0
+    let r3 = run(openDoc("file:///d.sal", "func a() {}\n") + changeDoc("file:///d.sal", "func a( {\n", 2)
+        + changeDoc("file:///d.sal", "func b( {\n", 3), 700);
+    assertEq(countOf(r3.out, "publishDiagnostics"), 2, "one publish on open, one after the debounce");
+    assert(has(r3, "\"code\":\"syntax_error\",\"source\":\"salivoc\""), "the parse error");
+    assert(has(r3, "{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":0,\"character\":10}}"), "at line 0");
+
+    // 4. end of input without exit ends the server
+    let r4 = run(req(1, "initialize", "{}"), 100);
+    assertEq(r4.code, 0, "exit at end of input");
+
+    // 5. Stage 3 semantic diagnostics with a stand-in compiler (check-only mode is not on main yet): this
+    // test binary itself (fakeCompiler), so it works on Windows too
+    let _e0 = envSet("SALIVO_LSP_FAKE_COMPILER", "1");
+    let _e1 = envSet("SALIVO_STAGE3_COMPILER", programName());
+    let _e2 = envSet("SALIVO_LSP_STAGE3_CHECK", "1");
+    let r5 = run(openDoc("file:///s.sal", "func a() {}\nfunc b() {}\n"), 800);
+    assertEq(countOf(r5.out, "publishDiagnostics"), 2, "a second publish once the check ends");
+    assert(has(r5, "{\"range\":{\"start\":{\"line\":1,\"character\":2},\"end\":{\"line\":1,\"character\":12}},\"severity\":1,\"code\":\"SEM099\",\"source\":\"salivoc\",\"message\":\"checked 1\"}"), "the Stage 3 diagnostic, 0-based, SALIVO_CHECK_ONLY=1");
+
+    // 6. a new edit stops a running check: with a compiler that never ends, only open and debounce publish
+    let _e3 = envSet("SALIVO_LSP_TEST_SLOW", "1");
+    let r6 = run(openDoc("file:///k.sal", "func a() {}\n") + changeDoc("file:///k.sal", "func c() {}\n", 2) + req(4, "shutdown", "null") + exitNote(), 600);
+    assertEq(r6.code, 0, "exit with a check running");
+    assert(has(r6, "\"id\":4,\"result\":null"), "answers while a check runs");
+    assert(!has(r6, "SEM099"), "the stopped checks publish nothing");
+    let _u1 = envUnset("SALIVO_LSP_TEST_SLOW");
+    let _u2 = envUnset("SALIVO_LSP_STAGE3_CHECK");
+    let _u3 = envUnset("SALIVO_STAGE3_COMPILER");
+    let _u4 = envUnset("SALIVO_LSP_FAKE_COMPILER");
+
+    outln("lsp_test: ok");
+    return 0;
+}

@@ -1511,6 +1511,8 @@ long long salivo_sys_cpu(long long which) {
 #endif /* ported to std/runtime/sysinfolinux.sal */
 
 #else
+#include <time.h>
+#include <unistd.h>
 static long long sys_unlocked_proc_snap(void) { return SYS_UNSUPPORTED; }
 static long long sys_unlocked_proc_count(long long h) { (void)h; return SYS_UNSUPPORTED; }
 static long long sys_unlocked_proc_int(long long h, long long i, long long f) { (void)h; (void)i; (void)f; return SYS_UNSUPPORTED; }
@@ -1518,7 +1520,10 @@ static char* sys_unlocked_proc_text(long long h, long long i, long long f) { (vo
 static long long sys_unlocked_proc_free(long long h) { (void)h; return SYS_UNSUPPORTED; }
 char* salivo_sys_proc_path(long long pid) { (void)pid; return out_cstr(""); }
 long long salivo_sys_mem(long long f) { (void)f; return SYS_UNSUPPORTED; }
-long long salivo_sys_uptime_ms(void) { return SYS_UNSUPPORTED; }
+long long salivo_sys_uptime_ms(void) {
+    struct timespec ts;
+    return clock_gettime(CLOCK_MONOTONIC, &ts) == 0 ? (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000 : SYS_OS;
+}
 long long salivo_sys_cpu(long long which) { (void)which; return SYS_UNSUPPORTED; }
 #endif
 #if defined(__linux__)
@@ -1573,7 +1578,7 @@ static long long sys_unlocked_svc_int(long long h, long long i, long long f) { (
 static char* sys_unlocked_svc_text(long long h, long long i, long long f) { (void)h; (void)i; (void)f; return out_cstr(""); }
 static long long sys_unlocked_svc_free(long long h) { (void)h; return SYS_UNSUPPORTED; }
 static char* sys_unlocked_info(const char* k) { (void)k; return out_cstr(""); }
-static long long sys_unlocked_info_int(const char* k) { (void)k; return SYS_UNSUPPORTED; }
+static long long sys_unlocked_info_int(const char* k) { return k && strcmp(k, "pid") == 0 ? (long long)getpid() : SYS_UNSUPPORTED; }
 long long salivo_sys_heap_blocks(long long a, long long b, long long w) { (void)a; (void)b; (void)w; return SYS_UNSUPPORTED; }
 #endif
 #if !defined(SALIVO_RT_MODULES) || !defined(__linux__) /* Linux: std/runtime/fslinux.sal */
@@ -2114,9 +2119,13 @@ static char* slurp(FILE* f) {
     return buf;
 }
 
-/* Runs cmd with stdin text `input` ("" = empty stdin); a handle (> 0) to read the result from */
-long long salivo_sys_run(const char* cmd, const char* input) {
-    if (!cmd || !*cmd) return SYS_INVALID_ARG;
+#ifndef _WIN32
+#include "salivo_posix_exec.inc"
+#endif
+
+/* Runs cmd through the shell, or argv without one when it is not NULL (POSIX only), with stdin text `input` ("" = empty
+ * stdin); a handle (> 0) to read the result from */
+static long long run_captured(const char* cmd, char** argv, const char* input) {
     FILE* fin = tmpfile();
     FILE* fout = tmpfile();
     FILE* ferr = tmpfile();
@@ -2162,7 +2171,7 @@ long long salivo_sys_run(const char* cmd, const char* input) {
 #else
     {
         fflush(NULL);
-        pid_t pid = fork();
+        pid_t pid = argv ? posix_argv_spawn(argv, fileno(fin), fileno(fout), fileno(ferr)) : fork();
         if (pid == 0) {
             dup2(fileno(fin), 0);
             dup2(fileno(fout), 1);
@@ -2197,6 +2206,11 @@ done:;
     return h;
 }
 
+long long salivo_sys_run(const char* cmd, const char* input) {
+    if (!cmd || !*cmd) return SYS_INVALID_ARG;
+    return run_captured(cmd, NULL, input);
+}
+
 static SysRun* run_get(long long h) { return h >= 1 && h <= SYS_RUNS && g_runs[h].used ? &g_runs[h] : NULL; }
 
 long long salivo_sys_run_code(long long h) { run_lock(); SysRun* r = run_get(h); long long c = r ? r->code : SYS_INVALID_HANDLE; run_unlock(); return c; }
@@ -2209,6 +2223,23 @@ long long salivo_sys_run_free(long long h) {
     run_unlock();
     return r ? 0 : SYS_INVALID_HANDLE;
 }
+
+/* exec without a shell. On Windows only the Stage 3 runtime has it (std/runtime/processwin.sal), not this C runtime of the
+ * Rust pipeline; salivo_sys_child_argv is next to the child table in salivo_fsx.inc. */
+#ifdef _WIN32
+long long salivo_sys_exec(const char* argv, const char* input) { (void)argv; (void)input; return SYS_UNSUPPORTED; }
+#else
+long long salivo_sys_exec(const char* enc, const char* input) {
+    char** argv = posix_argv_decode(enc);
+    if (!argv) return SYS_INVALID_ARG;
+    long long h = run_captured(NULL, argv, input);
+    free(argv);
+    return h;
+}
+#endif
+/* the job-object memory cap exists on Windows only (std/runtime/processwin.sal) */
+long long salivo_sys_mem_cap(long long mib) { (void)mib; return SYS_UNSUPPORTED; }
+long long salivo_sys_mem_peak(void) { return 0; }
 #endif
 
 /* Stage 38.1 desktop windowing / canvas and Stage 38.2 game rendering */

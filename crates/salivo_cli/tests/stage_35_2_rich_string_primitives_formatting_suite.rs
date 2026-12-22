@@ -413,7 +413,7 @@ pub func main() -> int {
     );
     let stderr = String::from_utf8_lossy(&invalid_check.stderr);
     assert!(
-        stderr.contains("outlive local allocation"),
+        stderr.contains("SEM080: cannot return a slice of local 'local'"),
         "Diagnostic must explain lifetime violation: {}",
         stderr
     );
@@ -871,7 +871,8 @@ pub func main() -> int {
     assert!(!out1.status.success(), "Should fail on argument mismatch");
     let err1 = String::from_utf8_lossy(&out1.stderr);
     assert!(
-        err1.contains("FormatArgumentMismatch") || err1.contains("expected: 2"),
+        err1.contains("SYN018: format! has 2 placeholders but 1 argument")
+            && err1.contains(".sal:4:15"),
         "Error was: {}",
         err1
     );

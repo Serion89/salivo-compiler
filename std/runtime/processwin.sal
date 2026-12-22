@@ -30,6 +30,11 @@ extern "kernel32" func salivo_proc_x_GetTickCount64() -> int = "GetTickCount64";
 extern "kernel32" func salivo_proc_x_Sleep(dwMilliseconds: int) = "Sleep";
 extern "kernel32" func salivo_proc_x_OpenProcess(dwDesiredAccess: int, bInheritHandle: int, dwProcessId: int) -> int = "OpenProcess";
 extern "kernel32" func salivo_proc_x_GetLastError() -> i32 = "GetLastError";
+extern "kernel32" func salivo_proc_x_GetCurrentProcess() -> int = "GetCurrentProcess";
+extern "kernel32" func salivo_proc_x_CreateJobObjectW(lpJobAttributes: int, lpName: int) -> int = "CreateJobObjectW";
+extern "kernel32" func salivo_proc_x_SetInformationJobObject(hJob: int, JobObjectInformationClass: int, lpJobObjectInformation: int, cbJobObjectInformationLength: int) -> i32 = "SetInformationJobObject";
+extern "kernel32" func salivo_proc_x_QueryInformationJobObject(hJob: int, JobObjectInformationClass: int, lpJobObjectInformation: int, cbJobObjectInformationLength: int, lpReturnLength: int) -> i32 = "QueryInformationJobObject";
+extern "kernel32" func salivo_proc_x_AssignProcessToJobObject(hJob: int, hProcess: int) -> i32 = "AssignProcessToJobObject";
 
 extern "kernel32" func salivo_proc_x_GetTempPathW(nBufferLength: int, lpBuffer: int) -> i32 = "GetTempPathW";
 extern "kernel32" func salivo_proc_x_GetTempFileNameW(lpPathName: int, lpPrefixString: int, uUnique: int, lpTempFileName: int) -> i32 = "GetTempFileNameW";
@@ -106,6 +111,87 @@ func salivo_proc_wcmd(cmd_ptr: int) -> int {
     return wcmd;
 }
 
+/// The UTF-16 command line of an encoded argv (each argument as <decimal byte length>:<bytes>, concatenated), quoted by
+/// the MSVCRT rules, for CreateProcessW with lpApplicationName NULL (no cmd.exe). An argument that is not empty and holds
+/// no space, tab or '"' is copied as is; any other is wrapped in '"', each run of N backslashes before a '"' becomes 2N+1
+/// backslashes and \", and a run of N backslashes at the end becomes 2N. 0 when the encoding is empty or malformed.
+func salivo_proc_wcmd_argv(enc: int) -> int {
+    let mut n = 0;
+    while (rtmemreadbyte(enc, n) != 0) { n = n + 1; }
+    if (n == 0) { return 0; }
+    // an argument takes at most 2 * length + 3 bytes and its encoding at least length + 2, so 2 * n + 8 always fits
+    let buf = salivo_proc_x_calloc(1, 2 * n + 8);
+    if (buf == 0) { return 0; }
+    let mut pos = 0;
+    let mut o = 0;
+    let mut count = 0;
+    while (pos < n) {
+        let mut alen = 0;
+        let mut nd = 0;
+        while (pos < n && alen <= n) {
+            let d = rtmemreadbyte(enc, pos);
+            if (d < 48 || d > 57) { break; }
+            alen = alen * 10 + (d - 48);
+            nd = nd + 1;
+            pos = pos + 1;
+        }
+        if (nd == 0 || pos >= n || rtmemreadbyte(enc, pos) != 58 || alen > n - pos - 1) {
+            salivo_proc_x_free(buf);
+            return 0;
+        }
+        pos = pos + 1;
+        if (count > 0) { rtmemwritebyte(buf, o, 32); o = o + 1; }
+        let mut quote = alen == 0;
+        let mut k = 0;
+        while (k < alen) {
+            let c = rtmemreadbyte(enc, pos + k);
+            if (c == 32 || c == 9 || c == 34) { quote = true; }
+            k = k + 1;
+        }
+        if (quote) { rtmemwritebyte(buf, o, 34); o = o + 1; }
+        let mut bs = 0;
+        k = 0;
+        while (k < alen) {
+            let mut c = rtmemreadbyte(enc, pos + k);
+            // CreateProcessW does not start a relative program path written with '/' (it returns -1 for
+            // "target/debug/x.exe"): argument 0 gets '\' instead; the other arguments are passed as written
+            if (count == 0 && c == 47) { c = 92; }
+            if (quote && c == 92) {
+                bs = bs + 1;
+            } else {
+                if (quote && c == 34) {
+                    // the pending backslashes double, then one more escapes the quote
+                    while (bs > 0) { rtmemwritebyte(buf, o, 92); rtmemwritebyte(buf, o + 1, 92); o = o + 2; bs = bs - 1; }
+                    rtmemwritebyte(buf, o, 92);
+                    o = o + 1;
+                } else {
+                    while (bs > 0) { rtmemwritebyte(buf, o, 92); o = o + 1; bs = bs - 1; }
+                }
+                rtmemwritebyte(buf, o, c);
+                o = o + 1;
+            }
+            k = k + 1;
+        }
+        if (quote) {
+            // trailing backslashes double, then the closing quote
+            while (bs > 0) { rtmemwritebyte(buf, o, 92); rtmemwritebyte(buf, o + 1, 92); o = o + 2; bs = bs - 1; }
+            rtmemwritebyte(buf, o, 34);
+            o = o + 1;
+        }
+        pos = pos + alen;
+        count = count + 1;
+    }
+    let w = salivo_proc_utf8_to_w(buf);
+    salivo_proc_x_free(buf);
+    return w;
+}
+
+/// The command line for cmd_ptr: through cmd.exe when argv_mode is 0, else an encoded argv (see salivo_proc_wcmd_argv)
+func salivo_proc_mk_wcmd(cmd_ptr: int, argv_mode: int) -> int {
+    if (argv_mode != 0) { return salivo_proc_wcmd_argv(cmd_ptr); }
+    return salivo_proc_wcmd(cmd_ptr);
+}
+
 // -----------------------------------------------------------------------------
 // Child processes with streaming pipes (up to 64, lock-guarded)
 // -----------------------------------------------------------------------------
@@ -152,6 +238,15 @@ func salivo_proc_child_get(tab: int, h: int) -> int {
 }
 
 pub func salivo_proc_os_child_open(cmd_ptr: int) -> int {
+    return salivo_proc_child_open_mode(cmd_ptr, 0);
+}
+
+pub func salivo_proc_os_child_argv(enc_ptr: int) -> int {
+    return salivo_proc_child_open_mode(enc_ptr, 1);
+}
+
+/// Starts a child with stdin, stdout and stderr pipes: cmd_ptr is a shell command (argv_mode 0) or an encoded argv (1)
+func salivo_proc_child_open_mode(cmd_ptr: int, argv_mode: int) -> int {
     if (cmd_ptr == 0 || rtmemreadbyte(cmd_ptr, 0) == 0) {
         return 0 - 1;
     }
@@ -203,7 +298,7 @@ pub func salivo_proc_os_child_open(cmd_ptr: int) -> int {
     salivo_proc_x_SetHandleInformation(out_r, 1, 0);
     salivo_proc_x_SetHandleInformation(err_r, 1, 0);
 
-    let wcmd = salivo_proc_wcmd(cmd_ptr);
+    let wcmd = salivo_proc_mk_wcmd(cmd_ptr, argv_mode);
     if (wcmd == 0) {
         salivo_proc_x_CloseHandle(in_r); salivo_proc_x_CloseHandle(in_w);
         salivo_proc_x_CloseHandle(out_r); salivo_proc_x_CloseHandle(out_w);
@@ -601,6 +696,15 @@ func salivo_proc_slurp_path(path_w: int) -> int {
 }
 
 pub func salivo_proc_os_sys_run(cmd_ptr: int, input_ptr: int) -> int {
+    return salivo_proc_sys_run_mode(cmd_ptr, input_ptr, 0);
+}
+
+pub func salivo_proc_os_sys_exec(enc_ptr: int, input_ptr: int) -> int {
+    return salivo_proc_sys_run_mode(enc_ptr, input_ptr, 1);
+}
+
+/// Runs a shell command (argv_mode 0) or an encoded argv (1) to its end with stdin text, stdout and stderr captured
+func salivo_proc_sys_run_mode(cmd_ptr: int, input_ptr: int, argv_mode: int) -> int {
     // SYS_INVALID_ARG = -7, SYS_OS = -8
     if (cmd_ptr == 0 || rtmemreadbyte(cmd_ptr, 0) == 0) {
         return 0 - 7;
@@ -678,7 +782,15 @@ pub func salivo_proc_os_sys_run(cmd_ptr: int, input_ptr: int) -> int {
         return 0 - 8;
     }
 
-    let wcmd = salivo_proc_wcmd(cmd_ptr);
+    let wcmd = salivo_proc_mk_wcmd(cmd_ptr, argv_mode);
+    if (wcmd == 0) {
+        salivo_proc_x_CloseHandle(hin);
+        salivo_proc_x_CloseHandle(hout);
+        salivo_proc_x_CloseHandle(herr);
+        salivo_proc_x_DeleteFileW(in_path); salivo_proc_x_DeleteFileW(out_path); salivo_proc_x_DeleteFileW(err_path);
+        salivo_proc_x_free(in_path); salivo_proc_x_free(out_path); salivo_proc_x_free(err_path);
+        return 0 - 8;
+    }
     let si = salivo_proc_x_calloc(1, 104); // STARTUPINFOW (104 bytes)
     salivo_proc_write_u32(si, 0, 104);
     salivo_proc_write_u32(si, 60, 256); // STARTF_USESTDHANDLES (0x00000100)
@@ -818,6 +930,73 @@ pub func salivo_proc_os_sys_run_free(h: int) -> int {
     if (out_buf != 0) { salivo_proc_x_free(out_buf); }
     if (err_buf != 0) { salivo_proc_x_free(err_buf); }
     return 0;
+}
+
+// -----------------------------------------------------------------------------
+// Memory cap (salivo_sys_mem_cap, salivo_sys_mem_peak): the Job Object of crates/salivo_cli/src/memlimit.rs
+// JOBOBJECT_EXTENDED_LIMIT_INFORMATION (class 9), x64, 144 bytes:
+//   0 BasicLimitInformation (64): PerProcessUserTimeLimit i64 @0, PerJobUserTimeLimit i64 @8, LimitFlags u32 @16,
+//     MinimumWorkingSetSize @24, MaximumWorkingSetSize @32, ActiveProcessLimit u32 @40, Affinity @48,
+//     PriorityClass u32 @56, SchedulingClass u32 @60
+//   64 IoInfo (48)   112 ProcessMemoryLimit   120 JobMemoryLimit   128 PeakProcessMemoryUsed   136 PeakJobMemoryUsed
+// Only JOB_OBJECT_LIMIT_PROCESS_MEMORY (0x100) is set (no kill-on-close), as sf does. The job handle stays open for
+// the life of the process; a process already in a job (sf's own cap) is nested under it.
+// -----------------------------------------------------------------------------
+
+shared let mut s_proc_job_cell: [int; 1];
+
+pub func salivo_proc_os_sys_mem_cap(mib: int) -> int {
+    // SYS_OS = -8; like memlimit.rs, 0 or less does nothing
+    if (mib <= 0) { return 0; }
+    let tab = salivo_proc_run_table();
+    if (tab == 0) { return 0 - 8; }
+    let info = salivo_proc_x_calloc(1, 144);
+    if (info == 0) { return 0 - 8; }
+    salivo_proc_write_u32(info, 16, 256); // LimitFlags = JOB_OBJECT_LIMIT_PROCESS_MEMORY
+    rtmemwritei64(info, 112, mib * 1048576);
+    // serialized: two first calls must not both create and assign a job
+    salivo_proc_run_lock(tab);
+    let cell = s_proc_job_cell;
+    let mut job = atomicLoad(cell);
+    let mut fresh = false;
+    if (job == 0) {
+        job = salivo_proc_x_CreateJobObjectW(0, 0);
+        fresh = true;
+    }
+    let mut r = 0 - 8;
+    if (job != 0) {
+        let ok: int = salivo_proc_x_SetInformationJobObject(job, 9, info, 144);
+        if (ok != 0) {
+            r = 0;
+            if (fresh) {
+                let asg: int = salivo_proc_x_AssignProcessToJobObject(job, salivo_proc_x_GetCurrentProcess());
+                if (asg == 0) { r = 0 - 8; }
+            }
+        }
+        if (fresh) {
+            if (r == 0) {
+                atomicStore(cell, job);
+            } else {
+                salivo_proc_x_CloseHandle(job);
+            }
+        }
+    }
+    salivo_proc_run_unlock(tab);
+    salivo_proc_x_free(info);
+    return r;
+}
+
+pub func salivo_proc_os_sys_mem_peak() -> int {
+    let cell = s_proc_job_cell;
+    let job = atomicLoad(cell);
+    if (job == 0) { return 0; }
+    let info = salivo_proc_x_calloc(1, 144);
+    if (info == 0) { return 0; }
+    let ok: int = salivo_proc_x_QueryInformationJobObject(job, 9, info, 144, 0);
+    let mut peak = 0;
+    if (ok != 0) { peak = rtmemreadi64(info, 136); }
+    salivo_proc_x_free(info);
+    return peak;
 }
 
 // -----------------------------------------------------------------------------

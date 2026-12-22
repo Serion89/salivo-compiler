@@ -1,0 +1,164 @@
+module salivolsp.doc;
+
+// The document's top-level declarations, read from the salivofmt lexer and parser (the same flat
+// AST salivofmt formats), in the shape the Rust server walks: every module block in order, and in
+// each block its statements in order. Only functions, structs and enums are kept, the only
+// statements any handler of crates/salivo_cli/src/lsp.rs looks at.
+
+><salivo.std.collections::{Vec, vecNew, push, get, veclen};
+><salivo.std.text::{joinParts, byteAtUnchecked};
+><salivosyntax.ast::{AstProgram, ModuleBlockNode, StmtNode, ParamNode, TypeNode, STMT_FUNC, STMT_STRUCT, STMT_ENUM};
+><salivosyntax.lexer::{lexSource};
+><salivosyntax.parser::{parseTokens};
+
+pub const DECL_FUNC = 0;
+pub const DECL_STRUCT = 1;
+pub const DECL_ENUM = 2;
+/// Not a declaration: the parse failed, name holds the error message
+pub const DECL_ERROR = 3;
+
+/// One top-level function, struct or enum. line and col are the 1-based span of the declaration
+/// keyword, as Rust's `span.line` / `span.column` (columns count code points).
+pub struct LspDecl {
+    /// The document it belongs to (set by the server when it stores the declarations)
+    string uri;
+    int kind;
+    string name;
+    int line;
+    int col;
+    /// The parameters as `type name`, joined by ", " (paramSig) and by newlines (paramLabels).
+    /// Kept as two strings rather than a Vec of structs: Stage 3 does not free a Vec held in a
+    /// struct held in a Vec, and the server rebuilds these on every change.
+    string paramSig;
+    string paramLabels;
+    int paramCount;
+    bool hasRet;
+    string retName;
+    string moduleName;
+}
+
+/// Rust `format!("{:?}", s)` for a string: quotes and the escapes Debug writes
+pub func lspRustDebugStr(s: string) -> string {
+    let n = len(s);
+    let mut out = vecNew<string>();
+    out = push<string>(out, "\"");
+    let mut start = 0;
+    let mut i = 0;
+    while (i < n) {
+        let c = byteAtUnchecked(s, i);
+        let mut rep = "";
+        if (c == 34) { rep = "\\\""; }
+        else if (c == 92) { rep = "\\\\"; }
+        else if (c == 10) { rep = "\\n"; }
+        else if (c == 13) { rep = "\\r"; }
+        else if (c == 9) { rep = "\\t"; }
+        else if (c == 0) { rep = "\\0"; }
+        else if (c < 32 || c == 127) { rep = "\\u{" + lspHexLower(c) + "}"; }
+        if (rep != "") {
+            out = push<string>(out, slice(s, start, i));
+            out = push<string>(out, rep);
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    out = push<string>(out, slice(s, start, n));
+    out = push<string>(out, "\"");
+    return joinParts(out, "");
+}
+
+func lspHexLower(v: int) -> string {
+    let digits = "0123456789abcdef";
+    if (v < 16) { return slice(digits, v, v + 1); }
+    return slice(digits, v / 16, v / 16 + 1) + slice(digits, v % 16, v % 16 + 1);
+}
+
+func lspTypeName(prog: AstProgram, typeId: int) -> string {
+    if (typeId < 0 || typeId >= veclen<TypeNode>(prog.types)) { return ""; }
+    return get<TypeNode>(prog.types, typeId).name;
+}
+
+func lspModuleName(prog: AstProgram, m: ModuleBlockNode) -> string {
+    if (!m.hasDecl) { return ""; }
+    let mut parts = vecNew<string>();
+    let mut i = 0;
+    while (i < m.declNameLen) {
+        parts = push<string>(parts, get<string>(prog.strPool, m.declNameStart + i));
+        i = i + 1;
+    }
+    return joinParts(parts, ".");
+}
+
+func lspDeclOf(prog: AstProgram, st: StmtNode, moduleName: string) -> LspDecl {
+    let mut kind = DECL_FUNC;
+    if (st.kind == STMT_STRUCT) { kind = DECL_STRUCT; }
+    if (st.kind == STMT_ENUM) { kind = DECL_ENUM; }
+    let mut sig = vecNew<string>();
+    let mut hasRet = false;
+    let mut retName = "";
+    if (st.kind == STMT_FUNC) {
+        let mut i = 0;
+        while (i < st.paramsLen) {
+            let pIdx = get<int>(prog.intPool, st.paramsStart + i);
+            sig = push<string>(sig, lspTypeName(prog, get<ParamNode>(prog.params, pIdx).typeId) + " " + get<ParamNode>(prog.params, pIdx).name);
+            i = i + 1;
+        }
+        if (st.typeId >= 0) {
+            hasRet = true;
+            retName = lspTypeName(prog, st.typeId);
+        }
+    }
+    return LspDecl {
+        uri: "",
+        kind: kind,
+        name: st.name,
+        line: st.span.line,
+        col: st.span.col,
+        paramSig: joinParts(sig, ", "),
+        paramLabels: joinParts(sig, "\n"),
+        paramCount: veclen<string>(sig),
+        hasRet: hasRet,
+        retName: retName,
+        moduleName: moduleName,
+    };
+}
+
+func lspErrorDecl(msg: string) -> Vec<LspDecl> {
+    let mut v = vecNew<LspDecl>();
+    v = push<LspDecl>(v, LspDecl { uri: "", kind: DECL_ERROR, name: msg, line: 0, col: 0, paramSig: "", paramLabels: "", paramCount: 0, hasRet: false, retName: "", moduleName: "" });
+    return v;
+}
+
+/// Lexes and parses text like Rust's CompilationPipeline::run_frontend and returns its top-level
+/// declarations in order. On failure it returns one DECL_ERROR entry whose name is the message the
+/// Rust server would put in its syntax_error diagnostic (not compared by the oracle: the Rust text
+/// comes from the Rust front end's own error types). A plain Vec of flat structs, because Stage 3
+/// does not free a Vec held in a struct (see the server).
+pub func lspParse(text: string) -> Vec<LspDecl> {
+    let lr = lexSource(text);
+    if (!lr.isOk) {
+        return lspErrorDecl("LexError([" + lspRustDebugStr(lr.errMsg) + "])");
+    }
+    let pr = parseTokens(lr.tokens);
+    if (!pr.isOk) {
+        return lspErrorDecl("ParseError([" + lspRustDebugStr(pr.errMsg) + "])");
+    }
+    let prog = pr.program;
+    let mut decls = vecNew<LspDecl>();
+    let nm = veclen<ModuleBlockNode>(prog.modules);
+    let mut mi = 0;
+    while (mi < nm) {
+        let m = get<ModuleBlockNode>(prog.modules, mi);
+        let mname = lspModuleName(prog, m);
+        let mut si = 0;
+        while (si < m.stmtsLen) {
+            let sid = get<int>(prog.intPool, m.stmtsStart + si);
+            let st = get<StmtNode>(prog.stmts, sid);
+            if (st.kind == STMT_FUNC || st.kind == STMT_STRUCT || st.kind == STMT_ENUM) {
+                decls = push<LspDecl>(decls, lspDeclOf(prog, st, mname));
+            }
+            si = si + 1;
+        }
+        mi = mi + 1;
+    }
+    return decls;
+}

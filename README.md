@@ -32,9 +32,9 @@ func start(text: string, name: string) -> Result<int, string> {
 
 ## What is in this repository
 
-This is the Salivo compiler, version 1.1.29, the first release of the 1.1 line. Kiln ships in every 1.1.29 installer: Windows x64, Linux x86-64 and arm64, and macOS Apple Silicon. The installers are in the [SDK repository](https://github.com/Serion89/Salivo).
+This is the Salivo compiler, version 1.2.31. Kiln ships in every installer: Windows x64, Linux x86-64 and arm64, and macOS Apple Silicon. The installers are in the [SDK repository](https://github.com/Serion89/Salivo).
 
- The production compiler (Stage 3) is written in Salivo and compiles itself; every change is checked by a bootstrap that must rebuild the compiler bit for bit. It has two backends: **LLVM**, and **Kiln**, our own code generator with our own PE, ELF and Mach-O linkers, which needs no LLVM at all. The repository also holds the Rust command-line tools (`sf`, `spm`, `salivofmt`, `salivolint`, `salivo-lsp`, `salivodoc`), a Rust compiler used to build the first bootstrap generation, the standard library (web, database, UI, desktop and game modules among them), the tests, the benchmarks and the VS Code extension.
+ The production compiler (Stage 3) is written in Salivo and compiles itself; every change is checked by a bootstrap that must rebuild the compiler bit for bit. It has two backends: **LLVM**, and **Kiln**, our own code generator with our own PE, ELF and Mach-O linkers, which needs no LLVM at all. The command-line tools that ship (`sf`, `spm`, `salivofmt`, `salivolint`, `salivo-lsp`, `salivodoc`) are written in Salivo too, in `tools/`. The repository also holds their older Rust versions, which developers use to run the bootstrap and to compare results, the standard library (web, database, UI, desktop and game modules among them), the tests, the benchmarks and the VS Code extension.
 
 ## Architecture
 
@@ -86,12 +86,14 @@ Kiln checks its own output (`kiln_check.sal`, `lir_verify.sal`) and can write a 
 | macOS x86-64 (Intel) | yes | no |
 | wasm32 (`--target wasm32`) | yes (needs clang and `wasm-ld`) | no, planned |
 
-## What is new in 1.1.29
+## What is new in 1.2.31
 
-- Kiln builds Windows x64 (PE), Linux x86-64 and arm64 (ELF, static musl) and macOS arm64 (Mach-O, ad-hoc signed) executables without LLVM. Select it with `SALIVO_BACKEND=kiln` or `--backend kiln`; LLVM stays the default.
-- Capability policies (`SALIVO_DENY`, `SALIVO_CAP_MANIFEST`), the resource Ledger and the machine-code certificate (`SALIVO_BUDGET`, `SALIVO_CERTIFY`) work on every Kiln target.
-- Breaking changes: a plain `let` is immutable (reassigning it, or writing a field through it, needs `let mut`); a struct literal must set every field; an enum may not declare a variant twice; shift amounts are masked by 63; every NaN prints `nan`; a stack overflow exits with code 134 and a message.
-- Details of the optimizer work and the fixes: [CHANGELOG.md](CHANGELOG.md).
+- `total func` marks a function that cannot panic, and the compiler checks every path in it.
+- `sf`, `spm`, `salivofmt`, `salivolint`, `salivodoc` and `salivo-lsp` are Salivo programs (`tools/`), built by the self-hosted compiler.
+- `sf check`, `sf build` and `sf run` report the same errors, with file, line and column, also inside packages.
+- The leak check (`scripts/leak_audit.py`) finds no leak in the test programs on either backend, and `scripts/fuzz_owners.py` tests ownership with generated programs.
+- New modules `salivo.std.toml` and `salivo.std.jsonrpc`; `tryGet`, `checkedDiv`, `checkedRem`, `wrappingAdd`, `wrappingSub`, `wrappingMul`.
+- All fixes: [CHANGELOG.md](CHANGELOG.md).
 
 ## Building from source
 
@@ -101,11 +103,12 @@ Prerequisites: Rust (stable) with `cargo`, the LLVM 16 libraries, Clang 14 or ne
 git clone https://github.com/Serion89/salivo-compiler.git
 cd salivo-compiler
 
-cargo build --release                                  # sf, spm, salivofmt, salivolint, salivo-lsp, salivodoc
-./target/release/sf bootstrap --clean --freeze --seed rust
+cargo build --release -p salivo_cli --bin sf
+SEED=$(bash scripts/ci_seed.sh target/seed | tail -n 1)   # only without an installed Salivo
+./target/release/sf bootstrap --clean --freeze --seed "$SEED"
 ```
 
-`sf bootstrap` builds the Stage 3 compiler in three generations (C1, C2, C3) and checks that C2 and C3 are identical. `--seed rust` builds C1 with the Rust compiler, which is what a machine with no Salivo installed needs; with an installed Stage 3 compiler, leave `--seed` out (or pass `--seed PATH`). The result is in `target/bootstrap/`. `python scripts/build_sdk.py --verify` packages everything into an installable SDK under `dist/`.
+`sf bootstrap` builds the Stage 3 compiler in three generations (C1, C2, C3) and checks that C2 and C3 are identical. C1 is built by an existing Stage 3 compiler: with Salivo installed, leave `--seed` out; without it, `scripts/ci_seed.sh` downloads the released 1.1.29 SDK (checked against its SHA-256) and prepares a seed from it. The result is in `target/bootstrap/`. `python scripts/build_sdk.py --salivo-tools --verify` builds the Salivo tools and packages everything into an installable SDK under `dist/`.
 
 Try it:
 
@@ -144,9 +147,10 @@ The runner pins one core, runs at high priority, interleaves the binaries and re
 compiler/stage3/             the self-hosted compiler; native/ is Kiln
 compiler/custom_backend_test/  Kiln test programs and tools
 compiler/stage1/, compiler/backend/, bootstrap/   further compiler stage sources written in Salivo
-crates/                      Rust compiler, runtime C sources, the sf and spm tools
+crates/                      Rust compiler, runtime C sources, older Rust versions of the tools
+tools/                       sf, spm, salivofmt, salivolint, salivodoc and salivo-lsp in Salivo
 std/                         standard library; std/runtime/ is compiled into programs
-lsp/, tooling/, package/     language server, formatter and linter, package manager sources
+lsp/, tooling/, package/     early sources of the language server, formatter, linter and package manager
 packages/, examples/, demos/ official packages and sample programs
 tests/                       language, standard library and runtime tests
 benchmarks/                  benchmark programs and run.py

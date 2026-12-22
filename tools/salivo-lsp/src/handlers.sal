@@ -1,0 +1,900 @@
+module salivolsp.handlers;
+
+// The server state and every request and notification that crates/salivo_cli/src/lsp.rs
+// dispatches (handle_request, handle_notification), with the same results.
+
+><salivo.std.collections::{Vec, vecNew, push, get, set, veclen, remove};
+><salivo.std.json::{Json, JSON_STRING, JSON_NUMBER, JSON_ARRAY, jsonGet, jsonStr, jsonRaw, jsonItems, jsonString, jsonParse};
+><salivo.std.text::{joinParts, byteAtUnchecked};
+><salivosyntax.config::{defaultConfig};
+><salivosyntax.formatter::{formatSource};
+><salivolsp.jsonw::{lspJsonStr, lspPos, lspRange, lspArray, lspOptStr, lspResponse, lspError, lspDiagnostic, lspPublishDiagnostics};
+><salivolsp.doc::{LspDecl, lspParse, DECL_FUNC, DECL_STRUCT, DECL_ENUM, DECL_ERROR};
+><salivolsp.lint::{lspLintDiagnostics, lspLoadLintConfig};
+><salivosyntax.linter::{LintConfig};
+
+/// One open document. Only scalars and strings: Stage 3 does not free a Vec held in a struct held in
+/// a Vec, so the declarations and Stage 3 diagnostics of every document live in flat Vecs of the
+/// server, each entry tagged with its document's uri.
+pub struct LspDoc {
+    string uri;
+    int version;
+    string text;
+    bool parsed;
+    bool ok;
+    string error;
+}
+
+/// One Stage 3 diagnostic last published for a document (JSON item)
+pub struct LspS3Diag {
+    string uri;
+    string diag;
+}
+
+/// Whether a document is open and parsed (its declarations come from lspDeclIdx)
+pub struct LspView {
+    bool isOk;
+}
+
+/// A debounced diagnostics run: publish for uri once the monotonic clock passes deadline (ns)
+pub struct LspPending {
+    string uri;
+    int deadline;
+}
+
+pub struct LspServer {
+    Vec<LspDoc> docs;
+    Vec<LspDecl> decls;
+    Vec<LspS3Diag> s3;
+    Vec<LspPending> pending;
+    /// Where lspPutDecl looks for a free slot first
+    int freeHint;
+    /// What the last notification did (NOTE_*). An int field, not a wrapper struct or a string:
+    /// the server keeps one owner, and an overwritten string field is not freed by Stage 3.
+    int noteAction;
+    /// salivolint.toml as read at startup
+    LintConfig lintCfg;
+}
+
+pub func lspNewServer() -> LspServer {
+    return LspServer { docs: vecNew<LspDoc>(), decls: vecNew<LspDecl>(), s3: vecNew<LspS3Diag>(), pending: vecNew<LspPending>(), freeHint: 0, noteAction: 0, lintCfg: lspLoadLintConfig() };
+}
+
+/// The debounce of didChange, as in the Rust server: 200 ms
+pub const LSP_DEBOUNCE_NS = 200000000;
+
+// ---------------------------------------------------------------------------------------------
+// JSON reading with serde_json's accessors (as_str, as_i64, as_u64)
+// ---------------------------------------------------------------------------------------------
+
+/// `v.as_str()`: Some for a JSON string only
+func lspIsStr(j: Json) -> bool { return j.kind == JSON_STRING; }
+
+/// Digits of an integer JSON number (optional '-'): what serde stores as i64 or u64, not f64
+func lspIntegerText(j: Json) -> bool {
+    if (j.kind != JSON_NUMBER) { return false; }
+    let raw = jsonRaw(j);
+    let n = len(raw);
+    let mut i = 0;
+    if (n > 0 && byteAtUnchecked(raw, 0) == 45) { i = 1; }
+    if (i >= n) { return false; }
+    while (i < n) {
+        let c = byteAtUnchecked(raw, i);
+        if (c < 48 || c > 57) { return false; }
+        i = i + 1;
+    }
+    return true;
+}
+
+/// Compares two decimal digit strings without leading zeros by value
+func lspDigitsLe(a: string, b: string) -> bool {
+    if (len(a) != len(b)) { return len(a) < len(b); }
+    return a <= b;
+}
+
+func lspStripZeros(d: string) -> string {
+    let n = len(d);
+    let mut i = 0;
+    while (i + 1 < n && byteAtUnchecked(d, i) == 48) { i = i + 1; }
+    return slice(d, i, n);
+}
+
+/// `v.as_i64().is_some()`
+func lspHasI64(j: Json) -> bool {
+    if (!lspIntegerText(j)) { return false; }
+    let raw = jsonRaw(j);
+    if (byteAtUnchecked(raw, 0) == 45) {
+        return lspDigitsLe(lspStripZeros(slice(raw, 1, len(raw))), "9223372036854775808");
+    }
+    return lspDigitsLe(lspStripZeros(raw), "9223372036854775807");
+}
+
+/// `v.as_i64()` value (callers check lspHasI64 first)
+func lspI64(j: Json) -> int {
+    return strint(jsonRaw(j));
+}
+
+/// The 1-based request line `position.line.as_u64().unwrap_or(0) + 1`; -1 when the line is too
+/// large to match any declaration
+func lspReqLine(params: Json) -> int {
+    let l = jsonGet(jsonGet(params, "position"), "line");
+    if (!lspIntegerText(l)) { return 1; }
+    let raw = jsonRaw(l);
+    if (byteAtUnchecked(raw, 0) == 45) { return 1; }
+    let d = lspStripZeros(raw);
+    if (!lspDigitsLe(d, "18446744073709551615")) { return 1; }
+    if (!lspDigitsLe(d, "9223372036854775806")) { return 0 - 1; }
+    return strint(d) + 1;
+}
+
+/// `params.textDocument.uri` as a string, or ""
+pub func lspUriOf(params: Json) -> string {
+    let u = jsonGet(jsonGet(params, "textDocument"), "uri");
+    if (lspIsStr(u)) { return lspJsonStr(u); }
+    return "";
+}
+
+// ---------------------------------------------------------------------------------------------
+// Documents
+// ---------------------------------------------------------------------------------------------
+
+pub func lspFindDoc(s: LspServer, uri: string) -> int {
+    let n = veclen<LspDoc>(s.docs);
+    let mut i = 0;
+    while (i < n) {
+        if (get<LspDoc>(s.docs, i).uri == uri) { return i; }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+/// An unused slot of the server's decls
+func lspFreeDecl() -> LspDecl {
+    return LspDecl { uri: "", kind: DECL_ERROR, name: "", line: 0, col: 0, paramSig: "", paramLabels: "", paramCount: 0, hasRet: false, retName: "", moduleName: "" };
+}
+
+/// Forgets what was derived from uri's old text. Its entries become free slots (uri "") that later
+/// documents reuse: replacing the Vec, or a Vec field, would leave the old buffer allocated under Stage 3.
+func lspForget(s: LspServer, uri: string) -> LspServer {
+    let n = veclen<LspDecl>(s.decls);
+    let mut i = 0;
+    while (i < n) {
+        if (get<LspDecl>(s.decls, i).uri == uri) { set<LspDecl>(s.decls, i, lspFreeDecl()); }
+        i = i + 1;
+    }
+    let n3 = veclen<LspS3Diag>(s.s3);
+    i = 0;
+    while (i < n3) {
+        if (get<LspS3Diag>(s.s3, i).uri == uri) { set<LspS3Diag>(s.s3, i, LspS3Diag { uri: "", diag: "" }); }
+        i = i + 1;
+    }
+    return s;
+}
+
+/// Stores e in the first free slot of decls at or after *from (returned as the new position), else
+/// appends it. Filling free slots in increasing order keeps each document's entries in source order.
+func lspPutDecl(s: LspServer, e: LspDecl) -> LspServer {
+    let n = veclen<LspDecl>(s.decls);
+    let mut i = s.freeHint;
+    while (i < n) {
+        if (get<LspDecl>(s.decls, i).uri == "") {
+            set<LspDecl>(s.decls, i, e);
+            s.freeHint = i + 1;
+            return s;
+        }
+        i = i + 1;
+    }
+    s.decls = push<LspDecl>(s.decls, e);
+    s.freeHint = n + 1;
+    return s;
+}
+
+func lspPutS3(s: LspServer, e: LspS3Diag) -> LspServer {
+    let n = veclen<LspS3Diag>(s.s3);
+    let mut i = 0;
+    while (i < n) {
+        if (get<LspS3Diag>(s.s3, i).uri == "") {
+            set<LspS3Diag>(s.s3, i, e);
+            return s;
+        }
+        i = i + 1;
+    }
+    s.s3 = push<LspS3Diag>(s.s3, e);
+    return s;
+}
+
+func lspStoreDoc(s: LspServer, d: LspDoc) -> LspServer {
+    let idx = lspFindDoc(s, d.uri);
+    if (idx >= 0) {
+        set<LspDoc>(s.docs, idx, d);
+    } else {
+        s.docs = push<LspDoc>(s.docs, d);
+    }
+    return s;
+}
+
+/// CompilerService::update_document: replaces the document (its cache is dropped) and strips one
+/// leading BOM. The text goes straight into the struct literal: binding it to a local first (or
+/// passing it through salivofmt's stripBom, which returns its argument) leaks one copy of the
+/// document per change under Stage 3.
+pub func lspUpdateDocument(s: LspServer, uri: string, version: int, text: string) -> LspServer {
+    s = lspForget(s, uri);
+    let n = len(text);
+    if (n >= 3 && byteAtUnchecked(text, 0) == 239 && byteAtUnchecked(text, 1) == 187 && byteAtUnchecked(text, 2) == 191) {
+        return lspStoreDoc(s, LspDoc { uri: uri, version: version, text: slice(text, 3, n), parsed: false, ok: false, error: "" });
+    }
+    return lspStoreDoc(s, LspDoc { uri: uri, version: version, text: text, parsed: false, ok: false, error: "" });
+}
+
+pub func lspRemoveDocument(s: LspServer, uri: string) -> LspServer {
+    let idx = lspFindDoc(s, uri);
+    if (idx >= 0) {
+        s.docs = remove<LspDoc>(s.docs, idx);
+    }
+    s = lspForget(s, uri);
+    return s;
+}
+
+/// ensure_parsed: parse once per change
+pub func lspEnsureParsed(s: LspServer, idx: int) -> LspServer {
+    let mut d = get<LspDoc>(s.docs, idx);
+    if (d.parsed) { return s; }
+    let found = lspParse(d.text);
+    let nf = veclen<LspDecl>(found);
+    d.parsed = true;
+    d.ok = true;
+    if (nf == 1 && get<LspDecl>(found, 0).kind == DECL_ERROR) {
+        d.ok = false;
+        d.error = get<LspDecl>(found, 0).name;
+    } else {
+        s.freeHint = 0;
+        let mut i = 0;
+        while (i < nf) {
+            let mut e = get<LspDecl>(found, i);
+            e.uri = d.uri;
+            s = lspPutDecl(s, e);
+            i = i + 1;
+        }
+    }
+    set<LspDoc>(s.docs, idx, d);
+    return s;
+}
+
+pub func lspEnsureAllParsed(s: LspServer) -> LspServer {
+    let n = veclen<LspDoc>(s.docs);
+    let mut i = 0;
+    while (i < n) {
+        s = lspEnsureParsed(s, i);
+        i = i + 1;
+    }
+    return s;
+}
+
+/// Whether the document at uri is open and parsed
+func lspProgramOf(s: LspServer, uri: string) -> LspView {
+    let idx = lspFindDoc(s, uri);
+    if (idx < 0 || !get<LspDoc>(s.docs, idx).ok) { return LspView { isOk: false }; }
+    return LspView { isOk: true };
+}
+
+/// Positions in decls of uri's declarations, in source order
+func lspDeclIdx(s: LspServer, uri: string) -> Vec<int> {
+    let mut out = vecNew<int>();
+    let n = veclen<LspDecl>(s.decls);
+    let mut i = 0;
+    while (i < n) {
+        if (get<LspDecl>(s.decls, i).uri == uri) { out = push<int>(out, i); }
+        i = i + 1;
+    }
+    return out;
+}
+
+/// `text.lines().count()`
+pub func lspLineCount(text: string) -> int {
+    let n = len(text);
+    if (n == 0) { return 0; }
+    let mut count = 0;
+    let mut i = 0;
+    while (i < n) {
+        if (byteAtUnchecked(text, i) == 10) { count = count + 1; }
+        i = i + 1;
+    }
+    if (byteAtUnchecked(text, n - 1) != 10) { count = count + 1; }
+    return count;
+}
+
+func lspSat1(v: int) -> int {
+    if (v <= 0) { return 0; }
+    return v - 1;
+}
+
+func lspParamSig(d: LspDecl) -> string {
+    return d.paramSig;
+}
+
+/// The (line, 0)-(line, 20) range the Rust server gives symbols
+func lspLineRange20(line: int) -> string {
+    return lspRange(line, 0, line, 20);
+}
+
+/// The range of a function's name as the Rust server computes it: from column - 1 to
+/// column + name length in bytes
+func lspNameRange(d: LspDecl) -> string {
+    let line = lspSat1(d.line);
+    return lspRange(line, lspSat1(d.col), line, d.col + len(d.name));
+}
+
+// ---------------------------------------------------------------------------------------------
+// Diagnostics
+// ---------------------------------------------------------------------------------------------
+
+/// The diagnostics publish_diagnostics computes without Stage 3: the syntax error, or the lints
+pub func lspBaseDiagnostics(s: LspServer, idx: int) -> Vec<string> {
+    let mut out = vecNew<string>();
+    if (!get<LspDoc>(s.docs, idx).ok) {
+        out = push<string>(out, lspDiagnostic(0, 0, 10, 1, "syntax_error", "salivoc", get<LspDoc>(s.docs, idx).error));
+        return out;
+    }
+    return lspLintDiagnostics(s.lintCfg, get<LspDoc>(s.docs, idx).uri, get<LspDoc>(s.docs, idx).text);
+}
+
+/// publish_diagnostics: the notification, or "" when the document is not open. The caller parses
+/// the document first (lspEnsureParsed) and keeps the server it returns: a struct that owns Vecs
+/// is a value, so parsing here would change a copy and be lost.
+pub func lspPublish(s: LspServer, uri: string) -> string {
+    let idx = lspFindDoc(s, uri);
+    if (idx < 0) { return ""; }
+    let mut diags = lspBaseDiagnostics(s, idx);
+    let n3 = veclen<LspS3Diag>(s.s3);
+    let mut i = 0;
+    while (i < n3) {
+        if (get<LspS3Diag>(s.s3, i).uri == uri) { diags = push<string>(diags, get<LspS3Diag>(s.s3, i).diag); }
+        i = i + 1;
+    }
+    return lspPublishDiagnostics(uri, diags);
+}
+
+/// Records Stage 3's diagnostics for uri. noteAction becomes 1 when the published set changes (so it
+/// is sent again), else 0.
+pub func lspSetStage3(s: LspServer, uri: string, diags: Vec<string>) -> LspServer {
+    s.noteAction = 0;
+    if (lspFindDoc(s, uri) < 0) { return s; }
+    let n = veclen<LspS3Diag>(s.s3);
+    let mut had = 0;
+    let mut i = 0;
+    while (i < n) {
+        if (get<LspS3Diag>(s.s3, i).uri == uri) { had = had + 1; }
+        i = i + 1;
+    }
+    i = 0;
+    while (i < n) {
+        if (get<LspS3Diag>(s.s3, i).uri == uri) { set<LspS3Diag>(s.s3, i, LspS3Diag { uri: "", diag: "" }); }
+        i = i + 1;
+    }
+    let nd = veclen<string>(diags);
+    i = 0;
+    while (i < nd) {
+        s = lspPutS3(s, LspS3Diag { uri: uri, diag: get<string>(diags, i) });
+        i = i + 1;
+    }
+    if (had > 0 || nd > 0) { s.noteAction = 1; }
+    return s;
+}
+
+pub func lspAddPending(s: LspServer, uri: string, deadline: int) -> LspServer {
+    let n = veclen<LspPending>(s.pending);
+    let mut i = 0;
+    while (i < n) {
+        if (get<LspPending>(s.pending, i).uri == uri) {
+            set<LspPending>(s.pending, i, LspPending { uri: uri, deadline: deadline });
+            return s;
+        }
+        i = i + 1;
+    }
+    s.pending = push<LspPending>(s.pending, LspPending { uri: uri, deadline: deadline });
+    return s;
+}
+
+/// next_diagnostics_deadline: the earliest deadline, or -1 when nothing is pending
+pub func lspNextDeadline(s: LspServer) -> int {
+    let n = veclen<LspPending>(s.pending);
+    let mut best = 0 - 1;
+    let mut i = 0;
+    while (i < n) {
+        let t = get<LspPending>(s.pending, i).deadline;
+        if (best < 0 || t < best) { best = t; }
+        i = i + 1;
+    }
+    return best;
+}
+
+/// The uris whose deadline has passed. lspDropDue then takes them off the pending list.
+pub func lspTakeDue(s: LspServer, now: int) -> Vec<string> {
+    let mut due = vecNew<string>();
+    let n = veclen<LspPending>(s.pending);
+    let mut i = 0;
+    while (i < n) {
+        let p = get<LspPending>(s.pending, i);
+        if (p.deadline <= now) { due = push<string>(due, p.uri); }
+        i = i + 1;
+    }
+    return due;
+}
+
+/// The pending list without the entries whose deadline has passed
+pub func lspDropDue(s: LspServer, now: int) -> LspServer {
+    let mut keep = vecNew<LspPending>();
+    let n = veclen<LspPending>(s.pending);
+    let mut i = 0;
+    while (i < n) {
+        let p = get<LspPending>(s.pending, i);
+        if (p.deadline > now) { keep = push<LspPending>(keep, p); }
+        i = i + 1;
+    }
+    s.pending = keep;
+    return s;
+}
+
+pub func lspDropPendingList(s: LspServer, keep: Vec<LspPending>) -> LspServer {
+    s.pending = keep;
+    return s;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Requests
+// ---------------------------------------------------------------------------------------------
+
+func lspInitializeResult() -> string {
+    return "{\"capabilities\":{"
+        + "\"textDocumentSync\":1,"
+        + "\"hoverProvider\":true,"
+        + "\"definitionProvider\":true,"
+        + "\"referencesProvider\":true,"
+        + "\"completionProvider\":{\"triggerCharacters\":[\".\",\":\"]},"
+        + "\"signatureHelpProvider\":{\"triggerCharacters\":[\"(\",\",\"]},"
+        + "\"semanticTokensProvider\":{\"legend\":{\"tokenTypes\":[\"keyword\",\"type\",\"struct\",\"enum\",\"function\",\"variable\",\"parameter\",\"property\",\"constant\",\"string\",\"number\",\"operator\"],\"tokenModifiers\":[\"readonly\",\"static\",\"mutable\"]},\"full\":true},"
+        + "\"inlayHintProvider\":true,"
+        + "\"renameProvider\":true,"
+        + "\"codeActionProvider\":true,"
+        + "\"foldingRangeProvider\":true,"
+        + "\"selectionRangeProvider\":true,"
+        + "\"documentSymbolProvider\":true,"
+        + "\"workspaceSymbolProvider\":true,"
+        + "\"documentFormattingProvider\":true,"
+        + "\"callHierarchyProvider\":true,"
+        + "\"typeHierarchyProvider\":true"
+        + "},\"serverInfo\":{\"name\":\"salivo-lsp\",\"version\":\"1.0.0\"}}";
+}
+
+func lspCompletionItem(label: string, kind: int, detail: string, insertText: string, fmt: int) -> string {
+    return "{\"label\":" + jsonString(label) + ",\"kind\":" + intstr(kind) + ",\"detail\":" + jsonString(detail)
+        + ",\"documentation\":null,\"insert_text\":" + jsonString(insertText) + ",\"insert_text_format\":" + intstr(fmt) + "}";
+}
+
+func lspHandleCompletion(s: LspServer, params: Json) -> string {
+    let uri = lspUriOf(params);
+    let mut items = vecNew<string>();
+    let keywords = "func let if else while for struct enum trait impl pub return match async await const import module";
+    let kws = lspWords(keywords);
+    let nk = veclen<string>(kws);
+    let mut i = 0;
+    while (i < nk) {
+        let kw = get<string>(kws, i);
+        items = push<string>(items, lspCompletionItem(kw, 14, "Keyword", kw, 1));
+        i = i + 1;
+    }
+    let tys = lspWords("int bool string void");
+    let nt = veclen<string>(tys);
+    i = 0;
+    while (i < nt) {
+        let ty = get<string>(tys, i);
+        items = push<string>(items, lspCompletionItem(ty, 7, "Primitive Type", ty, 1));
+        i = i + 1;
+    }
+    let prog = lspProgramOf(s, uri);
+    let idx = lspDeclIdx(s, uri);
+    if (prog.isOk) {
+        let nd = veclen<int>(idx);
+        i = 0;
+        while (i < nd) {
+            let d = get<LspDecl>(s.decls, get<int>(idx, i));
+            if (d.kind == DECL_FUNC) {
+                items = push<string>(items, lspCompletionItem(d.name, 3, "Function", d.name + "($1)", 2));
+            } else if (d.kind == DECL_STRUCT) {
+                items = push<string>(items, lspCompletionItem(d.name, 22, "Struct", d.name, 1));
+            } else if (d.kind == DECL_ENUM) {
+                items = push<string>(items, lspCompletionItem(d.name, 13, "Enum", d.name, 1));
+            }
+            i = i + 1;
+        }
+    }
+    return lspArray(items);
+}
+
+func lspWords(s: string) -> Vec<string> {
+    let mut out = vecNew<string>();
+    let n = len(s);
+    let mut start = 0;
+    let mut i = 0;
+    while (i <= n) {
+        if (i == n || byteAtUnchecked(s, i) == 32) {
+            if (i > start) { out = push<string>(out, slice(s, start, i)); }
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+/// The first top-level function whose span starts on the requested line
+func lspFuncAtLine(s: LspServer, prog: LspView, idx: Vec<int>, reqLine: int) -> int {
+    if (!prog.isOk) { return 0 - 1; }
+    let nd = veclen<int>(idx);
+    let mut i = 0;
+    while (i < nd) {
+        let d = get<LspDecl>(s.decls, get<int>(idx, i));
+        if (d.kind == DECL_FUNC && d.line == reqLine) { return i; }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+func lspHandleSignatureHelp(s: LspServer, params: Json) -> string {
+    let prog = lspProgramOf(s, lspUriOf(params));
+    let idx = lspDeclIdx(s, lspUriOf(params));
+    let fi = lspFuncAtLine(s, prog, idx, lspReqLine(params));
+    if (fi < 0) { return "null"; }
+    let d = get<LspDecl>(s.decls, get<int>(idx, fi));
+    let mut pinfo = vecNew<string>();
+    if (d.paramCount > 0) {
+        let labels = d.paramLabels;
+        let n = len(labels);
+        let mut st = 0;
+        let mut i = 0;
+        while (i <= n) {
+            if (i == n || byteAtUnchecked(labels, i) == 10) {
+                pinfo = push<string>(pinfo, "{\"label\":" + jsonString(slice(labels, st, i)) + ",\"documentation\":null}");
+                st = i + 1;
+            }
+            i = i + 1;
+        }
+    }
+    let label = "func " + d.name + "(" + lspParamSig(d) + ")";
+    return "{\"signatures\":[{\"label\":" + jsonString(label) + ",\"documentation\":\"Function parameter signature\",\"parameters\":"
+        + lspArray(pinfo) + "}],\"active_signature\":0,\"active_parameter\":0}";
+}
+
+func lspHandleSemanticTokens(s: LspServer, params: Json) -> string {
+    let prog = lspProgramOf(s, lspUriOf(params));
+    let idx = lspDeclIdx(s, lspUriOf(params));
+    let mut data = vecNew<string>();
+    if (prog.isOk) {
+        let mut prevLine = 0;
+        let mut prevCol = 0;
+        let nd = veclen<int>(idx);
+        let mut i = 0;
+        while (i < nd) {
+            let d = get<LspDecl>(s.decls, get<int>(idx, i));
+            if (d.kind == DECL_FUNC) {
+                let line = lspSat1(d.line);
+                let col = lspSat1(d.col);
+                let deltaLine = line - prevLine;
+                let mut deltaCol = col;
+                if (deltaLine == 0) {
+                    deltaCol = col - prevCol;
+                    if (deltaCol < 0) { deltaCol = 0; }
+                }
+                data = push<string>(data, intstr(deltaLine));
+                data = push<string>(data, intstr(deltaCol));
+                data = push<string>(data, intstr(len(d.name)));
+                data = push<string>(data, "4");
+                data = push<string>(data, "0");
+                prevLine = line;
+                prevCol = col;
+            }
+            i = i + 1;
+        }
+    }
+    return "{\"data\":" + lspArray(data) + "}";
+}
+
+func lspHandleInlayHints(s: LspServer, params: Json) -> string {
+    let prog = lspProgramOf(s, lspUriOf(params));
+    let idx = lspDeclIdx(s, lspUriOf(params));
+    let mut hints = vecNew<string>();
+    if (prog.isOk) {
+        let nd = veclen<int>(idx);
+        let mut i = 0;
+        while (i < nd) {
+            let d = get<LspDecl>(s.decls, get<int>(idx, i));
+            if (d.kind == DECL_FUNC) {
+                let mut ret = "void";
+                if (d.hasRet) { ret = d.retName; }
+                hints = push<string>(hints, "{\"position\":" + lspPos(lspSat1(d.line), d.col + len(d.name))
+                    + ",\"label\":" + jsonString(" -> " + ret) + ",\"kind\":1}");
+            }
+            i = i + 1;
+        }
+    }
+    return lspArray(hints);
+}
+
+func lspHandleRename(s: LspServer, params: Json) -> string {
+    let uri = lspUriOf(params);
+    let nn = jsonGet(params, "newName");
+    let mut newName = "renamed_symbol";
+    if (lspIsStr(nn)) { newName = lspJsonStr(nn); }
+    let reqLine = lspReqLine(params);
+    let prog = lspProgramOf(s, uri);
+    let idx = lspDeclIdx(s, uri);
+    let mut edits = vecNew<string>();
+    if (prog.isOk) {
+        let nd = veclen<int>(idx);
+        let mut i = 0;
+        while (i < nd) {
+            let d = get<LspDecl>(s.decls, get<int>(idx, i));
+            if (d.kind == DECL_FUNC && d.line == reqLine) {
+                edits = push<string>(edits, "{\"range\":" + lspNameRange(d) + ",\"new_text\":" + jsonString(newName) + "}");
+            }
+            i = i + 1;
+        }
+    }
+    return "{\"changes\":{" + jsonString(uri) + ":" + lspArray(edits) + "}}";
+}
+
+/// The single whole-document edit salivofmt produces, or "" when formatting fails
+func lspFormatEdit(s: LspServer, uri: string) -> string {
+    let idx = lspFindDoc(s, uri);
+    if (idx < 0) { return ""; }
+    let text = get<LspDoc>(s.docs, idx).text;
+    let fr = formatSource(text, defaultConfig());
+    if (!fr.is_ok) { return ""; }
+    return "{\"range\":" + lspRange(0, 0, lspLineCount(text), 0) + ",\"new_text\":" + jsonString(fr.value) + "}";
+}
+
+func lspHandleCodeAction(s: LspServer, params: Json) -> string {
+    let uri = lspUriOf(params);
+    let edit = lspFormatEdit(s, uri);
+    if (edit == "") { return "[]"; }
+    return "[{\"title\":\"Format Document (salivofmt)\",\"kind\":\"source.fixAll\",\"edit\":{\"changes\":{" + jsonString(uri) + ":[" + edit + "]}}}]";
+}
+
+func lspHandleFormatting(s: LspServer, params: Json) -> string {
+    let edit = lspFormatEdit(s, lspUriOf(params));
+    if (edit == "") { return "[]"; }
+    return "[" + edit + "]";
+}
+
+func lspHandleFoldingRange(s: LspServer, params: Json) -> string {
+    let prog = lspProgramOf(s, lspUriOf(params));
+    let idx = lspDeclIdx(s, lspUriOf(params));
+    let mut out = vecNew<string>();
+    if (prog.isOk) {
+        let nd = veclen<int>(idx);
+        let mut i = 0;
+        while (i < nd) {
+            let d = get<LspDecl>(s.decls, get<int>(idx, i));
+            if (d.kind == DECL_FUNC) {
+                let start = lspSat1(d.line);
+                out = push<string>(out, "{\"start_line\":" + intstr(start) + ",\"end_line\":" + intstr(start + 5) + ",\"kind\":\"region\"}");
+            }
+            i = i + 1;
+        }
+    }
+    return lspArray(out);
+}
+
+func lspHandleSelectionRange(s: LspServer, params: Json) -> string {
+    let idx = lspFindDoc(s, lspUriOf(params));
+    if (idx < 0) { return "[]"; }
+    let lc = lspLineCount(get<LspDoc>(s.docs, idx).text);
+    return "[{\"range\":" + lspRange(0, 0, lc, 0) + ",\"parent\":null}]";
+}
+
+func lspHandleHover(s: LspServer, params: Json) -> string {
+    let prog = lspProgramOf(s, lspUriOf(params));
+    let idx = lspDeclIdx(s, lspUriOf(params));
+    let reqLine = lspReqLine(params);
+    if (!prog.isOk) { return "null"; }
+    let nd = veclen<int>(idx);
+    let mut i = 0;
+    while (i < nd) {
+        let d = get<LspDecl>(s.decls, get<int>(idx, i));
+        if (d.line == reqLine && d.kind == DECL_FUNC) {
+            let mut ret = "";
+            if (d.hasRet) { ret = " -> " + d.retName; }
+            let md = "```salivo\nfunc " + d.name + "(" + lspParamSig(d) + ")" + ret + "\n```\n\n*Function declaration in module `" + d.moduleName + "`*";
+            return "{\"contents\":{\"kind\":\"markdown\",\"value\":" + jsonString(md) + "}}";
+        }
+        if (d.line == reqLine && d.kind == DECL_STRUCT) {
+            let md = "```salivo\nstruct " + d.name + " { ... }\n```\n\n*Struct definition in module `" + d.moduleName + "`*";
+            return "{\"contents\":{\"kind\":\"markdown\",\"value\":" + jsonString(md) + "}}";
+        }
+        i = i + 1;
+    }
+    return "null";
+}
+
+func lspHandleDefinition(s: LspServer, params: Json) -> string {
+    let uri = lspUriOf(params);
+    let prog = lspProgramOf(s, uri);
+    let idx = lspDeclIdx(s, uri);
+    let fi = lspFuncAtLine(s, prog, idx, lspReqLine(params));
+    if (fi < 0) { return "null"; }
+    return "{\"uri\":" + jsonString(uri) + ",\"range\":" + lspNameRange(get<LspDecl>(s.decls, get<int>(idx, fi))) + "}";
+}
+
+func lspHandleReferences(s: LspServer, params: Json) -> string {
+    let uri = lspUriOf(params);
+    let prog = lspProgramOf(s, uri);
+    let idx = lspDeclIdx(s, uri);
+    let mut locs = vecNew<string>();
+    if (prog.isOk) {
+        let nd = veclen<int>(idx);
+        let mut i = 0;
+        while (i < nd) {
+            let d = get<LspDecl>(s.decls, get<int>(idx, i));
+            if (d.kind == DECL_FUNC) {
+                locs = push<string>(locs, "{\"uri\":" + jsonString(uri) + ",\"range\":" + lspNameRange(d) + "}");
+            }
+            i = i + 1;
+        }
+    }
+    return lspArray(locs);
+}
+
+func lspHandleDocumentSymbol(s: LspServer, params: Json) -> string {
+    let prog = lspProgramOf(s, lspUriOf(params));
+    let idx = lspDeclIdx(s, lspUriOf(params));
+    let mut out = vecNew<string>();
+    if (prog.isOk) {
+        let nd = veclen<int>(idx);
+        let mut i = 0;
+        while (i < nd) {
+            let d = get<LspDecl>(s.decls, get<int>(idx, i));
+            let mut kind = 0;
+            if (d.kind == DECL_FUNC) { kind = 12; }
+            if (d.kind == DECL_STRUCT) { kind = 23; }
+            if (kind != 0) {
+                let r = lspLineRange20(lspSat1(d.line));
+                out = push<string>(out, "{\"name\":" + jsonString(d.name) + ",\"kind\":" + intstr(kind) + ",\"range\":" + r + ",\"selection_range\":" + r + ",\"children\":null}");
+            }
+            i = i + 1;
+        }
+    }
+    return lspArray(out);
+}
+
+func lspHandleWorkspaceSymbol(s: LspServer) -> string {
+    let mut out = vecNew<string>();
+    let ndocs = veclen<LspDoc>(s.docs);
+    let mut di = 0;
+    while (di < ndocs) {
+        let duri = get<LspDoc>(s.docs, di).uri;
+        let prog = lspProgramOf(s, duri);
+    let idx = lspDeclIdx(s, duri);
+        if (prog.isOk) {
+            let nd = veclen<int>(idx);
+            let mut i = 0;
+            while (i < nd) {
+                let d = get<LspDecl>(s.decls, get<int>(idx, i));
+                if (d.kind == DECL_FUNC) {
+                    out = push<string>(out, "{\"name\":" + jsonString(d.name) + ",\"kind\":12,\"location\":{\"uri\":" + jsonString(duri) + ",\"range\":" + lspLineRange20(lspSat1(d.line)) + "}}");
+                }
+                i = i + 1;
+            }
+        }
+        di = di + 1;
+    }
+    return lspArray(out);
+}
+
+/// prepareCallHierarchy (functions, kind 12) and prepareTypeHierarchy (structs, kind 23)
+func lspHandlePrepareHierarchy(s: LspServer, params: Json, declKind: int, symKind: int) -> string {
+    let uri = lspUriOf(params);
+    let prog = lspProgramOf(s, uri);
+    let idx = lspDeclIdx(s, uri);
+    let mut out = vecNew<string>();
+    if (prog.isOk) {
+        let nd = veclen<int>(idx);
+        let mut i = 0;
+        while (i < nd) {
+            let d = get<LspDecl>(s.decls, get<int>(idx, i));
+            if (d.kind == declKind) {
+                let r = lspLineRange20(lspSat1(d.line));
+                out = push<string>(out, "{\"name\":" + jsonString(d.name) + ",\"kind\":" + intstr(symKind) + ",\"uri\":" + jsonString(uri) + ",\"range\":" + r + ",\"selectionRange\":" + r + "}");
+            }
+            i = i + 1;
+        }
+    }
+    return lspArray(out);
+}
+
+/// handle_request: the response text for one request. The caller runs lspEnsureAllParsed first and
+/// keeps its result (see lspPublish).
+pub func lspHandleRequest(s: LspServer, idRaw: string, method: string, params: Json) -> string {
+    if (method == "initialize") { return lspResponse(idRaw, lspInitializeResult()); }
+    if (method == "shutdown") { return lspResponse(idRaw, "null"); }
+    if (method == "textDocument/hover") { return lspResponse(idRaw, lspHandleHover(s, params)); }
+    if (method == "textDocument/definition") { return lspResponse(idRaw, lspHandleDefinition(s, params)); }
+    if (method == "textDocument/references") { return lspResponse(idRaw, lspHandleReferences(s, params)); }
+    if (method == "textDocument/completion") { return lspResponse(idRaw, lspHandleCompletion(s, params)); }
+    if (method == "textDocument/signatureHelp") { return lspResponse(idRaw, lspHandleSignatureHelp(s, params)); }
+    if (method == "textDocument/semanticTokens/full") { return lspResponse(idRaw, lspHandleSemanticTokens(s, params)); }
+    if (method == "textDocument/inlayHint") { return lspResponse(idRaw, lspHandleInlayHints(s, params)); }
+    if (method == "textDocument/rename") { return lspResponse(idRaw, lspHandleRename(s, params)); }
+    if (method == "textDocument/codeAction") { return lspResponse(idRaw, lspHandleCodeAction(s, params)); }
+    if (method == "textDocument/foldingRange") { return lspResponse(idRaw, lspHandleFoldingRange(s, params)); }
+    if (method == "textDocument/selectionRange") { return lspResponse(idRaw, lspHandleSelectionRange(s, params)); }
+    if (method == "textDocument/documentSymbol") { return lspResponse(idRaw, lspHandleDocumentSymbol(s, params)); }
+    if (method == "workspace/symbol") { return lspResponse(idRaw, lspHandleWorkspaceSymbol(s)); }
+    if (method == "textDocument/formatting") { return lspResponse(idRaw, lspHandleFormatting(s, params)); }
+    if (method == "textDocument/prepareCallHierarchy") { return lspResponse(idRaw, lspHandlePrepareHierarchy(s, params, DECL_FUNC, 12)); }
+    if (method == "callHierarchy/incomingCalls") { return lspResponse(idRaw, "[]"); }
+    if (method == "callHierarchy/outgoingCalls") { return lspResponse(idRaw, "[]"); }
+    if (method == "textDocument/prepareTypeHierarchy") { return lspResponse(idRaw, lspHandlePrepareHierarchy(s, params, DECL_STRUCT, 23)); }
+    if (method == "typeHierarchy/supertypes") { return lspResponse(idRaw, "[]"); }
+    if (method == "typeHierarchy/subtypes") { return lspResponse(idRaw, "[]"); }
+    return lspError(idRaw, 0 - 32601, "Method not found");
+}
+
+// ---------------------------------------------------------------------------------------------
+// Notifications
+// ---------------------------------------------------------------------------------------------
+
+pub const NOTE_NONE = 0;
+pub const NOTE_OPENED = 1;
+pub const NOTE_CHANGED = 2;
+pub const NOTE_CLOSED = 3;
+
+func lspNoted(s: LspServer, action: int) -> LspServer {
+    s.noteAction = action;
+    return s;
+}
+
+/// handle_notification. now is the monotonic clock in ns (for the didChange debounce). What it
+/// did is in s.noteAction; for NOTE_OPENED the caller publishes the document's diagnostics, as
+/// the Rust handler returns publish_diagnostics.
+pub func lspHandleNotification(s: LspServer, method: string, params: Json, now: int) -> LspServer {
+    s = lspNoted(s, NOTE_NONE);
+    if (method == "textDocument/didOpen") {
+        let doc = jsonGet(params, "textDocument");
+        let u = jsonGet(doc, "uri");
+        let v = jsonGet(doc, "version");
+        let t = jsonGet(doc, "text");
+        if (!lspIsStr(u) || !lspHasI64(v) || !lspIsStr(t)) { return s; }
+        let uri = lspJsonStr(u);
+        let text = lspJsonStr(t);
+        let version = lspI64(v);
+        s = lspUpdateDocument(s, uri, version, text);
+        return lspNoted(s, NOTE_OPENED);
+    }
+    if (method == "textDocument/didChange") {
+        let doc = jsonGet(params, "textDocument");
+        let u = jsonGet(doc, "uri");
+        let v = jsonGet(doc, "version");
+        if (!lspIsStr(u) || !lspHasI64(v)) { return s; }
+        let changes = jsonGet(params, "contentChanges");
+        if (changes.kind != JSON_ARRAY) { return s; }
+        let items = jsonItems(changes);
+        let nc = veclen<Json>(items);
+        if (nc == 0) { return s; }
+        let t = jsonGet(get<Json>(items, nc - 1), "text");
+        if (!lspIsStr(t)) { return s; }
+        let uri = lspJsonStr(u);
+        let text = lspJsonStr(t);
+        let version = lspI64(v);
+        s = lspUpdateDocument(s, uri, version, text);
+        s = lspAddPending(s, uri, now + LSP_DEBOUNCE_NS);
+        return lspNoted(s, NOTE_CHANGED);
+    }
+    if (method == "textDocument/didClose") {
+        let u = jsonGet(jsonGet(params, "textDocument"), "uri");
+        if (lspIsStr(u)) {
+            let uri = lspJsonStr(u);
+            s = lspRemoveDocument(s, uri);
+            return lspNoted(s, NOTE_CLOSED);
+        }
+    }
+    return s;
+}

@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: FSL-1.1-ALv2
+#[path = "common/stage3_compiler.rs"]
+mod stage3_compiler;
 use salivo_cli::archive::{ArchiveFile, PackageArchive};
 use salivo_cli::registry_http_client::RegistryHttpClient;
 use salivo_cli::registry_server::{
@@ -1328,6 +1330,7 @@ fn test_08_concurrency_and_stress_testing() {
 
 #[test]
 fn test_09_clean_environment_e2e_workflow() {
+    stage3_compiler::ensure();
     let _lock = STAGE_34_6_MUTEX.lock().unwrap_or_else(|p| p.into_inner());
     let (tmp_dir, port, _running) = setup_env("test_09_e2e");
     let reg_url = format!("http://127.0.0.1:{}", port);

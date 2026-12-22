@@ -43,6 +43,7 @@ NEGATIVE = {
     "neg_field_write": "a field of 'p' is assigned here but 'p' is declared immutable",
     "neg_missing_field": "struct literal 'Pair' is missing field 'b'",
     "neg_dup_variant": "duplicate variant 'Red' in enum 'Color'",
+    "neg_recursive_instantiation": "recursive instantiation never terminates",
 }
 
 

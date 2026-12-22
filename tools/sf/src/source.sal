@@ -1,0 +1,429 @@
+module sf.source;
+
+// Reading Salivo sources the way the Rust sf did before handing them to Stage 3: the `><` header imports of a file,
+// whether it declares its module, the modules of its own package that a single file imports, a package's files
+// joined into one source, and the line map from that joined source back to each file.
+
+><salivo.std.collections::{Vec, vecNew, push, get, veclen};
+><salivo.std.text::{byteAtUnchecked, findFrom, isAlnum, isSpace};
+><salivo.std.toml::{TomlDoc, TomlVal, tomlParse, tomlFindTable1, tomlGetStr, tomlGetVal, tomlTableKeys, tomlInlineGet, tomlTableCount, tomlTablePath, tomlTableIsArray, TOML_STR, TOML_INLINE};
+><sf.util::{sfLines, sfDisplayPath, sfJoin, sfParent, sfStem, sfBase, sfIsFile, sfIsDir, sfReadSource, sfRead, sfListDir, sfContains, sfLineCount, sfSort};
+><sf.driver::{SfLineMap, sfMapNew, sfMapAdd};
+
+/// Index of the first byte c in s at or after from, -1 when absent
+func srcFindByte(s: string, c: int, from: int) -> int {
+    let n = len(s);
+    let mut i = from;
+    while (i < n) {
+        if (byteAtUnchecked(s, i) == c) { return i; }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+/// A line with its /* */ and // comments removed; inBlock carries an unclosed /* into the next line
+struct SrcCleaned {
+    string code;
+    bool inBlock;
+}
+
+func srcCleanLine(line: string, inBlock0: bool) -> SrcCleaned {
+    let mut rest = line;
+    let mut inBlock = inBlock0;
+    if (inBlock) {
+        let e = findFrom(rest, "*/", 0);
+        if (e < 0) { return SrcCleaned { code: "", inBlock: true }; }
+        rest = slice(rest, e + 2, len(rest));
+        inBlock = false;
+    }
+    let mut cleaned = "";
+    while (true) {
+        let st = findFrom(rest, "/*", 0);
+        if (st < 0) { break; }
+        cleaned = cleaned + slice(rest, 0, st);
+        let e = findFrom(rest, "*/", st + 2);
+        if (e < 0) {
+            inBlock = true;
+            rest = "";
+            break;
+        }
+        rest = slice(rest, e + 2, len(rest));
+    }
+    cleaned = cleaned + rest;
+    let c = findFrom(cleaned, "//", 0);
+    if (c >= 0) { cleaned = slice(cleaned, 0, c); }
+    return SrcCleaned { code: cleaned, inBlock: inBlock };
+}
+
+/// The lines of s as Rust's str::lines splits them ('\n', a '\r' before it dropped)
+func srcRustLines(s: string) -> Vec<string> {
+    return sfLines(s);
+}
+
+/// The module names of every `><` header import in source (extract_header_imports)
+pub func sfHeaderImports(source: string) -> Vec<string> {
+    let mut headers = vecNew<string>();
+    let lines = srcRustLines(source);
+    let mut cleaned = "";
+    let mut inBlock = false;
+    let mut i = 0;
+    while (i < veclen<string>(lines)) {
+        let c = srcCleanLine(get<string>(lines, i), inBlock);
+        inBlock = c.inBlock;
+        cleaned = cleaned + c.code + "\n";
+        i = i + 1;
+    }
+    let mut rem = cleaned;
+    while (true) {
+        let at = findFrom(rem, "><", 0);
+        if (at < 0) { break; }
+        let after = slice(rem, at + 2, len(rem));
+        let semi = srcFindByte(after, 59, 0);
+        let nl = srcFindByte(after, 10, 0);
+        let brace = srcFindByte(after, 123, 0);
+        let mut lineEnd = 0 - 1;
+        if (nl >= 0 && (brace < 0 || nl < brace)) { lineEnd = nl; }
+        let mut declEnd = semi;
+        if (semi >= 0 && lineEnd >= 0 && lineEnd < semi) { declEnd = lineEnd; }
+        if (semi < 0 && lineEnd >= 0) { declEnd = lineEnd; }
+        if (declEnd < 0) { break; }
+        let decl = trim(slice(after, 0, declEnd));
+        let dc = findFrom(decl, "::{", 0);
+        let dd = findFrom(decl, ".{", 0);
+        if (dc >= 0) {
+            let prefix = trim(slice(decl, 0, dc));
+            if (prefix != "") { headers = push<string>(headers, prefix); }
+        } else if (dd >= 0) {
+            let prefix = trim(slice(decl, 0, dd));
+            if (prefix != "") { headers = push<string>(headers, prefix); }
+        } else {
+            let mut k = 0;
+            let dn = len(decl);
+            while (k < dn && !isSpace(byteAtUnchecked(decl, k))) { k = k + 1; }
+            let name = trim(slice(decl, 0, k));
+            if (name != "") { headers = push<string>(headers, name); }
+        }
+        rem = slice(after, declEnd + 1, len(after));
+    }
+    return headers;
+}
+
+/// True when the source declares its module (`module x;` outside comments, a leading BOM allowed)
+pub func sfHasModuleDecl(content: string) -> bool {
+    let lines = srcRustLines(content);
+    let mut inBlock = false;
+    let mut i = 0;
+    while (i < veclen<string>(lines)) {
+        let c = srcCleanLine(get<string>(lines, i), inBlock);
+        inBlock = c.inBlock;
+        let mut t = trim(c.code);
+        if (len(t) >= 3 && byteAtUnchecked(t, 0) == 239 && byteAtUnchecked(t, 1) == 187 && byteAtUnchecked(t, 2) == 191) {
+            t = trim(slice(t, 3, len(t)));
+        }
+        if (startswith(t, "module ")) { return true; }
+        i = i + 1;
+    }
+    return false;
+}
+
+/// True when the source declares `func main(` (a program needs one)
+pub func sfSourceHasMain(src: string) -> bool {
+    let lines = srcRustLines(src);
+    let mut i = 0;
+    while (i < veclen<string>(lines)) {
+        let l = get<string>(lines, i);
+        let mut k = 0;
+        while (k < len(l) && isSpace(byteAtUnchecked(l, k))) { k = k + 1; }
+        let mut t = slice(l, k, len(l));
+        if (startswith(t, "pub ")) { t = slice(t, 4, len(t)); }
+        if (startswith(t, "async ")) { t = slice(t, 6, len(t)); }
+        if (startswith(t, "func main(") || startswith(t, "func main (")) { return true; }
+        i = i + 1;
+    }
+    return false;
+}
+
+/// The browser-only API a source uses (salivo.std.browser, salivo.std.ui or an rtbr* intrinsic), "" when none
+pub func sfBrowserApiUse(src: string) -> string {
+    if (findFrom(src, "><salivo.std.browser", 0) >= 0) { return "salivo.std.browser"; }
+    if (findFrom(src, "><salivo.std.ui", 0) >= 0) { return "salivo.std.ui"; }
+    let mut pos = 0;
+    while (true) {
+        let at = findFrom(src, "rtbr", pos);
+        if (at < 0) { break; }
+        if (at == 0 || !isAlnum(byteAtUnchecked(src, at - 1))) { return "a browser intrinsic (rtbr*)"; }
+        pos = at + 1;
+    }
+    return "";
+}
+
+/// The package that owns a file: the nearest salivo.toml with a [package] name; found false when there is none
+pub struct SfOwnPackage {
+    bool found;
+    string name;
+    string src;
+}
+
+pub func sfOwnPackage(fileAbs: string) -> SfOwnPackage {
+    let mut dir = sfParent(fileAbs);
+    while (dir != "") {
+        let toml = sfJoin(dir, "salivo.toml");
+        if (sfIsFile(toml)) {
+            let pr = tomlParse(sfRead(toml));
+            if (pr.is_ok) {
+                let doc = pr.value;
+                let ti = tomlFindTable1(doc, "package");
+                if (ti >= 0) {
+                    let nm = tomlGetStr(doc, ti, "name");
+                    if (nm.is_some) { return SfOwnPackage { found: true, name: nm.value, src: sfJoin(dir, "src") }; }
+                }
+            }
+        }
+        let up = sfParent(dir);
+        if (up == dir || up == "") { break; }
+        dir = up;
+    }
+    return SfOwnPackage { found: false, name: "", src: "" };
+}
+
+/// One file's text in a joined source: content, the file it came from, and the module line sf put before it ("")
+pub struct SfChunk {
+    string text;
+    string file;
+    string moduleLine;
+}
+
+/// Packages whose modules a single file may import, by name: its own and its path dependencies.
+/// srcs[i] is the src/ of names[i], displays[i] the src/ shown in diagnostics.
+pub struct SfPkgs {
+    Vec<string> names;
+    Vec<string> srcs;
+    Vec<string> displays;
+}
+
+func srcPkgIndex(pk: SfPkgs, name: string) -> int {
+    let mut i = 0;
+    while (i < veclen<string>(pk.names)) {
+        if (get<string>(pk.names, i) == name) { return i; }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+func srcPkgsAdd(pk0: SfPkgs, name: string, src: string, display: string) -> SfPkgs {
+    let mut pk = pk0;
+    pk.names = push<string>(pk.names, name);
+    pk.srcs = push<string>(pk.srcs, src);
+    pk.displays = push<string>(pk.displays, display);
+    return pk;
+}
+
+/// The path of one dependency entry: `name = { path = "..." }` in [dependencies] or `path` in a
+/// [dependencies.name] table; "" when it has none (a version string, a non-string path)
+func srcDepPath(doc: TomlDoc, depsTable: int, name: string) -> string {
+    if (depsTable >= 0) {
+        let v = tomlGetVal(doc, depsTable, name);
+        if (v.is_some) {
+            if (v.value.kind != TOML_INLINE) { return ""; }
+            let pv = tomlInlineGet(doc, v.value, "path");
+            if (!pv.is_some || pv.value.kind != TOML_STR) { return ""; }
+            return pv.value.strVal;
+        }
+    }
+    let nt = tomlTableCount(doc);
+    let mut t = 0;
+    while (t < nt) {
+        let tp = tomlTablePath(doc, t);
+        if (!tomlTableIsArray(doc, t) && veclen<string>(tp) == 2 && get<string>(tp, 0) == "dependencies" && get<string>(tp, 1) == name) {
+            let ps = tomlGetStr(doc, t, "path");
+            if (ps.is_some) { return ps.value; }
+            return "";
+        }
+        t = t + 1;
+    }
+    return "";
+}
+
+/// The dependency names of a manifest in the order the Rust sf walks them (a toml::Table is sorted by key)
+func srcDepNames(doc: TomlDoc, depsTable: int) -> Vec<string> {
+    let mut names = vecNew<string>();
+    if (depsTable >= 0) { names = tomlTableKeys(doc, depsTable); }
+    let nt = tomlTableCount(doc);
+    let mut t = 0;
+    while (t < nt) {
+        let tp = tomlTablePath(doc, t);
+        if (!tomlTableIsArray(doc, t) && veclen<string>(tp) == 2 && get<string>(tp, 0) == "dependencies" && !sfContains(names, get<string>(tp, 1))) {
+            names = push<string>(names, get<string>(tp, 1));
+        }
+        t = t + 1;
+    }
+    return sfSort(names);
+}
+
+/// collect_path_dependencies: the src/ of every package the package at dir depends on by path,
+/// directly or not, by dependency name; the first one found for a name wins. A manifest that cannot
+/// be read or parsed adds nothing (the front end then reports the import as unresolved).
+pub func sfCollectPathDependencies(dir: string, pk0: SfPkgs) -> SfPkgs {
+    let mut pk = pk0;
+    let toml = sfJoin(dir, "salivo.toml");
+    if (!sfIsFile(toml)) { return pk; }
+    let pr = tomlParse(sfRead(toml));
+    if (!pr.is_ok) { return pk; }
+    let doc = pr.value;
+    let depsTable = tomlFindTable1(doc, "dependencies");
+    let names = srcDepNames(doc, depsTable);
+    let mut i = 0;
+    while (i < veclen<string>(names)) {
+        let name = get<string>(names, i);
+        i = i + 1;
+        let path = srcDepPath(doc, depsTable, name);
+        if (path == "" || srcPkgIndex(pk, name) >= 0) { continue; }
+        let depDir = sfJoin(dir, path);
+        let depSrc = sfJoin(depDir, "src");
+        pk = srcPkgsAdd(pk, name, depSrc, sfDisplayPath(depSrc));
+        pk = sfCollectPathDependencies(depDir, pk);
+    }
+    return pk;
+}
+
+struct SrcCollect {
+    Vec<string> seen;
+    Vec<SfChunk> out;
+}
+
+/// The text before the first '.' of h and the rest; found false when h has no '.'
+struct SrcSplit {
+    bool found;
+    string name;
+    string rest;
+}
+
+func srcSplitOnce(h: string) -> SrcSplit {
+    let at = findFrom(h, ".", 0);
+    if (at < 0) { return SrcSplit { found: false, name: "", rest: "" }; }
+    return SrcSplit { found: true, name: slice(h, 0, at), rest: slice(h, at + 1, len(h)) };
+}
+
+func srcCollectOwn(pk: SfPkgs, headers: Vec<string>, acc0: SrcCollect) -> SrcCollect {
+    let mut acc = acc0;
+    let mut i = 0;
+    while (i < veclen<string>(headers)) {
+        let h = get<string>(headers, i);
+        i = i + 1;
+        let sp = srcSplitOnce(h);
+        if (!sp.found) { continue; }
+        let pi = srcPkgIndex(pk, sp.name);
+        if (pi < 0) { continue; }
+        let rel = replace(sp.rest, ".", "/") + ".sal";
+        let path = sfJoin(get<string>(pk.srcs, pi), rel);
+        if (sp.rest == "main" || !sfIsFile(path) || sfContains(acc.seen, h)) { continue; }
+        acc.seen = push<string>(acc.seen, h);
+        let content = sfReadSource(path);
+        acc = srcCollectOwn(pk, sfHeaderImports(content), acc);
+        let mut ml = "";
+        if (!sfHasModuleDecl(content)) { ml = "module " + h + ";\n"; }
+        acc.out = push<SfChunk>(acc.out, SfChunk { text: content, file: sfJoin(get<string>(pk.displays, pi), rel), moduleLine: ml });
+    }
+    return acc;
+}
+
+/// The packages a single file may import from: its own package (src/ shown as displaySrc, or as
+/// its display path when displaySrc is "") and that package's path dependencies. Empty when the
+/// file belongs to no package.
+pub func sfImportablePackages(fileAbs: string, displaySrc: string) -> SfPkgs {
+    let empty = SfPkgs { names: vecNew<string>(), srcs: vecNew<string>(), displays: vecNew<string>() };
+    let pkg = sfOwnPackage(fileAbs);
+    if (!pkg.found) { return empty; }
+    let mut ds = displaySrc;
+    if (ds == "") { ds = sfDisplayPath(pkg.src); }
+    let pk = srcPkgsAdd(empty, pkg.name, pkg.src, ds);
+    return sfCollectPathDependencies(sfParent(pkg.src), pk);
+}
+
+/// The modules a single file imports from its own package and that package's path dependencies,
+/// dependencies first (own_package_modules): `><name.a.b` is src/a/b.sal of package name; `name` and
+/// `name.main` are never imported. displaySrc names the own package's src/ in diagnostics.
+pub func sfOwnPackageModules(fileAbs: string, headers: Vec<string>, displaySrc: string) -> Vec<SfChunk> {
+    let pk = sfImportablePackages(fileAbs, displaySrc);
+    if (veclen<string>(pk.names) == 0) { return vecNew<SfChunk>(); }
+    let acc = srcCollectOwn(pk, headers, SrcCollect { seen: vecNew<string>(), out: vecNew<SfChunk>() });
+    return acc.out;
+}
+
+/// A joined source and its line map
+pub struct SfJoined {
+    string text;
+    SfLineMap lmap;
+}
+
+pub func sfJoinedNew() -> SfJoined {
+    return SfJoined { text: "", lmap: sfMapNew() };
+}
+
+/// Appends a chunk followed by sep, recording where the file's lines land
+pub func sfJoinedAdd(j: SfJoined, c: SfChunk, sep: string) -> SfJoined {
+    let mut r = j;
+    let start = sfLineCount(r.text) + 1 + sfLineCount(c.moduleLine);
+    r.text = r.text + c.moduleLine + c.text + sep;
+    r.lmap = sfMapAdd(r.lmap, start, sfLineCount(c.text), c.file, 1);
+    return r;
+}
+
+/// The .sal files of a package rooted at dir, in the Rust sf's order (names sorted per directory, recursing as found),
+/// skipping packages/, target/ and hidden folders everywhere and build/, tests/, examples/, bench/, benches/ at the root
+pub func sfDiscoverSalFiles(dir: string, atRoot: bool) -> Vec<string> {
+    let mut files = vecNew<string>();
+    if (!sfIsDir(dir)) { return files; }
+    let names = sfListDir(dir);
+    let mut i = 0;
+    while (i < veclen<string>(names)) {
+        let nm = get<string>(names, i);
+        let path = sfJoin(dir, nm);
+        if (sfIsDir(path)) {
+            let skip = nm == "packages" || nm == "target" || startswith(nm, ".") ||
+                (atRoot && (nm == "build" || nm == "tests" || nm == "examples" || nm == "bench" || nm == "benches"));
+            if (!skip) {
+                let sub = sfDiscoverSalFiles(path, false);
+                let mut k = 0;
+                while (k < veclen<string>(sub)) { files = push<string>(files, get<string>(sub, k)); k = k + 1; }
+            }
+        } else if (endswith(nm, ".sal")) {
+            files = push<string>(files, path);
+        }
+        i = i + 1;
+    }
+    return files;
+}
+
+/// A package's modules as chunks (package_source without desugaring: Stage 3 reads async natively); a file with no
+/// module line gets `module <stem>;` (`module main;` for main.sal). display maps the package directory in diagnostics.
+pub func sfPackageChunks(pkgDir: string, display: string) -> Vec<SfChunk> {
+    let mut out = vecNew<SfChunk>();
+    let files = sfDiscoverSalFiles(pkgDir, true);
+    let mut i = 0;
+    while (i < veclen<string>(files)) {
+        let f = get<string>(files, i);
+        let content = sfReadSource(f);
+        let mut ml = "";
+        if (!sfHasModuleDecl(content)) {
+            let stem = sfStem(f);
+            ml = "module " + stem + ";\n";
+        }
+        let rel = slice(f, len(pkgDir), len(f));
+        let mut shown = display + rel;
+        if (startswith(rel, "/") && endswith(display, "/")) { shown = display + slice(rel, 1, len(rel)); }
+        out = push<SfChunk>(out, SfChunk { text: content, file: shown, moduleLine: ml });
+        i = i + 1;
+    }
+    return out;
+}
+
+/// The line map of a joined source
+pub func sfJoinedMap(j: SfJoined) -> SfLineMap {
+    return j.lmap;
+}
+
+/// The text of a joined source
+pub func sfJoinedText(j: SfJoined) -> string {
+    return j.text;
+}

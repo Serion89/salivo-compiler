@@ -1,0 +1,295 @@
+module salivolsp.proto;
+
+// Message framing like crates/salivo_cli/src/lsp_main.rs. A reader thread reads stdin and hands
+// each message body to the main loop through a runtime channel, so the main loop can wait for a
+// debounce deadline or a running check while no message comes (the Rust server's reader thread and
+// mpsc channel). The reader follows Rust's read_message:
+//   - header lines end at LF; each is trimmed; an empty line ends the headers;
+//   - "Content-Length:" sets the length (an unparsable value counts as 0); other headers are ignored;
+//   - a length of 0 skips the message and reads the next headers;
+//   - end of input (also inside a header or body) ends the stream;
+//   - a body that is not UTF-8 or not valid JSON is skipped.
+// A header line that is not UTF-8 also ends the stream, as Rust's read_line error does.
+
+><salivo.std.io::{readStdin, writeStdout};
+><salivo.std.json::{jsonParse};
+><salivo.std.core::{Result, ok, err};
+><salivo.std.collections::{Vec, vecNew, push, get, veclen};
+><salivo.std.text::{byteAtUnchecked};
+
+const RD_BUF_CAP = 65536;
+/// What the reader sends after the last message: never valid JSON, so never a body
+func lspEofMark() -> string { return "EOF"; }
+
+/// True for the end-of-input mark the reader sends after the last message
+pub func lspIsEof(body: string) -> bool { return body == lspEofMark(); }
+
+global let g_lspChan = 0;
+global let g_rdBuf = 0;
+global let g_rdPos = 0;
+global let g_rdFill = 0;
+global let g_rdEof = 0;
+
+/// Refills the buffer; false at end of input or on a read error
+func lspRdFill() -> bool {
+    if (g_rdEof != 0) { return false; }
+    let got = readStdin(g_rdBuf, RD_BUF_CAP);
+    if (got <= 0) {
+        g_rdEof = 1;
+        return false;
+    }
+    g_rdPos = 0;
+    g_rdFill = got;
+    return true;
+}
+
+/// Next byte, or -1 at end of input
+func lspRdByte() -> int {
+    if (g_rdPos >= g_rdFill) {
+        if (!lspRdFill()) { return 0 - 1; }
+    }
+    let b = rtmemreadbyte(g_rdBuf, g_rdPos);
+    g_rdPos = g_rdPos + 1;
+    return b & 255;
+}
+
+/// True when s[0..n] is well-formed UTF-8 (what Rust's String::from_utf8 accepts)
+pub func lspUtf8Valid(s: string) -> bool {
+    let n = len(s);
+    let mut i = 0;
+    while (i < n) {
+        let c = byteAtUnchecked(s, i);
+        if (c < 128) {
+            i = i + 1;
+        } else {
+            let mut need = 0;
+            let mut minCp = 0;
+            let mut cp = 0;
+            if (c >= 194 && c <= 223) { need = 1; minCp = 128; cp = c & 31; }
+            else if (c >= 224 && c <= 239) { need = 2; minCp = 2048; cp = c & 15; }
+            else if (c >= 240 && c <= 244) { need = 3; minCp = 65536; cp = c & 7; }
+            else { return false; }
+            let mut k = 1;
+            while (k <= need) {
+                if (i + k >= n) { return false; }
+                let cc = byteAtUnchecked(s, i + k);
+                if (cc < 128 || cc > 191) { return false; }
+                cp = cp * 64 + (cc & 63);
+                k = k + 1;
+            }
+            if (cp < minCp || cp > 1114111 || (cp >= 55296 && cp <= 57343)) { return false; }
+            i = i + need + 1;
+        }
+    }
+    return true;
+}
+
+func lspHexDigit(c: int) -> int {
+    if (c >= 48 && c <= 57) { return c - 48; }
+    if (c >= 97 && c <= 102) { return c - 87; }
+    if (c >= 65 && c <= 70) { return c - 55; }
+    return 0 - 1;
+}
+
+func lspHex4At(s: string, i: int) -> int {
+    let n = len(s);
+    if (i + 4 > n) { return 0 - 1; }
+    let mut v = 0;
+    let mut k = 0;
+    while (k < 4) {
+        let d = lspHexDigit(byteAtUnchecked(s, i + k));
+        if (d < 0) { return 0 - 1; }
+        v = v * 16 + d;
+        k = k + 1;
+    }
+    return v;
+}
+
+/// False when a JSON string escape is a lone UTF-16 surrogate (serde_json rejects those; the std
+/// parser would decode them to an empty string). Raw NUL bytes are rejected too: they are never
+/// valid JSON, and the runtime channel carries C strings.
+pub func lspJsonTextOk(s: string) -> bool {
+    let n = len(s);
+    let mut i = 0;
+    let mut inStr = false;
+    while (i < n) {
+        let c = byteAtUnchecked(s, i);
+        if (c == 0) { return false; }
+        if (!inStr) {
+            if (c == 34) { inStr = true; }
+            i = i + 1;
+        } else if (c == 34) {
+            inStr = false;
+            i = i + 1;
+        } else if (c == 92 && i + 1 < n) {
+            if (byteAtUnchecked(s, i + 1) == 117) {
+                let cp = lspHex4At(s, i + 2);
+                if (cp >= 56320 && cp <= 57343) { return false; }
+                if (cp >= 55296 && cp <= 56319) {
+                    if (i + 7 >= n || byteAtUnchecked(s, i + 6) != 92 || byteAtUnchecked(s, i + 7) != 117) { return false; }
+                    let lo = lspHex4At(s, i + 8);
+                    if (lo < 56320 || lo > 57343) { return false; }
+                    i = i + 12;
+                } else {
+                    i = i + 6;
+                }
+            } else {
+                i = i + 2;
+            }
+        } else {
+            i = i + 1;
+        }
+    }
+    return true;
+}
+
+func lspIsTrimByte(c: int) -> bool {
+    return c == 32 || (c >= 9 && c <= 13);
+}
+
+/// Rust's str::trim for header lines (ASCII whitespace)
+func lspTrimAscii(s: string) -> string {
+    let n = len(s);
+    let mut a = 0;
+    while (a < n && lspIsTrimByte(byteAtUnchecked(s, a))) { a = a + 1; }
+    let mut b = n;
+    while (b > a && lspIsTrimByte(byteAtUnchecked(s, b - 1))) { b = b - 1; }
+    return slice(s, a, b);
+}
+
+/// `s.parse::<usize>()` as Rust reads it: an optional '+', then decimal digits; 0 when it fails
+pub func lspParseUsize(s: string) -> int {
+    let n = len(s);
+    let mut i = 0;
+    if (n > 0 && byteAtUnchecked(s, 0) == 43) { i = 1; }
+    if (i >= n) { return 0; }
+    let mut acc = 0;
+    while (i < n) {
+        let c = byteAtUnchecked(s, i);
+        if (c < 48 || c > 57) { return 0; }
+        // more than 2^62 cannot be read anyway; Rust would fail to allocate it
+        if (acc > 461168601842738790) { return 0; }
+        acc = acc * 10 + (c - 48);
+        i = i + 1;
+    }
+    return acc;
+}
+
+/// One header line without its LF; kind 0 a line, 1 end of input, 2 not UTF-8
+struct LspLine {
+    int kind;
+    string text;
+}
+
+func lspReadLine() -> LspLine {
+    let mut bytes = vecNew<int>();
+    let mut any = false;
+    while (true) {
+        let b = lspRdByte();
+        if (b < 0) { break; }
+        any = true;
+        if (b == 10) { break; }
+        bytes = push<int>(bytes, b);
+    }
+    if (!any) { return LspLine { kind: 1, text: "" }; }
+    let n = veclen<int>(bytes);
+    let buf = rtaiobufnew(n + 1);
+    let mut i = 0;
+    while (i < n) {
+        rtmemwritebyte(buf, i, get<int>(bytes, i));
+        i = i + 1;
+    }
+    let text = rtaiobufstr(buf, n);
+    let _f = rtaiobuffree(buf);
+    if (!lspUtf8Valid(text)) { return LspLine { kind: 2, text: "" }; }
+    return LspLine { kind: 0, text: text };
+}
+
+/// Reads exactly n body bytes; ok false when input ends first
+func lspReadBody(n: int) -> Result<string, string> {
+    let buf = rtaiobufnew(n);
+    if (buf <= 0) { return err<string, string>("out of memory"); }
+    let mut got = 0;
+    let avail = g_rdFill - g_rdPos;
+    if (avail > 0) {
+        let mut take = avail;
+        if (take > n) { take = n; }
+        rtmemcopy(g_rdBuf + g_rdPos, buf, take);
+        g_rdPos = g_rdPos + take;
+        got = take;
+    }
+    while (got < n) {
+        if (g_rdEof != 0) { break; }
+        let r = readStdin(buf + got, n - got);
+        if (r <= 0) {
+            g_rdEof = 1;
+            break;
+        }
+        got = got + r;
+    }
+    if (got < n) {
+        let _f = rtaiobuffree(buf);
+        return err<string, string>("eof");
+    }
+    let body = rtaiobufstr(buf, n);
+    let _f2 = rtaiobuffree(buf);
+    return ok<string, string>(body);
+}
+
+/// The next message body, like Rust's read_message; err at end of input
+pub func lspReadMessage() -> Result<string, string> {
+    while (true) {
+        let mut length = 0;
+        while (true) {
+            let ln = lspReadLine();
+            if (ln.kind != 0) { return err<string, string>("eof"); }
+            let t = lspTrimAscii(ln.text);
+            if (len(t) == 0) { break; }
+            if (startswith(t, "Content-Length:")) {
+                length = lspParseUsize(lspTrimAscii(slice(t, 15, len(t))));
+            }
+        }
+        if (length == 0) { continue; }
+        let br = lspReadBody(length);
+        if (!br.is_ok) { return err<string, string>("eof"); }
+        let body = br.value;
+        if (lspUtf8Valid(body) && lspJsonTextOk(body) && jsonParse(body).is_ok) {
+            return ok<string, string>(body);
+        }
+    }
+    return err<string, string>("eof");
+}
+
+/// The reader thread: every message body goes to the channel, then the end mark
+pub func lspReaderMain(arg: int) -> int {
+    while (true) {
+        let m = lspReadMessage();
+        if (!m.is_ok) { break; }
+        let _s = rtchannelsend(g_lspChan, m.value);
+    }
+    let _e = rtchannelsend(g_lspChan, lspEofMark());
+    return 0;
+}
+
+/// Starts the reader thread; the channel handle is returned
+pub func lspStartReader() -> int {
+    g_lspChan = rtchannelcreate();
+    g_rdBuf = rtaiobufnew(RD_BUF_CAP);
+    let _t = rtthreadspawn(lspReaderMain, 0);
+    return g_lspChan;
+}
+
+/// True when a message is waiting
+pub func lspMessageReady(ch: int) -> bool {
+    return rtchannelsize(ch) > 0;
+}
+
+/// Waits for the next message body (the end mark after the last one)
+pub func lspNextMessage(ch: int) -> string {
+    return rtchannelrecv(ch);
+}
+
+/// Writes one framed message, as Rust's send_response does (the byte length of the JSON text)
+pub func lspSend(body: string) {
+    let _w = writeStdout("Content-Length: " + intstr(len(body)) + "\r\n\r\n" + body);
+}

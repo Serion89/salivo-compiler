@@ -1,0 +1,184 @@
+module main;
+
+><salivo.std.collections::{vecNew, push};
+><salivo.std.core::{assert, assertEq, assertStrEq};
+><salivo.std.args::{programName, argCount, arg};
+><salivo.std.io::{writeStr};
+><salivo.std.fs::{tempFile, removeFile, open, close};
+><salivo.std.json::{jsonGet, jsonStr, jsonInt, jsonIntText, jsonString};
+><salivo.std.jsonrpc::{
+    JSONRPC_METHOD_NOT_FOUND,
+    stdioReader, handleReader, readerFree, readMessage, formatFrame, writeMessage,
+    parseMessage, resultMessage, errorMessage, notificationMessage, requestMessage
+};
+><salivo.std.process::{childStartArgv, childWrite, childCloseInput, childRead, childDone, childWait, childFree};
+
+func writeTempBytes(content: string) -> string {
+    let p = tempFile("jrpc");
+    assert(p != "", "tempFile failed");
+    let wr = writeStr(p, content);
+    assert(wr.is_ok, "writeTempBytes failed");
+    return p;
+}
+
+func assertBadFrame(label: string, raw: string) {
+    let p = writeTempBytes(raw);
+    let f = open(p, "rb");
+    assert(f.id >= 0, "open temp failed: " + label);
+    let r = handleReader(f.id);
+    let res = readMessage(r);
+    readerFree(r);
+    close(f);
+    let _d = removeFile(p);
+    assert(!res.is_ok, label + " should fail");
+    assert(res.error != "eof", label + " should report error, not eof: " + res.error);
+}
+
+func readExactFromChild(ch: int, expectedLen: int) -> string {
+    let mut out = "";
+    let mut idle = 0;
+    while (len(out) < expectedLen && idle < 20) {
+        let chunk = childRead(ch, 500);
+        if (len(chunk) == 0) {
+            if (childDone(ch)) { break; }
+            idle = idle + 1;
+        } else {
+            out = out + chunk;
+            idle = 0;
+        }
+    }
+    return out;
+}
+
+func runEchoMode() {
+    let r = stdioReader();
+    while (true) {
+        let res = readMessage(r);
+        if (!res.is_ok) {
+            readerFree(r);
+            if (res.error == "eof") { return; }
+            // Write error marker to stdout? No, just exit non-zero via panic.
+            panic("echo error: " + res.error);
+        }
+        let w = writeMessage(res.value);
+        assert(w.is_ok, "echo write failed");
+    }
+}
+
+func main() {
+    if (argCount() >= 2 && arg(1) == "--echo") {
+        runEchoMode();
+        return;
+    }
+
+    // 1. Builders and JSON-RPC parsing
+    let resMsg = resultMessage("1", "{\"ok\":true}");
+    let pRes = parseMessage(resMsg);
+    assert(pRes.is_ok, "parse resultMessage");
+    assertStrEq(jsonStr(jsonGet(pRes.value, "jsonrpc")), "2.0", "jsonrpc 2.0");
+    assertEq(jsonInt(jsonGet(pRes.value, "id")), 1, "result id");
+    assertStrEq(jsonStr(jsonGet(jsonGet(pRes.value, "result"), "ok")), "true", "ok bool text");
+
+    let errMsg = errorMessage("2", JSONRPC_METHOD_NOT_FOUND, "missing method", "{\"m\":\"foo\"}");
+    let pErr = parseMessage(errMsg);
+    assert(pErr.is_ok, "parse errorMessage");
+    assertEq(jsonInt(jsonGet(jsonGet(pErr.value, "error"), "code")), JSONRPC_METHOD_NOT_FOUND, "err code");
+    assertStrEq(jsonStr(jsonGet(jsonGet(pErr.value, "error"), "message")), "missing method", "err msg");
+    assertStrEq(jsonStr(jsonGet(jsonGet(jsonGet(pErr.value, "error"), "data"), "m")), "foo", "err data");
+
+    let errNoData = errorMessage("null", -32600, "bad req", "");
+    let pErr2 = parseMessage(errNoData);
+    assert(pErr2.is_ok, "parse errorMessage no data");
+
+    let noteMsg = notificationMessage("textDocument/didOpen", "{\"uri\":\"file:///a.sal\"}");
+    let pNote = parseMessage(noteMsg);
+    assert(pNote.is_ok, "parse notificationMessage");
+    assertStrEq(jsonStr(jsonGet(pNote.value, "method")), "textDocument/didOpen", "note method");
+
+    let reqMsg = requestMessage(jsonIntText(42), "initialize", "{\"rootUri\":null}");
+    let pReq = parseMessage(reqMsg);
+    assert(pReq.is_ok, "parse requestMessage");
+    assertEq(jsonInt(jsonGet(pReq.value, "id")), 42, "req id");
+
+    // 2. Malformed framing cases
+    assertBadFrame("missing Content-Length", "Content-Type: application/vscode-jsonrpc\r\n\r\n{}");
+    assertBadFrame("empty Content-Length", "Content-Length:   \r\n\r\n{}");
+    assertBadFrame("non-numeric Content-Length", "Content-Length: 12abc\r\n\r\n{}");
+    assertBadFrame("negative Content-Length", "Content-Length: -5\r\n\r\n{}");
+    assertBadFrame("conflicting Content-Length", "Content-Length: 2\r\nContent-Length: 3\r\n\r\n{}");
+    assertBadFrame("bare LF header", "Content-Length: 2\n\n{}");
+    assertBadFrame("empty header block", "\r\n{}");
+    assertBadFrame("malformed header line", "NotAHeader\r\n\r\n{}");
+    assertBadFrame("truncated body", "Content-Length: 100\r\n\r\n{}");
+    assertBadFrame("unexpected EOF in header", "Content-Length: 2\r\n");
+
+    // Extra header before and after Content-Length works
+    let extraPath = writeTempBytes("Content-Type: application/vscode-jsonrpc; charset=utf-8\r\ncontent-length: 2\r\nX-Test: 1\r\n\r\n{}");
+    let ef = open(extraPath, "rb");
+    assert(ef.id >= 0, "open extra");
+    let er = handleReader(ef.id);
+    let em = readMessage(er);
+    assert(em.is_ok, "extra header should succeed: " + em.error);
+    assertStrEq(em.value, "{}", "extra header body");
+    let em2 = readMessage(er);
+    assert(!em2.is_ok && em2.error == "eof", "clean eof after valid msg");
+    readerFree(er);
+    close(ef);
+    let _ed = removeFile(extraPath);
+
+    // 3. Piped stdio against child re-exec (--echo) via argv (no shell)
+    let selfExe = programName();
+    let mut echoArgv = vecNew<string>();
+    echoArgv = push<string>(echoArgv, selfExe);
+    echoArgv = push<string>(echoArgv, "--echo");
+    let ch = childStartArgv(echoArgv);
+    assert(ch > 0, "childStartArgv failed");
+
+    // 3a. Two messages back-to-back in one write (including non-ASCII UTF-8)
+    let m1 = requestMessage("1", "ping", "{\"t\":" + jsonString("héllo 🌍") + "}");
+    let m2 = notificationMessage("pong", "{\"n\":2}");
+    let f1 = formatFrame(m1);
+    let f2 = formatFrame(m2);
+    let both = f1 + f2;
+    assertEq(childWrite(ch, both), len(both), "write back-to-back");
+    let gotBoth = readExactFromChild(ch, len(both));
+    assertStrEq(gotBoth, both, "back-to-back roundtrip");
+
+    // 3b. Message split across multiple writes (splitting header, CRLF, and body)
+    let m3 = resultMessage("3", "{\"split\":true,\"x\":\"abcdef\"}");
+    let f3 = formatFrame(m3);
+    let _w1 = childWrite(ch, slice(f3, 0, 8));
+    let _w2 = childWrite(ch, slice(f3, 8, 20));
+    let _w3 = childWrite(ch, slice(f3, 20, 21));
+    let _w4 = childWrite(ch, slice(f3, 21, len(f3)));
+    let got3 = readExactFromChild(ch, len(f3));
+    assertStrEq(got3, f3, "split write roundtrip");
+
+    // 3c. 1 MB body roundtrip (built by doubling in O(n))
+    let mut bigPayload = "A";
+    for (let mut di = 0; di < 20; di = di + 1) {
+        bigPayload = bigPayload + bigPayload;
+    }
+    assertEq(len(bigPayload), 1048576, "bigPayload len");
+    let m4 = "{\"jsonrpc\":\"2.0\",\"id\":4,\"result\":\"" + bigPayload + "\"}";
+    let f4 = formatFrame(m4);
+    let mut sent = 0;
+    let total4 = len(f4);
+    while (sent < total4) {
+        let mut step = 32768;
+        if (sent + step > total4) { step = total4 - sent; }
+        let k = childWrite(ch, slice(f4, sent, sent + step));
+        assert(k > 0, "write 1MB chunk failed");
+        sent = sent + k;
+    }
+    let got4 = readExactFromChild(ch, total4);
+    assertEq(len(got4), total4, "1MB frame len");
+    assert(got4 == f4, "1MB frame content mismatch");
+
+    let _ci = childCloseInput(ch);
+    let rc = childWait(ch, 5000);
+    let _cf = childFree(ch);
+    assertEq(rc, 0, "echo child exit code");
+
+    outln("stdlib jsonrpc ok");
+}

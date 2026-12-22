@@ -1,0 +1,1106 @@
+// Salivo Standard Library: TOML parser (TOML 1.0 subset for salivo.toml, salivo.lock, and tool configs)
+// Supports tables, dotted keys, arrays of tables, basic/literal/multiline strings, ints (dec/hex/oct/bin),
+// floats (fraction, exponent, inf, nan), bools, inline tables, nested arrays, and comments.
+// All parse errors include the 1-based line number.
+module salivo.std.toml;
+// SPDX-License-Identifier: Apache-2.0
+
+><salivo.std.core::{Result, ok, err, Option, some, none};
+><salivo.std.collections::{Vec, vecNew, push, get, veclen};
+><salivo.std.text::{byteAtUnchecked, isDigit, isAlnum};
+
+pub const TOML_STR = 0;
+pub const TOML_INT = 1;
+pub const TOML_FLOAT = 2;
+pub const TOML_BOOL = 3;
+pub const TOML_ARR = 4;
+pub const TOML_INLINE = 5;
+
+pub struct TomlInlineEntry {
+    string key;
+    int valId;
+}
+
+pub struct TomlVal {
+    int kind;
+    string strVal;
+    int intVal;
+    float floatVal;
+    bool boolVal;
+    string rawVal;
+    int arrStart;
+    int arrLen;
+    int inlineStart;
+    int inlineLen;
+}
+
+pub struct TomlEntry {
+    int tableIdx;
+    string key;
+    int valId;
+}
+
+pub struct TomlTable {
+    Vec<string> path;
+    bool isArrayItem;
+    bool explicitHeader;
+}
+
+pub struct TomlDoc {
+    Vec<TomlTable> tables;
+    Vec<TomlEntry> entries;
+    Vec<TomlVal> vals;
+    Vec<TomlInlineEntry> inlineEntries;
+    Vec<int> arrPool;
+    Vec<int> inlinePool;
+}
+
+struct TomlCursor {
+    string src;
+    int length;
+    int pos;
+    int line;
+    bool okFlag;
+    string errMsg;
+    string strOut;
+    string rawOut;
+    int kindOut;
+    int intValOut;
+    float floatValOut;
+    bool boolOut;
+    Vec<string> listOut;
+    int valIdOut;
+    Vec<TomlVal> vals;
+    Vec<TomlInlineEntry> inlineEntries;
+    Vec<int> arrPool;
+    Vec<int> inlinePool;
+}
+
+func tomlFail(c: TomlCursor, msg: string) -> TomlCursor {
+    c.okFlag = false;
+    c.errMsg = msg;
+    return c;
+}
+
+func tomlSkipHoriz(c: TomlCursor) -> TomlCursor {
+    while (c.pos < c.length) {
+        let ch = byteAtUnchecked(c.src, c.pos);
+        if (ch == 32 || ch == 9) { c.pos = c.pos + 1; } else { break; }
+    }
+    return c;
+}
+
+func tomlSkipWsAndComments(c: TomlCursor) -> TomlCursor {
+    while (c.pos < c.length) {
+        let ch = byteAtUnchecked(c.src, c.pos);
+        if (ch == 32 || ch == 9 || ch == 13) {
+            c.pos = c.pos + 1;
+        } else if (ch == 10) {
+            c.pos = c.pos + 1;
+            c.line = c.line + 1;
+        } else if (ch == 35) {
+            while (c.pos < c.length && byteAtUnchecked(c.src, c.pos) != 10) {
+                c.pos = c.pos + 1;
+            }
+        } else {
+            break;
+        }
+    }
+    return c;
+}
+
+func tomlSkipCommentRestOfLine(c: TomlCursor) -> TomlCursor {
+    c = tomlSkipHoriz(c);
+    if (c.pos >= c.length) { return c; }
+    let ch = byteAtUnchecked(c.src, c.pos);
+    if (ch == 35) {
+        while (c.pos < c.length && byteAtUnchecked(c.src, c.pos) != 10) {
+            c.pos = c.pos + 1;
+        }
+        if (c.pos < c.length) {
+            c.pos = c.pos + 1;
+            c.line = c.line + 1;
+        }
+        return c;
+    }
+    if (ch == 13) {
+        c.pos = c.pos + 1;
+        if (c.pos < c.length && byteAtUnchecked(c.src, c.pos) == 10) { c.pos = c.pos + 1; }
+        c.line = c.line + 1;
+        return c;
+    }
+    if (ch == 10) {
+        c.pos = c.pos + 1;
+        c.line = c.line + 1;
+        return c;
+    }
+    return tomlFail(c, "TOML expected newline at line " + intstr(c.line));
+}
+
+func tomlIsBareKeyChar(ch: int) -> bool {
+    return isAlnum(ch) || ch == 95 || ch == 45;
+}
+
+func tomlHexVal(ch: int) -> int {
+    if (ch >= 48 && ch <= 57) { return ch - 48; }
+    if (ch >= 65 && ch <= 70) { return ch - 55; }
+    if (ch >= 97 && ch <= 102) { return ch - 87; }
+    return 0 - 1;
+}
+
+func tomlEncodeUtf8(cp: int) -> string {
+    if (cp <= 127) {
+        return rtsysbyte(cp);
+    }
+    if (cp <= 2047) {
+        let b0 = 192 | (cp >> 6);
+        let b1 = 128 | (cp & 63);
+        return rtsysbyte(b0) + rtsysbyte(b1);
+    }
+    if (cp <= 65535) {
+        let b0 = 224 | (cp >> 12);
+        let b1 = 128 | ((cp >> 6) & 63);
+        let b2 = 128 | (cp & 63);
+        return rtsysbyte(b0) + rtsysbyte(b1) + rtsysbyte(b2);
+    }
+    let b0 = 240 | (cp >> 18);
+    let b1 = 128 | ((cp >> 12) & 63);
+    let b2 = 128 | ((cp >> 6) & 63);
+    let b3 = 128 | (cp & 63);
+    return rtsysbyte(b0) + rtsysbyte(b1) + rtsysbyte(b2) + rtsysbyte(b3);
+}
+
+func tomlParseBasicString(c: TomlCursor) -> TomlCursor {
+    let startLine = c.line;
+    c.pos = c.pos + 1;
+    let mut multiline = false;
+    if (c.pos + 1 < c.length && byteAtUnchecked(c.src, c.pos) == 34 && byteAtUnchecked(c.src, c.pos + 1) == 34) {
+        multiline = true;
+        c.pos = c.pos + 2;
+        if (c.pos < c.length && byteAtUnchecked(c.src, c.pos) == 13) { c.pos = c.pos + 1; }
+        if (c.pos < c.length && byteAtUnchecked(c.src, c.pos) == 10) { c.pos = c.pos + 1; c.line = c.line + 1; }
+    }
+    let mut out = "";
+    while (c.pos < c.length) {
+        let ch = byteAtUnchecked(c.src, c.pos);
+        if (multiline) {
+            if (ch == 34 && c.pos + 2 < c.length && byteAtUnchecked(c.src, c.pos + 1) == 34 && byteAtUnchecked(c.src, c.pos + 2) == 34) {
+                let mut qcount = 3;
+                while (c.pos + qcount < c.length && byteAtUnchecked(c.src, c.pos + qcount) == 34) {
+                    qcount = qcount + 1;
+                }
+                if (qcount > 5) {
+                    return tomlFail(c, "TOML too many consecutive quotes in multiline string at line " + intstr(c.line));
+                }
+                let mut extra = qcount - 3;
+                while (extra > 0) {
+                    out = out + "\"";
+                    extra = extra - 1;
+                }
+                c.pos = c.pos + qcount;
+                c.strOut = out;
+                return c;
+            }
+        } else if (ch == 34) {
+            c.pos = c.pos + 1;
+            c.strOut = out;
+            return c;
+        } else if (ch == 10 || ch == 13) {
+            return tomlFail(c, "TOML unterminated string at line " + intstr(startLine));
+        }
+        if (ch == 92) {
+            c.pos = c.pos + 1;
+            if (c.pos >= c.length) {
+                return tomlFail(c, "TOML unterminated escape at line " + intstr(c.line));
+            }
+            let esc = byteAtUnchecked(c.src, c.pos);
+            if (esc == 34) { out = out + "\""; c.pos = c.pos + 1; }
+            else if (esc == 92) { out = out + "\\"; c.pos = c.pos + 1; }
+            else if (esc == 110) { out = out + "\n"; c.pos = c.pos + 1; }
+            else if (esc == 114) { out = out + "\r"; c.pos = c.pos + 1; }
+            else if (esc == 116) { out = out + "\t"; c.pos = c.pos + 1; }
+            else if (esc == 98) { out = out + rtsysbyte(8); c.pos = c.pos + 1; }
+            else if (esc == 102) { out = out + rtsysbyte(12); c.pos = c.pos + 1; }
+            else if (esc == 117 || esc == 85) {
+                let mut digits = 4;
+                if (esc == 85) { digits = 8; }
+                c.pos = c.pos + 1;
+                if (c.pos + digits > c.length) {
+                    return tomlFail(c, "TOML bad unicode escape at line " + intstr(c.line));
+                }
+                let mut cp = 0;
+                let mut di = 0;
+                while (di < digits) {
+                    let hv = tomlHexVal(byteAtUnchecked(c.src, c.pos + di));
+                    if (hv < 0) {
+                        return tomlFail(c, "TOML bad hex in escape at line " + intstr(c.line));
+                    }
+                    cp = cp * 16 + hv;
+                    di = di + 1;
+                }
+                if (cp < 0 || cp > 1114111 || (cp >= 55296 && cp <= 57343)) {
+                    return tomlFail(c, "TOML invalid unicode scalar value at line " + intstr(c.line));
+                }
+                out = out + tomlEncodeUtf8(cp);
+                c.pos = c.pos + digits;
+            } else if (multiline && (esc == 32 || esc == 9 || esc == 10 || esc == 13)) {
+                let mut sawNl = false;
+                while (c.pos < c.length) {
+                    let wc = byteAtUnchecked(c.src, c.pos);
+                    if (wc == 32 || wc == 9 || wc == 13) { c.pos = c.pos + 1; }
+                    else if (wc == 10) { sawNl = true; c.pos = c.pos + 1; c.line = c.line + 1; }
+                    else { break; }
+                }
+                if (!sawNl) {
+                    return tomlFail(c, "TOML invalid line-ending backslash at line " + intstr(c.line));
+                }
+            } else {
+                return tomlFail(c, "TOML invalid escape at line " + intstr(c.line));
+            }
+        } else {
+            if (ch == 10) { c.line = c.line + 1; }
+            out = out + slice(c.src, c.pos, c.pos + 1);
+            c.pos = c.pos + 1;
+        }
+    }
+    return tomlFail(c, "TOML unterminated string at line " + intstr(startLine));
+}
+
+func tomlParseLiteralString(c: TomlCursor) -> TomlCursor {
+    let startLine = c.line;
+    c.pos = c.pos + 1;
+    let mut multiline = false;
+    if (c.pos + 1 < c.length && byteAtUnchecked(c.src, c.pos) == 39 && byteAtUnchecked(c.src, c.pos + 1) == 39) {
+        multiline = true;
+        c.pos = c.pos + 2;
+        if (c.pos < c.length && byteAtUnchecked(c.src, c.pos) == 13) { c.pos = c.pos + 1; }
+        if (c.pos < c.length && byteAtUnchecked(c.src, c.pos) == 10) { c.pos = c.pos + 1; c.line = c.line + 1; }
+    }
+    let start = c.pos;
+    while (c.pos < c.length) {
+        let ch = byteAtUnchecked(c.src, c.pos);
+        if (multiline) {
+            if (ch == 39 && c.pos + 2 < c.length && byteAtUnchecked(c.src, c.pos + 1) == 39 && byteAtUnchecked(c.src, c.pos + 2) == 39) {
+                let mut qcount = 3;
+                while (c.pos + qcount < c.length && byteAtUnchecked(c.src, c.pos + qcount) == 39) {
+                    qcount = qcount + 1;
+                }
+                if (qcount > 5) {
+                    return tomlFail(c, "TOML too many consecutive quotes in multiline literal string at line " + intstr(c.line));
+                }
+                c.strOut = slice(c.src, start, c.pos + (qcount - 3));
+                c.pos = c.pos + qcount;
+                return c;
+            }
+            if (ch == 10) { c.line = c.line + 1; }
+        } else if (ch == 39) {
+            c.strOut = slice(c.src, start, c.pos);
+            c.pos = c.pos + 1;
+            return c;
+        } else if (ch == 10 || ch == 13) {
+            return tomlFail(c, "TOML unterminated literal string at line " + intstr(startLine));
+        }
+        c.pos = c.pos + 1;
+    }
+    return tomlFail(c, "TOML unterminated literal string at line " + intstr(startLine));
+}
+
+func tomlParseString(c: TomlCursor) -> TomlCursor {
+    if (c.pos < c.length && byteAtUnchecked(c.src, c.pos) == 34) { return tomlParseBasicString(c); }
+    if (c.pos < c.length && byteAtUnchecked(c.src, c.pos) == 39) { return tomlParseLiteralString(c); }
+    return tomlFail(c, "TOML expected string at line " + intstr(c.line));
+}
+
+func tomlParseKeySeg(c: TomlCursor) -> TomlCursor {
+    c = tomlSkipHoriz(c);
+    if (c.pos >= c.length) {
+        return tomlFail(c, "TOML expected key at line " + intstr(c.line));
+    }
+    let ch = byteAtUnchecked(c.src, c.pos);
+    if (ch == 34 || ch == 39) {
+        if (ch == 34 && c.pos + 2 < c.length && byteAtUnchecked(c.src, c.pos + 1) == 34 && byteAtUnchecked(c.src, c.pos + 2) == 34) {
+            return tomlFail(c, "TOML multiline string cannot be used as key at line " + intstr(c.line));
+        }
+        if (ch == 39 && c.pos + 2 < c.length && byteAtUnchecked(c.src, c.pos + 1) == 39 && byteAtUnchecked(c.src, c.pos + 2) == 39) {
+            return tomlFail(c, "TOML multiline string cannot be used as key at line " + intstr(c.line));
+        }
+        return tomlParseString(c);
+    }
+    let start = c.pos;
+    while (c.pos < c.length && tomlIsBareKeyChar(byteAtUnchecked(c.src, c.pos))) {
+        c.pos = c.pos + 1;
+    }
+    if (c.pos == start) {
+        return tomlFail(c, "TOML invalid key at line " + intstr(c.line));
+    }
+    c.strOut = slice(c.src, start, c.pos);
+    return c;
+}
+
+func tomlReadKeyPath(c0: TomlCursor) -> TomlCursor {
+    let mut c = c0;
+    let mut items = vecNew<string>();
+    while (true) {
+        c = tomlParseKeySeg(c);
+        if (!c.okFlag) { return c; }
+        items = push<string>(items, c.strOut);
+        c = tomlSkipHoriz(c);
+        if (c.pos < c.length && byteAtUnchecked(c.src, c.pos) == 46) {
+            c.pos = c.pos + 1;
+        } else {
+            break;
+        }
+    }
+    c.listOut = items;
+    return c;
+}
+
+func tomlParseRadixInt(tok: string, startIdx: int, base: int, line: int) -> Result<int, string> {
+    let tn = len(tok);
+    if (startIdx >= tn) {
+        return err<int, string>("TOML invalid int '" + tok + "' at line " + intstr(line));
+    }
+    let mut acc = 0;
+    let mut digits = 0;
+    let mut prevUs = false;
+    let mut i = startIdx;
+    while (i < tn) {
+        let dc = byteAtUnchecked(tok, i);
+        if (dc == 95) {
+            if (digits == 0 || prevUs || i + 1 >= tn) {
+                return err<int, string>("TOML invalid int '" + tok + "' at line " + intstr(line));
+            }
+            prevUs = true;
+        } else {
+            let mut d = 0 - 1;
+            if (base == 16) { d = tomlHexVal(dc); }
+            else if (dc >= 48 && dc < 48 + base) { d = dc - 48; }
+            if (d < 0) {
+                return err<int, string>("TOML invalid int '" + tok + "' at line " + intstr(line));
+            }
+            acc = acc * base + d;
+            digits = digits + 1;
+            prevUs = false;
+        }
+        i = i + 1;
+    }
+    if (digits == 0) {
+        return err<int, string>("TOML invalid int '" + tok + "' at line " + intstr(line));
+    }
+    return ok<int, string>(acc);
+}
+
+func tomlPow10(exp: int) -> float {
+    let mut p = 1.0;
+    let mut k = exp;
+    if (k < 0) { k = 0 - k; }
+    let mut base = 10.0;
+    while (k > 0) {
+        if ((k & 1) != 0) { p = p * base; }
+        base = base * base;
+        k = k >> 1;
+    }
+    if (exp < 0) { return 1.0 / p; }
+    return p;
+}
+
+func tomlParseFloatTok(tok: string, line: int) -> Result<float, string> {
+    if (tok == "inf" || tok == "+inf") { return ok<float, string>(1.0 / 0.0); }
+    if (tok == "-inf") { return ok<float, string>((0.0 - 1.0) / 0.0); }
+    if (tok == "nan" || tok == "+nan" || tok == "-nan") { return ok<float, string>(0.0 / 0.0); }
+    let tn = len(tok);
+    let mut i = 0;
+    let mut neg = false;
+    if (i < tn && byteAtUnchecked(tok, i) == 45) { neg = true; i = i + 1; }
+    else if (i < tn && byteAtUnchecked(tok, i) == 43) { i = i + 1; }
+
+    let mut intPart = 0.0;
+    let mut intDigits = 0;
+    let mut prevUs = false;
+    while (i < tn) {
+        let ch = byteAtUnchecked(tok, i);
+        if (ch == 95) {
+            if (intDigits == 0 || prevUs) { return err<float, string>("TOML invalid float '" + tok + "' at line " + intstr(line)); }
+            prevUs = true;
+            i = i + 1;
+        } else if (isDigit(ch)) {
+            intPart = intPart * 10.0 + ((ch - 48):float);
+            intDigits = intDigits + 1;
+            prevUs = false;
+            i = i + 1;
+        } else {
+            break;
+        }
+    }
+    if (intDigits == 0 || prevUs) {
+        return err<float, string>("TOML invalid float '" + tok + "' at line " + intstr(line));
+    }
+
+    let mut fracPart = 0.0;
+    let mut fracScale = 1.0;
+    let mut sawDot = false;
+    if (i < tn && byteAtUnchecked(tok, i) == 46) {
+        sawDot = true;
+        i = i + 1;
+        let mut fracDigits = 0;
+        prevUs = false;
+        while (i < tn) {
+            let ch = byteAtUnchecked(tok, i);
+            if (ch == 95) {
+                if (fracDigits == 0 || prevUs) { return err<float, string>("TOML invalid float '" + tok + "' at line " + intstr(line)); }
+                prevUs = true;
+                i = i + 1;
+            } else if (isDigit(ch)) {
+                fracScale = fracScale * 10.0;
+                fracPart = fracPart + ((ch - 48):float) / fracScale;
+                fracDigits = fracDigits + 1;
+                prevUs = false;
+                i = i + 1;
+            } else {
+                break;
+            }
+        }
+        if (fracDigits == 0 || prevUs) {
+            return err<float, string>("TOML invalid float '" + tok + "' at line " + intstr(line));
+        }
+    }
+
+    let mut expVal = 0;
+    let mut sawExp = false;
+    if (i < tn && (byteAtUnchecked(tok, i) == 101 || byteAtUnchecked(tok, i) == 69)) {
+        sawExp = true;
+        i = i + 1;
+        let mut expNeg = false;
+        if (i < tn && byteAtUnchecked(tok, i) == 45) { expNeg = true; i = i + 1; }
+        else if (i < tn && byteAtUnchecked(tok, i) == 43) { i = i + 1; }
+        let mut expDigits = 0;
+        prevUs = false;
+        while (i < tn) {
+            let ch = byteAtUnchecked(tok, i);
+            if (ch == 95) {
+                if (expDigits == 0 || prevUs) { return err<float, string>("TOML invalid float '" + tok + "' at line " + intstr(line)); }
+                prevUs = true;
+                i = i + 1;
+            } else if (isDigit(ch)) {
+                expVal = expVal * 10 + (ch - 48);
+                expDigits = expDigits + 1;
+                prevUs = false;
+                i = i + 1;
+            } else {
+                break;
+            }
+        }
+        if (expDigits == 0 || prevUs) {
+            return err<float, string>("TOML invalid float '" + tok + "' at line " + intstr(line));
+        }
+        if (expNeg) { expVal = 0 - expVal; }
+    }
+
+    if (i != tn || (!sawDot && !sawExp)) {
+        return err<float, string>("TOML invalid float '" + tok + "' at line " + intstr(line));
+    }
+    let mut v = intPart + fracPart;
+    if (sawExp) { v = v * tomlPow10(expVal); }
+    if (neg) { v = 0.0 - v; }
+    return ok<float, string>(v);
+}
+
+func tomlIsFloatTok(tok: string) -> bool {
+    if (tok == "inf" || tok == "+inf" || tok == "-inf" || tok == "nan" || tok == "+nan" || tok == "-nan") {
+        return true;
+    }
+    let tn = len(tok);
+    if (tn >= 2 && byteAtUnchecked(tok, 0) == 48 && (byteAtUnchecked(tok, 1) == 120 || byteAtUnchecked(tok, 1) == 111 || byteAtUnchecked(tok, 1) == 98)) {
+        return false;
+    }
+    let mut i = 0;
+    while (i < tn) {
+        let ch = byteAtUnchecked(tok, i);
+        if (ch == 46 || ch == 101 || ch == 69) { return true; }
+        i = i + 1;
+    }
+    return false;
+}
+
+func tomlPushVal(c: TomlCursor, v: TomlVal) -> TomlCursor {
+    let id = veclen<TomlVal>(c.vals);
+    c.vals = push<TomlVal>(c.vals, v);
+    c.valIdOut = id;
+    return c;
+}
+
+func tomlEmptyVal() -> TomlVal {
+    return TomlVal {
+        kind: TOML_STR, strVal: "", intVal: 0, floatVal: 0.0, boolVal: false,
+        rawVal: "", arrStart: 0, arrLen: 0, inlineStart: 0, inlineLen: 0,
+    };
+}
+
+func tomlParseScalarVal(c0: TomlCursor) -> TomlCursor {
+    let mut c = tomlSkipHoriz(c0);
+    if (c.pos >= c.length) {
+        return tomlFail(c, "TOML expected value at line " + intstr(c.line));
+    }
+    let ch = byteAtUnchecked(c.src, c.pos);
+    if (ch == 34 || ch == 39) {
+        c = tomlParseString(c);
+        c.kindOut = TOML_STR;
+        c.rawOut = c.strOut;
+        return c;
+    }
+    let start = c.pos;
+    while (c.pos < c.length) {
+        let tc = byteAtUnchecked(c.src, c.pos);
+        if (tc == 32 || tc == 9 || tc == 10 || tc == 13 || tc == 35 || tc == 44 || tc == 125 || tc == 93) {
+            break;
+        }
+        c.pos = c.pos + 1;
+    }
+    let tok = slice(c.src, start, c.pos);
+    c.rawOut = tok;
+    if (tok == "true") {
+        c.kindOut = TOML_BOOL;
+        c.boolOut = true;
+        return c;
+    }
+    if (tok == "false") {
+        c.kindOut = TOML_BOOL;
+        c.boolOut = false;
+        return c;
+    }
+    let tn = len(tok);
+    if (tn == 0) {
+        return tomlFail(c, "TOML empty value at line " + intstr(c.line));
+    }
+    if (tomlIsFloatTok(tok)) {
+        let fr = tomlParseFloatTok(tok, c.line);
+        if (!fr.is_ok) { return tomlFail(c, fr.error); }
+        c.kindOut = TOML_FLOAT;
+        c.floatValOut = fr.value;
+        return c;
+    }
+    if (tn >= 2 && byteAtUnchecked(tok, 0) == 48) {
+        let p = byteAtUnchecked(tok, 1);
+        if (p == 120) {
+            let hr = tomlParseRadixInt(tok, 2, 16, c.line);
+            if (!hr.is_ok) { return tomlFail(c, hr.error); }
+            c.kindOut = TOML_INT;
+            c.intValOut = hr.value;
+            return c;
+        }
+        if (p == 111) {
+            let orv = tomlParseRadixInt(tok, 2, 8, c.line);
+            if (!orv.is_ok) { return tomlFail(c, orv.error); }
+            c.kindOut = TOML_INT;
+            c.intValOut = orv.value;
+            return c;
+        }
+        if (p == 98) {
+            let br = tomlParseRadixInt(tok, 2, 2, c.line);
+            if (!br.is_ok) { return tomlFail(c, br.error); }
+            c.kindOut = TOML_INT;
+            c.intValOut = br.value;
+            return c;
+        }
+    }
+    let mut neg = false;
+    let mut i = 0;
+    if (byteAtUnchecked(tok, 0) == 45) { neg = true; i = 1; }
+    else if (byteAtUnchecked(tok, 0) == 43) { i = 1; }
+    if (i >= tn) {
+        return tomlFail(c, "TOML invalid value '" + tok + "' at line " + intstr(c.line));
+    }
+    let mut acc = 0;
+    let mut digits = 0;
+    let mut prevUs = false;
+    while (i < tn) {
+        let dc = byteAtUnchecked(tok, i);
+        if (dc == 95) {
+            if (digits == 0 || prevUs || i + 1 >= tn) {
+                return tomlFail(c, "TOML invalid int '" + tok + "' at line " + intstr(c.line));
+            }
+            prevUs = true;
+        } else if (isDigit(dc)) {
+            let d = dc - 48;
+            if (acc > 922337203685477580 || (acc == 922337203685477580 && d > 7)) {
+                return tomlFail(c, "TOML int overflow '" + tok + "' at line " + intstr(c.line));
+            }
+            acc = acc * 10 + d;
+            digits = digits + 1;
+            prevUs = false;
+        } else {
+            return tomlFail(c, "TOML invalid value '" + tok + "' at line " + intstr(c.line));
+        }
+        i = i + 1;
+    }
+    if (neg) { acc = 0 - acc; }
+    c.kindOut = TOML_INT;
+    c.intValOut = acc;
+    return c;
+}
+
+func tomlScalarToVal(c: TomlCursor) -> TomlVal {
+    if (c.kindOut == TOML_STR) {
+        return TomlVal {
+            kind: TOML_STR, strVal: c.strOut, intVal: 0, floatVal: 0.0, boolVal: false,
+            rawVal: c.strOut, arrStart: 0, arrLen: 0, inlineStart: 0, inlineLen: 0,
+        };
+    }
+    if (c.kindOut == TOML_BOOL) {
+        return TomlVal {
+            kind: TOML_BOOL, strVal: "", intVal: 0, floatVal: 0.0, boolVal: c.boolOut,
+            rawVal: c.rawOut, arrStart: 0, arrLen: 0, inlineStart: 0, inlineLen: 0,
+        };
+    }
+    if (c.kindOut == TOML_FLOAT) {
+        return TomlVal {
+            kind: TOML_FLOAT, strVal: "", intVal: 0, floatVal: c.floatValOut, boolVal: false,
+            rawVal: c.rawOut, arrStart: 0, arrLen: 0, inlineStart: 0, inlineLen: 0,
+        };
+    }
+    return TomlVal {
+        kind: TOML_INT, strVal: "", intVal: c.intValOut, floatVal: 0.0, boolVal: false,
+        rawVal: c.rawOut, arrStart: 0, arrLen: 0, inlineStart: 0, inlineLen: 0,
+    };
+}
+
+func tomlParseAnyVal(c0: TomlCursor, depth: int) -> TomlCursor {
+    if (depth > 64) {
+        return tomlFail(c0, "TOML nesting too deep at line " + intstr(c0.line));
+    }
+    let mut c = tomlSkipHoriz(c0);
+    if (c.pos >= c.length) {
+        return tomlFail(c, "TOML expected value at line " + intstr(c.line));
+    }
+    let vch = byteAtUnchecked(c.src, c.pos);
+    if (vch == 91) {
+        let startLine = c.line;
+        c.pos = c.pos + 1;
+        let mut ids = vecNew<int>();
+        while (true) {
+            c = tomlSkipWsAndComments(c);
+            if (c.pos >= c.length) {
+                return tomlFail(c, "TOML unterminated array at line " + intstr(startLine));
+            }
+            if (byteAtUnchecked(c.src, c.pos) == 93) {
+                c.pos = c.pos + 1;
+                break;
+            }
+            c = tomlParseAnyVal(c, depth + 1);
+            if (!c.okFlag) { return c; }
+            ids = push<int>(ids, c.valIdOut);
+            c = tomlSkipWsAndComments(c);
+            if (c.pos >= c.length) {
+                return tomlFail(c, "TOML unterminated array at line " + intstr(startLine));
+            }
+            let sep = byteAtUnchecked(c.src, c.pos);
+            if (sep == 44) { c.pos = c.pos + 1; }
+            else if (sep == 93) { c.pos = c.pos + 1; break; }
+            else { return tomlFail(c, "TOML expected ',' or ']' at line " + intstr(c.line)); }
+        }
+        let aStart = veclen<int>(c.arrPool);
+        let aLen = veclen<int>(ids);
+        let mut ai = 0;
+        while (ai < aLen) {
+            c.arrPool = push<int>(c.arrPool, get<int>(ids, ai));
+            ai = ai + 1;
+        }
+        c = tomlPushVal(c, TomlVal {
+            kind: TOML_ARR, strVal: "", intVal: 0, floatVal: 0.0, boolVal: false,
+            rawVal: "", arrStart: aStart, arrLen: aLen, inlineStart: 0, inlineLen: 0,
+        });
+        return c;
+    }
+    if (vch == 123) {
+        let startLine = c.line;
+        c.pos = c.pos + 1;
+        let mut entryIds = vecNew<int>();
+        c = tomlSkipHoriz(c);
+        let mut done = false;
+        if (c.pos < c.length && byteAtUnchecked(c.src, c.pos) == 125) {
+            c.pos = c.pos + 1;
+            done = true;
+        }
+        while (!done) {
+            c = tomlSkipHoriz(c);
+            c = tomlParseKeySeg(c);
+            if (!c.okFlag) { return c; }
+            let ik = c.strOut;
+            c = tomlSkipHoriz(c);
+            if (c.pos >= c.length || byteAtUnchecked(c.src, c.pos) != 61) {
+                return tomlFail(c, "TOML expected '=' in inline table at line " + intstr(c.line));
+            }
+            c.pos = c.pos + 1;
+            c = tomlParseAnyVal(c, depth + 1);
+            if (!c.okFlag) { return c; }
+            let nInl = veclen<int>(entryIds);
+            let mut di = 0;
+            while (di < nInl) {
+                let eid = get<int>(entryIds, di);
+                if (get<TomlInlineEntry>(c.inlineEntries, eid).key == ik) {
+                    return tomlFail(c, "TOML duplicate inline key '" + ik + "' at line " + intstr(c.line));
+                }
+                di = di + 1;
+            }
+            let newEid = veclen<TomlInlineEntry>(c.inlineEntries);
+            c.inlineEntries = push<TomlInlineEntry>(c.inlineEntries, TomlInlineEntry {
+                key: ik, valId: c.valIdOut,
+            });
+            entryIds = push<int>(entryIds, newEid);
+            c = tomlSkipHoriz(c);
+            if (c.pos >= c.length) {
+                return tomlFail(c, "TOML unterminated inline table at line " + intstr(startLine));
+            }
+            let sep = byteAtUnchecked(c.src, c.pos);
+            if (sep == 44) { c.pos = c.pos + 1; }
+            else if (sep == 125) { c.pos = c.pos + 1; done = true; }
+            else { return tomlFail(c, "TOML expected ',' or '}' in inline table at line " + intstr(c.line)); }
+        }
+        let iStart = veclen<int>(c.inlinePool);
+        let iLen = veclen<int>(entryIds);
+        let mut ii = 0;
+        while (ii < iLen) {
+            c.inlinePool = push<int>(c.inlinePool, get<int>(entryIds, ii));
+            ii = ii + 1;
+        }
+        c = tomlPushVal(c, TomlVal {
+            kind: TOML_INLINE, strVal: "", intVal: 0, floatVal: 0.0, boolVal: false,
+            rawVal: "", arrStart: 0, arrLen: 0, inlineStart: iStart, inlineLen: iLen,
+        });
+        return c;
+    }
+    c = tomlParseScalarVal(c);
+    if (!c.okFlag) { return c; }
+    c = tomlPushVal(c, tomlScalarToVal(c));
+    return c;
+}
+
+func tomlPathMatch(a: Vec<string>, b: Vec<string>) -> bool {
+    let n = veclen<string>(a);
+    if (n != veclen<string>(b)) { return false; }
+    let mut i = 0;
+    while (i < n) {
+        if (get<string>(a, i) != get<string>(b, i)) { return false; }
+        i = i + 1;
+    }
+    return true;
+}
+
+func tomlFindTableIdx(doc: TomlDoc, path: Vec<string>) -> int {
+    let nt = veclen<TomlTable>(doc.tables);
+    let mut i = 0;
+    while (i < nt) {
+        let t = get<TomlTable>(doc.tables, i);
+        if (!t.isArrayItem && tomlPathMatch(t.path, path)) {
+            return i;
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+func tomlFindLastTableArrayIdx(doc: TomlDoc, path: Vec<string>) -> int {
+    let nt = veclen<TomlTable>(doc.tables);
+    let mut i = nt - 1;
+    while (i >= 0) {
+        let t = get<TomlTable>(doc.tables, i);
+        if (t.isArrayItem && tomlPathMatch(t.path, path)) {
+            return i;
+        }
+        i = i - 1;
+    }
+    return 0 - 1;
+}
+
+/// Parses a TOML document. Errors always contain the 1-based line number.
+pub func tomlParse(raw: string) -> Result<TomlDoc, string> {
+    let n = len(raw);
+    let mut startPos = 0;
+    if (n >= 3 && byteAtUnchecked(raw, 0) == 239 && byteAtUnchecked(raw, 1) == 187 && byteAtUnchecked(raw, 2) == 191) {
+        startPos = 3;
+    }
+    let mut c = TomlCursor {
+        src: raw, length: n, pos: startPos, line: 1,
+        okFlag: true, errMsg: "", strOut: "", rawOut: "", kindOut: 0, intValOut: 0, floatValOut: 0.0, boolOut: false,
+        listOut: vecNew<string>(), valIdOut: 0,
+        vals: vecNew<TomlVal>(), inlineEntries: vecNew<TomlInlineEntry>(),
+        arrPool: vecNew<int>(), inlinePool: vecNew<int>(),
+    };
+    let mut doc = TomlDoc {
+        tables: vecNew<TomlTable>(),
+        entries: vecNew<TomlEntry>(),
+        vals: vecNew<TomlVal>(),
+        inlineEntries: vecNew<TomlInlineEntry>(),
+        arrPool: vecNew<int>(),
+        inlinePool: vecNew<int>(),
+    };
+    doc.tables = push<TomlTable>(doc.tables, TomlTable {
+        path: vecNew<string>(), isArrayItem: false, explicitHeader: true,
+    });
+    let mut curTableIdx = 0;
+
+    while (true) {
+        c = tomlSkipWsAndComments(c);
+        if (c.pos >= c.length) { break; }
+        let ch = byteAtUnchecked(c.src, c.pos);
+        if (ch == 91) {
+            let hdrLine = c.line;
+            c.pos = c.pos + 1;
+            let mut isArr = false;
+            if (c.pos < c.length && byteAtUnchecked(c.src, c.pos) == 91) {
+                isArr = true;
+                c.pos = c.pos + 1;
+            }
+            c = tomlReadKeyPath(c);
+            if (!c.okFlag) { return err<TomlDoc, string>(c.errMsg); }
+            let path = c.listOut;
+            if (isArr) {
+                if (c.pos + 1 >= c.length || byteAtUnchecked(c.src, c.pos) != 93 || byteAtUnchecked(c.src, c.pos + 1) != 93) {
+                    return err<TomlDoc, string>("TOML expected ']]' at line " + intstr(c.line));
+                }
+                c.pos = c.pos + 2;
+            } else {
+                if (c.pos >= c.length || byteAtUnchecked(c.src, c.pos) != 93) {
+                    return err<TomlDoc, string>("TOML expected ']' at line " + intstr(c.line));
+                }
+                c.pos = c.pos + 1;
+            }
+            c = tomlSkipCommentRestOfLine(c);
+            if (!c.okFlag) { return err<TomlDoc, string>(c.errMsg); }
+            if (isArr) {
+                doc.tables = push<TomlTable>(doc.tables, TomlTable {
+                    path: path, isArrayItem: true, explicitHeader: true,
+                });
+                curTableIdx = veclen<TomlTable>(doc.tables) - 1;
+            } else {
+                let existing = tomlFindTableIdx(doc, path);
+                if (existing >= 0) {
+                    if (get<TomlTable>(doc.tables, existing).explicitHeader) {
+                        return err<TomlDoc, string>("TOML duplicate table header at line " + intstr(hdrLine));
+                    }
+                    // Promote implicit table created by dotted key
+                    let t = get<TomlTable>(doc.tables, existing);
+                    let mut updated = vecNew<TomlTable>();
+                    let nt = veclen<TomlTable>(doc.tables);
+                    let mut ti = 0;
+                    while (ti < nt) {
+                        if (ti == existing) {
+                            updated = push<TomlTable>(updated, TomlTable {
+                                path: t.path, isArrayItem: false, explicitHeader: true,
+                            });
+                        } else {
+                            updated = push<TomlTable>(updated, get<TomlTable>(doc.tables, ti));
+                        }
+                        ti = ti + 1;
+                    }
+                    doc.tables = updated;
+                    curTableIdx = existing;
+                } else {
+                    doc.tables = push<TomlTable>(doc.tables, TomlTable {
+                        path: path, isArrayItem: false, explicitHeader: true,
+                    });
+                    curTableIdx = veclen<TomlTable>(doc.tables) - 1;
+                }
+            }
+        } else {
+            let keyLine = c.line;
+            c = tomlReadKeyPath(c);
+            if (!c.okFlag) { return err<TomlDoc, string>(c.errMsg); }
+            let kPath = c.listOut;
+            let kLen = veclen<string>(kPath);
+            if (c.pos >= c.length || byteAtUnchecked(c.src, c.pos) != 61) {
+                return err<TomlDoc, string>("TOML expected '=' at line " + intstr(keyLine));
+            }
+            c.pos = c.pos + 1;
+            c = tomlParseAnyVal(c, 0);
+            if (!c.okFlag) { return err<TomlDoc, string>(c.errMsg); }
+            let valId = c.valIdOut;
+            c = tomlSkipCommentRestOfLine(c);
+            if (!c.okFlag) { return err<TomlDoc, string>(c.errMsg); }
+
+            let mut targetIdx = curTableIdx;
+            if (kLen > 1) {
+                let curMeta = get<TomlTable>(doc.tables, curTableIdx);
+                let mut subPath = vecNew<string>();
+                let mut si = 0;
+                while (si < veclen<string>(curMeta.path)) {
+                    subPath = push<string>(subPath, get<string>(curMeta.path, si));
+                    si = si + 1;
+                }
+                let mut ki = 0;
+                while (ki < kLen - 1) {
+                    subPath = push<string>(subPath, get<string>(kPath, ki));
+                    ki = ki + 1;
+                }
+                let ex = tomlFindTableIdx(doc, subPath);
+                if (ex >= 0) {
+                    targetIdx = ex;
+                } else {
+                    doc.tables = push<TomlTable>(doc.tables, TomlTable {
+                        path: subPath, isArrayItem: false, explicitHeader: false,
+                    });
+                    targetIdx = veclen<TomlTable>(doc.tables) - 1;
+                }
+            }
+            let leafKey = get<string>(kPath, kLen - 1);
+            let ne = veclen<TomlEntry>(doc.entries);
+            let mut ei = 0;
+            while (ei < ne) {
+                let ent = get<TomlEntry>(doc.entries, ei);
+                if (ent.tableIdx == targetIdx && ent.key == leafKey) {
+                    return err<TomlDoc, string>("TOML duplicate key '" + leafKey + "' at line " + intstr(keyLine));
+                }
+                ei = ei + 1;
+            }
+            doc.entries = push<TomlEntry>(doc.entries, TomlEntry {
+                tableIdx: targetIdx, key: leafKey, valId: valId,
+            });
+        }
+    }
+    doc.vals = c.vals;
+    doc.inlineEntries = c.inlineEntries;
+    doc.arrPool = c.arrPool;
+    doc.inlinePool = c.inlinePool;
+    return ok<TomlDoc, string>(doc);
+}
+
+// -----------------------------------------------------------------------------
+// Lookup and inspection helpers
+// -----------------------------------------------------------------------------
+
+pub func tomlTableCount(doc: TomlDoc) -> int {
+    return veclen<TomlTable>(doc.tables);
+}
+
+pub func tomlTablePath(doc: TomlDoc, tableIdx: int) -> Vec<string> {
+    return get<TomlTable>(doc.tables, tableIdx).path;
+}
+
+pub func tomlTableIsArray(doc: TomlDoc, tableIdx: int) -> bool {
+    return get<TomlTable>(doc.tables, tableIdx).isArrayItem;
+}
+
+pub func tomlFindTable(doc: TomlDoc, path: Vec<string>) -> int {
+    return tomlFindTableIdx(doc, path);
+}
+
+pub func tomlFindTable1(doc: TomlDoc, seg0: string) -> int {
+    let mut p = vecNew<string>();
+    p = push<string>(p, seg0);
+    return tomlFindTableIdx(doc, p);
+}
+
+pub func tomlFindTable2(doc: TomlDoc, seg0: string, seg1: string) -> int {
+    let mut p = vecNew<string>();
+    p = push<string>(p, seg0);
+    p = push<string>(p, seg1);
+    return tomlFindTableIdx(doc, p);
+}
+
+pub func tomlFindTableArray(doc: TomlDoc, path: Vec<string>) -> Vec<int> {
+    let mut out = vecNew<int>();
+    let nt = veclen<TomlTable>(doc.tables);
+    let mut i = 0;
+    while (i < nt) {
+        let t = get<TomlTable>(doc.tables, i);
+        if (t.isArrayItem && tomlPathMatch(t.path, path)) {
+            out = push<int>(out, i);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+pub func tomlFindTableArray1(doc: TomlDoc, seg0: string) -> Vec<int> {
+    let mut p = vecNew<string>();
+    p = push<string>(p, seg0);
+    return tomlFindTableArray(doc, p);
+}
+
+pub func tomlTableKeys(doc: TomlDoc, tableIdx: int) -> Vec<string> {
+    let mut out = vecNew<string>();
+    let ne = veclen<TomlEntry>(doc.entries);
+    let mut i = 0;
+    while (i < ne) {
+        let e = get<TomlEntry>(doc.entries, i);
+        if (e.tableIdx == tableIdx) {
+            out = push<string>(out, e.key);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+pub func tomlGetVal(doc: TomlDoc, tableIdx: int, key: string) -> Option<TomlVal> {
+    if (tableIdx < 0) { return none<TomlVal>(); }
+    let ne = veclen<TomlEntry>(doc.entries);
+    let mut i = 0;
+    while (i < ne) {
+        let e = get<TomlEntry>(doc.entries, i);
+        if (e.tableIdx == tableIdx && e.key == key) {
+            return some<TomlVal>(get<TomlVal>(doc.vals, e.valId));
+        }
+        i = i + 1;
+    }
+    return none<TomlVal>();
+}
+
+pub func tomlGetStr(doc: TomlDoc, tableIdx: int, key: string) -> Option<string> {
+    let v = tomlGetVal(doc, tableIdx, key);
+    if (!v.is_some || v.value.kind != TOML_STR) { return none<string>(); }
+    return some<string>(v.value.strVal);
+}
+
+pub func tomlGetInt(doc: TomlDoc, tableIdx: int, key: string) -> Option<int> {
+    let v = tomlGetVal(doc, tableIdx, key);
+    if (!v.is_some || v.value.kind != TOML_INT) { return none<int>(); }
+    return some<int>(v.value.intVal);
+}
+
+pub func tomlGetFloat(doc: TomlDoc, tableIdx: int, key: string) -> Option<float> {
+    let v = tomlGetVal(doc, tableIdx, key);
+    if (!v.is_some || v.value.kind != TOML_FLOAT) { return none<float>(); }
+    return some<float>(v.value.floatVal);
+}
+
+pub func tomlGetBool(doc: TomlDoc, tableIdx: int, key: string) -> Option<bool> {
+    let v = tomlGetVal(doc, tableIdx, key);
+    if (!v.is_some || v.value.kind != TOML_BOOL) { return none<bool>(); }
+    return some<bool>(v.value.boolVal);
+}
+
+pub func tomlArrLen(val: TomlVal) -> int {
+    return val.arrLen;
+}
+
+pub func tomlArrItem(doc: TomlDoc, val: TomlVal, idx: int) -> TomlVal {
+    return get<TomlVal>(doc.vals, get<int>(doc.arrPool, val.arrStart + idx));
+}
+
+pub func tomlArrStr(doc: TomlDoc, val: TomlVal, idx: int) -> string {
+    return tomlArrItem(doc, val, idx).strVal;
+}
+
+pub func tomlInlineKeys(doc: TomlDoc, val: TomlVal) -> Vec<string> {
+    let mut out = vecNew<string>();
+    let mut i = 0;
+    while (i < val.inlineLen) {
+        let eid = get<int>(doc.inlinePool, val.inlineStart + i);
+        out = push<string>(out, get<TomlInlineEntry>(doc.inlineEntries, eid).key);
+        i = i + 1;
+    }
+    return out;
+}
+
+pub func tomlInlineGet(doc: TomlDoc, val: TomlVal, key: string) -> Option<TomlVal> {
+    let mut i = 0;
+    while (i < val.inlineLen) {
+        let eid = get<int>(doc.inlinePool, val.inlineStart + i);
+        let ie = get<TomlInlineEntry>(doc.inlineEntries, eid);
+        if (ie.key == key) {
+            return some<TomlVal>(get<TomlVal>(doc.vals, ie.valId));
+        }
+        i = i + 1;
+    }
+    return none<TomlVal>();
+}

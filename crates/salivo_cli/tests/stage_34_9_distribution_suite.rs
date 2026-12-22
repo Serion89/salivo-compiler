@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: FSL-1.1-ALv2
+#[path = "common/stage3_compiler.rs"]
+mod stage3_compiler;
 use salivo_cli::distribution::{
     get_salivo_version, DistArch, DistOs, InstallOptions, TargetPlatform, ToolchainArchive,
     ToolchainInstaller, ToolchainStatus, ToolchainUninstaller,
@@ -347,6 +349,7 @@ fn test_05_version_reporting_consistency() {
 // ---------------------------------------------------------------------------
 #[test]
 fn test_06_clean_environment_standalone_compilation_and_execution() {
+    stage3_compiler::ensure();
     let ws_root = get_workspace_root();
     let target = TargetPlatform::current();
     let version = get_salivo_version();
@@ -437,6 +440,7 @@ pub func main() -> int {
 // ---------------------------------------------------------------------------
 #[test]
 fn test_07_clean_environment_spm_package_build_and_run() {
+    stage3_compiler::ensure();
     let ws_root = get_workspace_root();
     let target = TargetPlatform::current();
     let version = get_salivo_version();
@@ -745,6 +749,7 @@ fn test_11_spm_cli_toolchain_commands_integration() {
 // ---------------------------------------------------------------------------
 #[test]
 fn test_12_full_distribution_lifecycle_end_to_end() {
+    stage3_compiler::ensure();
     let ws_root = get_workspace_root();
     let target = TargetPlatform::current();
     let version = get_salivo_version();
@@ -1413,6 +1418,247 @@ fn test_20_key_file_and_env_var_signing() {
         "Error message must indicate failure of official release root registration, got: {}",
         err_str
     );
+
+    let _ = fs::remove_dir_all(temp_dir);
+}
+
+// ---------------------------------------------------------------------------
+// TEST 21: Path Traversal And Absolute Entries Rejected Before Any Checksum Or Manifest Check
+// ---------------------------------------------------------------------------
+
+/// Appends a regular-file entry with a raw name, bypassing tar::Builder's own path checks,
+/// so crafted names such as "../evil.txt" reach the archive as written.
+fn append_raw_entry(
+    builder: &mut tar::Builder<flate2::write::GzEncoder<File>>,
+    name: &str,
+    data: &[u8],
+) {
+    let mut header = tar::Header::new_gnu();
+    {
+        let field = &mut header.as_old_mut().name;
+        assert!(
+            name.len() < field.len(),
+            "entry name too long for the test helper"
+        );
+        field.fill(0);
+        field[..name.len()].copy_from_slice(name.as_bytes());
+    }
+    header.set_entry_type(tar::EntryType::Regular);
+    header.set_size(data.len() as u64);
+    header.set_mode(0o644);
+    header.set_cksum();
+    builder.append(&header, data).unwrap();
+}
+
+/// Writes a toolchain .tar.gz whose manifest lists `listed` (path -> checksum) and which holds
+/// one payload entry named `entry`.
+fn write_crafted_toolchain_archive(path: &std::path::Path, listed: &[(&str, &str)], entry: &str) {
+    use flate2::write::GzEncoder;
+    use flate2::Compression;
+    let target = TargetPlatform::current();
+    let files: serde_json::Map<String, serde_json::Value> = listed
+        .iter()
+        .map(|(p, c)| (p.to_string(), serde_json::Value::String(c.to_string())))
+        .collect();
+    let manifest = serde_json::json!({
+        "name": "salivo",
+        "version": "1.0.0",
+        "target_triple": target.triple,
+        "os": target.os.as_str(),
+        "arch": target.arch.as_str(),
+        "created_at_unix": 0,
+        "components": ["std"],
+        "files": files,
+    });
+    let manifest_bytes = serde_json::to_vec(&manifest).unwrap();
+
+    let file = File::create(path).unwrap();
+    let mut builder = tar::Builder::new(GzEncoder::new(file, Compression::default()));
+    append_raw_entry(&mut builder, "dist_manifest.json", &manifest_bytes);
+    append_raw_entry(&mut builder, entry, b"owned\n");
+    builder.into_inner().unwrap().finish().unwrap();
+}
+
+#[test]
+fn test_21_path_traversal_rejected_before_checksum_and_manifest_checks() {
+    let temp_dir = create_temp_test_dir("path_traversal");
+    let wrong_sum = "sha256:0000000000000000000000000000000000000000000000000000000000000000";
+
+    // (entry name, manifest listing, write a wrong companion .sha256?)
+    let cases: Vec<(&str, Vec<(&str, &str)>, bool)> = vec![
+        // Not in the manifest: today this reports an unindexed file.
+        ("../evil.txt", vec![], false),
+        // Listed with a wrong checksum: today this reports a checksum mismatch.
+        ("../evil.txt", vec![("../evil.txt", wrong_sum)], false),
+        // A wrong companion .sha256: today this reports the external checksum failure.
+        ("../evil.txt", vec![], true),
+        ("..\\evil.txt", vec![], false),
+        ("std/../../evil.txt", vec![], false),
+        ("/tmp/salivo_dist_abs_evil.txt", vec![], false),
+    ];
+
+    for (i, (entry, listed, bad_companion)) in cases.iter().enumerate() {
+        let case_dir = temp_dir.join(format!("case_{}", i));
+        fs::create_dir_all(&case_dir).unwrap();
+        let archive_path = case_dir.join("salivo-crafted.tar.gz");
+        write_crafted_toolchain_archive(&archive_path, listed, entry);
+        if *bad_companion {
+            fs::write(
+                case_dir.join("salivo-crafted.sha256"),
+                "0000000000000000000000000000000000000000000000000000000000000000  salivo-crafted.tar.gz\n",
+            )
+            .unwrap();
+        }
+        let expected = format!(
+            "Security violation: Path traversal or absolute path in archive file: '{}'",
+            entry
+        );
+
+        if !*bad_companion {
+            let load_err = ToolchainArchive::load_from_file(&archive_path)
+                .err()
+                .unwrap_or_else(|| panic!("loading an archive with entry '{}' must fail", entry))
+                .to_string();
+            assert!(
+                load_err.contains(&expected),
+                "load of entry '{}' must report path traversal, got: {}",
+                entry,
+                load_err
+            );
+        }
+
+        let prefix = case_dir.join("prefix").join("install");
+        let opts = InstallOptions {
+            prefix: prefix.clone(),
+            force: true,
+            verify_checksums: true,
+            require_signature: false,
+            trusted_public_key: None,
+        };
+        let install_err = ToolchainInstaller::install_from_archive_file(&archive_path, &opts)
+            .err()
+            .unwrap_or_else(|| panic!("installing an archive with entry '{}' must fail", entry))
+            .to_string();
+        assert!(
+            install_err.contains(&expected),
+            "install of entry '{}' must report path traversal, got: {}",
+            entry,
+            install_err
+        );
+        assert!(
+            !install_err.contains("hecksum") && !install_err.contains("unindexed"),
+            "entry '{}' must be rejected before any checksum or manifest check, got: {}",
+            entry,
+            install_err
+        );
+        assert!(!case_dir.join("prefix").join("evil.txt").exists());
+        assert!(!case_dir.join("evil.txt").exists());
+    }
+    assert!(!std::path::Path::new("/tmp/salivo_dist_abs_evil.txt").exists());
+
+    let _ = fs::remove_dir_all(temp_dir);
+}
+
+// ---------------------------------------------------------------------------
+// TEST 22: Symlink And Hardlink Entries Rejected (Traversal Through A Link)
+// ---------------------------------------------------------------------------
+
+/// Appends a link entry (`kind` is Symlink or Link) with raw name and target bytes.
+fn append_raw_link_entry(
+    builder: &mut tar::Builder<flate2::write::GzEncoder<File>>,
+    kind: tar::EntryType,
+    name: &str,
+    target: &str,
+) {
+    let mut header = tar::Header::new_gnu();
+    {
+        let old = header.as_old_mut();
+        old.name.fill(0);
+        old.name[..name.len()].copy_from_slice(name.as_bytes());
+        old.linkname.fill(0);
+        old.linkname[..target.len()].copy_from_slice(target.as_bytes());
+    }
+    header.set_entry_type(kind);
+    header.set_size(0);
+    header.set_mode(0o777);
+    header.set_cksum();
+    builder.append(&header, &[][..]).unwrap();
+}
+
+#[test]
+fn test_22_symlink_and_hardlink_entries_rejected() {
+    use flate2::write::GzEncoder;
+    use flate2::Compression;
+    let temp_dir = create_temp_test_dir("link_traversal");
+    let target = TargetPlatform::current();
+    let payload = b"owned\n";
+
+    for (i, kind) in [tar::EntryType::Symlink, tar::EntryType::Link]
+        .into_iter()
+        .enumerate()
+    {
+        let case_dir = temp_dir.join(format!("case_{}", i));
+        fs::create_dir_all(&case_dir).unwrap();
+        let archive_path = case_dir.join("salivo-links.tar.gz");
+
+        // Both names pass the name check, and the manifest lists both with their real checksums,
+        // so only the link itself can stop `tc/x -> ../../..` followed by `tc/x/evil`.
+        let manifest = serde_json::json!({
+            "name": "salivo",
+            "version": "1.0.0",
+            "target_triple": target.triple,
+            "os": target.os.as_str(),
+            "arch": target.arch.as_str(),
+            "created_at_unix": 0,
+            "components": ["std"],
+            "files": {
+                "tc/x": ToolchainArchive::compute_sha256(b""),
+                "tc/x/evil": ToolchainArchive::compute_sha256(payload),
+            },
+        });
+        let manifest_bytes = serde_json::to_vec(&manifest).unwrap();
+        let file = File::create(&archive_path).unwrap();
+        let mut builder = tar::Builder::new(GzEncoder::new(file, Compression::default()));
+        append_raw_entry(&mut builder, "dist_manifest.json", &manifest_bytes);
+        append_raw_link_entry(&mut builder, kind, "tc/x", "../../..");
+        append_raw_entry(&mut builder, "tc/x/evil", payload);
+        builder.into_inner().unwrap().finish().unwrap();
+
+        let expected =
+            "Security violation: symlink or hardlink entry in archive file: 'tc/x' -> '../../..'";
+        let load_err = ToolchainArchive::load_from_file(&archive_path)
+            .err()
+            .unwrap_or_else(|| panic!("loading an archive with a {:?} entry must fail", kind))
+            .to_string();
+        assert!(
+            load_err.contains(expected),
+            "load with a {:?} entry must report the link, got: {}",
+            kind,
+            load_err
+        );
+
+        let prefix = case_dir.join("a").join("b").join("prefix");
+        let opts = InstallOptions {
+            prefix: prefix.clone(),
+            force: true,
+            verify_checksums: true,
+            require_signature: false,
+            trusted_public_key: None,
+        };
+        let install_err = ToolchainInstaller::install_from_archive_file(&archive_path, &opts)
+            .err()
+            .unwrap_or_else(|| panic!("installing an archive with a {:?} entry must fail", kind))
+            .to_string();
+        assert!(
+            install_err.contains(expected),
+            "install with a {:?} entry must report the link, got: {}",
+            kind,
+            install_err
+        );
+        assert!(!case_dir.join("evil").exists());
+        assert!(!case_dir.join("a").join("evil").exists());
+        assert!(!case_dir.join("a").join("b").join("evil").exists());
+    }
 
     let _ = fs::remove_dir_all(temp_dir);
 }

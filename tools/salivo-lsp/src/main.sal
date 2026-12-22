@@ -1,0 +1,171 @@
+module salivolsp;
+
+// salivo-lsp: the Salivo Language Server, a port of crates/salivo_cli/src/lsp_main.rs and lsp.rs.
+// The main loop takes messages from the reader thread; while a didChange debounce deadline is
+// pending or a Stage 3 check runs, it polls instead of blocking, as the Rust loop waits with
+// recv_timeout.
+
+><salivo.std.collections::{Vec, vecNew, push, get, veclen, remove};
+><salivo.std.json::{Json, JSON_MISSING, JSON_STRING, jsonParse, jsonGet, jsonStr, jsonRaw};
+><salivolsp.jsonw::{lspJsonStr};
+><salivolsp.proto::{lspStartReader, lspMessageReady, lspNextMessage, lspSend, lspIsEof};
+><salivolsp.handlers::{LspServer, LspDoc, lspNewServer, lspHandleRequest, lspHandleNotification, lspPublish, lspNextDeadline, lspTakeDue, lspDropDue, lspFindDoc, lspEnsureParsed, lspEnsureAllParsed, lspSetStage3, lspUriOf, NOTE_NONE, NOTE_OPENED, NOTE_CHANGED, NOTE_CLOSED};
+><salivo.std.process::{exit};
+><salivolsp.check::{LspCheck, lspNoCheck, lspCheckEnabled, lspCheckStart, lspCheckPoll, lspCheckDone, lspCheckKill, lspStage3Diagnostics};
+
+/// Polling step while a deadline or a check is pending
+const LSP_POLL_MS = 2;
+
+func lspQueueRemove(q: Vec<string>, uri: string) -> Vec<string> {
+    let mut out = vecNew<string>();
+    let n = veclen<string>(q);
+    let mut i = 0;
+    while (i < n) {
+        let u = get<string>(q, i);
+        if (u != uri) { out = push<string>(out, u); }
+        i = i + 1;
+    }
+    return out;
+}
+
+/// The loop's state between messages
+struct LspLoop {
+    LspServer server;
+    LspCheck check;
+    Vec<string> queue;
+    bool stage3;
+    bool quit;
+    /// Whether the last lspPublishNow sent a notification
+    bool published;
+}
+
+/// A new edit, open or close of uri stops its running check and drops it from the queue
+func lspCancelCheck(l: LspLoop, uri: string) -> LspLoop {
+    if (l.check.running && l.check.uri == uri) {
+        l.check = lspCheckKill(l.check);
+    }
+    l.queue = lspQueueRemove(l.queue, uri);
+    return l;
+}
+
+func lspQueueCheck(l: LspLoop, uri: string) -> LspLoop {
+    if (!l.stage3) { return l; }
+    l = lspCancelCheck(l, uri);
+    l.queue = push<string>(l.queue, uri);
+    return l;
+}
+
+/// Parses uri if it has to be and sends its publishDiagnostics; published says whether it did (a
+/// bool field, not the message: an overwritten string field is not freed)
+func lspPublishNow(l: LspLoop, uri: string) -> LspLoop {
+    l.published = false;
+    let idx = lspFindDoc(l.server, uri);
+    if (idx < 0) { return l; }
+    l.server = lspEnsureParsed(l.server, idx);
+    let msg = lspPublish(l.server, uri);
+    if (msg != "") {
+        lspSend(msg);
+        l.published = true;
+    }
+    return l;
+}
+
+func lspHandleBody(l: LspLoop, body: string) -> LspLoop {
+    let pr = jsonParse(body);
+    if (!pr.is_ok) { return l; }
+    let msg = pr.value;
+    let idj = jsonGet(msg, "id");
+    let mj = jsonGet(msg, "method");
+    let params = jsonGet(msg, "params");
+    if (idj.kind != JSON_MISSING) {
+        if (mj.kind == JSON_STRING) {
+            l.server = lspEnsureAllParsed(l.server);
+            lspSend(lspHandleRequest(l.server, jsonRaw(idj), lspJsonStr(mj), params));
+        }
+        return l;
+    }
+    if (mj.kind != JSON_STRING) { return l; }
+    let method = lspJsonStr(mj);
+    l.server = lspHandleNotification(l.server, method, params, rtclocknanos());
+    let action = l.server.noteAction;
+    let uri = lspUriOf(params);
+    if (action == NOTE_OPENED) {
+        l = lspPublishNow(l, uri);
+        l = lspQueueCheck(l, uri);
+    }
+    if (action == NOTE_CHANGED || action == NOTE_CLOSED) { l = lspCancelCheck(l, uri); }
+    if (method == "exit") { l.quit = true; }
+    return l;
+}
+
+/// Starts the next queued check whose document is still open and parses
+func lspStartNextCheck(l: LspLoop) -> LspLoop {
+    while (!l.check.running && veclen<string>(l.queue) > 0) {
+        let uri = get<string>(l.queue, 0);
+        l.queue = remove<string>(l.queue, 0);
+        let idx = lspFindDoc(l.server, uri);
+        if (idx >= 0) {
+            l.server = lspEnsureParsed(l.server, idx);
+            if (get<LspDoc>(l.server.docs, idx).ok) {
+                let text = get<LspDoc>(l.server.docs, idx).text;
+                l.check = lspCheckStart(uri, text);
+            }
+        }
+    }
+    return l;
+}
+
+pub func main() -> int {
+    let ch = lspStartReader();
+    let mut l = LspLoop { server: lspNewServer(), check: lspNoCheck(), queue: vecNew<string>(), stage3: lspCheckEnabled(), quit: false, published: false };
+    while (!l.quit) {
+        let deadline = lspNextDeadline(l.server);
+        let idle = deadline < 0 && !l.check.running && veclen<string>(l.queue) == 0;
+        if (idle || lspMessageReady(ch)) {
+            let body = lspNextMessage(ch);
+            if (lspIsEof(body)) { break; }
+            l = lspHandleBody(l, body);
+            continue;
+        }
+        let mut worked = false;
+        let now = rtclocknanos();
+        if (deadline >= 0 && deadline <= now) {
+            let due = lspTakeDue(l.server, now);
+            l.server = lspDropDue(l.server, now);
+            let nd = veclen<string>(due);
+            let mut i = 0;
+            while (i < nd) {
+                let uri = get<string>(due, i);
+                l = lspPublishNow(l, uri);
+                if (l.published) {
+                    l = lspQueueCheck(l, uri);
+                }
+                i = i + 1;
+            }
+            worked = true;
+        }
+        if (l.check.running) {
+            l.check = lspCheckPoll(l.check);
+            if (lspCheckDone(l.check)) {
+                let uri = l.check.uri;
+                let diags = lspStage3Diagnostics(l.check.out);
+                l.check = lspNoCheck();
+                l.server = lspSetStage3(l.server, uri, diags);
+                if (l.server.noteAction == 1) {
+                    l = lspPublishNow(l, uri);
+                }
+                worked = true;
+            }
+        }
+        if (!l.check.running && veclen<string>(l.queue) > 0) {
+            l = lspStartNextCheck(l);
+            worked = true;
+        }
+        if (!worked) { rtsleepms(LSP_POLL_MS); }
+    }
+    if (l.check.running) { l.check = lspCheckKill(l.check); }
+    // The reader thread may still be waiting on stdin: end the process here rather than return
+    // from main, which would tear the runtime down under that thread
+    exit(0);
+    return 0;
+}

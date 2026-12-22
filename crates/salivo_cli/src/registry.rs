@@ -126,7 +126,8 @@ impl UserCredentials {
                 format!("Failed to serialize credentials: {}", e),
             ))
         })?;
-        fs::write(path, content).map_err(CompilerError::IoError)?;
+        salivo_common::secure::write_private(&path, content.as_bytes())
+            .map_err(CompilerError::IoError)?;
         Ok(())
     }
 

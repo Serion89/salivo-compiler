@@ -123,10 +123,10 @@ fn test_ws_missing_manifest() {
     run_workspace_test(
         "missing_manifest",
         &[("src/main.sal", "func main() -> int { return 0; }")],
-        0,
+        1,
         "",
-        "",
-    ); // Legacy mode works without manifest
+        "has no salivo.toml: create a package with `spm new`",
+    ); // D8.5: a directory without a manifest is a build error naming the fix
 }
 
 #[test]

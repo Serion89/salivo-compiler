@@ -37,6 +37,7 @@ extern "c" func salivo_proc_x_pipe2(fds: int, flags: i32) -> i32 = "pipe2";
 extern "c" func salivo_proc_x_fork() -> i32 = "fork";
 extern "c" func salivo_proc_x_dup2(oldfd: i32, newfd: i32) -> i32 = "dup2";
 extern "c" func salivo_proc_x_execv(path: int, argv: int) -> i32 = "execv";
+extern "c" func salivo_proc_x_execvp(file: int, argv: int) -> i32 = "execvp";
 extern "c" func salivo_proc_x_exit(code: i32) = "_exit";
 extern "c" func salivo_proc_x_kill(pid: i32, sig: i32) -> i32 = "kill";
 extern "c" func salivo_proc_x_waitpid(pid: i32, status: int, options: i32) -> i32 = "waitpid";
@@ -155,6 +156,105 @@ func salivo_proc_sh_argv(cmd: int) -> int {
     return a;
 }
 
+/// The argv block of an encoded argument vector (each argument as <decimal byte length>:<bytes>, concatenated): a
+/// NULL-ended pointer table at the start and a NUL-ended copy of every argument after it. Free the block once.
+/// 0 when the encoding is empty or malformed, or out of memory.
+func salivo_proc_argv_decode(enc: int) -> int {
+    let n = salivo_proc_cstrlen(enc);
+    if (n == 0) { return 0; }
+    // an argument is encoded in at least 2 bytes ("0:"), so at most n / 2 arguments; their copies need at most n bytes
+    let tab = (n / 2 + 2) * 8;
+    let blk = salivo_proc_x_calloc(1, tab + n + 1);
+    if (blk == 0) { return 0; }
+    let mut pos = 0;
+    let mut o = tab;
+    let mut argc = 0;
+    while (pos < n) {
+        let mut alen = 0;
+        let mut nd = 0;
+        while (pos < n && alen <= n) {
+            let d = rtmemreadbyte(enc, pos);
+            if (d < 48 || d > 57) { break; }
+            alen = alen * 10 + (d - 48);
+            nd = nd + 1;
+            pos = pos + 1;
+        }
+        if (nd == 0 || pos >= n || rtmemreadbyte(enc, pos) != 58 || alen > n - pos - 1) {
+            salivo_proc_x_free(blk);
+            return 0;
+        }
+        pos = pos + 1;
+        rtmemwritei64(blk, argc * 8, blk + o);
+        if (alen > 0) { rtmemcopy(enc + pos, blk + o, alen); }
+        rtmemwritebyte(blk, o + alen, 0);
+        o = o + alen + 1;
+        pos = pos + alen;
+        argc = argc + 1;
+    }
+    return blk;
+}
+
+/// The argv block for cmd: { "sh", "-c", cmd } when argv_mode is 0, else the decoded argv; 0 when it cannot be built
+func salivo_proc_mk_argv(cmd: int, argv_mode: int) -> int {
+    if (argv_mode != 0) { return salivo_proc_argv_decode(cmd); }
+    return salivo_proc_sh_argv(cmd);
+}
+
+/// fork and exec argv with fin, fout and ferr as stdin, stdout and stderr: execv of "/bin/sh" when argv_mode is 0,
+/// else execvp of argv[0]. In argv mode a failed exec is reported through a close-on-exec pipe, so the caller sees
+/// -1 and not an exit code 127. The pid, or -1.
+func salivo_proc_spawn(argv: int, fin: int, fout: int, ferr: int, argv_mode: int) -> int {
+    let binsh = rtstrtoptr("/bin/sh");
+    let mark = rtstrtoptr("x");
+    // probe: read end +0, write end +4 (argv mode only)
+    let probe = salivo_proc_x_malloc(8);
+    if (probe == 0) { return 0 - 1; }
+    salivo_proc_write_i32(probe, 0 - 1);
+    salivo_proc_write_i32(probe + 4, 0 - 1);
+    if (argv_mode != 0) {
+        let pp: int = salivo_proc_x_pipe2(probe, 524288);
+        if (pp != 0) { salivo_proc_x_free(probe); return 0 - 1; }
+    }
+    let probe_r = salivo_proc_read_i32(probe);
+    let probe_w = salivo_proc_read_i32(probe + 4);
+    salivo_proc_x_free(probe);
+    let pid: int = salivo_proc_x_fork();
+    if (pid == 0) {
+        // dup2 clears close-on-exec on 0, 1 and 2; every other pipe end closes at exec
+        let d0: int = salivo_proc_x_dup2(fin, 0);
+        let d1: int = salivo_proc_x_dup2(fout, 1);
+        let d2: int = salivo_proc_x_dup2(ferr, 2);
+        if (argv_mode == 0) {
+            let x: int = salivo_proc_x_execv(binsh, argv);
+        } else {
+            let x: int = salivo_proc_x_execvp(rtmemreadi64(argv, 0), argv);
+            let wr = salivo_proc_x_write(probe_w, mark, 1);
+        }
+        salivo_proc_x_exit(127);
+    }
+    if (argv_mode == 0) { return pid; }
+    let c1: int = salivo_proc_x_close(probe_w);
+    if (pid < 0) {
+        let c2: int = salivo_proc_x_close(probe_r);
+        return 0 - 1;
+    }
+    let buf = salivo_proc_x_malloc(8);
+    let mut got = 0 - 1;
+    if (buf != 0) {
+        got = salivo_proc_x_read(probe_r, buf, 1);
+        while (got < 0 && salivo_proc_errno() == 4) { got = salivo_proc_x_read(probe_r, buf, 1); }
+        salivo_proc_x_free(buf);
+    }
+    let c3: int = salivo_proc_x_close(probe_r);
+    if (got != 0) {
+        // exec failed (or the probe could not be read): reap the child
+        let mut w: int = salivo_proc_x_waitpid(pid, 0, 0);
+        while (w < 0 && salivo_proc_errno() == 4) { w = salivo_proc_x_waitpid(pid, 0, 0); }
+        return 0 - 1;
+    }
+    return pid;
+}
+
 // -----------------------------------------------------------------------------
 // Child processes with streaming pipes (up to 64, lock-guarded)
 // State block: mutex +0 (64 bytes); slot i (0..63) at 64 + i * 80: active +0, pid +8, in_w +16, out_r[0] +24,
@@ -196,10 +296,19 @@ func salivo_proc_child_fail(fds: int) -> int {
 }
 
 func salivo_proc_os_child_open(cmd_ptr: int) -> int {
+    return salivo_proc_child_open_mode(cmd_ptr, 0);
+}
+
+func salivo_proc_os_child_argv(enc_ptr: int) -> int {
+    return salivo_proc_child_open_mode(enc_ptr, 1);
+}
+
+/// Starts a child with stdin, stdout and stderr pipes: cmd_ptr is a shell command (argv_mode 0) or an encoded argv (1)
+func salivo_proc_child_open_mode(cmd_ptr: int, argv_mode: int) -> int {
     if (cmd_ptr == 0 || rtmemreadbyte(cmd_ptr, 0) == 0) { return 0 - 1; }
     let st = salivo_proc_child_state();
     if (st == 0) { return 0 - 1; }
-    let argv = salivo_proc_sh_argv(cmd_ptr);
+    let argv = salivo_proc_mk_argv(cmd_ptr, argv_mode);
     // pipe fds: pin +0/+4, pout +8/+12, perr +16/+20; all start at -1
     let fds = salivo_proc_x_malloc(32);
     if (argv == 0 || fds == 0) {
@@ -232,16 +341,7 @@ func salivo_proc_os_child_open(cmd_ptr: int) -> int {
     let pout_w = salivo_proc_read_i32(fds + 12);
     let perr_r = salivo_proc_read_i32(fds + 16);
     let perr_w = salivo_proc_read_i32(fds + 20);
-    let binsh = rtstrtoptr("/bin/sh");
-    let pid: int = salivo_proc_x_fork();
-    if (pid == 0) {
-        // dup2 clears close-on-exec on 0, 1 and 2; every other pipe end closes at exec
-        let d0: int = salivo_proc_x_dup2(pin_r, 0);
-        let d1: int = salivo_proc_x_dup2(pout_w, 1);
-        let d2: int = salivo_proc_x_dup2(perr_w, 2);
-        let x: int = salivo_proc_x_execv(binsh, argv);
-        salivo_proc_x_exit(127);
-    }
+    let pid: int = salivo_proc_spawn(argv, pin_r, pout_w, perr_w, argv_mode);
     if (pid < 0) {
         let r = salivo_proc_child_fail(fds);
         salivo_proc_x_free(argv);
@@ -543,6 +643,15 @@ func salivo_proc_fill(fd: int, s: int) {
 }
 
 func salivo_proc_os_sys_run(cmd_ptr: int, input_ptr: int) -> int {
+    return salivo_proc_sys_run_mode(cmd_ptr, input_ptr, 0);
+}
+
+func salivo_proc_os_sys_exec(enc_ptr: int, input_ptr: int) -> int {
+    return salivo_proc_sys_run_mode(enc_ptr, input_ptr, 1);
+}
+
+/// Runs a shell command (argv_mode 0) or an encoded argv (1) to its end with stdin text, stdout and stderr captured
+func salivo_proc_sys_run_mode(cmd_ptr: int, input_ptr: int, argv_mode: int) -> int {
     if (cmd_ptr == 0 || rtmemreadbyte(cmd_ptr, 0) == 0) { return 0 - 7; } // SYS_INVALID_ARG
     let fin = salivo_proc_tmpfile();
     let fout = salivo_proc_tmpfile();
@@ -554,18 +663,10 @@ func salivo_proc_os_sys_run(cmd_ptr: int, input_ptr: int) -> int {
         } else {
             let off = salivo_proc_x_lseek(fin, 0, 0);
         }
-        let argv = salivo_proc_sh_argv(cmd_ptr);
+        let argv = salivo_proc_mk_argv(cmd_ptr, argv_mode);
         if (argv != 0) {
             let fl: int = salivo_proc_x_fflush(0);
-            let binsh = rtstrtoptr("/bin/sh");
-            let pid: int = salivo_proc_x_fork();
-            if (pid == 0) {
-                let d0: int = salivo_proc_x_dup2(fin, 0);
-                let d1: int = salivo_proc_x_dup2(fout, 1);
-                let d2: int = salivo_proc_x_dup2(ferr, 2);
-                let x: int = salivo_proc_x_execv(binsh, argv);
-                salivo_proc_x_exit(127);
-            }
+            let pid: int = salivo_proc_spawn(argv, fin, fout, ferr, argv_mode);
             if (pid > 0) {
                 let status = salivo_proc_x_calloc(1, 8);
                 if (status != 0) {
@@ -672,6 +773,15 @@ func salivo_proc_os_sys_run_free(h: int) -> int {
     let u: int = salivo_proc_x_pthread_mutex_unlock(st);
     if (r != 0) { return 0; }
     return 0 - 10;
+}
+
+// Memory cap: only Windows caps (a Job Object, like sf); elsewhere the OS limits apply (ulimit), as crates/salivo_cli/src/memlimit.rs.
+func salivo_proc_os_sys_mem_cap(mib: int) -> int {
+    return 0;
+}
+
+func salivo_proc_os_sys_mem_peak() -> int {
+    return 0;
 }
 
 // -----------------------------------------------------------------------------

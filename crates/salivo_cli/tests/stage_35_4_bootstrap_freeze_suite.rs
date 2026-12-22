@@ -50,6 +50,31 @@ fn host_target_triple() -> &'static str {
     }
 }
 
+/// Builds the first-generation compiler C1 from compiler/stage3 with the bootstrap seed, as `sf bootstrap` does since
+/// D8.5 (the Rust pipeline no longer builds Stage 3), and puts it where these tests look for it: build/stage3
+fn build_c1() {
+    let out_dir = repo_root().join("target").join("bootstrap_c1");
+    let _ = fs::remove_dir_all(&out_dir);
+    let output = sf_command()
+        .arg("bootstrap")
+        .arg("--clean")
+        .arg("--out-dir")
+        .arg(&out_dir)
+        .output()
+        .expect("sf bootstrap must run");
+    let suffix = std::env::consts::EXE_SUFFIX;
+    let gen1 = out_dir.join(format!("salivoc_gen1{}", suffix));
+    assert!(
+        gen1.exists(),
+        "C0 compilation of compiler/stage3 must succeed:\n{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let build = repo_root().join("build");
+    fs::create_dir_all(&build).expect("build/ must be creatable");
+    fs::copy(&gen1, build.join(format!("stage3{}", suffix))).expect("C1 must be copied to build/");
+}
+
 fn compute_sha256(path: &Path) -> String {
     let bytes = fs::read(path).expect("File must be readable for SHA-256 calculation");
     let mut hasher = Sha256::new();
@@ -201,22 +226,7 @@ fn test_02_stage_3_compiler_source_tree_integrity() {
 fn test_03_bootstrap_1_compilation_success() {
     let _lock = STAGE_35_4_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
     let _temp_dir = create_temp_test_dir("test_03_b1");
-    let stage3_dir = repo_root().join("compiler").join("stage3");
-
-    let output = sf_command()
-        .arg("build")
-        .arg(&stage3_dir)
-        .arg("--compiler")
-        .arg("rust")
-        .arg("-O")
-        .arg("3")
-        .output()
-        .expect("Failed to execute build on compiler/stage3");
-
-    assert!(
-        output.status.success(),
-        "C0 compilation of compiler/stage3 must succeed"
-    );
+    build_c1();
     let built_exe = repo_root().join("build").join(if cfg!(windows) {
         "stage3.exe"
     } else {
@@ -245,20 +255,7 @@ fn test_04_bootstrap_1_execution_and_self_compilation() {
         "stage3"
     });
     if !built_exe.exists() {
-        let stage3_dir = repo_root().join("compiler").join("stage3");
-        let output = sf_command()
-            .arg("build")
-            .arg(&stage3_dir)
-            .arg("--compiler")
-            .arg("rust")
-            .arg("-O")
-            .arg("3")
-            .output()
-            .expect("Failed to execute build on compiler/stage3");
-        assert!(
-            output.status.success(),
-            "C0 compilation of compiler/stage3 must succeed"
-        );
+        build_c1();
     }
     assert!(
         built_exe.exists(),
@@ -1284,20 +1281,7 @@ fn test_20_stage_3_semantic_fail_closed_regression_suite() {
         "stage3"
     });
     if !stage3_exe.exists() {
-        let stage3_dir = repo_root().join("compiler").join("stage3");
-        let output = sf_command()
-            .arg("build")
-            .arg(&stage3_dir)
-            .arg("--compiler")
-            .arg("rust")
-            .arg("-O")
-            .arg("3")
-            .output()
-            .expect("Failed to execute build on compiler/stage3");
-        assert!(
-            output.status.success(),
-            "C0 compilation of compiler/stage3 must succeed"
-        );
+        build_c1();
     }
     assert!(stage3_exe.exists(), "stage3 compiler binary must exist");
 
@@ -1460,7 +1444,7 @@ pub func main() -> int {
         out_f
     );
 
-    // Test G — unknown member access: must fail semantic validation with SEM006
+    // Test G — unknown member access: must fail semantic validation with SEM078
     let src_g = r#"
 module test_g;
 pub struct Point { x: int, y: int }
@@ -1476,8 +1460,9 @@ pub func main() -> int {
         "Test G: Unknown member access MUST fail semantic validation"
     );
     assert!(
-        out_g.contains("SEM006") || out_g.contains("unknown member access"),
-        "Test G: Output must identify SEM006 unknown member access. Output:\n{}",
+        out_g
+            .contains("SEM078: 'Point' has no member 'completelyUnknownField' (line 6, column 15)"),
+        "Test G: Output must name the type and the unknown member (SEM078). Output:\n{}",
         out_g
     );
     assert!(
@@ -3076,8 +3061,8 @@ pub func main() -> int {
         "Fix 13 Test F: Must contain 'fcmp oeq double'"
     );
     assert!(
-        ll_13f.contains("fcmp one double"),
-        "Fix 13 Test F: Must contain 'fcmp one double'"
+        ll_13f.contains("fcmp une double"),
+        "Fix 13 Test F: Must contain 'fcmp une double'"
     );
 
     // Fix 13 Test G — Integer regression: integer operations strictly preserve integer instructions
@@ -3175,19 +3160,7 @@ fn test_21_stage_3_backend_fail_closed_regression_suite() {
 
     // Build stage3 compiler if needed
     if !stage3_exe.exists() {
-        let output = sf_command()
-            .arg("build")
-            .arg(&stage3_dir)
-            .arg("--compiler")
-            .arg("rust")
-            .arg("-O")
-            .arg("3")
-            .output()
-            .expect("Failed to execute build on compiler/stage3");
-        assert!(
-            output.status.success(),
-            "Fix 14: C0 compilation of compiler/stage3 must succeed"
-        );
+        build_c1();
     }
     assert!(
         stage3_exe.exists(),
@@ -3429,19 +3402,7 @@ fn test_22_stage_3_typed_function_abi_regression_suite() {
 
     // Build stage3 compiler if needed
     if !stage3_exe.exists() {
-        let output = sf_command()
-            .arg("build")
-            .arg(&stage3_dir)
-            .arg("--compiler")
-            .arg("rust")
-            .arg("-O")
-            .arg("3")
-            .output()
-            .expect("Failed to execute build on compiler/stage3");
-        assert!(
-            output.status.success(),
-            "Fix 15: C0 compilation of compiler/stage3 must succeed"
-        );
+        build_c1();
     }
     assert!(
         stage3_exe.exists(),
@@ -3889,19 +3850,7 @@ fn test_23_stage_3_struct_layout_and_field_abi_regression_suite() {
     });
 
     if !stage3_exe.exists() {
-        let output = sf_command()
-            .arg("build")
-            .arg(&stage3_dir)
-            .arg("--compiler")
-            .arg("rust")
-            .arg("-O")
-            .arg("3")
-            .output()
-            .expect("Failed to execute build on compiler/stage3");
-        assert!(
-            output.status.success(),
-            "Fix 16: C0 compilation of compiler/stage3 must succeed"
-        );
+        build_c1();
     }
     assert!(
         stage3_exe.exists(),
@@ -4938,8 +4887,15 @@ fn test_25_stage_3_type_directed_destruction_regression_suite() {
         !ssa_drop.contains("fn_first_alloca"),
         "Fix 18 audit: SSA drop must not use fn_first_alloca"
     );
+    // `x = f(x)` with a conditional drop (drop_ifnew) reads the new value on top of the stack; nothing else may
+    // use the stack here, and nothing at all may take values off it
+    let ifnew_start = ssa_drop.find("if (minst.op == \"drop_ifnew\")").unwrap();
+    let ifnew_end = ifnew_start + ssa_drop[ifnew_start..].find("let s_inst").unwrap();
     assert!(
-        !ssa_drop.contains("block_stack"),
+        !ssa_drop[..ifnew_start].contains("block_stack")
+            && !ssa_drop[ifnew_end..].contains("block_stack")
+            && !ssa_drop.contains("truncateIntVec")
+            && !ssa_drop.contains("block_stack ="),
         "Fix 18 audit: SSA drop must not consume unrelated stack values"
     );
     assert!(
@@ -5132,7 +5088,7 @@ fn test_26_stage_3_typed_locals_abi_and_language_rules_regression_suite() {
         self_out
     );
     assert!(
-        self_out.contains("Cyclic module imports among: t.a, t.b"),
+        self_out.contains("SEM044: circular module dependency among: t.a, t.b"),
         "cycle must be reported"
     );
     let main_sal =

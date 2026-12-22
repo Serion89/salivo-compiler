@@ -10,7 +10,7 @@ module salivo.std.web;
 //
 // Design, guarantees and limits: docs/STAGE_36_3_WEB.md.
 
-><salivo.std.core::{Result, ok, err};
+><salivo.std.core::{Result, ok, err, Drop};
 ><salivo.std.collections::{Vec, vecNew, push, get, set, veclen};
 ><salivo.std.text::{joinParts};
 ><salivo.std.runtime::{TcpListener, TcpStream, tcpListen, listenerPort, tcpAccept, listenerClose, tcpClose, tcpShutdown, sleep, nowMicros};
@@ -161,6 +161,9 @@ pub struct WebServer {
     // stack of the slots closed connections left (connFreeN entries in use)
     Vec<int> connFree;
     int connFreeN;
+    // sockets the accept loop took and no connection task serves yet (acceptedN entries in use), guarded by lock
+    Vec<int> accepted;
+    int acceptedN;
     Vec<int> tasks;
     int taskCursor;
     string idPrefix;
@@ -178,6 +181,12 @@ pub struct WebServer {
     int mLatencyMax;
     int mTimeouts;
     int mConnections;
+}
+
+/// One server is shared by every connection and request (ConnState.srv, WebCtx.srv). A struct with a Drop
+/// impl is a resource: storing it in another struct shares it, while other structs are copied in.
+impl Drop for WebServer {
+    func drop(self) { }
 }
 
 /// Request-local state. One per request; never shared between requests.
@@ -489,24 +498,6 @@ func jsonWs(d: JsonDoc) {
     }
 }
 
-func utf8Push(out: Vec<int>, cp: int) -> Vec<int> {
-    let mut o = out;
-    if (cp < 128) { return push<int>(o, cp); }
-    if (cp < 2048) {
-        o = push<int>(o, 192 + cp / 64);
-        return push<int>(o, 128 + cp % 64);
-    }
-    if (cp < 65536) {
-        o = push<int>(o, 224 + cp / 4096);
-        o = push<int>(o, 128 + (cp / 64) % 64);
-        return push<int>(o, 128 + cp % 64);
-    }
-    o = push<int>(o, 240 + cp / 262144);
-    o = push<int>(o, 128 + (cp / 4096) % 64);
-    o = push<int>(o, 128 + (cp / 64) % 64);
-    return push<int>(o, 128 + cp % 64);
-}
-
 func jsonHex4(d: JsonDoc, at: int) -> int {
     if (at + 4 > d.n) { return 0 - 1; }
     let mut v = 0;
@@ -559,7 +550,22 @@ func jsonString(d: JsonDoc) -> bool {
                     d.pos = d.pos + 6;
                     cp = 65536 + (cp - 55296) * 1024 + (lo - 56320);
                 }
-                out = utf8Push(out, cp);
+                // UTF-8 bytes pushed here: a helper returning the Vec can make `out` lose ownership
+                if (cp < 128) {
+                    out = push<int>(out, cp);
+                } else if (cp < 2048) {
+                    out = push<int>(out, 192 + cp / 64);
+                    out = push<int>(out, 128 + cp % 64);
+                } else if (cp < 65536) {
+                    out = push<int>(out, 224 + cp / 4096);
+                    out = push<int>(out, 128 + (cp / 64) % 64);
+                    out = push<int>(out, 128 + cp % 64);
+                } else {
+                    out = push<int>(out, 240 + cp / 262144);
+                    out = push<int>(out, 128 + (cp / 4096) % 64);
+                    out = push<int>(out, 128 + (cp / 64) % 64);
+                    out = push<int>(out, 128 + cp % 64);
+                }
             } else {
                 return false;
             }
@@ -1069,7 +1075,7 @@ pub func webServer() -> WebServer {
         secNosniff: true, secFrame: "DENY", secReferrer: "no-referrer", secCsp: "", hstsMaxAge: 0,
         hstsSubdomains: false, hstsPreload: false, gzipMin: 0,
         listener: 0, port: 0, lock: rtmutexcreate(), draining: rtatomicintcreate(0), connSocks: vecNew<int>(),
-        connHandles: vecNew<int>(), connBusy: vecNew<int>(), connFree: vecNew<int>(), connFreeN: 0, tasks: vecNew<int>(), taskCursor: 0,
+        connHandles: vecNew<int>(), connBusy: vecNew<int>(), connFree: vecNew<int>(), connFreeN: 0, accepted: vecNew<int>(), acceptedN: 0, tasks: vecNew<int>(), taskCursor: 0,
         idPrefix: slice(rtcryptosha256str(str(nowMicros()) + ":" + str(rtrandomint())), 0, 12),
         idCounter: rtatomicintcreate(0),
         mRequests: rtatomicintcreate(0), mActive: rtatomicintcreate(0), m2xx: rtatomicintcreate(0),
@@ -1400,6 +1406,7 @@ pub func route(srv: WebServer, method: string, pattern: string, handler: int) ->
     return ok<int, WebError>(veclen<Route>(srv.routes) - 1);
 }
 
+/// A copy of the route: an edit takes effect when it is stored back with set
 func routeAt(srv: WebServer, id: int) -> Result<Route, WebError> {
     if (id < 0 || id >= veclen<Route>(srv.routes)) { return err<Route, WebError>(WebError::InvalidArgument); }
     return ok<Route, WebError>(get<Route>(srv.routes, id));
@@ -1411,6 +1418,7 @@ pub func requireAuth(srv: WebServer, routeId: int) -> Result<int, WebError> {
     if (!r.is_ok) { return err<int, WebError>(WebError::InvalidArgument); }
     let mut x: Route = r.value;
     x.auth = true;
+    set<Route>(srv.routes, routeId, x);
     return ok<int, WebError>(0);
 }
 
@@ -1421,6 +1429,7 @@ pub func requireScope(srv: WebServer, routeId: int, scope: string) -> Result<int
     let mut x: Route = r.value;
     x.auth = true;
     x.scope = scope;
+    set<Route>(srv.routes, routeId, x);
     return ok<int, WebError>(0);
 }
 
@@ -1431,6 +1440,7 @@ pub func requireRole(srv: WebServer, routeId: int, role: string) -> Result<int, 
     let mut x: Route = r.value;
     x.auth = true;
     x.role = role;
+    set<Route>(srv.routes, routeId, x);
     return ok<int, WebError>(0);
 }
 
@@ -1440,6 +1450,7 @@ pub func requirePolicy(srv: WebServer, routeId: int, policy: int) -> Result<int,
     if (!r.is_ok || policy == 0) { return err<int, WebError>(WebError::InvalidArgument); }
     let mut x: Route = r.value;
     x.policy = policy;
+    set<Route>(srv.routes, routeId, x);
     return ok<int, WebError>(0);
 }
 
@@ -2508,15 +2519,24 @@ func applyLimits(srv: WebServer, conn: int) -> bool {
 /// Connection task. It runs in its own heap, ended when the connection closes, so what the
 /// connection allocates (limits, results, loop temporaries) is freed with it; shared server
 /// state is touched only with the heap detached (registerConn may grow the server's vectors).
-func serveConn(cs: ConnState) -> int {
+func serveConn(srv: WebServer) -> int {
+    let s = takeAccepted(srv);
+    let cs = ConnState { srv: srv, sock: s, conn: 0, slot: 0 - 1, inflight: 0, pending: 0, wake: 0 };
     let heap = rtaioheap(0, 0);
     let r = serveConnIn(cs, heap);
     // Locals of serveConnIn are gone by now; nothing here refers to the connection heap
     if (heap > 0) { let e = rtaioheap(3, heap); }
-    // acceptLoop built cs for this connection alone and every request task has finished with it:
-    // free its block (only the block: srv is shared)
-    let fr = rtaioheap(4, cs);
     return r;
+}
+
+/// The socket of one accepted connection no task serves yet
+func takeAccepted(srv: WebServer) -> int {
+    rtmutexlock(srv.lock);
+    let n = srv.acceptedN - 1;
+    srv.acceptedN = n;
+    let s = get<int>(srv.accepted, n);
+    rtmutexunlock(srv.lock);
+    return s;
 }
 
 func serveConnIn(cs: ConnState, heap: int) -> int {
@@ -2603,11 +2623,17 @@ func acceptLoop(srv: WebServer) -> int {
         } else if (webAtomicLoad(srv.draining) == 1) {
             let x = rtaioclose(s);
         } else {
-            let cs = ConnState { srv: srv, sock: s, conn: 0, slot: 0 - 1, inflight: 0, pending: 0, wake: 0 };
-            let t = rtaiospawn(serveConn, cs);
+            rtmutexlock(srv.lock);
+            if (srv.acceptedN < veclen<int>(srv.accepted)) {
+                set<int>(srv.accepted, srv.acceptedN, s);
+            } else {
+                srv.accepted = push<int>(srv.accepted, s);
+            }
+            srv.acceptedN = srv.acceptedN + 1;
+            rtmutexunlock(srv.lock);
+            let t = rtaiospawn(serveConn, srv);
             if (t < 0) {
-                let y = rtaioclose(s);
-                let fr = rtaioheap(4, cs);
+                let y = rtaioclose(takeAccepted(srv));
             } else {
                 let r = rtaiorelease(t);
             }

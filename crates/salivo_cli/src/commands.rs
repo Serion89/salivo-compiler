@@ -2,7 +2,7 @@
 use crate::diagnostics::CompilerError;
 use crate::pipeline::CompilationPipeline;
 use crate::project::{load_workspace, Package};
-use crate::stage3_driver::{CompilerChoice, Stage3Outcome, Stage3Toolchain};
+use crate::stage3_driver::{CompilerChoice, Joined, Stage3Outcome, Stage3Tool, Stage3Toolchain};
 use inkwell::context::Context;
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -494,32 +494,77 @@ fn own_package(file: &Path) -> Option<(String, PathBuf)> {
     }
 }
 
-/// The modules of its own package that `file` imports, dependencies first, each as source with its
-/// `module` line: `><name.a.b` is `src/a/b.sal` (the layout rule); `name` alone is `src/main.sal`,
-/// which is never imported. A missing file is left for the front end to report as unresolved.
+/// One module of the package that owns a source file: its file, the `module` line `sf` added (empty when
+/// the file has its own) and its text
+struct OwnModule {
+    file: PathBuf,
+    added: String,
+    content: String,
+}
+
+impl OwnModule {
+    fn text(&self) -> String {
+        format!("{}{}", self.added, self.content)
+    }
+}
+
+/// The `src/` of every package the package at `dir` depends on by path, directly or not, by name.
+/// A dependency that cannot be read is left for the front end to report as unresolved.
+fn collect_path_dependencies(dir: &Path, pkgs: &mut HashMap<String, PathBuf>) {
+    let Some(manifest) = fs::read_to_string(dir.join("salivo.toml"))
+        .ok()
+        .and_then(|t| toml::from_str::<toml::Value>(&t).ok())
+    else {
+        return;
+    };
+    let Some(deps) = manifest.get("dependencies").and_then(|d| d.as_table()) else {
+        return;
+    };
+    for (name, dep) in deps {
+        let Some(path) = dep.get("path").and_then(|p| p.as_str()) else {
+            continue;
+        };
+        if !pkgs.contains_key(name) {
+            let dep_dir = dir.join(path);
+            pkgs.insert(name.clone(), dep_dir.join("src"));
+            collect_path_dependencies(&dep_dir, pkgs);
+        }
+    }
+}
+
+/// The modules `file` imports from its own package and that package's path dependencies, dependencies
+/// first, each as source with its `module` line: `><name.a.b` is `src/a/b.sal` (the layout rule);
+/// `name` alone is `src/main.sal`, which is never imported. A missing file is left for the front end
+/// to report as unresolved.
 fn own_package_modules(
     file: &Path,
     headers: &[String],
     desugar: bool,
-) -> Result<Vec<String>, CompilerError> {
+) -> Result<Vec<OwnModule>, CompilerError> {
     let mut out = Vec::new();
     if let Some((name, src)) = own_package(file) {
+        let mut pkgs = HashMap::new();
+        let root = src.parent().map(Path::to_path_buf).unwrap_or_default();
+        pkgs.insert(name, src);
+        collect_path_dependencies(&root, &mut pkgs);
         let mut seen = HashSet::new();
-        collect_own_modules(&name, &src, headers, desugar, &mut seen, &mut out)?;
+        collect_own_modules(&pkgs, headers, desugar, &mut seen, &mut out)?;
     }
     Ok(out)
 }
 
 fn collect_own_modules(
-    name: &str,
-    src: &Path,
+    pkgs: &HashMap<String, PathBuf>,
     headers: &[String],
     desugar: bool,
     seen: &mut HashSet<String>,
-    out: &mut Vec<String>,
+    out: &mut Vec<OwnModule>,
 ) -> Result<(), CompilerError> {
     for h in headers {
-        let Some(rest) = h.strip_prefix(name).and_then(|r| r.strip_prefix('.')) else {
+        let Some((name, rest)) = h.split_once('.') else {
+            continue;
+        };
+        let Some(src) = pkgs.get(name) else {
             continue;
         };
         let path = src.join(format!("{}.sal", rest.replace('.', "/")));
@@ -531,18 +576,16 @@ fn collect_own_modules(
         } else {
             salivo_common::source::read_source(&path).map_err(CompilerError::from)?
         };
-        collect_own_modules(
-            name,
-            src,
-            &extract_header_imports(&content),
-            desugar,
-            seen,
-            out,
-        )?;
-        out.push(if has_module_declaration(&content) {
-            content
+        collect_own_modules(pkgs, &extract_header_imports(&content), desugar, seen, out)?;
+        let added = if has_module_declaration(&content) {
+            String::new()
         } else {
-            format!("module {};\n{}", h, content)
+            format!("module {};\n", h)
+        };
+        out.push(OwnModule {
+            file: path,
+            added,
+            content,
         });
     }
     Ok(())
@@ -563,7 +606,13 @@ fn get_package_source(pkg: &Package) -> Result<String, CompilerError> {
 /// A package's modules in one source; `desugar` rewrites async syntax for the Rust pipeline
 /// (Stage 3 reads it natively)
 fn package_source(pkg: &Package, desugar: bool) -> Result<String, CompilerError> {
-    let mut combined = String::new();
+    let mut combined = Joined::default();
+    push_package(pkg, desugar, &mut combined)?;
+    Ok(combined.text)
+}
+
+/// Appends a package's files to `out`, each with the `module` line `sf` gives it when it has none
+fn push_package(pkg: &Package, desugar: bool, out: &mut Joined) -> Result<(), CompilerError> {
     let project_files = discover_project_files(&pkg.path).unwrap_or_default();
 
     for file in project_files {
@@ -573,14 +622,95 @@ fn package_source(pkg: &Package, desugar: bool) -> Result<String, CompilerError>
             salivo_common::source::read_source(&file).map_err(CompilerError::from)?
         };
         let stem = file.file_stem().unwrap().to_str().unwrap();
-        if !has_module_declaration(&content) {
-            let mod_name = if stem == "main" { "main" } else { stem };
-            combined.push_str(&format!("module {};\n", mod_name));
-        }
-        combined.push_str(&content);
-        combined.push_str("\n\n");
+        let added = if has_module_declaration(&content) {
+            String::new()
+        } else {
+            format!("module {};\n", stem)
+        };
+        out.push(&file, &added, &content, "\n\n");
     }
-    Ok(combined)
+    Ok(())
+}
+
+/// A package as Stage 3 compiles it: its direct dependencies' files, then its own
+fn package_program(
+    workspace: &crate::project::Workspace,
+    pkg: &Package,
+) -> Result<Joined, CompilerError> {
+    let mut j = Joined::default();
+    for dep_name in &pkg.dependencies {
+        if let Some(dep_pkg) = workspace.packages.get(dep_name) {
+            push_package(dep_pkg, false, &mut j)?;
+        }
+    }
+    push_package(pkg, false, &mut j)?;
+    Ok(j)
+}
+
+/// The program of one source file: the file as it is, or, when it imports modules of its own package (a
+/// test, `sf build src/main.sal`), those modules and then the file, joined as a package build joins them
+fn file_program(p: &Path, entry: &str) -> Result<Joined, CompilerError> {
+    let entry_abs = fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let mods = own_package_modules(&entry_abs, &extract_header_imports(entry), false)?;
+    if mods.is_empty() {
+        return Ok(Joined::single(p));
+    }
+    let mut j = Joined::default();
+    for m in &mods {
+        j.push(&m.file, &m.added, &m.content, "\n\n");
+    }
+    let added = if has_module_declaration(entry) {
+        ""
+    } else {
+        "module main;\n"
+    };
+    j.push(p, added, entry, "");
+    Ok(j)
+}
+
+/// A joined source in a temp file, deleted on drop
+struct TempSource(PathBuf);
+
+impl TempSource {
+    fn write(text: &str) -> Result<Self, CompilerError> {
+        static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "salivo_program_{}_{}.sal",
+            std::process::id(),
+            N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        fs::write(&path, text).map_err(CompilerError::IoError)?;
+        Ok(Self(path))
+    }
+}
+
+impl Drop for TempSource {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+/// One run of a Stage 3 tool on `prog`: `file` itself, or the joined source in a temp file
+fn run_program(
+    tools: &Stage3Toolchain,
+    file: &Path,
+    prog: &Joined,
+    tool: Stage3Tool,
+) -> Result<String, CompilerError> {
+    let temp = if prog.is_joined() {
+        Some(TempSource::write(&prog.text)?)
+    } else {
+        None
+    };
+    let source = temp.as_ref().map(|t| t.0.as_path()).unwrap_or(file);
+    crate::stage3_driver::run_tool(tools, source, &find_std_dir(), prog, tool)
+}
+
+fn stage3_missing(rust_hint: &str) -> CompilerError {
+    CompilerError::BackendError(format!(
+        "the Stage 3 compiler (salivoc) was not found next to sf or through SALIVO_STAGE3_COMPILER / SALIVO_STAGE3_DIR; reinstall the SDK, or {}",
+        rust_hint
+    ))
 }
 
 fn get_legacy_source(file_path: &str) -> Result<(String, usize), CompilerError> {
@@ -651,7 +781,7 @@ fn get_legacy_source(file_path: &str) -> Result<(String, usize), CompilerError> 
         Vec::new()
     };
     for m in &own_modules {
-        all_headers.extend(extract_header_imports(m));
+        all_headers.extend(extract_header_imports(&m.content));
     }
 
     resolve_on_demand_headers(
@@ -662,7 +792,7 @@ fn get_legacy_source(file_path: &str) -> Result<(String, usize), CompilerError> 
         &mut combined,
     )?;
     for m in &own_modules {
-        combined.push_str(m);
+        combined.push_str(&m.text());
         combined.push_str("\n\n");
     }
 
@@ -769,10 +899,9 @@ pub fn build_target(
             "Stage 3 compiler not found",
         ))
     })?;
-    check(file, verbose)?;
     // A binary package compiles as one source (its modules after its dependencies' modules), like
-    // a native package build, into <package>/build/<name>.wasm
-    let (src_path, out_path, joined) = if is_package {
+    // a native package build, into <package>/build/<name>.wasm; Stage 3 reports the errors
+    let (src_path, out_path, joined, map) = if is_package {
         let workspace = load_workspace(p)?;
         let here = fs::canonicalize(p).map_err(CompilerError::IoError)?;
         let bins: Vec<&Package> = workspace
@@ -791,24 +920,19 @@ pub fn build_target(
                 file
             ));
         };
-        let mut src = String::new();
-        for dep_name in &pkg.dependencies {
-            if let Some(dep_pkg) = workspace.packages.get(dep_name) {
-                src.push_str(&package_source(dep_pkg, false)?);
-            }
-        }
-        src.push_str(&package_source(pkg, false)?);
+        let map = package_program(&workspace, pkg)?;
         let build_dir = pkg.path.join("build");
         fs::create_dir_all(&build_dir).map_err(CompilerError::IoError)?;
         let joined = build_dir.join(format!("{}.stage3.sal", pkg.name));
-        fs::write(&joined, &src).map_err(CompilerError::IoError)?;
+        fs::write(&joined, &map.text).map_err(CompilerError::IoError)?;
         let out = build_dir.join(format!("{}.wasm", pkg.name));
-        (joined.clone(), out, Some(joined))
+        (joined.clone(), out, Some(joined), map)
     } else {
         (
             p.to_path_buf(),
             get_out_path(p).with_extension("wasm"),
             None,
+            Joined::single(p),
         )
     };
     let _ = fs::remove_file(&out_path);
@@ -822,6 +946,7 @@ pub fn build_target(
         false,
         false,
         verbose,
+        &map,
     );
     if let Some(j) = joined {
         let _ = fs::remove_file(j);
@@ -832,6 +957,7 @@ pub fn build_target(
             println!("wasm32 module: {}", out_path.display());
             Ok(())
         }
+        Stage3Outcome::Rejected(text) => Err(CompilerError::BackendError(text)),
         Stage3Outcome::Unsupported(reason) => match reason.split("undefined symbol: ").nth(1) {
             Some(sym) => fail(format!(
                 "{} uses '{}', a runtime API not available on wasm32",
@@ -891,10 +1017,7 @@ pub fn build(
     // packages, and a program it cannot compile is an error naming the gap, not a silent Rust build.
     let rust_hint = "pass --compiler rust to build with the Rust pipeline (Salivo developers only: it frees almost no memory)";
     if compiler == CompilerChoice::Stage3 && Stage3Toolchain::locate().is_none() {
-        return Err(CompilerError::BackendError(format!(
-            "the Stage 3 compiler (salivoc) was not found next to sf or through SALIVO_STAGE3_COMPILER / SALIVO_STAGE3_DIR; reinstall the SDK, or {}",
-            rust_hint
-        )));
+        return Err(stage3_missing(rust_hint));
     }
     if compiler == CompilerChoice::Stage3 && is_dir && !is_package {
         return Err(CompilerError::BackendError(format!(
@@ -903,35 +1026,28 @@ pub fn build(
         )));
     }
 
-    // Single files go to the self-hosted Stage 3 compiler (packages: see the salivo.toml branch below)
+    // Single files go to the self-hosted Stage 3 compiler (packages: see the salivo.toml branch below),
+    // whose own front end reports the errors, with lines in the user's files
     if compiler == CompilerChoice::Stage3 && p.is_file() {
         if let Some(tools) = Stage3Toolchain::locate() {
-            // Same acceptance rules and diagnostics as the Rust compiler
-            check(file, verbose)?;
-            if let Some(src) = entry_src.as_deref() {
-                require_main(src, file)?;
-            }
-            let out_path = get_out_path(p);
+            let entry = entry_src.as_deref().unwrap_or_default();
             // A file that imports its own package's modules is compiled joined with them, as a
             // package build does
-            let entry_abs = fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
-            let own_modules = match entry_src.as_deref() {
-                Some(src) => own_package_modules(&entry_abs, &extract_header_imports(src), false)?,
-                None => Vec::new(),
-            };
-            let joined = if own_modules.is_empty() {
-                None
-            } else {
-                let mut src = own_modules.join("\n\n");
-                src.push_str("\n\n");
-                let entry = entry_src.as_deref().unwrap_or_default();
-                if !has_module_declaration(entry) {
-                    src.push_str("module main;\n");
+            let prog = file_program(p, entry)?;
+            if entry_src.is_some() {
+                if let Err(e) = require_main(entry, file) {
+                    // a program with errors and no main: the errors first
+                    run_program(&tools, p, &prog, Stage3Tool::Check)?;
+                    return Err(e);
                 }
-                src.push_str(entry);
+            }
+            let out_path = get_out_path(p);
+            let joined = if prog.is_joined() {
                 let path = out_path.with_extension("stage3.sal");
-                fs::write(&path, &src).map_err(CompilerError::IoError)?;
+                fs::write(&path, &prog.text).map_err(CompilerError::IoError)?;
                 Some(path)
+            } else {
+                None
             };
             let outcome = crate::stage3_driver::compile(
                 &tools,
@@ -942,16 +1058,17 @@ pub fn build(
                 native_cpu,
                 keep_temp,
                 verbose,
+                &prog,
             );
             if let (Some(path), false) = (&joined, keep_temp) {
                 let _ = fs::remove_file(path);
             }
             match outcome? {
                 Stage3Outcome::Built => return Ok(()),
+                Stage3Outcome::Rejected(text) => return Err(CompilerError::BackendError(text)),
                 Stage3Outcome::Unsupported(reason) => {
                     return Err(CompilerError::BackendError(format!(
-                        "Stage 3 cannot compile {} yet: {}
-{}",
+                        "Stage 3 cannot compile {} yet: {}\n{}",
                         file, reason, rust_hint
                     )))
                 }
@@ -984,9 +1101,13 @@ pub fn build(
         } else {
             None
         };
-        if stage3.is_some() {
-            check(file, verbose)?;
-        }
+        // Libraries no binary joins in are checked on their own (the binaries' compiles report the rest)
+        let joined_deps: HashSet<&String> = workspace
+            .packages
+            .values()
+            .filter(|k| k.package_type == crate::manifest::PackageType::Bin)
+            .flat_map(|k| k.dependencies.iter())
+            .collect();
 
         // With a policy, every binary is relinked (an up-to-date one never went through the check),
         // and with several binaries each gets its own manifest: <caps>.<package>
@@ -1022,29 +1143,37 @@ pub fn build(
             // A failed build must not leave the old stamp next to the old binary
             let _ = fs::remove_file(&stamp_path);
             if let Some(pkg) = workspace.packages.get(&step.package_name) {
-                // A library has no code of its own to emit: the check above covered it, and its
-                // source is compiled into every binary that depends on it
-                if stage3.is_some() && pkg.package_type != crate::manifest::PackageType::Bin {
+                // A library has no code of its own to emit: its source is compiled into every binary
+                // that depends on it, and one nobody depends on is only checked
+                if let (Some(tools), false) = (
+                    &stage3,
+                    pkg.package_type == crate::manifest::PackageType::Bin,
+                ) {
+                    if !joined_deps.contains(&pkg.name) {
+                        run_program(
+                            tools,
+                            Path::new(""),
+                            &package_program(&workspace, pkg)?,
+                            Stage3Tool::Check,
+                        )?;
+                    }
                     continue;
                 }
                 if let (Some(tools), crate::manifest::PackageType::Bin) =
                     (&stage3, &pkg.package_type)
                 {
-                    let mut src = String::new();
-                    for dep_name in &pkg.dependencies {
-                        if let Some(dep_pkg) = workspace.packages.get(dep_name) {
-                            src.push_str(&package_source(dep_pkg, false)?);
-                        }
+                    let prog = package_program(&workspace, pkg)?;
+                    if let Err(e) = require_main(&prog.text, &pkg.name) {
+                        run_program(tools, Path::new(""), &prog, Stage3Tool::Check)?;
+                        return Err(e);
                     }
-                    src.push_str(&package_source(pkg, false)?);
-                    require_main(&src, &pkg.name)?;
                     let joined = step
                         .output_binary
                         .with_file_name(format!("{}.stage3.sal", step.package_name));
                     if let Some(parent) = joined.parent() {
                         fs::create_dir_all(parent).map_err(CompilerError::IoError)?;
                     }
-                    fs::write(&joined, &src).map_err(CompilerError::IoError)?;
+                    fs::write(&joined, &prog.text).map_err(CompilerError::IoError)?;
                     if !manifest.is_empty() && bins > 1 {
                         std::env::set_var(
                             "SALIVO_CAP_MANIFEST",
@@ -1060,6 +1189,7 @@ pub fn build(
                         native_cpu,
                         keep_temp,
                         verbose,
+                        &prog,
                     );
                     if !keep_temp {
                         let _ = fs::remove_file(&joined);
@@ -1068,6 +1198,9 @@ pub fn build(
                         Stage3Outcome::Built => {
                             let _ = fs::write(&stamp_path, &fingerprint);
                             continue;
+                        }
+                        Stage3Outcome::Rejected(text) => {
+                            return Err(CompilerError::BackendError(text))
                         }
                         Stage3Outcome::Unsupported(reason) => {
                             return Err(CompilerError::BackendError(format!(
@@ -1313,12 +1446,12 @@ pub fn run(
     };
 
     // Binaries from the two compilers are cached apart, and a new Stage 3 binary invalidates its entries
-    let cache_source = match (compiler, p.is_file()) {
-        (CompilerChoice::Stage3, true) => match Stage3Toolchain::locate() {
+    let cache_source = match compiler {
+        CompilerChoice::Stage3 => match Stage3Toolchain::locate() {
             Some(tools) => format!("{}\0stage3:{}", source, tools.fingerprint()),
             None => source.clone(),
         },
-        _ => source.clone(),
+        CompilerChoice::Rust => source.clone(),
     };
     // The backend and the capability policy decide what binary (or build failure) a source gives, so
     // they are part of the key; a manifest request must reach the linker, so it skips the cache
@@ -1449,7 +1582,84 @@ fn report_run_time(
     );
 }
 
-pub fn check(file: &str, verbose: bool) -> Result<(), CompilerError> {
+const RUST_HINT: &str = "pass --compiler rust to use the Rust pipeline (Salivo developers only)";
+
+/// The Stage 3 compiler and the program `file` names: one source file (joined with the modules of its
+/// own package that it imports) or a package (its last binary, with its dependencies)
+fn stage3_program(file: &str) -> Result<(Stage3Toolchain, PathBuf, Joined), CompilerError> {
+    let tools = Stage3Toolchain::locate().ok_or_else(|| stage3_missing(RUST_HINT))?;
+    let p = Path::new(file);
+    if p.is_dir() {
+        if !p.join("salivo.toml").exists() {
+            return Err(CompilerError::BackendError(format!(
+                "{} has no salivo.toml: create a package with `spm new`, or {}",
+                file, RUST_HINT
+            )));
+        }
+        let workspace = load_workspace(p)?;
+        let last_bin = workspace
+            .build_order
+            .iter()
+            .filter_map(|n| workspace.packages.get(n))
+            .filter(|k| k.package_type == crate::manifest::PackageType::Bin)
+            .last();
+        let Some(pkg) = last_bin else {
+            return Err(CompilerError::BackendError(format!(
+                "{} has no binary package",
+                file
+            )));
+        };
+        return Ok((tools, PathBuf::new(), package_program(&workspace, pkg)?));
+    }
+    let entry = salivo_common::source::read_source(p).map_err(CompilerError::from)?;
+    let prog = file_program(p, &entry)?;
+    Ok((tools, p.to_path_buf(), prog))
+}
+
+/// `sf check`: Stage 3 front end only (SALIVO_CHECK_ONLY): one run on a file, and one per package of a
+/// workspace (a binary with its dependencies' files joined in, a library on its own)
+pub fn check(file: &str, verbose: bool, compiler: CompilerChoice) -> Result<(), CompilerError> {
+    if compiler == CompilerChoice::Rust {
+        return check_rust(file, verbose);
+    }
+    let p = Path::new(file);
+    if p.is_dir() && p.join("salivo.toml").exists() {
+        let tools = Stage3Toolchain::locate().ok_or_else(|| stage3_missing(RUST_HINT))?;
+        let workspace = load_workspace(p)?;
+        for pkg_name in &workspace.build_order {
+            // a registry dependency that is not installed in packages/ is not a workspace package:
+            // it is checked as part of the packages that import it
+            let Some(pkg) = workspace.packages.get(pkg_name) else {
+                continue;
+            };
+            run_program(
+                &tools,
+                Path::new(""),
+                &package_program(&workspace, pkg)?,
+                Stage3Tool::Check,
+            )?;
+        }
+    } else {
+        let (tools, path, prog) = stage3_program(file)?;
+        run_program(&tools, &path, &prog, Stage3Tool::Check)?;
+    }
+    if verbose {
+        println!("Check Successful.");
+    }
+    Ok(())
+}
+
+/// `sf tokens|ast|hir|ssa|ir` with Stage 3 (SALIVO_DUMP): prints the form Stage 3 builds for the program
+fn dump(file: &str, form: &str) -> Result<(), CompilerError> {
+    let (tools, path, prog) = stage3_program(file)?;
+    print!(
+        "{}",
+        run_program(&tools, &path, &prog, Stage3Tool::Dump(form))?
+    );
+    Ok(())
+}
+
+fn check_rust(file: &str, verbose: bool) -> Result<(), CompilerError> {
     let p = Path::new(file);
     if p.is_dir() && p.join("salivo.toml").exists() {
         let workspace = load_workspace(p)?;
@@ -1515,7 +1725,10 @@ pub fn check(file: &str, verbose: bool) -> Result<(), CompilerError> {
 }
 
 // Stubs for the rest (can be improved later, but they're mostly for debugging so legacy mode is fine)
-pub fn tokens(file: &str, _verbose: bool) -> Result<(), CompilerError> {
+pub fn tokens(file: &str, _verbose: bool, compiler: CompilerChoice) -> Result<(), CompilerError> {
+    if compiler == CompilerChoice::Stage3 {
+        return dump(file, "tokens");
+    }
     let (source, line_offset) = get_legacy_source(file)?;
     let lexer = salivo_frontend::lexer::Lexer::new(&source);
     match lexer.lex() {
@@ -1530,7 +1743,10 @@ pub fn tokens(file: &str, _verbose: bool) -> Result<(), CompilerError> {
         ])),
     }
 }
-pub fn ast(file: &str, verbose: bool) -> Result<(), CompilerError> {
+pub fn ast(file: &str, verbose: bool, compiler: CompilerChoice) -> Result<(), CompilerError> {
+    if compiler == CompilerChoice::Stage3 {
+        return dump(file, "ast");
+    }
     let (source, line_offset) = get_legacy_source(file)?;
     let mut pipeline = CompilationPipeline::new(&source, verbose);
     pipeline.line_offset = line_offset;
@@ -1538,7 +1754,10 @@ pub fn ast(file: &str, verbose: bool) -> Result<(), CompilerError> {
     println!("{:#?}", ast);
     Ok(())
 }
-pub fn hir(file: &str, verbose: bool) -> Result<(), CompilerError> {
+pub fn hir(file: &str, verbose: bool, compiler: CompilerChoice) -> Result<(), CompilerError> {
+    if compiler == CompilerChoice::Stage3 {
+        return dump(file, "hir");
+    }
     let (source, line_offset) = get_legacy_source(file)?;
     let mut pipeline = CompilationPipeline::new(&source, verbose);
     pipeline.line_offset = line_offset;
@@ -1547,7 +1766,13 @@ pub fn hir(file: &str, verbose: bool) -> Result<(), CompilerError> {
     println!("{:#?}", pipeline.run_hir(&ast, &sm)?);
     Ok(())
 }
-pub fn mir(file: &str, verbose: bool) -> Result<(), CompilerError> {
+pub fn mir(file: &str, verbose: bool, compiler: CompilerChoice) -> Result<(), CompilerError> {
+    if compiler == CompilerChoice::Stage3 {
+        return Err(CompilerError::BackendError(
+            "Stage 3 has no MIR dump: use `sf ssa`, or pass --compiler rust for the Rust pipeline's MIR"
+                .to_string(),
+        ));
+    }
     let (source, line_offset) = get_legacy_source(file)?;
     let mut pipeline = CompilationPipeline::new(&source, verbose);
     pipeline.line_offset = line_offset;
@@ -1557,7 +1782,10 @@ pub fn mir(file: &str, verbose: bool) -> Result<(), CompilerError> {
     println!("{:#?}", pipeline.run_mir(&hir)?);
     Ok(())
 }
-pub fn ssa(file: &str, verbose: bool) -> Result<(), CompilerError> {
+pub fn ssa(file: &str, verbose: bool, compiler: CompilerChoice) -> Result<(), CompilerError> {
+    if compiler == CompilerChoice::Stage3 {
+        return dump(file, "ssa");
+    }
     let (source, line_offset) = get_legacy_source(file)?;
     let mut pipeline = CompilationPipeline::new(&source, verbose);
     pipeline.line_offset = line_offset;
@@ -1568,7 +1796,10 @@ pub fn ssa(file: &str, verbose: bool) -> Result<(), CompilerError> {
     println!("{:#?}", pipeline.run_ssa_and_optimize(&mir)?);
     Ok(())
 }
-pub fn ir(file: &str, verbose: bool) -> Result<(), CompilerError> {
+pub fn ir(file: &str, verbose: bool, compiler: CompilerChoice) -> Result<(), CompilerError> {
+    if compiler == CompilerChoice::Stage3 {
+        return dump(file, "ir");
+    }
     let (source, line_offset) = get_legacy_source(file)?;
     let mut pipeline = CompilationPipeline::new(&source, verbose);
     pipeline.line_offset = line_offset;
@@ -1666,7 +1897,24 @@ mod tests {
     #[test]
     fn a_package_test_imports_its_own_modules() {
         let root = scratch("ownmods");
-        touch(&root.join("salivo.toml"), "[package]\nname = \"demo\"\n");
+        touch(
+            &root.join("salivo.toml"),
+            "[package]\nname = \"demo\"\n[dependencies]\nsyn = { path = \"syn\" }\n",
+        );
+        // a path dependency that depends back on another one: both are found, once
+        touch(
+            &root.join("syn/salivo.toml"),
+            "[package]\nname = \"syn\"\n[dependencies]\nbase = { path = \"../base\" }\n",
+        );
+        touch(
+            &root.join("syn/src/lint.sal"),
+            "module syn.lint;\n><base.x::{x};\n",
+        );
+        touch(
+            &root.join("base/salivo.toml"),
+            "[package]\nname = \"base\"\n[dependencies]\nsyn = { path = \"../syn\" }\n",
+        );
+        touch(&root.join("base/src/x.sal"), "module base.x;\n");
         touch(&root.join("src/main.sal"), "module demo;\n");
         touch(
             &root.join("src/util.sal"),
@@ -1684,8 +1932,46 @@ mod tests {
         .unwrap();
         // dependencies first; `demo` and `demo.main` (src/main.sal) and other packages are not imported
         assert_eq!(mods.len(), 2);
-        assert!(mods[0].starts_with("module demo.deep.leaf;"));
-        assert!(mods[1].starts_with("module demo.util;"));
+        assert!(mods[0].text().starts_with("module demo.deep.leaf;"));
+        assert!(mods[1].text().starts_with("module demo.util;"));
+        let mods = own_package_modules(&test, &headers(&["syn.lint", "syn"]), false).unwrap();
+        assert_eq!(mods.len(), 2);
+        assert!(mods[0].text().starts_with("module base.x;"));
+        assert!(mods[1].text().starts_with("module syn.lint;"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn diagnostics_of_a_joined_file_name_the_users_files_and_lines() {
+        let root = scratch("joined_lines");
+        touch(&root.join("salivo.toml"), "[package]\nname = \"demo\"\n");
+        touch(&root.join("src/main.sal"), "module demo;\n");
+        // a BOM, CRLF lines and no `module` line: sf adds `module demo.util;`
+        touch(
+            &root.join("src/util.sal"),
+            "\u{FEFF}func f() -> int {\r\n    return 1;\r\n}\r\n",
+        );
+        let test = root.join("tests/t_test.sal");
+        touch(
+            &test,
+            "><demo.util::{f};\nfunc main() -> int {\n    return f();\n}\n",
+        );
+        let src = fs::read_to_string(&test).unwrap();
+        let prog = file_program(&test, &src).unwrap();
+        assert!(prog.is_joined());
+        // the BOM is gone, the added `module demo.util;` is joined line 1, util's own lines follow
+        assert!(prog.text.starts_with("module demo.util;\nfunc f()"));
+        let at = |line: usize| {
+            prog.rewrite(&format!(
+                "[Stage 3 Semantic Error] SEM003: x (line {}, column 5)",
+                line
+            ))
+        };
+        assert!(at(1).ends_with("src/util.sal:1:5)"), "{}", at(1));
+        assert!(at(3).ends_with("src/util.sal:2:5)"), "{}", at(3));
+        // util: 1 added + 3 own lines + 2 separator lines, then `module main;` and the test file
+        assert!(at(7).ends_with("t_test.sal:1:5)"), "{}", at(7));
+        assert!(at(9).ends_with("t_test.sal:2:5)"), "{}", at(9));
         let _ = fs::remove_dir_all(&root);
     }
 }

@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: FSL-1.1-ALv2
+#[path = "common/stage3_compiler.rs"]
+mod stage3_compiler;
 use salivo_cli::archive::PackageArchive;
 use salivo_cli::key_manager::KeyManager;
 use salivo_cli::registry_http_client::RegistryHttpClient;
@@ -352,6 +354,7 @@ version = "0.1.0"
 
 #[test]
 fn test_03_reproducible_and_hermetic_build_engine() {
+    stage3_compiler::ensure();
     let _guard = STAGE_34_5_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
     let (tmp_dir, _, running) = setup_env("test_03_reproducible");
 
@@ -1121,6 +1124,7 @@ tree-dev-b = { path = "../tree-dev-b" }
 
 #[test]
 fn test_11_concurrent_reproducible_builds_race_free() {
+    stage3_compiler::ensure();
     let _guard = STAGE_34_5_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
     let (tmp_dir, _, running) = setup_env("test_11_concurrent_repro");
 
@@ -1176,6 +1180,79 @@ version = "1.0.0"
             res.err()
         );
     }
+
+    running.store(false, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[test]
+fn test_12_diamond_downgrade_reexpands_and_drops_orphans() {
+    let _guard = STAGE_34_5_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let (tmp_dir, port, running) = setup_env("test_12_diamond_drop");
+    let reg_url = format!("http://127.0.0.1:{}", port);
+    std::env::set_var("SALIVO_REGISTRY_URL", &reg_url);
+
+    let key = KeyManager::generate_key(Some("diamond")).unwrap();
+    let token = RegistryHttpClient::register(
+        &reg_url,
+        "diamond",
+        "DiamondPass123!",
+        &key.public_key.to_hex(),
+    )
+    .unwrap();
+
+    // app -> {a_left -> b_shared ^1.0.0, z_mid -> z_right -> b_shared =1.0.0}.
+    // b_shared 1.5.0 needs c_extra, 1.0.0 does not: the downgrade must drop c_extra.
+    let deps = |pairs: &[(&str, &str)]| -> HashMap<String, String> {
+        pairs
+            .iter()
+            .map(|(n, v)| (n.to_string(), v.to_string()))
+            .collect()
+    };
+    let publish = |name: &str, ver: &str, d: HashMap<String, String>| {
+        publish_package_to_registry(
+            &reg_url,
+            &token,
+            name,
+            ver,
+            &format!("module {};\n", name),
+            d,
+            &key,
+            &tmp_dir,
+        );
+    };
+    publish("c_extra", "0.1.0", HashMap::new());
+    publish("b_shared", "1.0.0", HashMap::new());
+    publish("b_shared", "1.5.0", deps(&[("c_extra", "*")]));
+    publish("a_left", "0.1.0", deps(&[("b_shared", "^1.0.0")]));
+    publish("z_right", "0.1.0", deps(&[("b_shared", "=1.0.0")]));
+    publish("z_mid", "0.1.0", deps(&[("z_right", "*")]));
+
+    let app_dir = tmp_dir.join("diamond_drop_app");
+    fs::create_dir_all(app_dir.join("src")).unwrap();
+    fs::write(
+        app_dir.join("salivo.toml"),
+        "[package]\nname = \"diamond_drop_app\"\nversion = \"0.1.0\"\n\n[dependencies]\na_left = \"*\"\nz_mid = \"*\"\n",
+    )
+    .unwrap();
+    fs::write(
+        app_dir.join("src/main.sal"),
+        "module diamond_drop_app;\nfunc main() -> int { return 0; }\n",
+    )
+    .unwrap();
+
+    let (graph, lockfile) = resolve_workspace_dependencies(&app_dir).unwrap();
+    assert_eq!(graph.nodes["b_shared"].version, "1.0.0");
+    assert!(graph.nodes["b_shared"].dependencies.is_empty());
+    assert!(!graph.nodes.contains_key("c_extra"), "c_extra is orphaned");
+    assert!(!graph.build_order.iter().any(|n| n == "c_extra"));
+    assert!(!lockfile.package.iter().any(|p| p.name == "c_extra"));
+    let b = lockfile
+        .package
+        .iter()
+        .find(|p| p.name == "b_shared")
+        .unwrap();
+    assert_eq!(b.version, "1.0.0");
+    assert!(b.dependencies.is_empty());
 
     running.store(false, std::sync::atomic::Ordering::Relaxed);
 }

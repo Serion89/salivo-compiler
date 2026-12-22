@@ -1,0 +1,381 @@
+// Salivo Standard Library: JSON-RPC 2.0 over stdio / binary streams
+// Framing follows the LSP/DAP Content-Length protocol:
+//   Content-Length: <N>\r\n
+//   [other Header: value\r\n]
+//   \r\n
+//   <exact N bytes>
+module salivo.std.jsonrpc;
+// SPDX-License-Identifier: Apache-2.0
+
+><salivo.std.core::{Result, ok, err};
+><salivo.std.io::{File, readStdin, writeStdout, writeStdoutBuf};
+><salivo.std.json::{Json, JSON_OBJECT, jsonParse, jsonString, jsonIntText, jsonSet};
+><salivo.std.text::{byteAtUnchecked};
+
+pub const JSONRPC_PARSE_ERROR = -32700;
+pub const JSONRPC_INVALID_REQUEST = -32600;
+pub const JSONRPC_METHOD_NOT_FOUND = -32601;
+pub const JSONRPC_INVALID_PARAMS = -32602;
+pub const JSONRPC_INTERNAL_ERROR = -32603;
+
+const RPC_BUF_CAP = 65536;
+const RPC_HDR_SIZE = 32;
+const RPC_MAX_BODY = 67108864;
+const RPC_MAX_HEADER_BYTES = 16384;
+
+/// Buffered byte reader over stdin or a File handle.
+/// State (pos, filled, eof, handle) lives in the native buffer header so calls never lose buffered bytes.
+pub struct JsonRpcReader {
+    int state;
+}
+
+func rpcNewReader(handle: int) -> JsonRpcReader {
+    let st = rtaiobufnew(RPC_HDR_SIZE + RPC_BUF_CAP);
+    if (st <= 0) { return JsonRpcReader { state: 0 }; }
+    rtmemwritei64(st, 0, 0);
+    rtmemwritei64(st, 8, 0);
+    rtmemwritei64(st, 16, 0);
+    rtmemwritei64(st, 24, handle);
+    return JsonRpcReader { state: st };
+}
+
+/// Reader backed by process standard input (binary-safe, unbuffered OS read).
+pub func stdioReader() -> JsonRpcReader {
+    return rpcNewReader(0 - 4);
+}
+
+/// Reader backed by an open File handle.
+pub func fileReader(f: File) -> JsonRpcReader {
+    return rpcNewReader(f.handle_id);
+}
+
+/// Reader backed by a raw file handle id (as returned by salivo.std.fs::open().id).
+pub func handleReader(handle: int) -> JsonRpcReader {
+    return rpcNewReader(handle);
+}
+
+/// Releases the reader's internal buffer.
+pub func readerFree(r: JsonRpcReader) {
+    if (r.state > 0) {
+        let _f = rtaiobuffree(r.state);
+    }
+}
+
+func rpcRawRead(handle: int, dst: int, count: int) -> int {
+    if (handle == 0 - 4) {
+        return readStdin(dst, count);
+    }
+    return rtcfileread(handle, dst, count);
+}
+
+/// Refills buffer when empty. Returns 1 if bytes are available, 0 on EOF, -1 on read error.
+func rpcEnsure(r: JsonRpcReader) -> int {
+    let st = r.state;
+    if (st <= 0) { return 0 - 1; }
+    let pos = rtmemreadi64(st, 0);
+    let filled = rtmemreadi64(st, 8);
+    if (pos < filled) { return 1; }
+    if (rtmemreadi64(st, 16) != 0) { return 0; }
+    let handle = rtmemreadi64(st, 24);
+    let got = rpcRawRead(handle, st + RPC_HDR_SIZE, RPC_BUF_CAP);
+    if (got < 0) {
+        rtmemwritei64(st, 16, 1);
+        return 0 - 1;
+    }
+    if (got == 0) {
+        rtmemwritei64(st, 16, 1);
+        return 0;
+    }
+    rtmemwritei64(st, 0, 0);
+    rtmemwritei64(st, 8, got);
+    return 1;
+}
+
+/// Reads one byte from r. Returns 0..255, -1 on EOF, -2 on I/O error.
+func rpcReadByte(r: JsonRpcReader) -> int {
+    let av = rpcEnsure(r);
+    if (av == 0) { return 0 - 1; }
+    if (av < 0) { return 0 - 2; }
+    let st = r.state;
+    let pos = rtmemreadi64(st, 0);
+    let b = rtmemreadbyte(st + RPC_HDR_SIZE, pos);
+    rtmemwritei64(st, 0, pos + 1);
+    return b & 255;
+}
+
+func rpcAsciiLower(c: int) -> int {
+    if (c >= 65 && c <= 90) { return c + 32; }
+    return c;
+}
+
+func rpcEqAsciiFold(a: string, b: string) -> bool {
+    let n = len(a);
+    if (n != len(b)) { return false; }
+    let mut i = 0;
+    while (i < n) {
+        if (rpcAsciiLower(byteAtUnchecked(a, i)) != rpcAsciiLower(byteAtUnchecked(b, i))) {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+func rpcTrimAscii(s: string) -> string {
+    let n = len(s);
+    let mut a = 0;
+    while (a < n) {
+        let c = byteAtUnchecked(s, a);
+        if (c == 32 || c == 9) { a = a + 1; } else { break; }
+    }
+    let mut b = n;
+    while (b > a) {
+        let c = byteAtUnchecked(s, b - 1);
+        if (c == 32 || c == 9) { b = b - 1; } else { break; }
+    }
+    return slice(s, a, b);
+}
+
+func rpcParseContentLength(v: string) -> Result<int, string> {
+    let s = rpcTrimAscii(v);
+    let n = len(s);
+    if (n == 0) {
+        return err<int, string>("jsonrpc: empty Content-Length header");
+    }
+    let mut acc = 0;
+    let mut i = 0;
+    while (i < n) {
+        let c = byteAtUnchecked(s, i);
+        if (c < 48 || c > 57) {
+            return err<int, string>("jsonrpc: invalid Content-Length header: " + s);
+        }
+        let d = c - 48;
+        if (acc > (RPC_MAX_BODY - d) / 10) {
+            return err<int, string>("jsonrpc: Content-Length exceeds maximum");
+        }
+        acc = acc * 10 + d;
+        i = i + 1;
+    }
+    return ok<int, string>(acc);
+}
+
+/// Reads one Content-Length framed message body.
+/// Returns err("eof") on clean EOF before any header byte; returns a descriptive error on bad/missing headers or truncated body.
+pub func readMessage(r: JsonRpcReader) -> Result<string, string> {
+    if (r.state <= 0) {
+        return err<string, string>("jsonrpc: invalid reader");
+    }
+    let hdrBuf = rtaiobufnew(RPC_MAX_HEADER_BYTES);
+    if (hdrBuf <= 0) {
+        return err<string, string>("jsonrpc: out of memory");
+    }
+    let mut contentLen = 0 - 1;
+    let mut sawAnyHeader = false;
+    let mut totalHdrBytes = 0;
+
+    while (true) {
+        let mut lineLen = 0;
+        let mut sawCr = false;
+        while (true) {
+            let b = rpcReadByte(r);
+            if (b == 0 - 2) {
+                let _f = rtaiobuffree(hdrBuf);
+                return err<string, string>("jsonrpc: read error while reading header");
+            }
+            if (b == 0 - 1) {
+                let _f = rtaiobuffree(hdrBuf);
+                if (!sawAnyHeader && lineLen == 0) {
+                    return err<string, string>("eof");
+                }
+                return err<string, string>("jsonrpc: unexpected EOF in header");
+            }
+            totalHdrBytes = totalHdrBytes + 1;
+            if (totalHdrBytes > RPC_MAX_HEADER_BYTES) {
+                let _f = rtaiobuffree(hdrBuf);
+                return err<string, string>("jsonrpc: header too large");
+            }
+            if (sawCr) {
+                if (b == 10) { break; }
+                let _f = rtaiobuffree(hdrBuf);
+                return err<string, string>("jsonrpc: expected LF after CR in header");
+            }
+            if (b == 13) {
+                sawCr = true;
+            } else if (b == 10) {
+                let _f = rtaiobuffree(hdrBuf);
+                return err<string, string>("jsonrpc: bare LF in header (expected CRLF)");
+            } else {
+                if (lineLen >= RPC_MAX_HEADER_BYTES) {
+                    let _f = rtaiobuffree(hdrBuf);
+                    return err<string, string>("jsonrpc: header line too long");
+                }
+                rtmemwritebyte(hdrBuf, lineLen, b);
+                lineLen = lineLen + 1;
+            }
+        }
+        if (lineLen == 0) {
+            if (!sawAnyHeader) {
+                let _f = rtaiobuffree(hdrBuf);
+                return err<string, string>("jsonrpc: empty header block");
+            }
+            break;
+        }
+        sawAnyHeader = true;
+        let line = rtaiobufstr(hdrBuf, lineLen);
+        let mut colon = 0 - 1;
+        let mut ci = 0;
+        while (ci < lineLen) {
+            if (byteAtUnchecked(line, ci) == 58) { colon = ci; break; }
+            ci = ci + 1;
+        }
+        if (colon <= 0) {
+            let _f = rtaiobuffree(hdrBuf);
+            return err<string, string>("jsonrpc: malformed header line: " + line);
+        }
+        let name = rpcTrimAscii(slice(line, 0, colon));
+        let val = slice(line, colon + 1, lineLen);
+        if (rpcEqAsciiFold(name, "Content-Length")) {
+            let parsed = rpcParseContentLength(val);
+            if (!parsed.is_ok) {
+                let _f = rtaiobuffree(hdrBuf);
+                return err<string, string>(parsed.error);
+            }
+            if (contentLen >= 0 && contentLen != parsed.value) {
+                let _f = rtaiobuffree(hdrBuf);
+                return err<string, string>("jsonrpc: conflicting Content-Length headers");
+            }
+            contentLen = parsed.value;
+        }
+    }
+    let _fh = rtaiobuffree(hdrBuf);
+
+    if (contentLen < 0) {
+        return err<string, string>("jsonrpc: missing Content-Length header");
+    }
+    if (contentLen == 0) {
+        return ok<string, string>("");
+    }
+
+    let bodyBuf = rtaiobufnew(contentLen);
+    if (bodyBuf <= 0) {
+        return err<string, string>("jsonrpc: out of memory for body");
+    }
+    let st = r.state;
+    let handle = rtmemreadi64(st, 24);
+    let mut got = 0;
+
+    // Drain any buffered bytes first
+    let pos = rtmemreadi64(st, 0);
+    let filled = rtmemreadi64(st, 8);
+    if (pos < filled) {
+        let mut take = filled - pos;
+        if (take > contentLen) { take = contentLen; }
+        rtmemcopy(st + RPC_HDR_SIZE + pos, bodyBuf, take);
+        rtmemwritei64(st, 0, pos + take);
+        got = take;
+    }
+
+    // Read remaining bytes straight into bodyBuf (handles split writes & 1 MB+ bodies in O(n))
+    while (got < contentLen) {
+        let n = rpcRawRead(handle, bodyBuf + got, contentLen - got);
+        if (n < 0) {
+            let _fb = rtaiobuffree(bodyBuf);
+            return err<string, string>("jsonrpc: read error while reading body");
+        }
+        if (n == 0) {
+            let _fb = rtaiobuffree(bodyBuf);
+            return err<string, string>("jsonrpc: truncated body (expected " + intstr(contentLen) + " bytes, got " + intstr(got) + ")");
+        }
+        got = got + n;
+    }
+
+    let body = rtaiobufstr(bodyBuf, contentLen);
+    let _fb = rtaiobuffree(bodyBuf);
+    return ok<string, string>(body);
+}
+
+/// Formats body with Content-Length framing using exact byte length and CRLF CRLF separator.
+pub func formatFrame(body: string) -> string {
+    return "Content-Length: " + intstr(len(body)) + "\r\n\r\n" + body;
+}
+
+/// Writes one framed JSON-RPC message to stdout binary-safely.
+pub func writeMessage(body: string) -> Result<bool, string> {
+    let hdr = "Content-Length: " + intstr(len(body)) + "\r\n\r\n";
+    let w1 = writeStdout(hdr);
+    if (w1 != len(hdr)) {
+        return err<bool, string>("jsonrpc: failed to write header to stdout");
+    }
+    if (len(body) > 0) {
+        let w2 = writeStdout(body);
+        if (w2 != len(body)) {
+            return err<bool, string>("jsonrpc: failed to write body to stdout");
+        }
+    }
+    return ok<bool, string>(true);
+}
+
+/// Writes one framed JSON-RPC message to a File handle.
+pub func writeMessageTo(f: File, body: string) -> Result<bool, string> {
+    let frame = formatFrame(body);
+    let n = len(frame);
+    let w = rtcfilewrite(f.handle_id, frame, n);
+    if (w != n) {
+        return err<bool, string>("jsonrpc: failed to write frame to file");
+    }
+    return ok<bool, string>(true);
+}
+
+/// Validates a JSON-RPC message body as a JSON object.
+pub func parseMessage(body: string) -> Result<Json, string> {
+    let p = jsonParse(body);
+    if (!p.is_ok) {
+        return err<Json, string>("jsonrpc: invalid JSON: " + p.error);
+    }
+    if (p.value.kind != JSON_OBJECT) {
+        return err<Json, string>("jsonrpc: message must be a JSON object");
+    }
+    return ok<Json, string>(p.value);
+}
+
+/// Builds a JSON-RPC 2.0 success response object. idRaw and resultRaw are valid JSON texts.
+pub func resultMessage(idRaw: string, resultRaw: string) -> string {
+    let mut o = "{\"jsonrpc\":\"2.0\"}";
+    o = jsonSet(o, "id", idRaw);
+    o = jsonSet(o, "result", resultRaw);
+    return o;
+}
+
+/// Builds a JSON-RPC 2.0 error response object. Pass dataRaw = "" to omit the optional data field.
+pub func errorMessage(idRaw: string, code: int, message: string, dataRaw: string) -> string {
+    let mut e = "{\"code\":" + jsonIntText(code) + "}";
+    e = jsonSet(e, "message", jsonString(message));
+    if (dataRaw != "") {
+        e = jsonSet(e, "data", dataRaw);
+    }
+    let mut o = "{\"jsonrpc\":\"2.0\"}";
+    o = jsonSet(o, "id", idRaw);
+    o = jsonSet(o, "error", e);
+    return o;
+}
+
+/// Builds a JSON-RPC 2.0 notification object. Pass paramsRaw = "" to omit params.
+pub func notificationMessage(method: string, paramsRaw: string) -> string {
+    let mut o = "{\"jsonrpc\":\"2.0\"}";
+    o = jsonSet(o, "method", jsonString(method));
+    if (paramsRaw != "") {
+        o = jsonSet(o, "params", paramsRaw);
+    }
+    return o;
+}
+
+/// Builds a JSON-RPC 2.0 request object. Pass paramsRaw = "" to omit params.
+pub func requestMessage(idRaw: string, method: string, paramsRaw: string) -> string {
+    let mut o = "{\"jsonrpc\":\"2.0\"}";
+    o = jsonSet(o, "id", idRaw);
+    o = jsonSet(o, "method", jsonString(method));
+    if (paramsRaw != "") {
+        o = jsonSet(o, "params", paramsRaw);
+    }
+    return o;
+}

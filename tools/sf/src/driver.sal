@@ -1,0 +1,337 @@
+module sf.driver;
+
+// Drives the Stage 3 compiler (salivoc): finds it and its runtime, sets the environment stage3_driver::compile set
+// in the Rust sf, starts it without a shell, and prints its diagnostics with each line number mapped back to the
+// user's file (a package is compiled as one joined source; see SfLineMap).
+
+><salivo.std.collections::{Vec, vecNew, push, get, veclen};
+><salivo.std.text::{byteAtUnchecked, findFrom, isDigit};
+><salivo.std.process::{ProcessResult, exec, envSet, envUnset};
+><salivo.std.sys::{fileSize, fileTime};
+><salivo.std.cpu::{cpuAvx2, cpuAvx512, cpuBmi2, cpuIntel, cpuVendor};
+><sf.util::{
+    sfIsWindows, sfExeSuffix, sfJoin, sfFwd, sfAbs, sfParent, sfBase, sfIsFile, sfIsDir, sfListDir, sfSelfExe,
+    sfErrln, sfLines, sfMkdirAll, sfRemove, sfReadSource
+};
+
+/// The Stage 3 compiler binary and the compiler/stage3 directory whose runtime it links; found false when either is missing
+pub struct SfToolchain {
+    bool found;
+    string compiler;
+    string stage3Dir;
+}
+
+/// One stretch of a joined source that came from one file: joined lines [joinedStart, joinedStart + count) are the
+/// file's lines from origStart on (all 1-based)
+pub struct SfSegment {
+    int joinedStart;
+    int count;
+    string file;
+    int origStart;
+}
+
+/// How the lines of the source given to salivoc map to the user's files
+pub struct SfLineMap {
+    Vec<SfSegment> segs;
+}
+
+pub func sfMapNew() -> SfLineMap {
+    return SfLineMap { segs: vecNew<SfSegment>() };
+}
+
+/// The map for a file compiled as it is: every line is its own
+pub func sfMapIdentity(file: string) -> SfLineMap {
+    let mut m = sfMapNew();
+    m.segs = push<SfSegment>(m.segs, SfSegment { joinedStart: 1, count: 1000000000, file: file, origStart: 1 });
+    return m;
+}
+
+pub func sfMapAdd(m: SfLineMap, joinedStart: int, count: int, file: string, origStart: int) -> SfLineMap {
+    let mut r = m;
+    if (count > 0) {
+        r.segs = push<SfSegment>(r.segs, SfSegment { joinedStart: joinedStart, count: count, file: file, origStart: origStart });
+    }
+    return r;
+}
+
+/// A directory with Stage 3's runtime: the C sources (a source checkout) or the prebuilt objects of an installed SDK
+func drvHasRuntime(dir: string) -> bool {
+    return sfIsFile(sfJoin(dir, "runtime_shims.c")) || sfIsFile(sfJoin(dir, "../../target/stage3_runtime_shims.o"));
+}
+
+/// SALIVO_STAGE3_COMPILER / SALIVO_STAGE3_DIR, else next to sf: an installed toolchain has bin/salivoc and
+/// stage3/compiler/stage3, a source checkout target/bootstrap/salivoc_gen2 and compiler/stage3
+pub func sfLocateToolchain(prog: string) -> SfToolchain {
+    let none = SfToolchain { found: false, compiler: "", stage3Dir: "" };
+    let exeDir = sfParent(sfSelfExe(prog));
+    let sfx = sfExeSuffix();
+    let mut compiler = env("SALIVO_STAGE3_COMPILER", "");
+    if (compiler == "") {
+        let c1 = sfJoin(exeDir, "salivoc" + sfx);
+        let c2 = sfJoin(exeDir, "../bootstrap/salivoc_gen2" + sfx);
+        if (sfIsFile(c1)) { compiler = c1; } else if (sfIsFile(c2)) { compiler = c2; } else { return none; }
+    }
+    let mut dir = env("SALIVO_STAGE3_DIR", "");
+    if (dir == "") {
+        let d1 = sfJoin(exeDir, "../stage3/compiler/stage3");
+        let d2 = sfJoin(exeDir, "../../compiler/stage3");
+        if (drvHasRuntime(d1)) { dir = d1; } else if (drvHasRuntime(d2)) { dir = d2; } else { return none; }
+    }
+    if (!sfIsFile(compiler)) { return none; }
+    return SfToolchain { found: true, compiler: compiler, stage3Dir: dir };
+}
+
+func drvStamp(path: string) -> string {
+    let n = fileSize(path);
+    if (n < 0) { return ""; }
+    return str(n) + ":" + str(fileTime(path));
+}
+
+/// Identity of the compiler binary and the runtime sources it links (size and modification time), for cache keys
+pub func sfToolFingerprint(t: SfToolchain) -> string {
+    let mut out = drvStamp(t.compiler) + "|" + drvStamp(sfJoin(t.stage3Dir, "runtime_shims.c"));
+    let backend = sfJoin(t.stage3Dir, "../../crates/salivo_backend/src");
+    let mut files = vecNew<string>();
+    let names = sfListDir(backend);
+    let mut i = 0;
+    while (i < veclen<string>(names)) {
+        let nm = get<string>(names, i);
+        if (endswith(nm, ".c") || endswith(nm, ".h") || endswith(nm, ".inc") || endswith(nm, ".def")) {
+            files = push<string>(files, sfJoin(backend, nm));
+        }
+        i = i + 1;
+    }
+    let tdir = sfJoin(t.stage3Dir, "../../target");
+    let objs = sfListDir(tdir);
+    let mut j = 0;
+    while (j < veclen<string>(objs)) {
+        let nm = get<string>(objs, j);
+        if (endswith(nm, ".o")) { files = push<string>(files, sfJoin(tdir, nm)); }
+        j = j + 1;
+    }
+    let mut k = 0;
+    while (k < veclen<string>(files)) {
+        out = out + "|" + drvStamp(get<string>(files, k));
+        k = k + 1;
+    }
+    return out;
+}
+
+/// True when a capability policy or certificate is in force (only Kiln's linker enforces them)
+pub func sfCapabilityPolicy() -> bool {
+    return env("SALIVO_DENY", "") != "" || env("SALIVO_CAP_MANIFEST", "") != "" || env("SALIVO_BUDGET", "") != "" ||
+        env("SALIVO_CERTIFY", "") != "" || env("SALIVO_SLA_INSNS", "") != "";
+}
+
+/// "0".."3" for an --opt-level value, as parse_opt_level read it
+pub func sfOptDigit(level: string) -> string {
+    let l = lower(level);
+    if (l == "0" || l == "debug" || l == "none") { return "0"; }
+    if (l == "1" || l == "less") { return "1"; }
+    if (l == "3" || l == "release" || l == "speed" || l == "aggressive" || l == "high" || l == "max") { return "3"; }
+    return "2";
+}
+
+func drvFlag(b: bool) -> string {
+    if (b) { return "1"; }
+    return "0";
+}
+
+/// Rewrites every "(line N, column M)" of a diagnostic line with the user's file and line: "(file, line N', column M)".
+/// A line outside every segment (std, or a module line sf added) is left as Stage 3 printed it.
+pub func sfMapLine(m: SfLineMap, text: string) -> string {
+    let key = "(line ";
+    let mut out = "";
+    let mut pos = 0;
+    let n = len(text);
+    while (true) {
+        let at = findFrom(text, key, pos);
+        if (at < 0) { break; }
+        let mut j = at + len(key);
+        let mut num = 0;
+        let mut digits = 0;
+        while (j < n && isDigit(byteAtUnchecked(text, j))) {
+            num = num * 10 + (byteAtUnchecked(text, j) - 48);
+            digits = digits + 1;
+            j = j + 1;
+        }
+        if (digits == 0) {
+            out = out + slice(text, pos, at + len(key));
+            pos = at + len(key);
+            continue;
+        }
+        let mut file = "";
+        let mut line = num;
+        let mut s = 0;
+        while (s < veclen<SfSegment>(m.segs)) {
+            let g = get<SfSegment>(m.segs, s);
+            if (num >= g.joinedStart && num < g.joinedStart + g.count) {
+                file = g.file;
+                line = g.origStart + (num - g.joinedStart);
+                break;
+            }
+            s = s + 1;
+        }
+        if (file == "") {
+            out = out + slice(text, pos, j);
+        } else {
+            out = out + slice(text, pos, at) + "(" + file + ", line " + str(line);
+        }
+        pos = j;
+    }
+    return out + slice(text, pos, n);
+}
+
+/// The user's file and line of the first "(line N" of a diagnostic line that a segment of m covers; file "" when none
+pub struct SfWhere {
+    string file;
+    int line;
+}
+
+pub func sfMapWhere(m: SfLineMap, text: string) -> SfWhere {
+    let key = "(line ";
+    let n = len(text);
+    let mut pos = 0;
+    while (true) {
+        let at = findFrom(text, key, pos);
+        if (at < 0) { break; }
+        let mut j = at + len(key);
+        let mut num = 0;
+        let mut digits = 0;
+        while (j < n && isDigit(byteAtUnchecked(text, j))) {
+            num = num * 10 + (byteAtUnchecked(text, j) - 48);
+            digits = digits + 1;
+            j = j + 1;
+        }
+        if (digits > 0) {
+            let mut s = 0;
+            while (s < veclen<SfSegment>(m.segs)) {
+                let g = get<SfSegment>(m.segs, s);
+                if (num >= g.joinedStart && num < g.joinedStart + g.count) {
+                    return SfWhere { file: g.file, line: g.origStart + (num - g.joinedStart) };
+                }
+                s = s + 1;
+            }
+            return SfWhere { file: "", line: 0 };
+        }
+        pos = at + len(key);
+    }
+    return SfWhere { file: "", line: 0 };
+}
+
+func drvIsSpace(c: int) -> bool {
+    return c == 32 || c == 9 || c == 10 || c == 11 || c == 12 || c == 13;
+}
+
+/// The line without leading and trailing whitespace (str::trim on ASCII whitespace)
+pub func sfTrimLine(t: string) -> string {
+    let mut a = 0;
+    let mut b = len(t);
+    while (a < b && drvIsSpace(byteAtUnchecked(t, a))) { a = a + 1; }
+    while (b > a && drvIsSpace(byteAtUnchecked(t, b - 1))) { b = b - 1; }
+    return slice(t, a, b);
+}
+
+/// The "    --> <source line>" line the Rust sf prints under a diagnostic (format_semantic_error: four spaces, "-->",
+/// the line trimmed), or "" when the file can't be read or has no such line. CRLF and a last line without a
+/// newline read as lines (sfLines); a UTF-8 byte order mark is dropped as read_source did.
+pub func sfSourceLine(file: string, line: int) -> string {
+    if (file == "" || line < 1 || !sfIsFile(file)) { return ""; }
+    let lines = sfLines(sfReadSource(file));
+    if (line > veclen<string>(lines)) { return ""; }
+    return "    --> " + sfTrimLine(get<string>(lines, line - 1));
+}
+
+/// Prints salivoc's output (stdout, then stderr) on stderr with line numbers mapped, each diagnostic of a user's
+/// file followed by its source line as the Rust sf prints it; a line that can't be read is left out
+pub func sfPrintDiagnostics(m: SfLineMap, text: string) {
+    let lines = sfLines(text);
+    let mut i = 0;
+    while (i < veclen<string>(lines)) {
+        let l = get<string>(lines, i);
+        sfErrln(sfMapLine(m, l));
+        let w = sfMapWhere(m, l);
+        if (w.file != "") {
+            let src = sfSourceLine(w.file, w.line);
+            if (src != "") { sfErrln(src); }
+        }
+        i = i + 1;
+    }
+}
+
+/// The environment of one salivoc run, as stage3_driver::compile set it
+func drvSetEnv(t: SfToolchain, source: string, out: string, stdDir: string, optDigit: string, native: bool) {
+    let e1 = envSet("SALIVO_SOURCE_FILE", sfFwd(sfAbs(source)));
+    let e2 = envSet("SALIVO_BOOTSTRAP_OUTPUT", sfFwd(out));
+    let e3 = envSet("SALIVO_STAGE3_DIR", sfFwd(sfAbs(t.stage3Dir)));
+    let e4 = envSet("SALIVO_STD_DIR", sfFwd(sfAbs(stdDir)));
+    let e5 = envSet("SALIVO_OPT", optDigit);
+    // only x86 has a vendor string. On arm64 clang before 15 rejects the -march=native this asks for (Ubuntu 22.04 and
+    // Debian 12 ship clang 14), and Kiln has no arm64 code that depends on it
+    let e6 = envSet("SALIVO_NATIVE", drvFlag(native && cpuVendor() != ""));
+    // Kiln's vectorizer and instruction choices use these only for the CPU it runs on
+    let e7 = envSet("SALIVO_CPU_AVX2", drvFlag(native && cpuAvx2()));
+    let e8 = envSet("SALIVO_CPU_AVX512", drvFlag(native && cpuAvx512()));
+    let e9 = envSet("SALIVO_CPU_BMI2", drvFlag(native && cpuBmi2()));
+    let e10 = envSet("SALIVO_CPU_INTEL", drvFlag(native && cpuIntel()));
+    let u = envUnset("SALIVO_BOOTSTRAP_SELF");
+    // Stage 3 runs clang through the shell; make a default LLVM install reachable
+    if (sfIsWindows()) {
+        let llvm = "C:\\Program Files\\LLVM\\bin";
+        if (sfIsDir(llvm)) {
+            let path = env("PATH", "");
+            if (findFrom(lower(path), lower(llvm), 0) < 0) { let p = envSet("PATH", path + ";" + llvm); }
+        }
+    }
+}
+
+/// What one salivoc run gave: ok when it exited 0 and wrote the output; text is its stdout then stderr
+pub struct SfCompileResult {
+    bool started;
+    bool ok;
+    int code;
+    string stdout;
+    string stderr;
+}
+
+/// Runs salivoc on source with the given extra settings already in the environment (SALIVO_CHECK_ONLY, SALIVO_DUMP, ...)
+pub func sfRunCompiler(t: SfToolchain, source: string, out: string, stdDir: string, optDigit: string, native: bool) -> SfCompileResult {
+    drvSetEnv(t, source, out, stdDir, optDigit, native);
+    let mut argv = vecNew<string>();
+    argv = push<string>(argv, t.compiler);
+    let r = exec(argv);
+    return SfCompileResult { started: r.started, ok: r.started && r.code == 0, code: r.code, stdout: r.stdout, stderr: r.stderr };
+}
+
+/// Compiles source to out (an executable, or a .wasm module under SALIVO_TARGET_TRIPLE=wasm32-unknown-unknown).
+/// true when built; on failure Stage 3's diagnostics are printed, mapped through m. The .ll file Stage 3 leaves next
+/// to the output is removed unless keepTemp.
+pub func sfCompile(t: SfToolchain, source: string, out: string, stdDir: string, optDigit: string, native: bool,
+                   keepTemp: bool, verbose: bool, m: SfLineMap) -> bool {
+    let outAbs = sfAbs(out);
+    let par = sfParent(outAbs);
+    if (par != "") { let mk = sfMkdirAll(par); }
+    if (verbose) { outln("Compiling " + source + " with Stage 3 (" + t.compiler + ")..."); }
+    let r = sfRunCompiler(t, source, outAbs, stdDir, optDigit, native);
+    if (!keepTemp) { sfRemove(outAbs + ".ll"); }
+    if (!r.started) {
+        sfErrln("could not start the Stage 3 compiler " + t.compiler);
+        return false;
+    }
+    if (r.ok && sfIsFile(outAbs)) {
+        // SALIVO_KILN_REPORT=1: Kiln's per-loop report lines go to stderr
+        if (env("SALIVO_KILN_REPORT", "") == "1") {
+            let ls = sfLines(r.stdout);
+            let mut i = 0;
+            while (i < veclen<string>(ls)) {
+                let l = get<string>(ls, i);
+                if (startswith(l, "kiln: ")) { sfErrln(l); }
+                i = i + 1;
+            }
+        }
+        return true;
+    }
+    sfPrintDiagnostics(m, r.stdout + r.stderr);
+    if (r.ok) { sfErrln("Stage 3 reported success but wrote no " + outAbs); }
+    return false;
+}

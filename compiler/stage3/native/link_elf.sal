@@ -17,7 +17,7 @@ module compiler.stage3.native.link_elf;
 ><salivo.std.collections::{Vec, vecNew, push, get, veclen};
 ><salivo.std.fs::{pathExists};
 ><compiler.stage3.native.rawvec::{rvNew, rvLen, rvGet, rvSet, rvPush, rvFree, rvTruncate, rvFilled};
-><compiler.stage3.native.sys::{nsAllocZero, nsChr, nsCharAt, nsCopy, nsDealloc, nsRead64, nsRead8, nsWrite64, nsWrite8, nsFileOpen, nsFileOk, nsFileSize, nsFileRead, nsFileWrite, nsFileClose};
+><compiler.stage3.native.sys::{nsAllocZero, nsChr, nsSplit, nsCharAt, nsCopy, nsDealloc, nsRead64, nsRead8, nsWrite64, nsWrite8, nsFileOpen, nsFileOk, nsFileSize, nsFileRead, nsFileWrite, nsFileClose};
 
 // ---- state columns (L is a rawvec of column handles) ----
 const LE_NOFF: int = 0;        // names: offset/length into LE_NBYTES, open-addressing hash
@@ -67,7 +67,12 @@ const LE_EHREC: int = 43;      // kept .eh_frame records: input section, offset,
 const LE_EHOFF: int = 44;
 const LE_EHLEN: int = 45;
 const LE_EHOUT: int = 46;
-const LE_NCOLS: int = 47;
+const LE_ASIZE: int = 47;      // archive symbol index: archive size (bounds for member reads)
+const LE_GIFUNC: int = 48;     // per name: the chosen definition is STT_GNU_IFUNC; its .iplt entry
+const LE_GPLT: int = 49;
+const LE_OIF: int = 50;        // per object symbol: a local STT_GNU_IFUNC
+const LE_PLTS: int = 51;       // .iplt entries: object symbol each (its resolver)
+const LE_NCOLS: int = 52;
 
 // name kinds
 const LE_UNDEF: int = 0;
@@ -121,6 +126,8 @@ func leW32(a: int, o: int, v: int) {
         x = (x - lo) / 256;
     }
 }
+/// True when [off, off + n) lies inside a buffer of size bytes.
+func leIn(off: int, n: int, size: int) -> bool { return off >= 0 && n >= 0 && off <= size && n <= size - off; }
 func leAlign(v: int, a: int) -> int {
     if (a <= 1) { return v; }
     return ((v + a - 1) / a) * a;
@@ -184,6 +191,8 @@ func leIntern(L: int, a: int, n: int) -> int {
     elp(L, LE_GREF, 0);
     elp(L, LE_GGOT, -1);
     elp(L, LE_GAR, -1);
+    elp(L, LE_GIFUNC, 0);
+    elp(L, LE_GPLT, -1);
     if ((id + 1) * 2 > eln(L, LE_NHASH)) {
         let cap = eln(L, LE_NHASH) * 2;
         let t = elc(L, LE_NHASH);
@@ -268,16 +277,31 @@ func leClassify(a: int, nm: int, ty: int, flags: int) -> int {
     return LE_RODATA;
 }
 
-/// Loads one ELF64 relocatable object at address a; returns "" or an error.
-func leLoadObj(L: int, a: int, path: string, keepDebug: bool) -> string {
-    if (nsRead8(a, 0) != 127 || nsRead8(a, 1) != 69 || nsRead8(a, 4) != 2) { return path + ": not an ELF64 object"; }
+/// Loads one ELF64 relocatable object of fsize bytes at address a; returns "" or an error. Every
+/// offset, size and index read from the file is checked against fsize (a malformed object is an
+/// error, never a read past the buffer).
+func leLoadObj(L: int, a: int, fsize: int, path: string, keepDebug: bool) -> string {
+    if (fsize < 64 || nsRead8(a, 0) != 127 || nsRead8(a, 1) != 69 || nsRead8(a, 4) != 2) { return path + ": not an ELF64 object"; }
     let mut want = 183;
     if (elg(L, LE_META, 1) != 0) { want = 62; }
     if (leU16(a, 16) != 1 || leU16(a, 18) != want) { return path + ": wrong ELF type or machine"; }
     let shoff = nsRead64(a, 40);
     let shnum = leU16(a, 60);
+    let bad = path + ": malformed ELF object";
+    if (!leIn(shoff, 64 * shnum, fsize) || leU16(a, 62) >= shnum) { return bad; }
     let shstr = shoff + 64 * leU16(a, 62);
     let strBase = nsRead64(a, shstr + 24);
+    let strEnd = strBase + nsRead64(a, shstr + 32);
+    if (!leIn(strBase, nsRead64(a, shstr + 32), fsize)) { return bad; }
+    for (let mut i = 1; i < shnum; i = i + 1) {
+        let h = shoff + 64 * i;
+        if (leU32(a, h + 4) != 8 && !leIn(nsRead64(a, h + 24), nsRead64(a, h + 32), fsize)) { return bad; }
+        if (leU32(a, h) >= strEnd - strBase) { return bad; }
+        let lty = leU32(a, h + 4);
+        if ((lty == 2 || lty == 4) && nsRead64(a, h + 32) % 24 != 0) { return bad; }
+        if ((lty == 2 || lty == 4 || lty == 17) && leU32(a, h + 40) >= shnum) { return bad; }
+        if (lty == 4 && leU32(a, h + 44) >= shnum) { return bad; }
+    }
     let isBase = eln(L, LE_SSIZE);
     let osBase = eln(L, LE_OKIND);
     let mut symtab = -1;
@@ -309,12 +333,25 @@ func leLoadObj(L: int, a: int, path: string, keepDebug: bool) -> string {
     let symOff = nsRead64(a, sh + 24);
     let nsym = nsRead64(a, sh + 32) / 24;
     let strtab = nsRead64(a, shoff + 64 * leU32(a, sh + 40) + 24);
+    let strtabEnd = strtab + nsRead64(a, shoff + 64 * leU32(a, sh + 40) + 32);
+    // names must start inside .strtab and end there (leCLen stops at the first NUL)
+    if (strtabEnd <= strtab || nsRead8(a, strtabEnd - 1) != 0) { return bad; }
+    for (let mut s = 0; s < nsym; s = s + 1) {
+        let o = symOff + 24 * s;
+        if (leU32(a, o) >= strtabEnd - strtab) { return bad; }
+        let x = leU16(a, o + 6);
+        if (x >= shnum && x < 65280) { return bad; }
+    }
     // COMDAT groups: a signature seen before drops the group's sections
     for (let mut i = 0; i < shnum; i = i + 1) {
         let h = shoff + 64 * i;
         if (leU32(a, h + 4) == 17) {
             let off = nsRead64(a, h + 24);
             let size = nsRead64(a, h + 32);
+            if (size < 4 || leU32(a, h + 44) >= nsym || leU32(a, h + 40) != symtab) { return bad; }
+            for (let mut q = 4; q < size; q = q + 4) {
+                if (leU32(a, off + q) >= shnum) { return bad; }
+            }
             let sigSym = symOff + 24 * leU32(a, h + 44);
             let so = strtab + leU32(a, sigSym);
             let sig = leIntern(L, a + so, leCLen(a, so));
@@ -359,12 +396,14 @@ func leLoadObj(L: int, a: int, path: string, keepDebug: bool) -> string {
                 elp(L, LE_OA, 0);
                 elp(L, LE_OB, 0);
             }
+            if (sty == 10 && shndx > 0 && shndx < 65280) { elp(L, LE_OIF, 1); } else { elp(L, LE_OIF, 0); }
         } else {
             let so = strtab + leU32(a, o);
             let id = leIntern(L, a + so, leCLen(a, so));
             elp(L, LE_OKIND, LE_OGLOBAL);
             elp(L, LE_OA, id);
             elp(L, LE_OB, 0);
+            elp(L, LE_OIF, 0);
             let weak = bind == 2;
             if (shndx == 0) {
                 els(L, LE_GREF, id, 1);
@@ -395,6 +434,7 @@ func leLoadObj(L: int, a: int, path: string, keepDebug: bool) -> string {
                         els(L, LE_GVAL, id, value);
                         els(L, LE_GSIZE, id, nsRead64(a, o + 16));
                         if (weak) { els(L, LE_GWEAK, id, 1); } else { els(L, LE_GWEAK, id, 0); }
+                        if (sty == 10) { els(L, LE_GIFUNC, id, 1); } else { els(L, LE_GIFUNC, id, 0); }
                     }
                 }
             }
@@ -408,6 +448,24 @@ func leLoadObj(L: int, a: int, path: string, keepDebug: bool) -> string {
             if (elg(L, LE_SOUT, t) >= 0) {
                 let off = nsRead64(a, h + 24);
                 let n = nsRead64(a, h + 32) / 24;
+                if (leU32(a, h + 40) != symtab) { return bad; }
+                for (let mut r = 0; r < n; r = r + 1) {
+                    let ro = off + 24 * r;
+                    if (leU32(a, ro + 12) >= nsym) { return bad; }
+                    // the patched field (8 bytes for the 64-bit types, else 4) lies inside the target section
+                    let rty = leU32(a, ro + 8);
+                    let mut width = 4;
+                    if (want == 62) {
+                        // x86-64: 64, DTPMOD64, DTPOFF64, TPOFF64, PC64
+                        if (rty == 1 || (rty >= 16 && rty <= 18) || rty == 24) { width = 8; }
+                    } else {
+                        // AArch64: ABS64, PREL64
+                        if (rty == 257 || rty == 260) { width = 8; }
+                    }
+                    // R_X86_64_NONE is 0; R_AARCH64_NONE is 0 or 256
+                    let none = rty == 0 || (want != 62 && rty == 256);
+                    if (!none && elg(L, LE_SDATA, t) != 0 && !leIn(nsRead64(a, ro), width, elg(L, LE_SSIZE, t))) { return bad; }
+                }
                 els(L, LE_SRF, t, eln(L, LE_ROFF));
                 els(L, LE_SRN, t, n);
                 for (let mut r = 0; r < n; r = r + 1) {
@@ -425,20 +483,44 @@ func leLoadObj(L: int, a: int, path: string, keepDebug: bool) -> string {
 
 // ---- archives ----
 
+/// The decimal member size in the 60-byte archive header at a + h; -1 when it is not a number.
+func leArSize(a: int, h: int) -> int {
+    let mut v = 0;
+    let mut digits = 0;
+    for (let mut i = 48; i < 58; i = i + 1) {
+        let c = nsRead8(a, h + i);
+        if (c >= 48 && c <= 57) {
+            v = v * 10 + (c - 48);
+            digits = digits + 1;
+        } else if (c != 32) { return -1; }
+    }
+    if (digits == 0) { return -1; }
+    return v;
+}
+
 /// Registers the archive's symbol index (the "/" member).
 func leLoadArchive(L: int, a: int, size: int) -> string {
-    if (!leStarts(a, 0, "!<arch>")) { return "not an archive"; }
+    if (size < 8 || !leStarts(a, 0, "!<arch>")) { return "not an archive"; }
     let pos = 8;
-    if (nsRead8(a, pos) != 47 || nsRead8(a, pos + 1) != 32) { return ""; }
+    if (size < pos + 60 || nsRead8(a, pos) != 47 || nsRead8(a, pos + 1) != 32) { return ""; }
     let d = pos + 60;
+    let isize = leArSize(a, pos);
+    if (isize < 4 || !leIn(d, isize, size)) { return "malformed archive symbol index"; }
     let n = leBE32(a, d);
+    if (n > (isize - 4) / 4) { return "malformed archive symbol index"; }
     let mut so = d + 4 + 4 * n;
+    let iend = d + isize;
     for (let mut k = 0; k < n; k = k + 1) {
-        let nl = leCLen(a, so);
+        let mut nl = 0;
+        while (so + nl < iend && nsRead8(a, so + nl) != 0) { nl = nl + 1; }
+        if (so + nl >= iend) { return "malformed archive symbol index"; }
+        let mem = leBE32(a, d + 4 + 4 * k);
+        if (mem < 8 || !leIn(mem, 60, size)) { return "malformed archive symbol index"; }
         let id = leIntern(L, a + so, nl);
         let e = eln(L, LE_AARC);
         elp(L, LE_AARC, a);
-        elp(L, LE_AMEM, leBE32(a, d + 4 + 4 * k));
+        elp(L, LE_ASIZE, size);
+        elp(L, LE_AMEM, mem);
         elp(L, LE_ANAME, id);
         elp(L, LE_ALOAD, 0);
         if (elg(L, LE_GAR, id) < 0) { els(L, LE_GAR, id, e); }
@@ -461,7 +543,9 @@ func lePullMembers(L: int) -> string {
                 for (let mut q = 0; q < eln(L, LE_AARC); q = q + 1) {
                     if (elg(L, LE_AARC, q) == arc && elg(L, LE_AMEM, q) == mem) { els(L, LE_ALOAD, q, 1); }
                 }
-                let err = leLoadObj(L, arc + mem + 60, "archive member", false);
+                let msize = leArSize(arc, mem);
+                if (msize < 0 || !leIn(mem + 60, msize, elg(L, LE_ASIZE, e))) { return "archive member: malformed archive header"; }
+                let err = leLoadObj(L, arc + mem + 60, msize, "archive member", false);
                 if (err != "") { return err; }
                 changed = true;
             }
@@ -804,8 +888,46 @@ func leStrAdd(tab: int, s: string) -> int {
 
 // ---- layout and relocation ----
 
+/// The .iplt entry of object symbol os when it names an IFUNC that has one, else -1.
+func leIfuncPlt(L: int, os: int) -> int {
+    let kind = elg(L, LE_OKIND, os);
+    if (kind == LE_OGLOBAL) {
+        let id = elg(L, LE_OA, os);
+        if (elg(L, LE_GKIND, id) == LE_DEF && elg(L, LE_GIFUNC, id) != 0) { return elg(L, LE_GPLT, id); }
+        return -1;
+    }
+    if (kind == LE_OLOCAL && elg(L, LE_OIF, os) != 0) {
+        for (let mut k = 0; k < eln(L, LE_PLTS); k = k + 1) {
+            if (elg(L, LE_PLTS, k) == os) { return k; }
+        }
+    }
+    return -1;
+}
+
+/// True when object symbol os names an IFUNC (a global whose chosen definition is one, or a local).
+func leIsIfunc(L: int, os: int) -> bool {
+    let kind = elg(L, LE_OKIND, os);
+    if (kind == LE_OGLOBAL) {
+        let id = elg(L, LE_OA, os);
+        return elg(L, LE_GKIND, id) == LE_DEF && elg(L, LE_GIFUNC, id) != 0;
+    }
+    return kind == LE_OLOCAL && elg(L, LE_OIF, os) != 0;
+}
+
 /// Address of object symbol os (0 for undefined weak); sets META[8] to 1 when os is an undefined weak.
+/// An IFUNC's address is its .iplt entry (META[14] + 16 * entry), the one canonical address every
+/// call, GOT slot and pointer uses; leRawAddr gives the resolver itself.
 func leSymAddr(L: int, os: int) -> int {
+    let k = leIfuncPlt(L, os);
+    if (k >= 0) {
+        rvSet(elc(L, LE_META), 8, 0);
+        return elg(L, LE_META, 14) + 16 * k;
+    }
+    return leRawAddr(L, os);
+}
+
+/// Address of object symbol os as defined, ignoring .iplt (an IFUNC's resolver).
+func leRawAddr(L: int, os: int) -> int {
     rvSet(elc(L, LE_META), 8, 0);
     let kind = elg(L, LE_OKIND, os);
     if (kind == LE_OLOCAL) {
@@ -869,12 +991,18 @@ func leApply(L: int, is: int, r: int, img: int, base: int) -> string {
     let tlsSize = elg(L, LE_META, 5);
     let tlsAlign = elg(L, LE_META, 6);
     if (x64) {
+        if (ty == 0) { return ""; }     // R_X86_64_NONE (also a call that a TLS relaxation absorbed)
+        let os0 = elg(L, LE_RSYM, r);
+        if (elg(L, LE_META, 17) != 0 && elg(L, LE_OKIND, os0) == LE_OGLOBAL && elg(L, LE_OA, os0) + 1 == elg(L, LE_META, 17)) {
+            return "__tls_get_addr referenced outside a TLSGD/TLSLD sequence (glibc's static libc has none)";
+        }
         if (ty == 1) { nsWrite64(img, p, s + a); return ""; }
         if (ty == 2 || ty == 4) { leW32(img, p, s + a - pAddr); return ""; }
         if (ty == 10 || ty == 11) { leW32(img, p, s + a); return ""; }
         if (ty == 9 || ty == 41 || ty == 42) { leW32(img, p, leGotAddr(L, r) + a - pAddr); return ""; }
         if (ty == 23) { leW32(img, p, s + a - tlsStart - leAlign(tlsSize, tlsAlign)); return ""; }
         if (ty == 24) { nsWrite64(img, p, s + a - pAddr); return ""; }
+        if (ty >= 16 && ty <= 22) { return leTlsX64(L, is, r, img, p, s, a); }
         return "unsupported x86-64 relocation type " + intstr(ty);
     }
     let v = s + a;
@@ -920,6 +1048,114 @@ func leApply(L: int, is: int, r: int, img: int, base: int) -> string {
     return "unsupported AArch64 relocation type " + intstr(ty);
 }
 
+/// The variant II thread-pointer offset of TLS address v (as TPOFF32 computes it).
+func leTpoff(L: int, v: int) -> int {
+    return v - elg(L, LE_META, 4) - leAlign(elg(L, LE_META, 5), elg(L, LE_META, 6));
+}
+
+func leBytesAre(img: int, p: int, b: Vec<int>) -> bool {
+    for (let mut i = 0; i < veclen<int>(b); i = i + 1) {
+        if (nsRead8(img, p + i) != get<int>(b, i)) { return false; }
+    }
+    return true;
+}
+
+func lePutBytes(img: int, p: int, b: Vec<int>) {
+    for (let mut i = 0; i < veclen<int>(b); i = i + 1) { nsWrite8(img, p + i, get<int>(b, i)); }
+}
+
+func leV(xs: string) -> Vec<int> {
+    let mut v = vecNew<int>();
+    let parts = nsSplit(xs, " ");
+    for (let mut i = 0; i < veclen<string>(parts); i = i + 1) {
+        let t = get<string>(parts, i);
+        let mut x = 0;
+        for (let mut k = 0; k < len(t); k = k + 1) {
+            let c = rtcharat(t, k);
+            if (c >= 97) { x = x * 16 + c - 87; } else { x = x * 16 + c - 48; }
+        }
+        if (len(t) > 0) { v = push<int>(v, x); }
+    }
+    return v;
+}
+
+/// Neutralizes the __tls_get_addr call relocation at offset off of input section is (the call that a
+/// GD/LD relaxation replaced); "" or an error when it is missing.
+func leDropCall(L: int, is: int, off: int) -> string {
+    let cr = leRelocAt(L, is, off);
+    if (cr < 0) { return "TLS relaxation: no __tls_get_addr call relocation"; }
+    let ct = elg(L, LE_RTYPE, cr);
+    if (ct != 2 && ct != 4 && ct != 9 && ct != 41) { return "TLS relaxation: unexpected relocation type " + intstr(ct) + " after the TLS sequence"; }
+    els(L, LE_RTYPE, cr, 0);
+    return "";
+}
+
+/// x86-64 TLS relocations in a static executable (one module, the TLS block at a fixed offset from
+/// %fs:0). As ld does there, the GOT-based models relax to local-exec:
+/// - GOTTPOFF (initial-exec): "mov x@gottpoff(%rip), %reg" -> "mov $tpoff, %reg",
+///   "add x@gottpoff(%rip), %reg" -> "add $tpoff, %reg";
+/// - TLSGD (general-dynamic): "lea x@tlsgd(%rip), %rdi; call __tls_get_addr" (16 bytes, PLT or
+///   GOT call) -> "mov %fs:0, %rax; lea tpoff(%rax), %rax";
+/// - TLSLD (local-dynamic): "lea x@tlsld(%rip), %rdi; call __tls_get_addr" (12 or 13 bytes) ->
+///   "mov %fs:0, %rax" with data16 prefixes; the DTPOFF32 offsets that follow become tpoffs.
+/// DTPOFF64, TPOFF64 and DTPMOD64 (data) get the block offset, the tpoff and module 1.
+/// Every instruction byte read or written lies inside the input section (checked).
+func leTlsX64(L: int, is: int, r: int, img: int, p: int, s: int, a: int) -> string {
+    let ty = elg(L, LE_RTYPE, r);
+    let off = elg(L, LE_ROFF, r);
+    let ssize = elg(L, LE_SSIZE, is);
+    if (ty == 16) { nsWrite64(img, p, 1); return ""; }
+    if (ty == 17) { nsWrite64(img, p, s + a - elg(L, LE_META, 4)); return ""; }
+    if (ty == 18) { nsWrite64(img, p, leTpoff(L, s + a)); return ""; }
+    if (ty == 21) { leW32(img, p, leTpoff(L, s + a)); return ""; }
+    if (ty == 22) {
+        if (off < 3 || !leIn(off, 4, ssize)) { return "GOTTPOFF relocation outside its instruction"; }
+        let rex = nsRead8(img, p - 3);
+        let op = nsRead8(img, p - 2);
+        let modrm = nsRead8(img, p - 1);
+        if ((rex == 72 || rex == 76) && (modrm & 199) == 5 && (op == 139 || op == 3)) {
+            // REX.R (the register in modrm.reg) becomes REX.B (the register in modrm.rm)
+            if (rex == 76) { nsWrite8(img, p - 3, 73); }
+            if (op == 139) { nsWrite8(img, p - 2, 199); } else { nsWrite8(img, p - 2, 129); }
+            nsWrite8(img, p - 1, 192 + ((modrm >> 3) & 7));
+            leW32(img, p, leTpoff(L, s));
+            return "";
+        }
+        return "GOTTPOFF: unsupported instruction (bytes " + intstr(rex) + " " + intstr(op) + " " + intstr(modrm) + ")";
+    }
+    if (ty == 19) {
+        if (off < 4 || !leIn(off - 4, 16, ssize)) { return "TLSGD relocation outside its sequence"; }
+        let q = p - 4;
+        if (!leBytesAre(img, q, leV("66 48 8d 3d")) || (!leBytesAre(img, q + 8, leV("66 66 48 e8")) && !leBytesAre(img, q + 8, leV("66 48 ff 15")))) {
+            return "TLSGD: unsupported instruction sequence";
+        }
+        let derr = leDropCall(L, is, off + 8);
+        if (derr != "") { return derr; }
+        lePutBytes(img, q, leV("64 48 8b 04 25 00 00 00 00 48 8d 80"));
+        leW32(img, q + 12, leTpoff(L, s));
+        return "";
+    }
+    if (ty == 20) {
+        if (off < 3 || !leIn(off - 3, 12, ssize)) { return "TLSLD relocation outside its sequence"; }
+        let q = p - 3;
+        if (!leBytesAre(img, q, leV("48 8d 3d"))) { return "TLSLD: unsupported instruction sequence"; }
+        if (nsRead8(img, q + 7) == 232) {
+            let derr = leDropCall(L, is, off + 5);
+            if (derr != "") { return derr; }
+            lePutBytes(img, q, leV("66 66 66 64 48 8b 04 25 00 00 00 00"));
+            return "";
+        }
+        if (leIn(off - 3, 13, ssize) && leBytesAre(img, q + 7, leV("ff 15"))) {
+            let derr = leDropCall(L, is, off + 6);
+            if (derr != "") { return derr; }
+            lePutBytes(img, q, leV("66 66 66 66 64 48 8b 04 25 00 00 00 00"));
+            return "";
+        }
+        return "TLSLD: unsupported instruction sequence";
+    }
+    return "unsupported x86-64 relocation type " + intstr(ty);
+}
+
 /// Linker-defined names (after layout): array bounds, segment ends, the ELF header.
 func leLinkerValue(L: int, nm: string, base: int) -> int {
     if (nm == "__preinit_array_start") { return elg(L, LE_OADDR, LE_PREINIT); }
@@ -932,11 +1168,13 @@ func leLinkerValue(L: int, nm: string, base: int) -> int {
     if (nm == "_edata" || nm == "edata" || nm == "__bss_start") { return elg(L, LE_OADDR, LE_BSS); }
     if (nm == "_end" || nm == "end") { return elg(L, LE_OADDR, LE_BSS) + elg(L, LE_OSIZE, LE_BSS); }
     if (nm == "_GLOBAL_OFFSET_TABLE_") { return elg(L, LE_OADDR, LE_GOT); }
+    if (nm == "__rela_iplt_start") { return elg(L, LE_META, 15); }
+    if (nm == "__rela_iplt_end") { return elg(L, LE_META, 16); }
     return base;    // __ehdr_start, __executable_start
 }
 
 func leIsLinkerName(nm: string) -> bool {
-    return nm == "__preinit_array_start" || nm == "__preinit_array_end" || nm == "__init_array_start" || nm == "__init_array_end" || nm == "__fini_array_start" || nm == "__fini_array_end" || nm == "_etext" || nm == "etext" || nm == "__etext" || nm == "_edata" || nm == "edata" || nm == "__bss_start" || nm == "_end" || nm == "end" || nm == "_GLOBAL_OFFSET_TABLE_" || nm == "__ehdr_start" || nm == "__executable_start";
+    return nm == "__preinit_array_start" || nm == "__preinit_array_end" || nm == "__init_array_start" || nm == "__init_array_end" || nm == "__fini_array_start" || nm == "__fini_array_end" || nm == "_etext" || nm == "etext" || nm == "__etext" || nm == "_edata" || nm == "edata" || nm == "__bss_start" || nm == "_end" || nm == "end" || nm == "_GLOBAL_OFFSET_TABLE_" || nm == "__ehdr_start" || nm == "__executable_start" || nm == "__rela_iplt_start" || nm == "__rela_iplt_end";
 }
 
 func lePut(b: int, v: int, n: int) {
@@ -1146,6 +1384,88 @@ pub func leIsMusl(path: string) -> bool {
     return found;
 }
 
+/// Whether the archive at path is glibc's libc.a (its symbol index names __libc_setup_tls, the
+/// static TLS setup only glibc has).
+pub func leIsGlibc(path: string) -> bool {
+    let f = leRead(path);
+    if (f.addr == 0 || f.size < 72 || !leStarts(f.addr, 0, "!<arch>") || nsRead8(f.addr, 8) != 47 || nsRead8(f.addr, 9) != 32) {
+        if (f.addr != 0) { nsDealloc(f.addr, f.size + 16, 16); }
+        return false;
+    }
+    let d = 68;
+    let isize = leArSize(f.addr, 8);
+    let mut found = false;
+    if (isize >= 4 && leIn(d, isize, f.size)) {
+        let n = leBE32(f.addr, d);
+        let iend = d + isize;
+        let mut so = d + 4 + 4 * n;
+        let mut k = 0;
+        while (n <= (isize - 4) / 4 && k < n && so < iend && !found) {
+            if (so + 17 <= iend && leIs(f.addr, so, "__libc_setup_tls")) { found = true; }
+            while (so < iend && nsRead8(f.addr, so) != 0) { so = so + 1; }
+            so = so + 1;
+            k = k + 1;
+        }
+    }
+    nsDealloc(f.addr, f.size + 16, 16);
+    return found;
+}
+
+/// Loads the archive at path, or, for a GNU ld script such as glibc's libm.a
+/// ("GROUP ( /usr/lib/.../libm-2.39.a /usr/lib/.../libmvec.a )"), every archive it names: absolute
+/// paths as they are, other names (and -lNAME) from dirs. Returns "" or an error.
+func leLoadLib(L: int, dirs: Vec<string>, path: string) -> string {
+    let f = leRead(path);
+    if (f.addr == 0) { return path + ": cannot read"; }
+    if (f.size >= 8 && leStarts(f.addr, 0, "!<arch>")) {
+        let err = leLoadArchive(L, f.addr, f.size);
+        if (err != "") { return path + ": " + err; }
+        return "";
+    }
+    let mut script = false;
+    for (let mut i = 0; i + 5 <= f.size && !script; i = i + 1) {
+        if (leStarts(f.addr, i, "GROUP") || leStarts(f.addr, i, "INPUT")) { script = true; }
+    }
+    if (!script) {
+        nsDealloc(f.addr, f.size + 16, 16);
+        return path + ": not an archive";
+    }
+    let mut tok = "";
+    let mut err = "";
+    for (let mut i = 0; i <= f.size && err == ""; i = i + 1) {
+        let mut c = 32;
+        if (i < f.size) { c = nsRead8(f.addr, i); }
+        if (c == 32 || c == 9 || c == 10 || c == 13 || c == 40 || c == 41 || c == 44) {
+            let n = len(tok);
+            if (n > 2 && slice(tok, n - 2, n) == ".a") {
+                let mut lib = tok;
+                if (rtcharat(tok, 0) != 47) { lib = leFind(dirs, tok); }
+                if (lib == "") { err = path + ": " + tok + " not found"; } else {
+                    let g = leRead(lib);
+                    if (g.addr == 0) { err = "cannot read " + lib; } else {
+                        let e = leLoadArchive(L, g.addr, g.size);
+                        if (e != "") { err = lib + ": " + e; }
+                    }
+                }
+            } else if (n > 2 && slice(tok, 0, 2) == "-l") {
+                let lib = leFind(dirs, "lib" + slice(tok, 2, n) + ".a");
+                if (lib == "") { err = path + ": " + tok + " not found"; } else {
+                    let g = leRead(lib);
+                    if (g.addr == 0) { err = "cannot read " + lib; } else {
+                        let e = leLoadArchive(L, g.addr, g.size);
+                        if (e != "") { err = lib + ": " + e; }
+                    }
+                }
+            }
+            tok = "";
+        } else {
+            tok = tok + nsChr(c);
+        }
+    }
+    nsDealloc(f.addr, f.size + 16, 16);
+    return err;
+}
+
 /// Finds file name in dirs; "" when absent.
 func leFind(dirs: Vec<string>, name: string) -> string {
     for (let mut d = 0; d < veclen<string>(dirs); d = d + 1) {
@@ -1158,12 +1478,14 @@ func leFind(dirs: Vec<string>, name: string) -> string {
 /// Links objs (Kiln's object and the runtime objects) with musl's crt1.o crti.o crtn.o and the
 /// archives libc.a libgcc.a libucontext.a libssp_nonshared.a found in dirs, into a static Linux
 /// executable (x86-64 when x64, else AArch64). deny/manifestPath as in linkPe.
+/// When dirs hold glibc's libc.a instead (x86-64 only): crt1.o crti.o crtbeginT.o, the objects,
+/// members of libgcc.a libgcc_eh.a libc.a libm.a, crtend.o crtn.o, as gcc -static links them.
 /// ledger, when not empty, is embedded as a PT_NOTE ("Salivo", type 1: the Ledger certificate).
 pub func linkElf(objs: Vec<string>, dirs: Vec<string>, x64: bool, outPath: string, deny: string, manifestPath: string, ledger: string) -> string {
     let L = rvNew();
     for (let mut c = 0; c < LE_NCOLS; c = c + 1) { rvPush(L, rvNew()); }
     for (let mut i = 0; i < 1024; i = i + 1) { elp(L, LE_NHASH, 0); }
-    for (let mut i = 0; i < 10; i = i + 1) { elp(L, LE_META, 0); }
+    for (let mut i = 0; i < 20; i = i + 1) { elp(L, LE_META, 0); }
     els(L, LE_META, 0, nsAllocZero(65536, 16));
     if (x64) { els(L, LE_META, 1, 1); }
     let base = 4194304;
@@ -1174,40 +1496,81 @@ pub func linkElf(objs: Vec<string>, dirs: Vec<string>, x64: bool, outPath: strin
         elp(L, LE_OADDR, 0);
         elp(L, LE_OALIGN, 1);
     }
-    // inputs: crt1.o crti.o, the objects, archive members, crtn.o
+    // the C library: musl, or glibc (META[13] = 1)
+    let libcPath = leFind(dirs, "libc.a");
+    let glibc = libcPath != "" && !leIsMusl(libcPath) && leIsGlibc(libcPath);
+    if (glibc && !x64) { return "static glibc links are x86-64 only for now"; }
+    if (glibc) { els(L, LE_META, 13, 1); }
+    // inputs: crt1.o crti.o [crtbeginT.o], the objects, archive members, [crtend.o] crtn.o
     let mut inputs = vecNew<string>();
     let crt1 = leFind(dirs, "crt1.o");
     let crti = leFind(dirs, "crti.o");
     let crtn = leFind(dirs, "crtn.o");
-    if (crt1 == "" || crti == "" || crtn == "") { return "crt1.o, crti.o or crtn.o not found (musl)"; }
+    if (crt1 == "" || crti == "" || crtn == "") {
+        if (glibc) { return "crt1.o, crti.o or crtn.o not found (glibc)"; }
+        return "crt1.o, crti.o or crtn.o not found (musl)";
+    }
     inputs = push<string>(push<string>(inputs, crt1), crti);
+    let mut firstObj = 2;
+    let mut crtend = "";
+    if (glibc) {
+        // crtbeginT.o defines __dso_handle (atexit) and registers .eh_frame for libgcc's unwinder
+        let crtbegin = leFind(dirs, "crtbeginT.o");
+        crtend = leFind(dirs, "crtend.o");
+        if (crtbegin == "" || crtend == "") { return "crtbeginT.o or crtend.o not found (glibc)"; }
+        inputs = push<string>(inputs, crtbegin);
+        firstObj = 3;
+    }
     for (let mut i = 0; i < veclen<string>(objs); i = i + 1) { inputs = push<string>(inputs, get<string>(objs, i)); }
     for (let mut i = 0; i < veclen<string>(inputs); i = i + 1) {
         let path = get<string>(inputs, i);
         let f = leRead(path);
         if (f.addr == 0) { return "cannot read " + path; }
-        let err = leLoadObj(L, f.addr, path, i >= 2);
+        let err = leLoadObj(L, f.addr, f.size, path, i >= firstObj);
         if (err != "") { return err; }
     }
     let archives = vecNew<string>();
-    let libs = push<string>(push<string>(push<string>(push<string>(archives, "libucontext.a"), "libssp_nonshared.a"), "libgcc.a"), "libc.a");
-    for (let mut i = 0; i < veclen<string>(libs); i = i + 1) {
-        let p = leFind(dirs, get<string>(libs, i));
-        if (p == "" && get<string>(libs, i) == "libc.a") { return "libc.a not found (musl)"; }
-        if (p != "") {
-            let f = leRead(p);
-            let err = leLoadArchive(L, f.addr, f.size);
-            if (err != "") { return p + ": " + err; }
+    if (glibc) {
+        // libm.a is a GNU ld script naming libm-<version>.a and libmvec.a (leLoadLib follows it)
+        let glibs = push<string>(push<string>(push<string>(push<string>(archives, "libgcc.a"), "libgcc_eh.a"), "libc.a"), "libm.a");
+        for (let mut i = 0; i < veclen<string>(glibs); i = i + 1) {
+            let p = leFind(dirs, get<string>(glibs, i));
+            if (p == "") { return get<string>(glibs, i) + " not found (glibc)"; }
+            let err = leLoadLib(L, dirs, p);
+            if (err != "") { return err; }
+        }
+    } else {
+        let libs = push<string>(push<string>(push<string>(push<string>(archives, "libucontext.a"), "libssp_nonshared.a"), "libgcc.a"), "libc.a");
+        for (let mut i = 0; i < veclen<string>(libs); i = i + 1) {
+            let p = leFind(dirs, get<string>(libs, i));
+            if (p == "" && get<string>(libs, i) == "libc.a") { return "libc.a not found (musl)"; }
+            if (p != "") {
+                let f = leRead(p);
+                let err = leLoadArchive(L, f.addr, f.size);
+                if (err != "") { return p + ": " + err; }
+            }
         }
     }
     let perr = lePullMembers(L);
     if (perr != "") { return perr; }
+    if (glibc) {
+        // crtend.o: __FRAME_END__ (the .eh_frame terminator) and __TMC_END__
+        let ef = leRead(crtend);
+        if (ef.addr == 0) { return "cannot read " + crtend; }
+        let eerr = leLoadObj(L, ef.addr, ef.size, crtend, false);
+        if (eerr != "") { return eerr; }
+    }
     let cf = leRead(crtn);
-    let cerr = leLoadObj(L, cf.addr, crtn, false);
+    if (cf.addr == 0) { return "cannot read " + crtn; }
+    let cerr = leLoadObj(L, cf.addr, cf.size, crtn, false);
     if (cerr != "") { return cerr; }
-    // common symbols get .bss sections; linker names; undefined names
+    // common symbols get .bss sections; linker names; undefined names. glibc's libc.a has no
+    // __tls_get_addr: every call to it is part of a GD/LD sequence that relaxes to local-exec, and
+    // leApply fails on any other reference (META[17]: its name id + 1)
     let mut missing = "";
     let mut nmiss = 0;
+    let tga = leName(L, "__tls_get_addr");
+    if (glibc && elg(L, LE_GKIND, tga) == LE_UNDEF) { els(L, LE_META, 17, tga + 1); }
     for (let mut id = 0; id < eln(L, LE_GKIND); id = id + 1) {
         let kind = elg(L, LE_GKIND, id);
         if (kind == LE_COMMON) {
@@ -1227,7 +1590,7 @@ pub func linkElf(objs: Vec<string>, dirs: Vec<string>, x64: bool, outPath: strin
             let nm = leText(L, id);
             if (leIsLinkerName(nm)) {
                 els(L, LE_GKIND, id, LE_LINKER);
-            } else if (elg(L, LE_GSREF, id) != 0) {
+            } else if (elg(L, LE_GSREF, id) != 0 && id + 1 != elg(L, LE_META, 17)) {
                 nmiss = nmiss + 1;
                 if (nmiss <= 20) { missing = missing + " " + nm; }
             }
@@ -1241,6 +1604,23 @@ pub func linkElf(objs: Vec<string>, dirs: Vec<string>, x64: bool, outPath: strin
         let caperr = leCapCheck(L, deny, manifestPath);
         if (caperr != "") { return caperr; }
     }
+    // .iplt entries for every IFUNC a live relocation names (glibc's libc.a: memcpy, strlen...).
+    // Each is "jmp *slot(%rip)"; its GOT slot is filled at startup by glibc's apply_irel from the
+    // R_X86_64_IRELATIVE entries between __rela_iplt_start and __rela_iplt_end.
+    for (let mut is = 0; is < eln(L, LE_SSIZE); is = is + 1) {
+        if (elg(L, LE_SOUT, is) >= 0 && elg(L, LE_SOUT, is) < LE_EHFRAME) {
+            let first = elg(L, LE_SRF, is);
+            for (let mut r = first; r < first + elg(L, LE_SRN, is); r = r + 1) {
+                let os = elg(L, LE_RSYM, r);
+                if (leIsIfunc(L, os) && leIfuncPlt(L, os) < 0) {
+                    if (!x64) { return "IFUNC symbols are supported on x86-64 only"; }
+                    if (elg(L, LE_OKIND, os) == LE_OGLOBAL) { els(L, LE_GPLT, elg(L, LE_OA, os), eln(L, LE_PLTS)); }
+                    elp(L, LE_PLTS, os);
+                }
+            }
+        }
+    }
+    let nplt = eln(L, LE_PLTS);
     // GOT slots for every symbol a GOT relocation names
     for (let mut is = 0; is < eln(L, LE_SSIZE); is = is + 1) {
         if (elg(L, LE_SOUT, is) >= 0 && elg(L, LE_SOUT, is) < LE_EHFRAME) {
@@ -1272,10 +1652,14 @@ pub func linkElf(objs: Vec<string>, dirs: Vec<string>, x64: bool, outPath: strin
             els(L, LE_OSIZE, out, off + elg(L, LE_SSIZE, is));
         }
     }
-    els(L, LE_OSIZE, LE_GOT, 8 * eln(L, LE_GOTS));
+    let ngot = eln(L, LE_GOTS);
+    els(L, LE_OSIZE, LE_GOT, 8 * (ngot + nplt));
     els(L, LE_OALIGN, LE_GOT, 8);
     // .eh_frame keeps the CIEs and the FDEs of live code; debug sections are laid out from offset 0
-    let ehSize = leEhSelect(L);
+    let mut ehSize = leEhSelect(L);
+    // glibc: crtbeginT's frame_dummy hands __EH_FRAME_BEGIN__ (the start of .eh_frame) to
+    // __register_frame_info, which walks records up to a zero terminator (crtend's __FRAME_END__)
+    if (glibc && ehSize > 0) { ehSize = ehSize + 4; }
     let mut nfde = 0;
     for (let mut k = 0; k < eln(L, LE_EHREC); k = k + 1) {
         let is = elg(L, LE_EHREC, k);
@@ -1299,6 +1683,11 @@ pub func linkElf(objs: Vec<string>, dirs: Vec<string>, x64: bool, outPath: strin
     va = leAlign(va, elg(L, LE_OALIGN, LE_RODATA));
     els(L, LE_OADDR, LE_RODATA, va);
     va = va + elg(L, LE_OSIZE, LE_RODATA);
+    // .rela.iplt (read-only, 24 bytes per entry); its bounds are defined even when it is empty
+    if (nplt > 0) { va = leAlign(va, 8); }
+    els(L, LE_META, 15, va);
+    va = va + 24 * nplt;
+    els(L, LE_META, 16, va);
     // the note: namesz, descsz, type, "Salivo\0" (8 bytes), the JSON padded to 4
     va = leAlign(va, 4);
     let noteAt = va;
@@ -1323,6 +1712,10 @@ pub func linkElf(objs: Vec<string>, dirs: Vec<string>, x64: bool, outPath: strin
         els(L, LE_OADDR, k, va);
         va = va + elg(L, LE_OSIZE, k);
     }
+    // .iplt after .text: 16 bytes per entry
+    if (nplt > 0) { va = leAlign(va, 16); }
+    els(L, LE_META, 14, va);
+    va = va + 16 * nplt;
     let xEnd = va;
     va = leAlign(va, page);
     let wStart = va;
@@ -1359,6 +1752,21 @@ pub func linkElf(objs: Vec<string>, dirs: Vec<string>, x64: bool, outPath: strin
     }
     for (let mut k = 0; k < eln(L, LE_GOTS); k = k + 1) {
         nsWrite64(img, elg(L, LE_OADDR, LE_GOT) - base + 8 * k, leSymAddr(L, elg(L, LE_GOTS, k)));
+    }
+    // .iplt entries (jmp *slot(%rip), then int3 padding), their slots (0 until apply_irel fills
+    // them) and the .rela.iplt entries: r_offset = slot, r_info = R_X86_64_IRELATIVE, r_addend = resolver
+    for (let mut k = 0; k < nplt; k = k + 1) {
+        let entry = elg(L, LE_META, 14) + 16 * k;
+        let slot = elg(L, LE_OADDR, LE_GOT) + 8 * (ngot + k);
+        let e = entry - base;
+        nsWrite8(img, e, 255);
+        nsWrite8(img, e + 1, 37);
+        leW32(img, e + 2, slot - (entry + 6));
+        for (let mut q = 6; q < 16; q = q + 1) { nsWrite8(img, e + q, 204); }
+        let ra = elg(L, LE_META, 15) - base + 24 * k;
+        nsWrite64(img, ra, slot);
+        nsWrite64(img, ra + 8, 37);
+        nsWrite64(img, ra + 16, leRawAddr(L, elg(L, LE_PLTS, k)));
     }
     for (let mut is = 0; is < eln(L, LE_SSIZE); is = is + 1) {
         let out = elg(L, LE_SOUT, is);
@@ -1542,5 +1950,6 @@ func leStartOs(L: int, start: int) -> int {
     elp(L, LE_OKIND, LE_OGLOBAL);
     elp(L, LE_OA, start);
     elp(L, LE_OB, 0);
+    elp(L, LE_OIF, 0);
     return os;
 }
