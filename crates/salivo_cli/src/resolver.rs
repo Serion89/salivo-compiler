@@ -986,6 +986,21 @@ mod lock_path_tests {
     use super::relative_path;
     use std::path::Path;
 
+    #[cfg(not(windows))]
+    #[test]
+    fn lock_paths_are_relative_to_the_root_package() {
+        let root = Path::new("/work/app");
+        assert_eq!(
+            relative_path(Path::new("/work/app/libs/a"), root).as_deref(),
+            Some("libs/a")
+        );
+        assert_eq!(
+            relative_path(Path::new("/work/liba"), root).as_deref(),
+            Some("../liba")
+        );
+    }
+
+    #[cfg(windows)]
     #[test]
     fn lock_paths_are_relative_to_the_root_package() {
         let root = Path::new(r"\\?\C:\work\app");

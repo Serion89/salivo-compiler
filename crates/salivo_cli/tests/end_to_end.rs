@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: FSL-1.1-ALv2
+#[path = "common/stage3_compiler.rs"]
+mod stage3_compiler;
+
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
@@ -2882,18 +2885,7 @@ func main() -> int {
 
     // the emitted LLVM IR of findIdx must not call a deep-copy helper: run the Stage 3 compiler directly,
     // it leaves `<output>.ll` next to the output
-    let compiler = std::env::var_os("SALIVO_STAGE3_COMPILER")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            // the installed SDK: %USERPROFILE%\.salivo\bin on Windows, $HOME/.salivo/bin elsewhere
-            let home_var = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
-            PathBuf::from(
-                std::env::var_os(home_var).unwrap_or_else(|| panic!("{} is not set", home_var)),
-            )
-            .join(".salivo")
-            .join("bin")
-            .join(format!("salivoc{}", std::env::consts::EXE_SUFFIX))
-        });
+    let compiler = stage3_compiler::ensure();
     let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("..")
         .join("..");
