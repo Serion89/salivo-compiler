@@ -1,0 +1,993 @@
+module spm.reg_server;
+
+><salivo.std.core::{Result, ok, err};
+><salivo.std.collections::{Vec, vecNew, push, get, veclen};
+><salivo.std.convert::{intstr};
+><salivo.std.fs::{pathExists, dirExists, rename};
+><salivo.std.io::{outln, readStr, writeStr};
+><salivo.std.json::{
+    Json, jsonParse, jsonGet, jsonStr, jsonInt, jsonBool, jsonItems, jsonString, jsonPretty,
+    jsonMinify, jsonRaw, JSON_OBJECT, JSON_ARRAY, JSON_STRING, JSON_NUMBER, JSON_BOOL
+};
+><salivo.std.runtime::{runtimeCreate, runtimeRun, runtimeShutdown, runtimeJoin, runtimeDestroy, sleep};
+><salivo.std.text::{findFrom, byteAtUnchecked, split, isDigit};
+><salivo.std.time::{epoch};
+><salivo.std.web::{
+    WebCtx, webServer, setLimits, route, listen, configError,
+    reqMethod, reqPath, reqHeader, queryParam, readText, sendJson
+};
+><spm.archive::{ArchiveEntry, archFromRawFiles, archValidateRelPath};
+><spm.binio::{binBytesToStr};
+><spm.ed25519::{edVerifyStrict, edHexDecode};
+><spm.fed_journal::{fedIdentityJson, fedHealthJson, fedSyncJson, fedAppendPayload, fedApplyEvents};
+><spm.http_client::{httpAsciiLower};
+><spm.manifest::{validatePackageName};
+><spm.reg_cache::{rcStrBytes, rcValidatePathComp};
+><spm.reg_srv_store::{
+    RsUser, RsPassVerify, RsOrg, RsOrgMember,
+    rsDbDir, rsUnixSecs, rsPassHash, rsVerifyPassword, rsGenToken, rsOptStr, rsOptInt, rsOptBool,
+    rsLoadUsers, rsSaveUsers, rsAuthBearer, rsListDirNames,
+    rsIncDownloads, rsGetTotalDownloads,
+    rsLoadOwnersDoc, rsSaveOwnersMap, rsOwnersListFor, rsPkgHasOwners, rsPkgIsOwnerOrMaint, rsPkgIsFullOwner,
+    rsLoadOrgs, rsOrgToJson, rsSaveOrgs, rsSortVers, rsOrgAddMember, rsOrgRemoveMember,
+    rsAtomicWriteText, rsTmpSuffix, rsOrgCanPublish, rsIsKeyRevoked, rsRevokeKey,
+    rsAuditRecord, rsAuditQueryJson, rsAuditVerifyJson, rsValidateDeprecateBody
+};
+><spm.semver::{semverParse, semverCmp};
+><spm.templates::{projNativeJoin, projIsFile, tmplMkdirAll, projRmDirAll};
+
+global let mut rsLock: int = 0;
+global let mut rsStartSec: int = 0;
+
+func rsJErr(ctx: WebCtx, status: int, msg: string) -> int {
+    return sendJson(ctx, status, "{\"error\":" + jsonString(msg) + "}");
+}
+
+func rsLockAcq() { if (rsLock != 0) { rtmutexlock(rsLock); } }
+func rsLockRel() { if (rsLock != 0) { rtmutexunlock(rsLock); } }
+
+func rsAuthCtx(ctx: WebCtx, dbDir: string) -> Result<RsUser, string> {
+    rsLockAcq();
+    let r = rsAuthBearer(reqHeader(ctx, "Authorization"), dbDir);
+    rsLockRel();
+    return r;
+}
+
+func rsSendCodedErr(ctx: WebCtx, defCode: int, e: string) -> int {
+    let mut code = defCode;
+    let mut msg = e;
+    if (startswith(e, "400:")) { code = 400; msg = slice(e, 4, len(e)); }
+    else if (startswith(e, "401:")) { code = 401; msg = slice(e, 4, len(e)); }
+    else if (startswith(e, "403:")) { code = 403; msg = slice(e, 4, len(e)); }
+    else if (startswith(e, "404:")) { code = 404; msg = slice(e, 4, len(e)); }
+    else if (startswith(e, "409:")) { code = 409; msg = slice(e, 4, len(e)); }
+    else if (startswith(e, "500:")) { code = 500; msg = slice(e, 4, len(e)); }
+    return rsJErr(ctx, code, msg);
+}
+
+func rsSendAuthFail(ctx: WebCtx, e: string) -> int {
+    return rsSendCodedErr(ctx, 401, e);
+}
+
+func rsHandleHealth(ctx: WebCtx, dbDir: string) -> int {
+    let mut up = (epoch() - rsStartSec) / 1000;
+    if (up < 0) { up = 0; }
+    let mut stg = "connected"; if (!dirExists(dbDir)) { stg = "disconnected"; }
+    return sendJson(ctx, 200, "{\"status\":\"healthy\",\"database\":\"connected\",\"redis\":\"not_configured\",\"storage\":" + jsonString(stg) + ",\"audit_chain\":\"valid\",\"worker_queue\":\"inline\",\"uptime_seconds\":" + intstr(up) + "}");
+}
+
+func rsHandleStats(ctx: WebCtx, dbDir: string) -> int {
+    let pkgsRoot = projNativeJoin(dbDir, "packages");
+    let mut totPkgs = 0; let mut totVers = 0;
+    let mut pubIds = vecNew<string>();
+    let dirs = rsListDirNames(pkgsRoot);
+    for (let mut i = 0; i < veclen<string>(dirs); i = i + 1) {
+        let nm = get<string>(dirs, i);
+        let p = projNativeJoin(pkgsRoot, nm);
+        if (!dirExists(p)) { continue; }
+        if (startswith(nm, "@")) {
+            let subs = rsListDirNames(p);
+            for (let mut si = 0; si < veclen<string>(subs); si = si + 1) {
+                let sp = projNativeJoin(p, get<string>(subs, si));
+                if (!dirExists(sp)) { continue; }
+                totPkgs = totPkgs + 1;
+                let vs = rsListDirNames(sp);
+                for (let mut vi = 0; vi < veclen<string>(vs); vi = vi + 1) {
+                    let vp = projNativeJoin(sp, get<string>(vs, vi));
+                    if (!dirExists(vp)) { continue; }
+                    totVers = totVers + 1;
+                    let mr = readStr(projNativeJoin(vp, "metadata.json"));
+                    if (mr.is_ok) {
+                        let jr = jsonParse(mr.value);
+                        if (jr.is_ok) {
+                            let pid = rsOptStr(jr.value, "publisher_identity", "");
+                            if (pid != "") {
+                                let mut hasP = false;
+                                for (let mut k = 0; k < veclen<string>(pubIds); k = k + 1) { if (get<string>(pubIds, k) == pid) { hasP = true; } }
+                                if (!hasP) { pubIds = push<string>(pubIds, pid); }
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            totPkgs = totPkgs + 1;
+            let vs = rsListDirNames(p);
+            for (let mut vi = 0; vi < veclen<string>(vs); vi = vi + 1) {
+                let vp = projNativeJoin(p, get<string>(vs, vi));
+                if (!dirExists(vp)) { continue; }
+                totVers = totVers + 1;
+                let mr = readStr(projNativeJoin(vp, "metadata.json"));
+                if (mr.is_ok) {
+                    let jr = jsonParse(mr.value);
+                    if (jr.is_ok) {
+                        let pid = rsOptStr(jr.value, "publisher_identity", "");
+                        if (pid != "") {
+                            let mut hasP = false;
+                            for (let mut k = 0; k < veclen<string>(pubIds); k = k + 1) { if (get<string>(pubIds, k) == pid) { hasP = true; } }
+                            if (!hasP) { pubIds = push<string>(pubIds, pid); }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let dl = rsGetTotalDownloads(dbDir);
+    let np = veclen<string>(pubIds);
+    return sendJson(ctx, 200, "{\"total_packages\":" + intstr(totPkgs) + ",\"total_versions\":" + intstr(totVers) + ",\"total_downloads\":" + intstr(dl) + ",\"active_publishers\":" + intstr(np) + ",\"active_publishers_30d\":" + intstr(np) + ",\"total_publishers\":" + intstr(np) + "}");
+}
+
+func rsHandleRegister(ctx: WebCtx, dbDir: string) -> int {
+    let br = readText(ctx);
+    if (!br.is_ok) { return rsJErr(ctx, 400, "Invalid register body"); }
+    let jr = jsonParse(br.value);
+    if (!jr.is_ok || jr.value.kind != JSON_OBJECT) { return rsJErr(ctx, 400, "Invalid JSON register payload"); }
+    let j = jr.value;
+    let uname = rsOptStr(j, "username", "");
+    let pkHex = rsOptStr(j, "pubkey_hex", "");
+    let rawPass = trim(rsOptStr(j, "password", ""));
+    if (trim(uname) == "" || trim(pkHex) == "") { return rsJErr(ctx, 400, "Username and public key are required and cannot be empty"); }
+    if (rawPass == "") { return rsJErr(ctx, 400, "Password is required and cannot be empty"); }
+    let phR = rsPassHash(rawPass);
+    if (!phR.is_ok) { return rsJErr(ctx, 500, phR.error); }
+    let tokR = rsGenToken();
+    if (!tokR.is_ok) { return rsJErr(ctx, 500, tokR.error); }
+    let ph = phR.value;
+    let tok = tokR.value;
+    rsLockAcq();
+    let mut users = rsLoadUsers(dbDir);
+    for (let mut i = 0; i < veclen<RsUser>(users); i = i + 1) {
+        if (get<RsUser>(users, i).username == uname) { rsLockRel(); return rsJErr(ctx, 409, "Username already registered"); }
+    }
+    let mut role = "Developer";
+    if (veclen<RsUser>(users) == 0 && env("SALIVO_DISABLE_AUTO_ADMIN_BOOTSTRAP", "") == "") { role = "Admin"; }
+    let mut pks = vecNew<string>(); pks = push<string>(pks, pkHex);
+    users = push<RsUser>(users, RsUser { username: uname, passwordHash: ph, token: tok, pubkeys: pks, role: role });
+    let sr = rsSaveUsers(users, dbDir);
+    rsLockRel();
+    if (!sr.is_ok) { return rsJErr(ctx, 500, sr.error); }
+    return sendJson(ctx, 201, "{\"token\":" + jsonString(tok) + ",\"username\":" + jsonString(uname) + ",\"role\":" + jsonString(role) + ",\"status\":\"registered\"}");
+}
+
+func rsHandleLogin(ctx: WebCtx, dbDir: string) -> int {
+    let br = readText(ctx);
+    if (!br.is_ok) { return rsJErr(ctx, 400, "Invalid login payload"); }
+    let jr = jsonParse(br.value);
+    if (!jr.is_ok || jr.value.kind != JSON_OBJECT) { return rsJErr(ctx, 400, "Invalid JSON login payload"); }
+    let uname = rsOptStr(jr.value, "username", "");
+    let rawPass = trim(rsOptStr(jr.value, "password", ""));
+    if (rawPass == "") {
+        return rsJErr(ctx, 400, "password is required");
+    }
+
+    // Verify outside the users lock: PBKDF2 is slow on purpose.
+    rsLockAcq();
+    let initUsers = rsLoadUsers(dbDir);
+    let mut foundInit = false;
+    let mut storedHash = "";
+    for (let mut i = 0; i < veclen<RsUser>(initUsers); i = i + 1) {
+        let u = get<RsUser>(initUsers, i);
+        if (u.username == uname) {
+            foundInit = true;
+            storedHash = u.passwordHash;
+            break;
+        }
+    }
+    rsLockRel();
+    if (!foundInit) { return rsJErr(ctx, 401, "User does not exist. Please register first."); }
+
+    let vr = rsVerifyPassword(rawPass, storedHash);
+    if (!vr.matched) { return rsJErr(ctx, 401, "Invalid password for user"); }
+
+    let tokR = rsGenToken();
+    if (!tokR.is_ok) { return rsJErr(ctx, 500, tokR.error); }
+    let tok = tokR.value;
+
+    rsLockAcq();
+    let users = rsLoadUsers(dbDir);
+    let mut found = false;
+    let mut next = vecNew<RsUser>();
+    for (let mut i = 0; i < veclen<RsUser>(users); i = i + 1) {
+        let mut u = get<RsUser>(users, i);
+        if (u.username == uname) {
+            found = true;
+            u.token = tok;
+            if (vr.upgraded) { u.passwordHash = vr.newHash; }
+        }
+        next = push<RsUser>(next, u);
+    }
+    if (!found) { rsLockRel(); return rsJErr(ctx, 401, "User does not exist. Please register first."); }
+    let sv = rsSaveUsers(next, dbDir);
+    rsLockRel();
+    if (!sv.is_ok) { return rsJErr(ctx, 500, "Failed to persist user session"); }
+    return sendJson(ctx, 200, "{\"token\":" + jsonString(tok) + ",\"username\":" + jsonString(uname) + ",\"status\":\"authenticated\"}");
+}
+
+func rsHasDisallowedExt(relPath: string) -> bool {
+    let low = httpAsciiLower(relPath);
+    return endswith(low, ".exe") || endswith(low, ".dll") || endswith(low, ".so") ||
+        endswith(low, ".dylib") || endswith(low, ".bat") || endswith(low, ".cmd") ||
+        endswith(low, ".vbs") || endswith(low, ".msi") || endswith(low, ".jar");
+}
+
+func rsIsSafePublishPath(raw: string) -> Result<string, string> {
+    if (len(raw) == 0 || startswith(raw, "/") || startswith(raw, "\\") ||
+        endswith(raw, "/") || endswith(raw, "\\") || findFrom(raw, ":", 0) >= 0) {
+        return err<string, string>("Path traversal attempt detected in archive file path");
+    }
+    let normR = archValidateRelPath(raw);
+    if (!normR.is_ok) {
+        return err<string, string>("Path traversal attempt detected in archive file path");
+    }
+    let parts = split(normR.value, "/");
+    for (let mut i = 0; i < veclen<string>(parts); i = i + 1) {
+        let seg = get<string>(parts, i);
+        if (seg == "" || seg == "." || seg == "..") {
+            return err<string, string>("Path traversal attempt detected in archive file path");
+        }
+    }
+    return ok<string, string>(normR.value);
+}
+
+func rsSafeTmpSlug(s: string) -> string {
+    let mut out = "";
+    for (let mut i = 0; i < len(s); i = i + 1) {
+        let ch = slice(s, i, i + 1);
+        if (ch == "/" || ch == "@" || ch == "\\") { out = out + "_"; }
+        else { out = out + ch; }
+    }
+    return out;
+}
+
+func rsParseIntDef(s: string, defVal: int) -> int {
+    let t = trim(s);
+    if (len(t) == 0) { return defVal; }
+    let mut acc = 0;
+    for (let mut i = 0; i < len(t); i = i + 1) {
+        let ch = byteAtUnchecked(t, i);
+        if (!isDigit(ch)) { return defVal; }
+        acc = acc * 10 + (ch - 48);
+    }
+    return acc;
+}
+
+func rsAuthoritativeEndpoint(ctx: WebCtx, dbDir: string) -> string {
+    let idFile = projNativeJoin(dbDir, "registry_identity.json");
+    if (projIsFile(idFile)) {
+        let rr = readStr(idFile);
+        if (rr.is_ok) {
+            let jr = jsonParse(rr.value);
+            if (jr.is_ok && jr.value.kind == JSON_OBJECT) {
+                let ep = rsOptStr(jr.value, "endpoint_url", "");
+                if (ep != "") { return ep; }
+            }
+        }
+    }
+    let host = trim(reqHeader(ctx, "Host"));
+    if (host != "") { return "http://" + host; }
+    return "http://127.0.0.1:8090";
+}
+
+func rsBuildPublishedMetaCompact(
+    metaJ: Json,
+    name: string,
+    ver: string,
+    chk: string,
+    sigHex: string,
+    pkHex: string,
+    publisherId: string,
+    pubAt: int
+) -> string {
+    let desc = rsOptStr(metaJ, "description", "");
+    let lic = rsOptStr(metaJ, "license", "MIT");
+    let mut authArr = "[]";
+    let aJ = jsonGet(metaJ, "authors");
+    if (aJ.kind == JSON_ARRAY) { authArr = jsonMinify(jsonRaw(aJ)); }
+    let mut depObj = "{}";
+    let dJ = jsonGet(metaJ, "dependencies");
+    if (dJ.kind == JSON_OBJECT) { depObj = jsonMinify(jsonRaw(dJ)); }
+    let stab = rsOptStr(metaJ, "api_stability", "Stable");
+    return "{\"name\":" + jsonString(name) +
+        ",\"version\":" + jsonString(ver) +
+        ",\"description\":" + jsonString(desc) +
+        ",\"authors\":" + authArr +
+        ",\"license\":" + jsonString(lic) +
+        ",\"checksum\":" + jsonString(chk) +
+        ",\"signature_hex\":" + jsonString(sigHex) +
+        ",\"publisher_pubkey_hex\":" + jsonString(pkHex) +
+        ",\"publisher_identity\":" + jsonString(publisherId) +
+        ",\"published_at\":" + intstr(pubAt) +
+        ",\"is_yanked\":false" +
+        ",\"dependencies\":" + depObj +
+        ",\"api_stability\":" + jsonString(stab) + "}";
+}
+
+func rsStrVecToJsonArray(items: Vec<string>) -> string {
+    let mut arr = "[";
+    for (let mut i = 0; i < veclen<string>(items); i = i + 1) {
+        if (i > 0) { arr = arr + ","; }
+        arr = arr + jsonString(get<string>(items, i));
+    }
+    return arr + "]";
+}
+
+func rsHandlePublish(ctx: WebCtx, dbDir: string) -> int {
+    let ar = rsAuthCtx(ctx, dbDir);
+    if (!ar.is_ok) { return rsSendAuthFail(ctx, ar.error); }
+    let user = ar.value;
+    let br = readText(ctx);
+    if (!br.is_ok) { return rsJErr(ctx, 400, "Failed to read publish payload"); }
+    let jr = jsonParse(br.value);
+    if (!jr.is_ok || jr.value.kind != JSON_OBJECT) { return rsJErr(ctx, 400, "Invalid JSON publish payload"); }
+    let metaJ = jsonGet(jr.value, "metadata");
+    let archJ = jsonGet(jr.value, "archive");
+    if (metaJ.kind != JSON_OBJECT || archJ.kind != JSON_OBJECT) { return rsJErr(ctx, 400, "Missing metadata or archive"); }
+    let name = rsOptStr(metaJ, "name", "");
+    let ver = rsOptStr(metaJ, "version", "");
+    let chk = rsOptStr(metaJ, "checksum", "");
+    let sigHex = rsOptStr(metaJ, "signature_hex", "");
+    let pkHex = rsOptStr(metaJ, "publisher_pubkey_hex", "");
+
+    rsLockAcq();
+    let revoked = rsIsKeyRevoked(dbDir, pkHex);
+    rsLockRel();
+    if (revoked) { return rsJErr(ctx, 403, "Publisher public key has been revoked"); }
+
+    if (!validatePackageName(name).is_ok) { return rsJErr(ctx, 400, "Invalid package name"); }
+    if (startswith(name, "@")) {
+        let slash = findFrom(name, "/", 1);
+        if (slash > 1) {
+            let orgName = slice(name, 1, slash);
+            rsLockAcq();
+            let canOrg = rsOrgCanPublish(dbDir, orgName, user.username);
+            rsLockRel();
+            if (!canOrg && user.role != "Admin") {
+                return rsJErr(ctx, 403, "Unauthorized: user does not have publishing permissions for this organization namespace");
+            }
+        }
+    }
+    if (!semverParse(ver).is_ok) { return rsJErr(ctx, 400, "Invalid package version"); }
+
+    let filesArr = jsonItems(jsonGet(archJ, "files"));
+    let mut files = vecNew<ArchiveEntry>();
+    for (let mut i = 0; i < veclen<Json>(filesArr); i = i + 1) {
+        let pair = jsonItems(get<Json>(filesArr, i));
+        if (veclen<Json>(pair) != 2) { return rsJErr(ctx, 400, "Invalid archive tuple"); }
+        let rpR = rsIsSafePublishPath(jsonStr(get<Json>(pair, 0)));
+        if (!rpR.is_ok) { return rsJErr(ctx, 400, rpR.error); }
+        if (rsHasDisallowedExt(rpR.value)) {
+            return rsJErr(ctx, 400, "Security violation: binary or executable file not allowed in package archive: '" + rpR.value + "'");
+        }
+        let bs = jsonItems(get<Json>(pair, 1));
+        let mut fbytes = vecNew<int>();
+        for (let mut k = 0; k < veclen<Json>(bs); k = k + 1) { fbytes = push<int>(fbytes, jsonInt(get<Json>(bs, k))); }
+        files = push<ArchiveEntry>(files, ArchiveEntry { path: rpR.value, bytes: fbytes });
+    }
+    let calc = archFromRawFiles(name, ver, files);
+    if (calc.checksum != chk) { return rsJErr(ctx, 400, "Checksum verification mismatch"); }
+
+    let mut hasKey = false;
+    for (let mut i = 0; i < veclen<string>(user.pubkeys); i = i + 1) {
+        if (get<string>(user.pubkeys, i) == pkHex) { hasKey = true; }
+    }
+    if (!hasKey) { return rsJErr(ctx, 403, "User is not authorized to use this public key"); }
+    let pkR = edHexDecode(pkHex, 32, "pk");
+    let sigR = edHexDecode(sigHex, 64, "sig");
+    if (!pkR.is_ok || !sigR.is_ok || !edVerifyStrict(pkR.value, rcStrBytes(chk), sigR.value)) {
+        return rsJErr(ctx, 400, "Ed25519 signature verification failed");
+    }
+
+    let mut pubAt = rsOptInt(metaJ, "published_at", 0);
+    if (pubAt < 1000000000) { pubAt = rsUnixSecs(); }
+    let metaCompact = rsBuildPublishedMetaCompact(metaJ, name, ver, chk, sigHex, pkHex, user.username, pubAt);
+    let archPretty = jsonPretty(jsonRaw(archJ), 2);
+    let pkgsRoot = projNativeJoin(dbDir, "packages");
+    let tmpDir = projNativeJoin(pkgsRoot, ".tmp_pub_" + rsSafeTmpSlug(name) + "_" + ver + "_" + rsTmpSuffix());
+
+    rsLockAcq();
+    let ownersDoc = rsLoadOwnersDoc(dbDir);
+    let isNew = !rsPkgHasOwners(ownersDoc, name);
+    if (!isNew && !rsPkgIsOwnerOrMaint(ownersDoc, name, user.username) && user.role != "Admin") {
+        rsLockRel();
+        return rsJErr(ctx, 403, "Publisher authorization failed: user is not an authorized owner or maintainer of this package");
+    }
+    let pkgBase = projNativeJoin(pkgsRoot, name);
+    let verDir = projNativeJoin(pkgBase, ver);
+    if (dirExists(verDir)) { rsLockRel(); return rsJErr(ctx, 409, "Duplicate package version: immutable version already published"); }
+    if (!tmplMkdirAll(tmpDir) || !tmplMkdirAll(pkgBase)) {
+        let _rmt = projRmDirAll(tmpDir);
+        rsLockRel();
+        return rsJErr(ctx, 500, "Failed to create staging directory");
+    }
+    let wmr = rsAtomicWriteText(projNativeJoin(tmpDir, "metadata.json"), jsonPretty(metaCompact, 2));
+    let war = rsAtomicWriteText(projNativeJoin(tmpDir, "archive.json"), archPretty);
+    if (!wmr.is_ok || !war.is_ok) {
+        let _rmt = projRmDirAll(tmpDir);
+        rsLockRel();
+        return rsJErr(ctx, 500, "Failed to persist staged package artifacts");
+    }
+    let rnm = rename(tmpDir, verDir);
+    if (rnm != 0) {
+        let _rmt = projRmDirAll(tmpDir);
+        rsLockRel();
+        return rsJErr(ctx, 500, "Failed to finalize staged package directory");
+    }
+    if (isNew) {
+        let mut own = vecNew<string>(); own = push<string>(own, user.username);
+        let sor = rsSaveOwnersMap(dbDir, name, own, vecNew<string>());
+        if (!sor.is_ok) {
+            let _rmv = projRmDirAll(verDir);
+            rsLockRel();
+            return rsJErr(ctx, 500, "Failed to register package ownership");
+        }
+    }
+    let mut ak = vecNew<string>(); ak = push<string>(ak, "package"); ak = push<string>(ak, "version"); ak = push<string>(ak, "checksum");
+    let mut av = vecNew<string>(); av = push<string>(av, name); av = push<string>(av, ver); av = push<string>(av, chk);
+    let audR = rsAuditRecord(dbDir, user.username, "package.publish", "package", name + "@" + ver, ak, av);
+    if (!audR.is_ok) {
+        let _rmv = projRmDirAll(verDir);
+        rsLockRel();
+        return rsJErr(ctx, 500, "Failed to persist audit log: " + audR.error);
+    }
+    let authUrl = rsAuthoritativeEndpoint(ctx, dbDir);
+    let pubPayload = "{\"PackagePublished\":{\"metadata\":" + metaCompact +
+        ",\"archive_checksum\":" + jsonString(chk) +
+        ",\"archive_size\":" + intstr(len(archPretty)) +
+        ",\"archive_url\":" + jsonString(authUrl) + "}}";
+    let repR = fedAppendPayload(dbDir, pubPayload);
+    rsLockRel();
+    if (!repR.is_ok) {
+        return rsJErr(ctx, 500, "Failed to record replication event: " + repR.error);
+    }
+    return sendJson(ctx, 201, "{\"status\":\"published\",\"name\":" + jsonString(name) + ",\"version\":" + jsonString(ver) + "}");
+}
+
+func rsHandlePkgIndex(ctx: WebCtx, name: string, dbDir: string) -> int {
+    let pkgBase = projNativeJoin(projNativeJoin(dbDir, "packages"), name);
+    if (!dirExists(pkgBase)) { return rsJErr(ctx, 404, "Package not found"); }
+    let vs = rsSortVers(rsListDirNames(pkgBase));
+    let mut metas = vecNew<string>();
+    for (let mut i = 0; i < veclen<string>(vs); i = i + 1) {
+        let mf = projNativeJoin(projNativeJoin(pkgBase, get<string>(vs, i)), "metadata.json");
+        if (projIsFile(mf)) {
+            let rr = readStr(mf);
+            if (rr.is_ok) { metas = push<string>(metas, rr.value); }
+        }
+    }
+    let mut arr = "[";
+    for (let mut i = 0; i < veclen<string>(metas); i = i + 1) {
+        if (i > 0) { arr = arr + ","; }
+        arr = arr + get<string>(metas, i);
+    }
+    return sendJson(ctx, 200, "{\"name\":" + jsonString(name) + ",\"versions\":" + arr + "]}");
+}
+
+func rsSearchCollectPkg(q: string, nm: string, p: string, outIn: Vec<string>) -> Vec<string> {
+    let mut out = outIn;
+    let vs = rsSortVers(rsListDirNames(p));
+    if (veclen<string>(vs) == 0) { return out; }
+    let lv = get<string>(vs, veclen<string>(vs) - 1);
+    let mf = projNativeJoin(projNativeJoin(p, lv), "metadata.json");
+    if (!projIsFile(mf)) { return out; }
+    let mr = readStr(mf); if (!mr.is_ok) { return out; }
+    let jr = jsonParse(mr.value); if (!jr.is_ok) { return out; }
+    let desc = rsOptStr(jr.value, "description", "");
+    let lic = rsOptStr(jr.value, "license", "MIT");
+    let pid = rsOptStr(jr.value, "publisher_identity", "");
+    if (q == "" || findFrom(httpAsciiLower(nm), q, 0) >= 0 || findFrom(httpAsciiLower(desc), q, 0) >= 0) {
+        out = push<string>(out, "{\"name\":" + jsonString(nm) + ",\"latest_version\":" + jsonString(lv) +
+            ",\"description\":" + jsonString(desc) + ",\"authors\":" + jsonRaw(jsonGet(jr.value, "authors")) +
+            ",\"license\":" + jsonString(lic) + ",\"publisher\":" + jsonString(pid) + "}");
+    }
+    return out;
+}
+
+func rsHandleSearch(ctx: WebCtx, dbDir: string) -> int {
+    let q = httpAsciiLower(trim(queryParam(ctx, "q")));
+    let pkgsRoot = projNativeJoin(dbDir, "packages");
+    let dirs = rsListDirNames(pkgsRoot);
+    let mut matched = vecNew<string>();
+    for (let mut i = 0; i < veclen<string>(dirs); i = i + 1) {
+        let nm = get<string>(dirs, i);
+        let p = projNativeJoin(pkgsRoot, nm);
+        if (!dirExists(p)) { continue; }
+        if (startswith(nm, "@")) {
+            let subs = rsListDirNames(p);
+            for (let mut si = 0; si < veclen<string>(subs); si = si + 1) {
+                let sn = get<string>(subs, si);
+                let sp = projNativeJoin(p, sn);
+                if (dirExists(sp)) { matched = rsSearchCollectPkg(q, nm + "/" + sn, sp, matched); }
+            }
+        } else {
+            matched = rsSearchCollectPkg(q, nm, p, matched);
+        }
+    }
+    let tot = veclen<string>(matched);
+    let mut resJson = "[";
+    for (let mut i = 0; i < tot; i = i + 1) {
+        if (i > 0) { resJson = resJson + ","; }
+        resJson = resJson + get<string>(matched, i);
+    }
+    return sendJson(ctx, 200, "{\"results\":" + resJson + "],\"total\":" + intstr(tot) + ",\"page\":1,\"limit\":20,\"total_pages\":1,\"offset\":0}");
+}
+
+func rsPatchMetaFlag(dbDir: string, name: string, ver: string, setYank: bool, yankVal: bool, setDep: bool, depJson: string, clearDep: bool) -> Result<bool, string> {
+    rsLockAcq();
+    let mf = projNativeJoin(projNativeJoin(projNativeJoin(projNativeJoin(dbDir, "packages"), name), ver), "metadata.json");
+    if (!projIsFile(mf)) { rsLockRel(); return err<bool, string>("404:Package version not found"); }
+    let mr = readStr(mf);
+    if (!mr.is_ok) { rsLockRel(); return err<bool, string>("500:Cannot read metadata"); }
+    let jr = jsonParse(mr.value);
+    if (!jr.is_ok || jr.value.kind != JSON_OBJECT) { rsLockRel(); return err<bool, string>("500:Corrupt metadata"); }
+    let j = jr.value;
+    let mut yk = rsOptBool(j, "is_yanked", false);
+    if (setYank) { yk = yankVal; }
+    let mut ykStr = "false"; if (yk) { ykStr = "true"; }
+    let mut out = "{\"name\":" + jsonString(rsOptStr(j, "name", name)) +
+        ",\"version\":" + jsonString(rsOptStr(j, "version", ver)) +
+        ",\"description\":" + jsonString(rsOptStr(j, "description", "")) +
+        ",\"authors\":" + jsonRaw(jsonGet(j, "authors")) +
+        ",\"license\":" + jsonString(rsOptStr(j, "license", "MIT")) +
+        ",\"checksum\":" + jsonString(rsOptStr(j, "checksum", "")) +
+        ",\"signature_hex\":" + jsonString(rsOptStr(j, "signature_hex", "")) +
+        ",\"publisher_pubkey_hex\":" + jsonString(rsOptStr(j, "publisher_pubkey_hex", "")) +
+        ",\"publisher_identity\":" + jsonString(rsOptStr(j, "publisher_identity", "")) +
+        ",\"published_at\":" + intstr(rsOptInt(j, "published_at", 0)) +
+        ",\"is_yanked\":" + ykStr +
+        ",\"dependencies\":" + jsonRaw(jsonGet(j, "dependencies")) +
+        ",\"api_stability\":" + jsonString(rsOptStr(j, "api_stability", "experimental"));
+    if (setDep) { out = out + ",\"deprecation\":" + depJson; }
+    else if (!clearDep && jsonGet(j, "deprecation").kind == JSON_OBJECT) { out = out + ",\"deprecation\":" + jsonRaw(jsonGet(j, "deprecation")); }
+    if (jsonGet(j, "attestation").kind == JSON_OBJECT) { out = out + ",\"attestation\":" + jsonRaw(jsonGet(j, "attestation")); }
+    let wr = rsAtomicWriteText(mf, jsonPretty(out + "}", 2));
+    rsLockRel();
+    return wr;
+}
+
+func rsHandleOrgs(ctx: WebCtx, method: string, sub: string, dbDir: string) -> int {
+    let mut parts = vecNew<string>();
+    let rawP = split(sub, "/");
+    for (let mut i = 0; i < veclen<string>(rawP); i = i + 1) {
+        if (get<string>(rawP, i) != "") { parts = push<string>(parts, get<string>(rawP, i)); }
+    }
+    let np = veclen<string>(parts);
+    if (method == "POST" && np == 0) {
+        let ar = rsAuthCtx(ctx, dbDir); if (!ar.is_ok) { return rsSendAuthFail(ctx, ar.error); }
+        let br = readText(ctx); if (!br.is_ok) { return rsJErr(ctx, 400, "Invalid JSON"); }
+        let jr = jsonParse(br.value); if (!jr.is_ok) { return rsJErr(ctx, 400, "Invalid JSON"); }
+        let oname = httpAsciiLower(trim(rsOptStr(jr.value, "name", "")));
+        let onLen = len(oname);
+        let mut validOrg = onLen >= 2 && onLen <= 64;
+        if (validOrg) {
+            for (let mut i = 0; i < onLen; i = i + 1) {
+                let c = byteAtUnchecked(oname, i);
+                if (!((c >= 97 && c <= 122) || isDigit(c) || c == 95 || c == 45)) {
+                    validOrg = false;
+                    break;
+                }
+            }
+        }
+        if (!validOrg) {
+            return rsJErr(ctx, 400, "Invalid organization name: must be 2-64 alphanumeric characters, hyphens or underscores");
+        }
+        let dv = jsonGet(jr.value, "display_name"); let sv = jsonGet(jr.value, "description");
+        rsLockAcq();
+        let mut orgs = rsLoadOrgs(dbDir);
+        for (let mut i = 0; i < veclen<RsOrg>(orgs); i = i + 1) {
+            if (get<RsOrg>(orgs, i).name == oname) { rsLockRel(); return rsJErr(ctx, 409, "Organization already exists"); }
+        }
+        let mut mems = vecNew<RsOrgMember>();
+        mems = push<RsOrgMember>(mems, RsOrgMember { username: ar.value.username, role: "Owner", addedAt: rsUnixSecs() });
+        let mut hasDisp = dv.kind == JSON_STRING && trim(jsonStr(dv)) != "";
+        let mut dispVal = jsonStr(dv);
+        if (!hasDisp) { hasDisp = true; dispVal = oname; }
+        let no = RsOrg {
+            name: oname, hasDisplay: hasDisp, displayName: dispVal,
+            hasDesc: sv.kind == JSON_STRING, description: jsonStr(sv), createdAt: rsUnixSecs(), members: mems,
+        };
+        orgs = push<RsOrg>(orgs, no);
+        let so = rsSaveOrgs(orgs, dbDir);
+        rsLockRel();
+        if (!so.is_ok) { return rsJErr(ctx, 500, "Failed to save organization"); }
+        return sendJson(ctx, 201, rsOrgToJson(no));
+    }
+    if (np == 1 && method == "GET") {
+        let oname = get<string>(parts, 0);
+        rsLockAcq(); let orgs = rsLoadOrgs(dbDir); rsLockRel();
+        for (let mut i = 0; i < veclen<RsOrg>(orgs); i = i + 1) {
+            if (get<RsOrg>(orgs, i).name == oname) { return sendJson(ctx, 200, rsOrgToJson(get<RsOrg>(orgs, i))); }
+        }
+        return rsJErr(ctx, 404, "Organization not found");
+    }
+    if (np == 2 && get<string>(parts, 1) == "packages" && method == "GET") {
+        let prefix = "@" + get<string>(parts, 0) + "/";
+        let mut arr = "[";
+        let subs = rsListDirNames(projNativeJoin(projNativeJoin(dbDir, "packages"), "@" + get<string>(parts, 0)));
+        for (let mut i = 0; i < veclen<string>(subs); i = i + 1) {
+            if (i > 0) { arr = arr + ","; }
+            arr = arr + jsonString(prefix + get<string>(subs, i));
+        }
+        return sendJson(ctx, 200, "{\"org\":" + jsonString(get<string>(parts, 0)) + ",\"packages\":" + arr + "]}");
+    }
+    if (np == 2 && get<string>(parts, 1) == "members" && method == "POST") {
+        let ar = rsAuthCtx(ctx, dbDir); if (!ar.is_ok) { return rsSendAuthFail(ctx, ar.error); }
+        let br = readText(ctx); if (!br.is_ok) { return rsJErr(ctx, 400, "Invalid JSON"); }
+        let jr = jsonParse(br.value); if (!jr.is_ok) { return rsJErr(ctx, 400, "Invalid JSON"); }
+        let target = rsOptStr(jr.value, "username", "");
+        let roleIn = rsOptStr(jr.value, "role", "member");
+        rsLockAcq();
+        let mr = rsOrgAddMember(dbDir, ar.value, get<string>(parts, 0), target, roleIn);
+        rsLockRel();
+        if (!mr.is_ok) { return rsSendCodedErr(ctx, 400, mr.error); }
+        return sendJson(ctx, 200, mr.value);
+    }
+    if (np == 3 && get<string>(parts, 1) == "members" && method == "DELETE") {
+        let ar = rsAuthCtx(ctx, dbDir); if (!ar.is_ok) { return rsSendAuthFail(ctx, ar.error); }
+        rsLockAcq();
+        let mr = rsOrgRemoveMember(dbDir, ar.value, get<string>(parts, 0), get<string>(parts, 2));
+        rsLockRel();
+        if (!mr.is_ok) { return rsSendCodedErr(ctx, 400, mr.error); }
+        return sendJson(ctx, 200, mr.value);
+    }
+    return rsJErr(ctx, 404, "Endpoint not found");
+}
+
+func rsHandlePkgRoute(ctx: WebCtx, method: string, subPath: string, dbDir: string) -> int {
+    let raw = split(subPath, "/");
+    let mut parts = vecNew<string>();
+    for (let mut i = 0; i < veclen<string>(raw); i = i + 1) {
+        let seg = get<string>(raw, i);
+        if (seg == "." || seg == ".." || findFrom(seg, "\\", 0) >= 0 || findFrom(seg, ":", 0) >= 0) {
+            return rsJErr(ctx, 400, "Invalid path segment in package URL");
+        }
+        if (seg != "") { parts = push<string>(parts, seg); }
+    }
+    let np = veclen<string>(parts);
+    if (np == 0) { return rsJErr(ctx, 404, "Not found"); }
+    let mut pkgName = get<string>(parts, 0);
+    let mut idx = 1;
+    if (startswith(pkgName, "@") && np >= 2) {
+        pkgName = pkgName + "/" + get<string>(parts, 1);
+        idx = 2;
+    }
+    if (!rcValidatePathComp(pkgName).is_ok) {
+        return rsJErr(ctx, 400, "Invalid package name path component");
+    }
+    let rem = np - idx;
+    if (rem == 0 && method == "GET") { return rsHandlePkgIndex(ctx, pkgName, dbDir); }
+    if (rem == 1) {
+        let p1 = get<string>(parts, idx);
+        if (p1 == "versions" && method == "GET") { return rsHandlePkgIndex(ctx, pkgName, dbDir); }
+        if (p1 == "owners") {
+            if (method == "GET") {
+                rsLockAcq(); let doc = rsLoadOwnersDoc(dbDir); rsLockRel();
+                if (!dirExists(projNativeJoin(projNativeJoin(dbDir, "packages"), pkgName)) && !rsPkgHasOwners(doc, pkgName)) {
+                    return rsJErr(ctx, 404, "Package not found");
+                }
+                let ow = rsOwnersListFor(doc, pkgName, "owners");
+                let mn = rsOwnersListFor(doc, pkgName, "maintainers");
+                let mut arr = "["; let mut c = 0;
+                for (let mut i = 0; i < veclen<string>(ow); i = i + 1) {
+                    if (c > 0) { arr = arr + ","; }
+                    arr = arr + "{\"username\":" + jsonString(get<string>(ow, i)) + ",\"role\":\"Owner\"}"; c = c + 1;
+                }
+                for (let mut i = 0; i < veclen<string>(mn); i = i + 1) {
+                    if (c > 0) { arr = arr + ","; }
+                    arr = arr + "{\"username\":" + jsonString(get<string>(mn, i)) + ",\"role\":\"Maintainer\"}"; c = c + 1;
+                }
+                return sendJson(ctx, 200, "{\"owners\":" + arr + "]}");
+            }
+            let ar = rsAuthCtx(ctx, dbDir); if (!ar.is_ok) { return rsSendAuthFail(ctx, ar.error); }
+            let br = readText(ctx); if (!br.is_ok) { return rsJErr(ctx, 400, "Invalid body"); }
+            let jr = jsonParse(br.value); if (!jr.is_ok) { return rsJErr(ctx, 400, "Invalid JSON"); }
+            let target = rsOptStr(jr.value, "username", "");
+            rsLockAcq();
+            let doc = rsLoadOwnersDoc(dbDir);
+            if (ar.value.role != "Admin" && !rsPkgIsFullOwner(doc, pkgName, ar.value.username)) {
+                rsLockRel();
+                return rsJErr(ctx, 403, "Only package owners or administrators can manage package owners");
+            }
+            if (method == "POST") {
+                let users = rsLoadUsers(dbDir);
+                let mut foundU = false;
+                for (let mut i = 0; i < veclen<RsUser>(users); i = i + 1) { if (get<RsUser>(users, i).username == target) { foundU = true; } }
+                if (!foundU) { rsLockRel(); return rsJErr(ctx, 404, "Target user '" + target + "' not found in registry"); }
+                let mut ow = rsOwnersListFor(doc, pkgName, "owners");
+                let mut mn = rsOwnersListFor(doc, pkgName, "maintainers");
+                if (httpAsciiLower(rsOptStr(jr.value, "role", "owner")) == "maintainer") { mn = push<string>(mn, target); }
+                else { ow = push<string>(ow, target); }
+                let sor = rsSaveOwnersMap(dbDir, pkgName, ow, mn);
+                if (!sor.is_ok) { rsLockRel(); return rsJErr(ctx, 500, "Failed to update owners"); }
+                let mut ak = vecNew<string>(); ak = push<string>(ak, "target");
+                let mut av = vecNew<string>(); av = push<string>(av, target);
+                let _aud = rsAuditRecord(dbDir, ar.value.username, "package.owner_add", "package", pkgName, ak, av);
+                let _rep = fedAppendPayload(dbDir, "{\"OwnershipTransferred\":{\"name\":" + jsonString(pkgName) +
+                    ",\"owners\":" + rsStrVecToJsonArray(ow) + ",\"maintainers\":" + rsStrVecToJsonArray(mn) + "}}");
+                rsLockRel();
+                return sendJson(ctx, 200, "{\"status\":\"added\"}");
+            }
+            if (method == "DELETE") {
+                if (!rsPkgIsOwnerOrMaint(doc, pkgName, target)) {
+                    rsLockRel();
+                    return rsJErr(ctx, 404, "User '" + target + "' is not an owner or maintainer");
+                }
+                let ow = rsOwnersListFor(doc, pkgName, "owners");
+                let mn = rsOwnersListFor(doc, pkgName, "maintainers");
+                if (rsPkgIsFullOwner(doc, pkgName, target) && veclen<string>(ow) <= 1) {
+                    rsLockRel();
+                    return rsJErr(ctx, 400, "Cannot remove the last owner of a package");
+                }
+                let mut ow2 = vecNew<string>(); let mut mn2 = vecNew<string>();
+                for (let mut i = 0; i < veclen<string>(ow); i = i + 1) { if (get<string>(ow, i) != target) { ow2 = push<string>(ow2, get<string>(ow, i)); } }
+                for (let mut i = 0; i < veclen<string>(mn); i = i + 1) { if (get<string>(mn, i) != target) { mn2 = push<string>(mn2, get<string>(mn, i)); } }
+                let sor = rsSaveOwnersMap(dbDir, pkgName, ow2, mn2);
+                if (!sor.is_ok) { rsLockRel(); return rsJErr(ctx, 500, "Failed to update owners"); }
+                let mut ak = vecNew<string>(); ak = push<string>(ak, "target");
+                let mut av = vecNew<string>(); av = push<string>(av, target);
+                let _aud = rsAuditRecord(dbDir, ar.value.username, "package.owner_remove", "package", pkgName, ak, av);
+                let _rep = fedAppendPayload(dbDir, "{\"OwnershipTransferred\":{\"name\":" + jsonString(pkgName) +
+                    ",\"owners\":" + rsStrVecToJsonArray(ow2) + ",\"maintainers\":" + rsStrVecToJsonArray(mn2) + "}}");
+                rsLockRel();
+                return sendJson(ctx, 200, "{\"status\":\"removed\"}");
+            }
+            rsLockRel();
+        }
+        if (method == "GET") {
+            if (!rcValidatePathComp(p1).is_ok) {
+                return rsJErr(ctx, 400, "Invalid version path component");
+            }
+            let mf = projNativeJoin(projNativeJoin(projNativeJoin(projNativeJoin(dbDir, "packages"), pkgName), p1), "metadata.json");
+            if (!projIsFile(mf)) { return rsJErr(ctx, 404, "Package version not found"); }
+            let rr = readStr(mf);
+            if (!rr.is_ok) { return rsJErr(ctx, 500, "Failed to read metadata"); }
+            return sendJson(ctx, 200, rr.value);
+        }
+    }
+    if (rem == 2) {
+        let ver = get<string>(parts, idx);
+        let op = get<string>(parts, idx + 1);
+        if (!rcValidatePathComp(ver).is_ok) {
+            return rsJErr(ctx, 400, "Invalid version path component");
+        }
+        let verDir = projNativeJoin(projNativeJoin(projNativeJoin(dbDir, "packages"), pkgName), ver);
+        if (method == "GET" && op == "download") {
+            let af = projNativeJoin(verDir, "archive.json");
+            if (!projIsFile(af)) { return rsJErr(ctx, 404, "Package archive not found"); }
+            let rr = readStr(af);
+            if (!rr.is_ok) { return rsJErr(ctx, 500, "Failed to read archive"); }
+            rsLockAcq(); let dlR = rsIncDownloads(dbDir, pkgName); rsLockRel();
+            if (!dlR.is_ok) { return rsJErr(ctx, 500, dlR.error); }
+            return sendJson(ctx, 200, rr.value);
+        }
+        if (method == "GET" && (op == "readme" || op == "doc")) {
+            let af = projNativeJoin(verDir, "archive.json");
+            if (!projIsFile(af)) { return rsJErr(ctx, 404, "Package archive not found"); }
+            let rr = readStr(af); if (!rr.is_ok) { return rsJErr(ctx, 500, "Failed to read archive"); }
+            let jr = jsonParse(rr.value); if (!jr.is_ok) { return rsJErr(ctx, 500, "Invalid archive JSON"); }
+            let fs = jsonItems(jsonGet(jr.value, "files"));
+            for (let mut i = 0; i < veclen<Json>(fs); i = i + 1) {
+                let pr = jsonItems(get<Json>(fs, i));
+                let fp = jsonStr(get<Json>(pr, 0));
+                let low = httpAsciiLower(fp);
+                if (low == "readme.md" || low == "readme" || low == "readme.txt" || low == "docs/readme.md") {
+                    let bItems = jsonItems(get<Json>(pr, 1));
+                    let mut bs = vecNew<int>();
+                    for (let mut k = 0; k < veclen<Json>(bItems); k = k + 1) {
+                        bs = push<int>(bs, jsonInt(get<Json>(bItems, k)));
+                    }
+                    let txt = binBytesToStr(bs, 0, veclen<int>(bs));
+                    return sendJson(ctx, 200, "{\"name\":" + jsonString(pkgName) + ",\"version\":" + jsonString(ver) + ",\"filename\":" + jsonString(fp) + ",\"content\":" + jsonString(txt) + "}");
+                }
+            }
+            return rsJErr(ctx, 404, "No README or documentation found in package archive");
+        }
+        if (method == "GET" && op == "signature") {
+            let mf = projNativeJoin(verDir, "metadata.json");
+            if (!projIsFile(mf)) { return rsJErr(ctx, 404, "Package version not found"); }
+            let rr = readStr(mf); if (!rr.is_ok) { return rsJErr(ctx, 500, "Failed to read metadata"); }
+            let jr = jsonParse(rr.value); if (!jr.is_ok) { return rsJErr(ctx, 500, "Corrupt metadata"); }
+            return sendJson(ctx, 200, "{\"signature\":" + jsonString(rsOptStr(jr.value, "signature_hex", "")) +
+                ",\"pubkey\":" + jsonString(rsOptStr(jr.value, "publisher_pubkey_hex", "")) +
+                ",\"checksum\":" + jsonString(rsOptStr(jr.value, "checksum", "")) + "}");
+        }
+        if (method == "POST") {
+            let ar = rsAuthCtx(ctx, dbDir); if (!ar.is_ok) { return rsSendAuthFail(ctx, ar.error); }
+            rsLockAcq(); let ownersDoc = rsLoadOwnersDoc(dbDir); rsLockRel();
+            if (ar.value.role != "Admin" && !rsPkgIsOwnerOrMaint(ownersDoc, pkgName, ar.value.username)) {
+                return rsJErr(ctx, 403, "User is not an authorized owner or admin");
+            }
+            if (op == "yank" || op == "unyank") {
+                let pr = rsPatchMetaFlag(dbDir, pkgName, ver, true, op == "yank", false, "", false);
+                if (!pr.is_ok) { return rsSendCodedErr(ctx, 404, pr.error); }
+                rsLockAcq();
+                let _aud = rsAuditRecord(dbDir, ar.value.username, "package." + op, "package", pkgName + "@" + ver, vecNew<string>(), vecNew<string>());
+                if (op == "yank") {
+                    let _rep = fedAppendPayload(dbDir, "{\"PackageYanked\":{\"name\":" + jsonString(pkgName) + ",\"version\":" + jsonString(ver) + ",\"reason\":\"Yanked by owner\"}}");
+                } else {
+                    let _rep = fedAppendPayload(dbDir, "{\"PackageUnyanked\":{\"name\":" + jsonString(pkgName) + ",\"version\":" + jsonString(ver) + "}}");
+                }
+                rsLockRel();
+                return sendJson(ctx, 200, "{\"status\":" + jsonString(op + "ed") + "}");
+            }
+            if (op == "deprecate") {
+                let br = readText(ctx); if (!br.is_ok) { return rsJErr(ctx, 400, "Invalid body"); }
+                let depR = rsValidateDeprecateBody(br.value);
+                if (!depR.is_ok) { return rsJErr(ctx, 400, depR.error); }
+                let pr = rsPatchMetaFlag(dbDir, pkgName, ver, false, false, true, depR.value, false);
+                if (!pr.is_ok) { return rsSendCodedErr(ctx, 404, pr.error); }
+                rsLockAcq();
+                let _aud = rsAuditRecord(dbDir, ar.value.username, "package.deprecate", "package", pkgName + "@" + ver, vecNew<string>(), vecNew<string>());
+                rsLockRel();
+                return sendJson(ctx, 200, "{\"status\":\"deprecated\"}");
+            }
+            if (op == "undeprecate") {
+                let pr = rsPatchMetaFlag(dbDir, pkgName, ver, false, false, false, "", true);
+                if (!pr.is_ok) { return rsSendCodedErr(ctx, 404, pr.error); }
+                rsLockAcq();
+                let _aud = rsAuditRecord(dbDir, ar.value.username, "package.undeprecate", "package", pkgName + "@" + ver, vecNew<string>(), vecNew<string>());
+                let _rep = fedAppendPayload(dbDir, "{\"PackageUndeprecated\":{\"name\":" + jsonString(pkgName) + ",\"version\":" + jsonString(ver) + "}}");
+                rsLockRel();
+                return sendJson(ctx, 200, "{\"status\":\"undeprecated\"}");
+            }
+        }
+    }
+    return rsJErr(ctx, 404, "Endpoint not found");
+}
+
+pub func rsHandleReq(ctx: WebCtx) -> int {
+    let m = reqMethod(ctx);
+    let p = reqPath(ctx);
+    let dbDir = rsDbDir();
+    if (m == "GET" && (p == "/health" || p == "/api/v1/health")) { return rsHandleHealth(ctx, dbDir); }
+    if (m == "GET" && (p == "/stats" || p == "/api/v1/stats")) { return rsHandleStats(ctx, dbDir); }
+    if (m == "POST" && p == "/api/v1/auth/register") { return rsHandleRegister(ctx, dbDir); }
+    if (m == "POST" && p == "/api/v1/auth/login") { return rsHandleLogin(ctx, dbDir); }
+    if (m == "GET" && p == "/api/v1/auth/whoami") {
+        let ar = rsAuthCtx(ctx, dbDir);
+        if (!ar.is_ok) { return rsSendAuthFail(ctx, ar.error); }
+        let mut pks = "[";
+        for (let mut i = 0; i < veclen<string>(ar.value.pubkeys); i = i + 1) {
+            if (i > 0) { pks = pks + ","; }
+            pks = pks + jsonString(get<string>(ar.value.pubkeys, i));
+        }
+        return sendJson(ctx, 200, "{\"username\":" + jsonString(ar.value.username) + ",\"role\":" + jsonString(ar.value.role) + ",\"pubkeys\":" + pks + "]}");
+    }
+    if (m == "POST" && p == "/api/v1/keys/revoke") {
+        let ar = rsAuthCtx(ctx, dbDir); if (!ar.is_ok) { return rsSendAuthFail(ctx, ar.error); }
+        let br = readText(ctx); if (!br.is_ok) { return rsJErr(ctx, 400, "Invalid JSON payload"); }
+        let jr = jsonParse(br.value); if (!jr.is_ok || jr.value.kind != JSON_OBJECT) { return rsJErr(ctx, 400, "Invalid JSON payload"); }
+        let pkHex = rsOptStr(jr.value, "pubkey_hex", "");
+        if (pkHex == "") { return rsJErr(ctx, 400, "Invalid JSON payload: missing pubkey_hex"); }
+        let isAdmin = ar.value.role == "Admin" || ar.value.role == "SecurityOfficer";
+        let mut ownsKey = false;
+        for (let mut i = 0; i < veclen<string>(ar.value.pubkeys); i = i + 1) {
+            if (get<string>(ar.value.pubkeys, i) == pkHex) { ownsKey = true; }
+        }
+        if (!isAdmin && !ownsKey) { return rsJErr(ctx, 403, "You are not authorized to revoke this public key"); }
+        let reason = rsOptStr(jr.value, "reason", "Revoked by user");
+        rsLockAcq();
+        let rr = rsRevokeKey(dbDir, pkHex, ar.value.username, reason);
+        if (!rr.is_ok) { rsLockRel(); return rsJErr(ctx, 500, "Failed to save revoked key: " + rr.error); }
+        let mut ak = vecNew<string>(); ak = push<string>(ak, "pubkey_hex"); ak = push<string>(ak, "reason");
+        let mut av = vecNew<string>(); av = push<string>(av, pkHex); av = push<string>(av, reason);
+        let _aud = rsAuditRecord(dbDir, ar.value.username, "key.revoke", "key", pkHex, ak, av);
+        rsLockRel();
+        return sendJson(ctx, 200, "{\"status\":\"revoked\",\"pubkey_hex\":" + jsonString(pkHex) + "}");
+    }
+    if (m == "GET" && p == "/api/v1/audit_logs/verify") {
+        let ar = rsAuthCtx(ctx, dbDir); if (!ar.is_ok) { return rsSendAuthFail(ctx, ar.error); }
+        if (ar.value.role != "Admin" && ar.value.role != "SecurityOfficer") {
+            return rsJErr(ctx, 403, "Only Admins or Security Officers can verify audit logs");
+        }
+        rsLockAcq(); let vr = rsAuditVerifyJson(dbDir); rsLockRel();
+        if (!vr.is_ok) { return rsSendCodedErr(ctx, 409, vr.error); }
+        return sendJson(ctx, 200, vr.value);
+    }
+    if (m == "GET" && p == "/api/v1/audit_logs") {
+        let ar = rsAuthCtx(ctx, dbDir); if (!ar.is_ok) { return rsSendAuthFail(ctx, ar.error); }
+        if (ar.value.role != "Admin" && ar.value.role != "SecurityOfficer") {
+            return rsJErr(ctx, 403, "Only Admins or Security Officers can inspect audit logs");
+        }
+        let actorF = trim(queryParam(ctx, "actor"));
+        let actionF = trim(queryParam(ctx, "action"));
+        rsLockAcq(); let qr = rsAuditQueryJson(dbDir, actorF, actionF); rsLockRel();
+        if (!qr.is_ok) { return rsJErr(ctx, 500, qr.error); }
+        return sendJson(ctx, 200, qr.value);
+    }
+    if (m == "POST" && p == "/api/v1/packages/publish") { return rsHandlePublish(ctx, dbDir); }
+    if (m == "GET" && p == "/api/v1/search") { return rsHandleSearch(ctx, dbDir); }
+    if (startswith(p, "/api/v1/packages/")) { return rsHandlePkgRoute(ctx, m, slice(p, 17, len(p)), dbDir); }
+    if (startswith(p, "/api/v1/orgs")) {
+        let mut sub = "";
+        if (len(p) > 12) { sub = slice(p, 12, len(p)); }
+        return rsHandleOrgs(ctx, m, sub, dbDir);
+    }
+    if (p == "/api/v1/advisories" && m == "GET") {
+        let af = projNativeJoin(dbDir, "advisories.json");
+        if (projIsFile(af)) { let rr = readStr(af); if (rr.is_ok) { return sendJson(ctx, 200, rr.value); } }
+        return sendJson(ctx, 200, "[]");
+    }
+    if (p == "/api/v1/federation/health" && m == "GET") {
+        rsLockAcq(); let h = fedHealthJson(dbDir); rsLockRel();
+        return sendJson(ctx, 200, h);
+    }
+    if (p == "/api/v1/federation/identity" && m == "GET") {
+        rsLockAcq(); let ir = fedIdentityJson(dbDir, rsAuthoritativeEndpoint(ctx, dbDir)); rsLockRel();
+        if (!ir.is_ok) { return rsJErr(ctx, 500, ir.error); }
+        return sendJson(ctx, 200, ir.value);
+    }
+    if (p == "/api/v1/federation/sync" && m == "GET") {
+        let since = rsParseIntDef(queryParam(ctx, "since"), 0);
+        let limit = rsParseIntDef(queryParam(ctx, "limit"), 100);
+        rsLockAcq(); let sr = fedSyncJson(dbDir, since, limit); rsLockRel();
+        if (!sr.is_ok) { return rsJErr(ctx, 500, sr.error); }
+        return sendJson(ctx, 200, sr.value);
+    }
+    if (p == "/api/v1/federation/replicate" && m == "POST") {
+        let br = readText(ctx); if (!br.is_ok) { return rsJErr(ctx, 400, "Invalid replicate payload"); }
+        let jr = jsonParse(br.value); if (!jr.is_ok || jr.value.kind != JSON_OBJECT) { return rsJErr(ctx, 400, "Invalid replicate payload"); }
+        let authPk = rsOptStr(jr.value, "authoritative_pubkey", "");
+        let evsJ = jsonGet(jr.value, "events");
+        if (authPk == "" || evsJ.kind != JSON_ARRAY) { return rsJErr(ctx, 400, "Invalid replicate payload"); }
+        rsLockAcq();
+        let apR = fedApplyEvents(jsonItems(evsJ), authPk, "", dbDir);
+        rsLockRel();
+        if (!apR.is_ok) { return rsJErr(ctx, 409, "Replication error: " + apR.error); }
+        return sendJson(ctx, 200, "{\"status\":\"applied\",\"applied_count\":" + intstr(apR.value) + "}");
+    }
+    return rsJErr(ctx, 404, "Endpoint not found");
+}
+
+func rsServeTask(port: int) -> int {
+    let srv = webServer();
+    let _lim = setLimits(srv, 26 * 1024 * 1024, 100, 32768, 8192);
+    let _r0 = route(srv, "GET", "/", rsHandleReq);
+    let wild = "/" + "*rest";
+    let _r1 = route(srv, "GET", wild, rsHandleReq);
+    let _r2 = route(srv, "POST", wild, rsHandleReq);
+    let _r3 = route(srv, "DELETE", wild, rsHandleReq);
+    let lp = listen(srv, "127.0.0.1", port);
+    if (!lp.is_ok) {
+        outln("Failed to bind registry server: " + configError(srv));
+        return 1;
+    }
+    outln("   Started local registry server on 127.0.0.1:" + intstr(lp.value));
+    outln("   Database directory: " + rsDbDir());
+    while (true) { let _z = sleep(60000); }
+    return 0;
+}
+
+pub func regServerRun(port: int) -> Result<bool, string> {
+    rsLock = rtmutexcreate();
+    rsStartSec = epoch();
+    let _mk = tmplMkdirAll(rsDbDir());
+    let rtR = runtimeCreate(4);
+    if (!rtR.is_ok) { return err<bool, string>("Failed to initialize runtime for registry server"); }
+    let rt = rtR.value;
+    let res = runtimeRun(rt, rsServeTask, port);
+    let _sh = runtimeShutdown(rt);
+    let _jn = runtimeJoin(rt, 5000);
+    let _ds = runtimeDestroy(rt);
+    if (!res.is_ok || res.value != 0) { return err<bool, string>("Registry server exited with error"); }
+    return ok<bool, string>(true);
+}

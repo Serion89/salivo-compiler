@@ -1,0 +1,702 @@
+module spm.dist_archive;
+
+><salivo.std.core::{Result, ok, err};
+><salivo.std.collections::{Vec, vecNew, push, get, set, veclen};
+><salivo.std.convert::{intstr};
+><salivo.std.fs::{pathExists, dirExists, parent};
+><salivo.std.io::{readStr, writeStr, dirlist};
+><salivo.std.json::{
+    Json, jsonParse, jsonGet, jsonStr, jsonInt, jsonItems, jsonKeys, jsonString, jsonPretty,
+    JSON_OBJECT, JSON_ARRAY, JSON_STRING, JSON_NUMBER
+};
+><salivo.std.process::{cwd};
+><salivo.std.text::{split, findFrom, byteAtUnchecked};
+><salivo.std.time::{epoch};
+><spm.archive::{archValidateRelPath};
+><spm.binio::{binReadBytes, binWriteBytes, binAppendStr, binBytesToStr};
+><spm.ed25519::{edPublicFromSeed, edSign, edVerifyStrict, edHexEncode, edHexDecode};
+><spm.http_client::{httpAsciiLower};
+><spm.key::{keyDefaultDir};
+><spm.reg_cache::{rcStrBytes};
+><spm.sha256::{sha256AppendStr, sha256AppendBe64, sha256Digest};
+><spm.tar::{TarArchive, tarNew, tarAdd, tarCount, tarPath, tarBytes, tarGzBuild, tarGzParse};
+><spm.templates::{projIsWindows, projNativeJoin, projIsFile, projSortStrings, projStrLt, tmplMkdirAll};
+
+pub struct DistTarget {
+    string os;
+    string arch;
+    string triple;
+}
+
+pub struct DistManifest {
+    string name;
+    string version;
+    string targetTriple;
+    string os;
+    string arch;
+    int createdAtUnix;
+    Vec<string> components;
+    Vec<string> filePaths;
+    Vec<string> fileChecksums;
+    bool hasChannel;
+    string channel;
+    bool hasProvenanceSha;
+    string provenanceSha256;
+    bool hasManifestSha;
+    string manifestSha256;
+    bool hasPublisherKey;
+    string publisherKey;
+    bool hasSignature;
+    string signature;
+}
+
+pub struct ToolchainArchive {
+    DistManifest manifest;
+    Vec<string> paths;
+    Vec<int> starts;
+    Vec<int> lens;
+    Vec<int> data;
+    string archiveChecksum;
+}
+
+pub func distGetVersion() -> string { return "1.1.30"; }
+
+pub func distComputeSha256(bytes: Vec<int>) -> string {
+    return "sha256:" + sha256Digest(bytes);
+}
+
+pub func distUnixSecs() -> int {
+    let s = epoch() / 1000;
+    if (s < 1000000000) { return 1700000000; }
+    return s;
+}
+
+pub func distCurrentTarget() -> DistTarget {
+    if (projIsWindows()) {
+        return DistTarget { os: "windows", arch: "x86_64", triple: "x86_64-pc-windows-msvc" };
+    }
+    return DistTarget { os: "linux", arch: "x86_64", triple: "x86_64-unknown-linux-gnu" };
+}
+
+pub func distTargetFromTriple(triple: string) -> DistTarget {
+    let low = httpAsciiLower(triple);
+    let mut os = triple;
+    if (findFrom(low, "windows", 0) >= 0 || findFrom(low, "msvc", 0) >= 0 || findFrom(low, "mingw", 0) >= 0) { os = "windows"; }
+    else if (findFrom(low, "linux", 0) >= 0) { os = "linux"; }
+    else if (findFrom(low, "darwin", 0) >= 0 || findFrom(low, "macos", 0) >= 0 || findFrom(low, "apple", 0) >= 0) { os = "macos"; }
+    let mut arch = triple;
+    if (findFrom(low, "x86_64", 0) >= 0 || findFrom(low, "amd64", 0) >= 0) { arch = "x86_64"; }
+    else if (findFrom(low, "aarch64", 0) >= 0 || findFrom(low, "arm64", 0) >= 0) { arch = "aarch64"; }
+    return DistTarget { os: os, arch: arch, triple: triple };
+}
+
+pub func distTargetCompatible(a: DistTarget, b: DistTarget) -> bool {
+    return a.os == b.os && a.arch == b.arch;
+}
+
+pub func distStripShaPrefix(s: string) -> string {
+    if (startswith(s, "sha256:")) { return slice(s, 7, len(s)); }
+    return s;
+}
+
+pub func distBaseStem(version: string, triple: string) -> string {
+    return "salivo-" + version + "-" + triple;
+}
+
+pub func distIsOfficialRoot(pubkeyHex: string) -> bool {
+    let c = httpAsciiLower(trim(pubkeyHex));
+    return c == "8f2c7a3e1b0d5f9e2c4a6b8d0e1f3a5b7c9d1e3f5a7b9c1d3e5f7a9b1c3d5e7f" ||
+        c == "3a5b7c9d1e3f5a7b9c1d3e5f7a9b1c3d5e7f8a0b2c4d6e8f0a2b4c6d8e0f2a4b";
+}
+
+pub func distOfficialKeyId(pubkeyHex: string) -> string {
+    let c = httpAsciiLower(trim(pubkeyHex));
+    if (c == "8f2c7a3e1b0d5f9e2c4a6b8d0e1f3a5b7c9d1e3f5a7b9c1d3e5f7a9b1c3d5e7f") { return "salivo-stable-2026-v1"; }
+    if (c == "3a5b7c9d1e3f5a7b9c1d3e5f7a9b1c3d5e7f8a0b2c4d6e8f0a2b4c6d8e0f2a4b") { return "salivo-nightly-2026-v1"; }
+    if (c == "1111111111111111111111111111111111111111111111111111111111111111") { return "salivo-root-2024-retired"; }
+    if (c == "9999999999999999999999999999999999999999999999999999999999999999") { return "salivo-test-2025-revoked"; }
+    return "";
+}
+
+pub func distIsRevokedKey(pubkeyHex: string) -> bool {
+    return httpAsciiLower(trim(pubkeyHex)) == "9999999999999999999999999999999999999999999999999999999999999999";
+}
+
+pub func distTrustDir() -> string {
+    let mut home = env("USERPROFILE", "");
+    if (home == "") { home = env("HOME", ""); }
+    if (home == "") { home = "."; }
+    return projNativeJoin(projNativeJoin(home, ".salivo"), "trust");
+}
+
+pub func distIsTrustedPublisher(pubkeyHex: string, hasCustom: bool, customKey: string) -> bool {
+    let c = httpAsciiLower(trim(pubkeyHex));
+    if (c == "" || distIsRevokedKey(c)) { return false; }
+    if (hasCustom && c == httpAsciiLower(trim(customKey))) { return true; }
+    if (distIsOfficialRoot(c) || c == "1111111111111111111111111111111111111111111111111111111111111111") { return true; }
+    let tdir = distTrustDir();
+    if (dirExists(tdir)) {
+        let dl = dirlist(tdir);
+        if (dl.is_ok) {
+            let names = split(dl.value, "\n");
+            for (let mut i = 0; i < veclen<string>(names); i = i + 1) {
+                let nm = trim(get<string>(names, i));
+                if (nm == "" || nm == "." || nm == "..") { continue; }
+                let fp = projNativeJoin(tdir, nm);
+                if (!projIsFile(fp)) { continue; }
+                if (endswith(nm, ".pub")) {
+                    let rr = readStr(fp);
+                    if (rr.is_ok && httpAsciiLower(trim(rr.value)) == c) { return true; }
+                } else if (nm == "trusted_roots.json") {
+                    let rr = readStr(fp);
+                    if (rr.is_ok) {
+                        let jr = jsonParse(rr.value);
+                        if (jr.is_ok && jr.value.kind == JSON_ARRAY) {
+                            let items = jsonItems(jr.value);
+                            for (let mut j = 0; j < veclen<Json>(items); j = j + 1) {
+                                if (httpAsciiLower(trim(jsonStr(get<Json>(items, j)))) == c) { return true; }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let envK = env("SALIVO_TRUSTED_RELEASE_KEY", "");
+    if (envK != "") {
+        let parts = split(envK, ",");
+        for (let mut i = 0; i < veclen<string>(parts); i = i + 1) {
+            let semi = split(get<string>(parts, i), ";");
+            for (let mut si = 0; si < veclen<string>(semi); si = si + 1) {
+                let sub = split(get<string>(semi, si), " ");
+                for (let mut j = 0; j < veclen<string>(sub); j = j + 1) {
+                    let tk = httpAsciiLower(trim(get<string>(sub, j)));
+                    if (tk != "" && tk == c) { return true; }
+                }
+            }
+        }
+    }
+    return false;
+}
+
+pub func distManifestSelfDigest(m: DistManifest) -> string {
+    let mut buf = vecNew<int>();
+    buf = sha256AppendStr(buf, m.name);
+    buf = sha256AppendStr(buf, m.version);
+    buf = sha256AppendStr(buf, m.targetTriple);
+    buf = sha256AppendStr(buf, m.os);
+    buf = sha256AppendStr(buf, m.arch);
+    buf = sha256AppendBe64(buf, m.createdAtUnix);
+    if (m.hasChannel) {
+        buf = sha256AppendStr(buf, "channel:");
+        buf = sha256AppendStr(buf, m.channel);
+    }
+    if (m.hasProvenanceSha) {
+        buf = sha256AppendStr(buf, "provenance:");
+        buf = sha256AppendStr(buf, m.provenanceSha256);
+    }
+    let mut comps = vecNew<string>();
+    for (let mut i = 0; i < veclen<string>(m.components); i = i + 1) {
+        comps = push<string>(comps, get<string>(m.components, i));
+    }
+    comps = projSortStrings(comps);
+    for (let mut i = 0; i < veclen<string>(comps); i = i + 1) {
+        buf = sha256AppendStr(buf, get<string>(comps, i));
+    }
+    let nf = veclen<string>(m.filePaths);
+    let mut order = vecNew<int>();
+    for (let mut i = 0; i < nf; i = i + 1) { order = push<int>(order, i); }
+    for (let mut i = 1; i < nf; i = i + 1) {
+        let k = get<int>(order, i);
+        let kp = get<string>(m.filePaths, k);
+        let mut j = i - 1;
+        while (j >= 0 && projStrLt(kp, get<string>(m.filePaths, get<int>(order, j)))) {
+            set<int>(order, j + 1, get<int>(order, j));
+            j = j - 1;
+        }
+        set<int>(order, j + 1, k);
+    }
+    for (let mut i = 0; i < nf; i = i + 1) {
+        let idx = get<int>(order, i);
+        buf = sha256AppendStr(buf, get<string>(m.filePaths, idx));
+        buf = sha256AppendStr(buf, get<string>(m.fileChecksums, idx));
+    }
+    return "sha256:" + sha256Digest(buf);
+}
+
+pub func distManifestSign(m0: DistManifest, seed: Vec<int>) -> DistManifest {
+    let mut m = m0;
+    let dig = distManifestSelfDigest(m);
+    let pk = edPublicFromSeed(seed);
+    let sig = edSign(seed, pk, rcStrBytes(dig));
+    m.hasManifestSha = true; m.manifestSha256 = dig;
+    m.hasPublisherKey = true; m.publisherKey = edHexEncode(pk);
+    m.hasSignature = true; m.signature = edHexEncode(sig);
+    return m;
+}
+
+pub func distManifestVerifySig(m: DistManifest, hasExpPk: bool, expPk: string, reqTrustedRoot: bool) -> Result<bool, string> {
+    if (!m.hasSignature) { return err<bool, string>("Distribution manifest is unsigned (missing cryptographic signature)"); }
+    if (!m.hasPublisherKey) { return err<bool, string>("Manifest has signature but missing publisher public key"); }
+    if (hasExpPk) {
+        if (httpAsciiLower(m.publisherKey) != httpAsciiLower(expPk)) {
+            return err<bool, string>("Publisher public key mismatch: manifest signed by '" + m.publisherKey + "', trusted key is '" + expPk + "'");
+        }
+    } else if (reqTrustedRoot) {
+        if (!distIsTrustedPublisher(m.publisherKey, false, "")) {
+            return err<bool, string>("Untrusted publisher public key: manifest signed by '" + m.publisherKey + "', which is not in the trusted Salivo release roots. Use --key <PUBLIC_KEY> to explicitly trust this publisher.");
+        }
+    }
+    let pk = edHexDecode(m.publisherKey, 32, "Invalid Ed25519 publisher public key")?;
+    let sig = edHexDecode(m.signature, 64, "Invalid Ed25519 signature format")?;
+    let dig = distManifestSelfDigest(m);
+    if (!edVerifyStrict(pk, rcStrBytes(dig), sig)) {
+        return err<bool, string>("Cryptographic signature verification failed: signature does not match publisher key " + m.publisherKey);
+    }
+    return ok<bool, string>(true);
+}
+
+pub func distManifestToJson(m: DistManifest) -> string {
+    let mut cs = "[";
+    for (let mut i = 0; i < veclen<string>(m.components); i = i + 1) {
+        if (i > 0) { cs = cs + ","; }
+        cs = cs + jsonString(get<string>(m.components, i));
+    }
+    cs = cs + "]";
+    let mut fs = "{";
+    for (let mut i = 0; i < veclen<string>(m.filePaths); i = i + 1) {
+        if (i > 0) { fs = fs + ","; }
+        fs = fs + jsonString(get<string>(m.filePaths, i)) + ":" + jsonString(get<string>(m.fileChecksums, i));
+    }
+    fs = fs + "}";
+    let mut s = "{\"name\":" + jsonString(m.name) + ",\"version\":" + jsonString(m.version) +
+        ",\"target_triple\":" + jsonString(m.targetTriple) + ",\"os\":" + jsonString(m.os) +
+        ",\"arch\":" + jsonString(m.arch) + ",\"created_at_unix\":" + intstr(m.createdAtUnix) +
+        ",\"components\":" + cs + ",\"files\":" + fs;
+    if (m.hasChannel) { s = s + ",\"channel\":" + jsonString(m.channel); }
+    if (m.hasProvenanceSha) { s = s + ",\"provenance_sha256\":" + jsonString(m.provenanceSha256); }
+    if (m.hasManifestSha) { s = s + ",\"manifest_sha256\":" + jsonString(m.manifestSha256); }
+    if (m.hasPublisherKey) { s = s + ",\"publisher_key\":" + jsonString(m.publisherKey); }
+    if (m.hasSignature) { s = s + ",\"signature\":" + jsonString(m.signature); }
+    return jsonPretty(s + "}", 2);
+}
+
+pub func distManifestFromJson(text: string) -> Result<DistManifest, string> {
+    let jr = jsonParse(text);
+    if (!jr.is_ok || jr.value.kind != JSON_OBJECT) { return err<DistManifest, string>("Invalid dist_manifest JSON"); }
+    let j = jr.value;
+    let mut comps = vecNew<string>();
+    let ca = jsonGet(j, "components");
+    if (ca.kind == JSON_ARRAY) {
+        let items = jsonItems(ca);
+        for (let mut i = 0; i < veclen<Json>(items); i = i + 1) { comps = push<string>(comps, jsonStr(get<Json>(items, i))); }
+    }
+    let mut fps = vecNew<string>();
+    let mut fcs = vecNew<string>();
+    let fo = jsonGet(j, "files");
+    if (fo.kind == JSON_OBJECT) {
+        let keys = jsonKeys(fo);
+        for (let mut i = 0; i < veclen<string>(keys); i = i + 1) {
+            let k = get<string>(keys, i);
+            fps = push<string>(fps, k);
+            fcs = push<string>(fcs, jsonStr(jsonGet(fo, k)));
+        }
+    }
+    let chV = jsonGet(j, "channel");
+    let prV = jsonGet(j, "provenance_sha256");
+    let msV = jsonGet(j, "manifest_sha256");
+    let pkV = jsonGet(j, "publisher_key");
+    let sgV = jsonGet(j, "signature");
+    return ok<DistManifest, string>(DistManifest {
+        name: jsonStr(jsonGet(j, "name")),
+        version: jsonStr(jsonGet(j, "version")),
+        targetTriple: jsonStr(jsonGet(j, "target_triple")),
+        os: jsonStr(jsonGet(j, "os")),
+        arch: jsonStr(jsonGet(j, "arch")),
+        createdAtUnix: jsonInt(jsonGet(j, "created_at_unix")),
+        components: comps, filePaths: fps, fileChecksums: fcs,
+        hasChannel: chV.kind == JSON_STRING, channel: jsonStr(chV),
+        hasProvenanceSha: prV.kind == JSON_STRING, provenanceSha256: jsonStr(prV),
+        hasManifestSha: msV.kind == JSON_STRING, manifestSha256: jsonStr(msV),
+        hasPublisherKey: pkV.kind == JSON_STRING, publisherKey: jsonStr(pkV),
+        hasSignature: sgV.kind == JSON_STRING, signature: jsonStr(sgV),
+    });
+}
+
+pub func distArchiveBytes(a: ToolchainArchive, i: int) -> Vec<int> {
+    let st = get<int>(a.starts, i);
+    let ln = get<int>(a.lens, i);
+    let mut out = vecNew<int>();
+    for (let mut k = 0; k < ln; k = k + 1) { out = push<int>(out, get<int>(a.data, st + k)); }
+    return out;
+}
+
+pub func distArchiveFindFileChecksum(m: DistManifest, rel: string) -> string {
+    for (let mut i = 0; i < veclen<string>(m.filePaths); i = i + 1) {
+        if (get<string>(m.filePaths, i) == rel) { return get<string>(m.fileChecksums, i); }
+    }
+    return "";
+}
+
+pub func distVerifyIntegrity(a: ToolchainArchive) -> Result<bool, string> {
+    if (a.manifest.hasManifestSha) {
+        let comp = distManifestSelfDigest(a.manifest);
+        if (comp != a.manifest.manifestSha256) {
+            return err<bool, string>("Manifest self-integrity verification failed: expected " + a.manifest.manifestSha256 + ", computed " + comp);
+        }
+    }
+    let nf = veclen<string>(a.paths);
+    for (let mut i = 0; i < nf; i = i + 1) {
+        let rp = get<string>(a.paths, i);
+        let exp = distArchiveFindFileChecksum(a.manifest, rp);
+        if (exp == "") {
+            return err<bool, string>("Archive contains unindexed file '" + rp + "' not listed in manifest");
+        }
+        let comp = distComputeSha256(distArchiveBytes(a, i));
+        if (comp != exp) {
+            return err<bool, string>("Checksum mismatch for archive file '" + rp + "': expected " + exp + ", computed " + comp);
+        }
+    }
+    return ok<bool, string>(true);
+}
+
+pub func distLoadFromFile(archivePath: string) -> Result<ToolchainArchive, string> {
+    if (!pathExists(archivePath)) { return err<ToolchainArchive, string>("Archive not found: " + archivePath); }
+    let gz = binReadBytes(archivePath)?;
+    let ta = tarGzParse(gz, 268435456)?;
+    let nc = tarCount(ta);
+    let mut hasMan = false;
+    let mut manText = "";
+    let mut paths = vecNew<string>();
+    let mut starts = vecNew<int>();
+    let mut lens = vecNew<int>();
+    let mut data = vecNew<int>();
+    for (let mut i = 0; i < nc; i = i + 1) {
+        let p = archValidateRelPath(tarPath(ta, i))?;
+        let bs = tarBytes(ta, i);
+        if (p == "dist_manifest.json") {
+            if (hasMan) {
+                return err<ToolchainArchive, string>("Invalid distribution archive: duplicate dist_manifest.json");
+            }
+            hasMan = true;
+            manText = binBytesToStr(bs, 0, veclen<int>(bs));
+        } else {
+            for (let mut d = 0; d < veclen<string>(paths); d = d + 1) {
+                if (get<string>(paths, d) == p) {
+                    return err<ToolchainArchive, string>("Invalid distribution archive: duplicate entry '" + p + "'");
+                }
+            }
+            paths = push<string>(paths, p);
+            let nb = veclen<int>(bs);
+            starts = push<int>(starts, veclen<int>(data));
+            lens = push<int>(lens, nb);
+            for (let mut k = 0; k < nb; k = k + 1) { data = push<int>(data, get<int>(bs, k)); }
+        }
+    }
+    if (!hasMan) { return err<ToolchainArchive, string>("Invalid distribution archive: missing dist_manifest.json"); }
+    let man = distManifestFromJson(manText)?;
+    let mut agg = vecNew<int>();
+    for (let mut i = 0; i < veclen<string>(paths); i = i + 1) {
+        let p = get<string>(paths, i);
+        let st = get<int>(starts, i);
+        let ln = get<int>(lens, i);
+        agg = sha256AppendBe64(agg, len(p));
+        agg = sha256AppendStr(agg, p);
+        agg = sha256AppendBe64(agg, ln);
+        for (let mut k = 0; k < ln; k = k + 1) { agg = push<int>(agg, get<int>(data, st + k)); }
+    }
+    return ok<ToolchainArchive, string>(ToolchainArchive {
+        manifest: man, paths: paths, starts: starts, lens: lens, data: data,
+        archiveChecksum: "sha256:" + sha256Digest(agg),
+    });
+}
+
+pub func distSaveToDir(a: ToolchainArchive, outDir: string, hasProv: bool, provJson: string) -> Result<string, string> {
+    if (!tmplMkdirAll(outDir)) { return err<string, string>("Failed to create directory " + outDir); }
+    let stem = distBaseStem(a.manifest.version, a.manifest.targetTriple);
+    let archName = stem + ".tar.gz";
+    let archPath = projNativeJoin(outDir, archName);
+    let manJson = distManifestToJson(a.manifest);
+    let mut ta = tarNew();
+    ta = tarAdd(ta, "dist_manifest.json", 420, binAppendStr(vecNew<int>(), manJson));
+    for (let mut i = 0; i < veclen<string>(a.paths); i = i + 1) {
+        let rp = get<string>(a.paths, i);
+        let mut mode = 420;
+        if (startswith(rp, "bin/")) { mode = 493; }
+        ta = tarAdd(ta, rp, mode, distArchiveBytes(a, i));
+    }
+    let gz = tarGzBuild(ta)?;
+    let _wa = binWriteBytes(archPath, gz)?;
+    let wm = writeStr(projNativeJoin(outDir, stem + ".manifest.json"), manJson);
+    if (!wm.is_ok) { return err<string, string>("Failed to write manifest sidecar: " + projNativeJoin(outDir, stem + ".manifest.json")); }
+    let rawSha = distStripShaPrefix(distComputeSha256(gz));
+    let ws = writeStr(projNativeJoin(outDir, stem + ".sha256"), rawSha + "  " + archName + "\n");
+    if (!ws.is_ok) { return err<string, string>("Failed to write checksum sidecar: " + projNativeJoin(outDir, stem + ".sha256")); }
+    if (a.manifest.hasSignature && a.manifest.hasPublisherKey) {
+        let wg = writeStr(projNativeJoin(outDir, stem + ".sig"), a.manifest.signature + "  " + a.manifest.publisherKey + "  " + archName + "\n");
+        if (!wg.is_ok) { return err<string, string>("Failed to write signature sidecar: " + projNativeJoin(outDir, stem + ".sig")); }
+    }
+    if (hasProv) {
+        let wp = writeStr(projNativeJoin(outDir, stem + ".provenance.json"), provJson);
+        if (!wp.is_ok) { return err<string, string>("Failed to write provenance sidecar: " + projNativeJoin(outDir, stem + ".provenance.json")); }
+    }
+    return ok<string, string>(archPath);
+}
+
+func distResolveWsRoot(startDir: string) -> string {
+    let mut cur = startDir;
+    for (let mut i = 0; i < 10; i = i + 1) {
+        if (pathExists(projNativeJoin(projNativeJoin(cur, "std"), "core.sal"))) { return cur; }
+        if (pathExists(projNativeJoin(cur, "Cargo.toml")) && dirExists(projNativeJoin(cur, "crates"))) { return cur; }
+        let p = parent(cur);
+        if (p == "" || p == cur) { break; }
+        cur = p;
+    }
+    return startDir;
+}
+
+func distCollectRec(dir: string, prefix: string, paths0: Vec<string>, starts0: Vec<int>, lens0: Vec<int>, data0: Vec<int>, fps0: Vec<string>, fcs0: Vec<string>) -> ToolchainArchive {
+    let mut paths = paths0; let mut starts = starts0; let mut lens = lens0; let mut data = data0;
+    let mut fps = fps0; let mut fcs = fcs0;
+    let dl = dirlist(dir);
+    if (dl.is_ok) {
+        let raw = split(dl.value, "\n");
+        let mut names = vecNew<string>();
+        for (let mut i = 0; i < veclen<string>(raw); i = i + 1) {
+            let nm = trim(get<string>(raw, i));
+            if (nm != "" && nm != "." && nm != "..") { names = push<string>(names, nm); }
+        }
+        names = projSortStrings(names);
+        for (let mut i = 0; i < veclen<string>(names); i = i + 1) {
+            let nm = get<string>(names, i);
+            let full = projNativeJoin(dir, nm);
+            let rp = prefix + "/" + nm;
+            if (dirExists(full)) {
+                let sub = distCollectRec(full, rp, paths, starts, lens, data, fps, fcs);
+                paths = sub.paths; starts = sub.starts; lens = sub.lens; data = sub.data;
+                fps = sub.manifest.filePaths; fcs = sub.manifest.fileChecksums;
+            } else if (projIsFile(full)) {
+                let rr = binReadBytes(full);
+                if (rr.is_ok) {
+                    let bs = rr.value;
+                    let nb = veclen<int>(bs);
+                    fps = push<string>(fps, rp); fcs = push<string>(fcs, distComputeSha256(bs));
+                    paths = push<string>(paths, rp); starts = push<int>(starts, veclen<int>(data)); lens = push<int>(lens, nb);
+                    for (let mut k = 0; k < nb; k = k + 1) { data = push<int>(data, get<int>(bs, k)); }
+                }
+            }
+        }
+    }
+    return ToolchainArchive {
+        manifest: DistManifest {
+            name: "", version: "", targetTriple: "", os: "", arch: "", createdAtUnix: 0,
+            components: vecNew<string>(), filePaths: fps, fileChecksums: fcs,
+            hasChannel: false, channel: "", hasProvenanceSha: false, provenanceSha256: "",
+            hasManifestSha: false, manifestSha256: "", hasPublisherKey: false, publisherKey: "",
+            hasSignature: false, signature: "",
+        },
+        paths: paths, starts: starts, lens: lens, data: data, archiveChecksum: "",
+    };
+}
+
+pub func distCreateFromWorkspace(startDir: string, target: DistTarget, version: string, hasChannel: bool, chStr: string, allowDebug: bool) -> Result<ToolchainArchive, string> {
+    let wsRoot = distResolveWsRoot(startDir);
+    let mut ext = "";
+    if (target.os == "windows") { ext = ".exe"; }
+    let isCross = !distTargetCompatible(target, distCurrentTarget());
+    let mut paths = vecNew<string>(); let mut starts = vecNew<int>(); let mut lens = vecNew<int>(); let mut data = vecNew<int>();
+    let mut fps = vecNew<string>(); let mut fcs = vecNew<string>();
+    let mut bins = vecNew<string>();
+    bins = push<string>(bins, "sf"); bins = push<string>(bins, "spm");
+    bins = push<string>(bins, "salivofmt"); bins = push<string>(bins, "salivolint");
+    bins = push<string>(bins, "salivodoc"); bins = push<string>(bins, "salivo-lsp");
+    for (let mut bi = 0; bi < veclen<string>(bins); bi = bi + 1) {
+        let b = get<string>(bins, bi);
+        let fnm = b + ext;
+        let mut found = "";
+        if (isCross) {
+            let p1 = projNativeJoin(projNativeJoin(projNativeJoin(wsRoot, "target"), target.triple), projNativeJoin("release", fnm));
+            let p2 = projNativeJoin(projNativeJoin(projNativeJoin(wsRoot, "target"), target.triple), projNativeJoin("debug", fnm));
+            if (projIsFile(p1)) { found = p1; } else if (allowDebug && projIsFile(p2)) { found = p2; }
+            if (found == "" && (b == "sf" || b == "spm")) {
+                return err<ToolchainArchive, string>("Cross-target release binary '" + fnm + "' for target '" + target.triple + "' was not found in 'target/" + target.triple + "/release/'.");
+            }
+        } else {
+            let p1 = projNativeJoin(projNativeJoin(wsRoot, "target"), projNativeJoin("release", fnm));
+            let p2 = projNativeJoin(projNativeJoin(wsRoot, "target"), projNativeJoin("debug", fnm));
+            if (projIsFile(p1)) { found = p1; } else if (allowDebug && projIsFile(p2)) { found = p2; }
+            if (found == "" && allowDebug) {
+                let mut home = env("USERPROFILE", "");
+                if (home == "") { home = env("HOME", ""); }
+                let p3 = projNativeJoin(projNativeJoin(home, ".salivo"), projNativeJoin("bin", fnm));
+                if (projIsFile(p3)) { found = p3; }
+            }
+            if (found == "" && (b == "sf" || b == "spm")) {
+                return err<ToolchainArchive, string>("Required release binary '" + fnm + "' not found in 'target/release/'. Run 'cargo build --release' first.");
+            }
+        }
+        if (found != "") {
+            let bs = binReadBytes(found)?;
+            let nb = veclen<int>(bs);
+            let chk = distComputeSha256(bs);
+            let rel = "bin/" + fnm;
+            fps = push<string>(fps, rel); fcs = push<string>(fcs, chk);
+            paths = push<string>(paths, rel); starts = push<int>(starts, veclen<int>(data)); lens = push<int>(lens, nb);
+            for (let mut k = 0; k < nb; k = k + 1) { data = push<int>(data, get<int>(bs, k)); }
+            if (b == "sf") {
+                let srel = "bin/salivo" + ext;
+                fps = push<string>(fps, srel); fcs = push<string>(fcs, chk);
+                paths = push<string>(paths, srel); starts = push<int>(starts, veclen<int>(data)); lens = push<int>(lens, nb);
+                for (let mut k = 0; k < nb; k = k + 1) { data = push<int>(data, get<int>(bs, k)); }
+            }
+        }
+    }
+    let mut stdDir = projNativeJoin(wsRoot, "std");
+    if (!dirExists(stdDir)) {
+        let es = env("SALIVO_STD_PATH", "");
+        if (es != "" && dirExists(es)) { stdDir = es; }
+    }
+    if (!dirExists(stdDir)) {
+        return err<ToolchainArchive, string>("Standard library directory 'std/' not found in '" + wsRoot + "' or system locations");
+    }
+    let sub = distCollectRec(stdDir, "lib/salivo/std", paths, starts, lens, data, fps, fcs);
+    paths = sub.paths; starts = sub.starts; lens = sub.lens; data = sub.data;
+    fps = sub.manifest.filePaths; fcs = sub.manifest.fileChecksums;
+
+    // 3a. Bundle runtime C sources and precompiled objects into lib/salivo/rt when present
+    let backendSrc = projNativeJoin(projNativeJoin(projNativeJoin(wsRoot, "crates"), "salivo_backend"), "src");
+    if (dirExists(backendSrc)) {
+        let mut rtFiles = vecNew<string>();
+        rtFiles = push<string>(rtFiles, "salivo_task_runtime.c");
+        rtFiles = push<string>(rtFiles, "salivo_net_runtime.c");
+        rtFiles = push<string>(rtFiles, "salivo_sqlite_runtime.c");
+        rtFiles = push<string>(rtFiles, "salivo_db_runtime.c");
+        rtFiles = push<string>(rtFiles, "salivo_db_abi.def");
+        rtFiles = push<string>(rtFiles, "salivo_sys_runtime.c");
+        rtFiles = push<string>(rtFiles, "salivo_sys_abi.def");
+        rtFiles = push<string>(rtFiles, "salivo_gfx_runtime.inc");
+        rtFiles = push<string>(rtFiles, "salivo_rsa.inc");
+        rtFiles = push<string>(rtFiles, "salivo_compress.inc");
+        rtFiles = push<string>(rtFiles, "salivo_fsx.inc");
+        rtFiles = push<string>(rtFiles, "sqlite3.c");
+        rtFiles = push<string>(rtFiles, "sqlite3.h");
+        for (let mut ri = 0; ri < veclen<string>(rtFiles); ri = ri + 1) {
+            let fnm = get<string>(rtFiles, ri);
+            let fp = projNativeJoin(backendSrc, fnm);
+            if (projIsFile(fp)) {
+                let bs = binReadBytes(fp)?;
+                let nb = veclen<int>(bs);
+                let rel = "lib/salivo/rt/" + fnm;
+                fps = push<string>(fps, rel); fcs = push<string>(fcs, distComputeSha256(bs));
+                paths = push<string>(paths, rel); starts = push<int>(starts, veclen<int>(data)); lens = push<int>(lens, nb);
+                for (let mut k = 0; k < nb; k = k + 1) { data = push<int>(data, get<int>(bs, k)); }
+            }
+        }
+        let mut objBases = vecNew<string>();
+        objBases = push<string>(objBases, "salivo_task_runtime");
+        objBases = push<string>(objBases, "salivo_net_runtime");
+        objBases = push<string>(objBases, "salivo_sqlite_runtime");
+        objBases = push<string>(objBases, "sqlite3");
+        for (let mut oi = 0; oi < veclen<string>(objBases); oi = oi + 1) {
+            let onm = get<string>(objBases, oi) + ".o";
+            let op = projNativeJoin(backendSrc, onm);
+            if (projIsFile(op)) {
+                let bs = binReadBytes(op)?;
+                let nb = veclen<int>(bs);
+                let rel = "lib/salivo/rt/" + target.triple + "/" + onm;
+                fps = push<string>(fps, rel); fcs = push<string>(fcs, distComputeSha256(bs));
+                paths = push<string>(paths, rel); starts = push<int>(starts, veclen<int>(data)); lens = push<int>(lens, nb);
+                for (let mut k = 0; k < nb; k = k + 1) { data = push<int>(data, get<int>(bs, k)); }
+            }
+        }
+    }
+
+    // 3b. Bundle Stage 3 compiler + shims + backend runtime sources when present on host
+    let salivoc = projNativeJoin(projNativeJoin(projNativeJoin(wsRoot, "target"), "bootstrap"), "salivoc_gen2" + ext);
+    let shims = projNativeJoin(projNativeJoin(projNativeJoin(wsRoot, "compiler"), "stage3"), "runtime_shims.c");
+    if (!isCross && projIsFile(salivoc) && projIsFile(shims) && dirExists(backendSrc)) {
+        let s3c = binReadBytes(salivoc)?;
+        let nS3c = veclen<int>(s3c);
+        let relS3c = "bin/salivoc" + ext;
+        fps = push<string>(fps, relS3c); fcs = push<string>(fcs, distComputeSha256(s3c));
+        paths = push<string>(paths, relS3c); starts = push<int>(starts, veclen<int>(data)); lens = push<int>(lens, nS3c);
+        for (let mut k = 0; k < nS3c; k = k + 1) { data = push<int>(data, get<int>(s3c, k)); }
+
+        let shB = binReadBytes(shims)?;
+        let nSh = veclen<int>(shB);
+        let relSh = "stage3/compiler/stage3/runtime_shims.c";
+        fps = push<string>(fps, relSh); fcs = push<string>(fcs, distComputeSha256(shB));
+        paths = push<string>(paths, relSh); starts = push<int>(starts, veclen<int>(data)); lens = push<int>(lens, nSh);
+        for (let mut k = 0; k < nSh; k = k + 1) { data = push<int>(data, get<int>(shB, k)); }
+
+        let dlB = dirlist(backendSrc);
+        if (dlB.is_ok) {
+            let rawB = split(dlB.value, "\n");
+            let mut bNames = vecNew<string>();
+            for (let mut bi = 0; bi < veclen<string>(rawB); bi = bi + 1) {
+                let nm = trim(get<string>(rawB, bi));
+                if (nm == "" || nm == "." || nm == "..") { continue; }
+                let low = httpAsciiLower(nm);
+                if (endswith(low, ".c") || endswith(low, ".h") || endswith(low, ".inc") || endswith(low, ".def")) {
+                    if (projIsFile(projNativeJoin(backendSrc, nm))) { bNames = push<string>(bNames, nm); }
+                }
+            }
+            bNames = projSortStrings(bNames);
+            for (let mut bi = 0; bi < veclen<string>(bNames); bi = bi + 1) {
+                let nm = get<string>(bNames, bi);
+                let bs = binReadBytes(projNativeJoin(backendSrc, nm))?;
+                let nb = veclen<int>(bs);
+                let rel = "stage3/crates/salivo_backend/src/" + nm;
+                fps = push<string>(fps, rel); fcs = push<string>(fcs, distComputeSha256(bs));
+                paths = push<string>(paths, rel); starts = push<int>(starts, veclen<int>(data)); lens = push<int>(lens, nb);
+                for (let mut k = 0; k < nb; k = k + 1) { data = push<int>(data, get<int>(bs, k)); }
+            }
+        }
+    }
+
+    let nf = veclen<string>(paths);
+    let mut order = vecNew<int>();
+    for (let mut i = 0; i < nf; i = i + 1) { order = push<int>(order, i); }
+    for (let mut i = 1; i < nf; i = i + 1) {
+        let k = get<int>(order, i);
+        let kp = get<string>(paths, k);
+        let mut j = i - 1;
+        while (j >= 0 && projStrLt(kp, get<string>(paths, get<int>(order, j)))) {
+            set<int>(order, j + 1, get<int>(order, j));
+            j = j - 1;
+        }
+        set<int>(order, j + 1, k);
+    }
+    let mut sp = vecNew<string>(); let mut ss = vecNew<int>(); let mut sl = vecNew<int>(); let mut sd = vecNew<int>();
+    let mut agg = vecNew<int>();
+    for (let mut i = 0; i < nf; i = i + 1) {
+        let idx = get<int>(order, i);
+        let rp = get<string>(paths, idx);
+        let st = get<int>(starts, idx);
+        let nb = get<int>(lens, idx);
+        sp = push<string>(sp, rp); ss = push<int>(ss, veclen<int>(sd)); sl = push<int>(sl, nb);
+        agg = sha256AppendBe64(agg, len(rp));
+        agg = sha256AppendStr(agg, rp);
+        agg = sha256AppendBe64(agg, nb);
+        for (let mut k = 0; k < nb; k = k + 1) {
+            let b = get<int>(data, st + k);
+            sd = push<int>(sd, b);
+            agg = push<int>(agg, b);
+        }
+    }
+    let mut comps = vecNew<string>();
+    comps = push<string>(comps, "compiler"); comps = push<string>(comps, "package-manager");
+    comps = push<string>(comps, "std"); comps = push<string>(comps, "runtime"); comps = push<string>(comps, "tooling");
+    let mut man = DistManifest {
+        name: "salivo", version: version, targetTriple: target.triple, os: target.os, arch: target.arch,
+        createdAtUnix: distUnixSecs(), components: comps, filePaths: fps, fileChecksums: fcs,
+        hasChannel: hasChannel, channel: chStr, hasProvenanceSha: false, provenanceSha256: "",
+        hasManifestSha: false, manifestSha256: "", hasPublisherKey: false, publisherKey: "",
+        hasSignature: false, signature: "",
+    };
+    man.hasManifestSha = true; man.manifestSha256 = distManifestSelfDigest(man);
+    return ok<ToolchainArchive, string>(ToolchainArchive {
+        manifest: man, paths: sp, starts: ss, lens: sl, data: sd,
+        archiveChecksum: "sha256:" + sha256Digest(agg),
+    });
+}

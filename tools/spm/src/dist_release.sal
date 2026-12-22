@@ -1,0 +1,594 @@
+module spm.dist_release;
+
+><salivo.std.core::{Result, ok, err};
+><salivo.std.collections::{Vec, vecNew, push, get, set, veclen};
+><salivo.std.convert::{intstr};
+><salivo.std.fs::{pathExists, parent, rename, removeFile};
+><salivo.std.io::{readStr, writeStr};
+><salivo.std.json::{
+    Json, jsonParse, jsonGet, jsonStr, jsonInt, jsonBool, jsonItems, jsonKeys, jsonString, jsonPretty,
+    JSON_OBJECT, JSON_ARRAY, JSON_STRING, JSON_NUMBER
+};
+><salivo.std.text::{findFrom, byteAtUnchecked, isDigit};
+><salivo.std.time::{epoch, sleep};
+><spm.binio::{binReadBytes, binCreateExclusiveStr};
+><spm.dist_archive::{
+    distUnixSecs, distComputeSha256, distOfficialKeyId, distIsTrustedPublisher,
+    distManifestSelfDigest, distManifestVerifySig, distLoadFromFile, distVerifyIntegrity,
+    distBaseStem
+};
+><spm.ed25519::{edPublicFromSeed, edSign, edVerifyStrict, edHexEncode, edHexDecode};
+><spm.http_client::{httpAsciiLower};
+><spm.reg_cache::{rcStrBytes};
+><spm.sha256::{sha256AppendStr, sha256AppendBe64, sha256Digest};
+><spm.templates::{projNativeJoin, projStrLt, tmplMkdirAll};
+
+pub struct LtsDesignation {
+    string ltsSeries;
+    string startVersion;
+    int supportStartUnix;
+    int supportEndUnix;
+    string maintenancePolicy;
+}
+
+pub struct ReleaseProvenance {
+    string schemaVersion;
+    string releaseId;
+    string projectName;
+    string version;
+    string channel;
+    string targetTriple;
+    string sourceRepository;
+    string sourceCommitSha;
+    string sourceRevision;
+    int buildTimestampUnix;
+    string builderToolchain;
+    string buildMode;
+    string artifactName;
+    string artifactSha256;
+    string manifestSha256;
+    string publisherPublicKey;
+    bool hasKeyId;
+    string publisherKeyId;
+    bool hasSignature;
+    string signature;
+    bool isReproducible;
+    bool hasLts;
+    LtsDesignation lts;
+}
+
+pub struct ReleaseRecord {
+    string releaseId;
+    string version;
+    string channel;
+    string targetTriple;
+    string artifactName;
+    string artifactSha256;
+    string manifestSha256;
+    string provenanceSha256;
+    string publisherKey;
+    int publishedAtUnix;
+    string sourceCommitSha;
+    bool isActive;
+    bool rolledBack;
+    bool hasRollbackReason;
+    string rollbackReason;
+    bool hasRolledBackAt;
+    int rolledBackAtUnix;
+    bool hasLts;
+    LtsDesignation lts;
+}
+
+pub struct ReleaseLedger {
+    string schemaVersion;
+    Vec<ReleaseRecord> releases;
+    Vec<string> pointerKeys;
+    Vec<string> pointerVals;
+    bool hasLedgerDigest;
+    string ledgerDigest;
+}
+
+pub func distParseChannel(s: string) -> Result<string, string> {
+    let low = httpAsciiLower(trim(s));
+    if (low == "nightly" || low == "beta" || low == "stable" || low == "lts") {
+        return ok<string, string>(low);
+    }
+    return err<string, string>("Unknown release channel '" + s + "'. Expected: nightly, beta, stable, or lts.");
+}
+
+pub func distCanPromote(fromCh: string, toCh: string) -> bool {
+    return (fromCh == "nightly" && toCh == "beta") ||
+        (fromCh == "beta" && toCh == "stable") ||
+        (fromCh == "stable" && toCh == "lts");
+}
+
+pub func distNewLts(series: string, startVer: string, startUnix: int) -> LtsDesignation {
+    return LtsDesignation {
+        ltsSeries: series,
+        startVersion: startVer,
+        supportStartUnix: startUnix,
+        supportEndUnix: startUnix + 63072000,
+        maintenancePolicy: "Critical security & correctness patches only (zero breaking API/ABI changes)",
+    };
+}
+
+pub func distComputeReleaseId(version: string, channel: string, triple: string, commitSha: string, artSha: string) -> string {
+    let mut buf = vecNew<int>();
+    buf = sha256AppendStr(buf, version);
+    buf = sha256AppendStr(buf, channel);
+    buf = sha256AppendStr(buf, triple);
+    buf = sha256AppendStr(buf, commitSha);
+    buf = sha256AppendStr(buf, artSha);
+    let dig = sha256Digest(buf);
+    let mut shortSha = commitSha;
+    if (len(commitSha) >= 8) { shortSha = slice(commitSha, 0, 8); }
+    return "salivo-" + version + "-" + channel + "-" + triple + "-" + shortSha + "-" + slice(dig, 0, 12);
+}
+
+pub func distProvSelfDigest(p: ReleaseProvenance) -> string {
+    let mut buf = vecNew<int>();
+    buf = sha256AppendStr(buf, p.schemaVersion);
+    buf = sha256AppendStr(buf, p.releaseId);
+    buf = sha256AppendStr(buf, p.projectName);
+    buf = sha256AppendStr(buf, p.version);
+    buf = sha256AppendStr(buf, p.channel);
+    buf = sha256AppendStr(buf, p.targetTriple);
+    buf = sha256AppendStr(buf, p.sourceRepository);
+    buf = sha256AppendStr(buf, p.sourceCommitSha);
+    buf = sha256AppendStr(buf, p.sourceRevision);
+    buf = sha256AppendBe64(buf, p.buildTimestampUnix);
+    buf = sha256AppendStr(buf, p.builderToolchain);
+    buf = sha256AppendStr(buf, p.buildMode);
+    buf = sha256AppendStr(buf, p.artifactName);
+    buf = sha256AppendStr(buf, p.artifactSha256);
+    buf = sha256AppendStr(buf, p.manifestSha256);
+    buf = sha256AppendStr(buf, p.publisherPublicKey);
+    if (p.hasKeyId) { buf = sha256AppendStr(buf, p.publisherKeyId); }
+    let mut rb = 0;
+    if (p.isReproducible) { rb = 1; }
+    buf = push<int>(buf, rb);
+    if (p.hasLts) {
+        buf = sha256AppendStr(buf, p.lts.ltsSeries);
+        buf = sha256AppendStr(buf, p.lts.startVersion);
+        buf = sha256AppendBe64(buf, p.lts.supportStartUnix);
+        buf = sha256AppendBe64(buf, p.lts.supportEndUnix);
+    }
+    return "sha256:" + sha256Digest(buf);
+}
+
+pub func distSignProvenance(p0: ReleaseProvenance, seed: Vec<int>) -> ReleaseProvenance {
+    let mut p = p0;
+    let pk = edPublicFromSeed(seed);
+    let pkHex = edHexEncode(pk);
+    p.publisherPublicKey = pkHex;
+    if (!p.hasKeyId) {
+        let okId = distOfficialKeyId(pkHex);
+        if (okId != "") { p.hasKeyId = true; p.publisherKeyId = okId; }
+    }
+    let dig = distProvSelfDigest(p);
+    p.hasSignature = true;
+    p.signature = edHexEncode(edSign(seed, pk, rcStrBytes(dig)));
+    return p;
+}
+
+pub func distVerifyProvSig(p: ReleaseProvenance, hasCustomKey: bool, customKey: string) -> Result<bool, string> {
+    if (!p.hasSignature) { return err<bool, string>("Provenance record is unsigned (missing cryptographic signature)"); }
+    if (!distIsTrustedPublisher(p.publisherPublicKey, hasCustomKey, customKey)) {
+        return err<bool, string>("Untrusted publisher key '" + p.publisherPublicKey + "' in provenance record.");
+    }
+    let pk = edHexDecode(p.publisherPublicKey, 32, "Invalid Ed25519 publisher public key in provenance")?;
+    let sig = edHexDecode(p.signature, 64, "Invalid Ed25519 signature in provenance")?;
+    if (!edVerifyStrict(pk, rcStrBytes(distProvSelfDigest(p)), sig)) {
+        return err<bool, string>("Provenance cryptographic signature verification failed: signature does not match digest");
+    }
+    return ok<bool, string>(true);
+}
+
+pub func distVerifyProvChain(p: ReleaseProvenance, archPath: string, hasCustomKey: bool, customKey: string) -> Result<bool, string> {
+    let abs = binReadBytes(archPath)?;
+    let compArt = distComputeSha256(abs);
+    if (compArt != p.artifactSha256) {
+        return err<bool, string>("Provenance verification failed: artifact SHA-256 mismatch (expected " + p.artifactSha256 + ", computed " + compArt + ")");
+    }
+    let arch = distLoadFromFile(archPath)?;
+    let _vi = distVerifyIntegrity(arch)?;
+    let manHash = distManifestSelfDigest(arch.manifest);
+    if (manHash != p.manifestSha256) {
+        return err<bool, string>("Provenance verification failed: manifest SHA-256 mismatch (expected " + p.manifestSha256 + ", archive has " + manHash + ")");
+    }
+    let _vs = distManifestVerifySig(arch.manifest, hasCustomKey, customKey, true)?;
+    let _vp = distVerifyProvSig(p, hasCustomKey, customKey)?;
+    if (arch.manifest.hasPublisherKey && httpAsciiLower(arch.manifest.publisherKey) != httpAsciiLower(p.publisherPublicKey)) {
+        return err<bool, string>("Provenance verification failed: publisher key in manifest (" + arch.manifest.publisherKey + ") does not match provenance (" + p.publisherPublicKey + ")");
+    }
+    return ok<bool, string>(true);
+}
+
+func drLtsToJson(l: LtsDesignation) -> string {
+    return "{\"lts_series\":" + jsonString(l.ltsSeries) +
+        ",\"start_version\":" + jsonString(l.startVersion) +
+        ",\"support_start_unix\":" + intstr(l.supportStartUnix) +
+        ",\"support_end_unix\":" + intstr(l.supportEndUnix) +
+        ",\"maintenance_policy\":" + jsonString(l.maintenancePolicy) + "}";
+}
+
+func drLtsFromJson(j: Json) -> LtsDesignation {
+    return LtsDesignation {
+        ltsSeries: jsonStr(jsonGet(j, "lts_series")),
+        startVersion: jsonStr(jsonGet(j, "start_version")),
+        supportStartUnix: jsonInt(jsonGet(j, "support_start_unix")),
+        supportEndUnix: jsonInt(jsonGet(j, "support_end_unix")),
+        maintenancePolicy: jsonStr(jsonGet(j, "maintenance_policy")),
+    };
+}
+
+pub func distProvToJson(p: ReleaseProvenance) -> string {
+    let mut kidJson = "null";
+    if (p.hasKeyId) { kidJson = jsonString(p.publisherKeyId); }
+    let mut reproStr = "false";
+    if (p.isReproducible) { reproStr = "true"; }
+    let mut s = "{\"schema_version\":" + jsonString(p.schemaVersion) +
+        ",\"release_id\":" + jsonString(p.releaseId) +
+        ",\"project_name\":" + jsonString(p.projectName) +
+        ",\"version\":" + jsonString(p.version) +
+        ",\"channel\":" + jsonString(p.channel) +
+        ",\"target_triple\":" + jsonString(p.targetTriple) +
+        ",\"source_repository\":" + jsonString(p.sourceRepository) +
+        ",\"source_commit_sha\":" + jsonString(p.sourceCommitSha) +
+        ",\"source_revision\":" + jsonString(p.sourceRevision) +
+        ",\"build_timestamp_unix\":" + intstr(p.buildTimestampUnix) +
+        ",\"builder_toolchain\":" + jsonString(p.builderToolchain) +
+        ",\"build_mode\":" + jsonString(p.buildMode) +
+        ",\"artifact_name\":" + jsonString(p.artifactName) +
+        ",\"artifact_sha256\":" + jsonString(p.artifactSha256) +
+        ",\"manifest_sha256\":" + jsonString(p.manifestSha256) +
+        ",\"publisher_public_key\":" + jsonString(p.publisherPublicKey) +
+        ",\"publisher_key_id\":" + kidJson;
+    if (p.hasSignature) { s = s + ",\"signature\":" + jsonString(p.signature); }
+    s = s + ",\"is_reproducible\":" + reproStr;
+    if (p.hasLts) { s = s + ",\"lts_info\":" + drLtsToJson(p.lts); }
+    return jsonPretty(s + "}", 2);
+}
+
+pub func distProvFromJson(text: string) -> Result<ReleaseProvenance, string> {
+    let jr = jsonParse(text);
+    if (!jr.is_ok || jr.value.kind != JSON_OBJECT) { return err<ReleaseProvenance, string>("Invalid provenance JSON"); }
+    let j = jr.value;
+    let kv = jsonGet(j, "publisher_key_id");
+    let sv = jsonGet(j, "signature");
+    let lv = jsonGet(j, "lts_info");
+    return ok<ReleaseProvenance, string>(ReleaseProvenance {
+        schemaVersion: jsonStr(jsonGet(j, "schema_version")),
+        releaseId: jsonStr(jsonGet(j, "release_id")),
+        projectName: jsonStr(jsonGet(j, "project_name")),
+        version: jsonStr(jsonGet(j, "version")),
+        channel: jsonStr(jsonGet(j, "channel")),
+        targetTriple: jsonStr(jsonGet(j, "target_triple")),
+        sourceRepository: jsonStr(jsonGet(j, "source_repository")),
+        sourceCommitSha: jsonStr(jsonGet(j, "source_commit_sha")),
+        sourceRevision: jsonStr(jsonGet(j, "source_revision")),
+        buildTimestampUnix: jsonInt(jsonGet(j, "build_timestamp_unix")),
+        builderToolchain: jsonStr(jsonGet(j, "builder_toolchain")),
+        buildMode: jsonStr(jsonGet(j, "build_mode")),
+        artifactName: jsonStr(jsonGet(j, "artifact_name")),
+        artifactSha256: jsonStr(jsonGet(j, "artifact_sha256")),
+        manifestSha256: jsonStr(jsonGet(j, "manifest_sha256")),
+        publisherPublicKey: jsonStr(jsonGet(j, "publisher_public_key")),
+        hasKeyId: kv.kind == JSON_STRING, publisherKeyId: jsonStr(kv),
+        hasSignature: sv.kind == JSON_STRING, signature: jsonStr(sv),
+        isReproducible: jsonBool(jsonGet(j, "is_reproducible")),
+        hasLts: lv.kind == JSON_OBJECT, lts: drLtsFromJson(lv),
+    });
+}
+
+pub func distLedgerPath(root: string) -> string {
+    return projNativeJoin(root, "releases_ledger.json");
+}
+
+pub func distLedgerDigest(l: ReleaseLedger) -> string {
+    let mut buf = vecNew<int>();
+    buf = sha256AppendStr(buf, l.schemaVersion);
+    let np = veclen<string>(l.pointerKeys);
+    let mut order = vecNew<int>();
+    for (let mut i = 0; i < np; i = i + 1) { order = push<int>(order, i); }
+    for (let mut i = 1; i < np; i = i + 1) {
+        let k = get<int>(order, i);
+        let kp = get<string>(l.pointerKeys, k);
+        let mut j = i - 1;
+        while (j >= 0 && projStrLt(kp, get<string>(l.pointerKeys, get<int>(order, j)))) {
+            set<int>(order, j + 1, get<int>(order, j));
+            j = j - 1;
+        }
+        set<int>(order, j + 1, k);
+    }
+    for (let mut i = 0; i < np; i = i + 1) {
+        let idx = get<int>(order, i);
+        buf = sha256AppendStr(buf, get<string>(l.pointerKeys, idx));
+        buf = sha256AppendStr(buf, get<string>(l.pointerVals, idx));
+    }
+    for (let mut i = 0; i < veclen<ReleaseRecord>(l.releases); i = i + 1) {
+        let r = get<ReleaseRecord>(l.releases, i);
+        buf = sha256AppendStr(buf, r.releaseId);
+        buf = sha256AppendStr(buf, r.version);
+        buf = sha256AppendStr(buf, r.channel);
+        buf = sha256AppendStr(buf, r.targetTriple);
+        buf = sha256AppendStr(buf, r.artifactName);
+        buf = sha256AppendStr(buf, r.artifactSha256);
+        buf = sha256AppendStr(buf, r.manifestSha256);
+        buf = sha256AppendStr(buf, r.provenanceSha256);
+        buf = sha256AppendStr(buf, r.publisherKey);
+        buf = sha256AppendBe64(buf, r.publishedAtUnix);
+        buf = sha256AppendStr(buf, r.sourceCommitSha);
+        let mut ba = 0; if (r.isActive) { ba = 1; }
+        let mut br = 0; if (r.rolledBack) { br = 1; }
+        buf = push<int>(buf, ba); buf = push<int>(buf, br);
+        if (r.hasRollbackReason) { buf = sha256AppendStr(buf, "rollback_reason:"); buf = sha256AppendStr(buf, r.rollbackReason); }
+        else { buf = sha256AppendStr(buf, "no_rollback_reason"); }
+        if (r.hasRolledBackAt) { buf = sha256AppendBe64(buf, r.rolledBackAtUnix); }
+        else { buf = sha256AppendBe64(buf, 0); }
+        if (r.hasLts) {
+            buf = sha256AppendStr(buf, "lts:true");
+            buf = sha256AppendStr(buf, r.lts.ltsSeries);
+            buf = sha256AppendStr(buf, r.lts.startVersion);
+            buf = sha256AppendBe64(buf, r.lts.supportStartUnix);
+            buf = sha256AppendBe64(buf, r.lts.supportEndUnix);
+            buf = sha256AppendStr(buf, r.lts.maintenancePolicy);
+        } else {
+            buf = sha256AppendStr(buf, "lts:false");
+        }
+    }
+    return "sha256:" + sha256Digest(buf);
+}
+
+global let mut drTmpSeq: int = 0;
+
+func drTmpId() -> string {
+    drTmpSeq = drTmpSeq + 1;
+    return intstr(drTmpSeq) + "_" + intstr(epoch());
+}
+
+pub func distLedgerLockAcquire(ledgerPath: string) -> Result<string, string> {
+    let par = parent(ledgerPath);
+    if (par != "" && par != ".") {
+        if (!tmplMkdirAll(par)) {
+            return err<string, string>("Failed to prepare ledger lock directory parent " + par);
+        }
+    }
+    let lockFile = ledgerPath + ".lock";
+    let startMs = epoch();
+    while (true) {
+        // Use C11 fopen("wx") (O_CREAT|O_EXCL on Unix, CREATE_NEW on Windows) for atomic exclusivity:
+        // salivo_c_dir_create (mkdir) returns 0 on EEXIST/ERROR_ALREADY_EXISTS and std.fs::mkdir shadows std.io::mkdir (B8).
+        let tok = drTmpId();
+        if (binCreateExclusiveStr(lockFile, intstr(epoch()) + ":" + tok)) {
+            return ok<string, string>(lockFile);
+        }
+        let rr = readStr(lockFile);
+        if (rr.is_ok && len(trim(rr.value)) > 0) {
+            let s = trim(rr.value);
+            let col = findFrom(s, ":", 0);
+            let mut tsStr = s;
+            if (col >= 0) { tsStr = slice(s, 0, col); }
+            let mut ts = 0;
+            let mut okDig = len(tsStr) > 0;
+            for (let mut i = 0; i < len(tsStr); i = i + 1) {
+                let b = byteAtUnchecked(tsStr, i);
+                if (!isDigit(b)) { okDig = false; break; }
+                ts = ts * 10 + (b - 48);
+            }
+            if (okDig && ts > 0 && (epoch() - ts) > 60000) {
+                let _rml = removeFile(lockFile);
+                continue;
+            }
+        }
+        if ((epoch() - startMs) >= 10000) {
+            return err<string, string>("Timed out acquiring release ledger lock at '" + lockFile + "'");
+        }
+        sleep(50);
+    }
+    return ok<string, string>(lockFile);
+}
+
+pub func distLedgerLockRelease(lockFile: string) {
+    if (lockFile == "") { return; }
+    if (pathExists(lockFile)) { let _rm = removeFile(lockFile); }
+}
+
+func distLedgerParseJsonObj(j: Json) -> Result<ReleaseLedger, string> {
+    let mut rels = vecNew<ReleaseRecord>();
+    let items = jsonItems(jsonGet(j, "releases"));
+    for (let mut i = 0; i < veclen<Json>(items); i = i + 1) {
+        let x = get<Json>(items, i);
+        let rrv = jsonGet(x, "rollback_reason");
+        let rtv = jsonGet(x, "rolled_back_at_unix");
+        let lv = jsonGet(x, "lts_info");
+        rels = push<ReleaseRecord>(rels, ReleaseRecord {
+            releaseId: jsonStr(jsonGet(x, "release_id")),
+            version: jsonStr(jsonGet(x, "version")),
+            channel: jsonStr(jsonGet(x, "channel")),
+            targetTriple: jsonStr(jsonGet(x, "target_triple")),
+            artifactName: jsonStr(jsonGet(x, "artifact_name")),
+            artifactSha256: jsonStr(jsonGet(x, "artifact_sha256")),
+            manifestSha256: jsonStr(jsonGet(x, "manifest_sha256")),
+            provenanceSha256: jsonStr(jsonGet(x, "provenance_sha256")),
+            publisherKey: jsonStr(jsonGet(x, "publisher_key")),
+            publishedAtUnix: jsonInt(jsonGet(x, "published_at_unix")),
+            sourceCommitSha: jsonStr(jsonGet(x, "source_commit_sha")),
+            isActive: jsonBool(jsonGet(x, "is_active")),
+            rolledBack: jsonBool(jsonGet(x, "rolled_back")),
+            hasRollbackReason: rrv.kind == JSON_STRING, rollbackReason: jsonStr(rrv),
+            hasRolledBackAt: rtv.kind == JSON_NUMBER, rolledBackAtUnix: jsonInt(rtv),
+            hasLts: lv.kind == JSON_OBJECT, lts: drLtsFromJson(lv),
+        });
+    }
+    let mut pk = vecNew<string>(); let mut pv = vecNew<string>();
+    let cp = jsonGet(j, "channel_pointers");
+    if (cp.kind == JSON_OBJECT) {
+        let keys = jsonKeys(cp);
+        for (let mut i = 0; i < veclen<string>(keys); i = i + 1) {
+            let k = get<string>(keys, i);
+            pk = push<string>(pk, k); pv = push<string>(pv, jsonStr(jsonGet(cp, k)));
+        }
+    }
+    let ldv = jsonGet(j, "ledger_digest");
+    let ledger = ReleaseLedger {
+        schemaVersion: jsonStr(jsonGet(j, "schema_version")),
+        releases: rels, pointerKeys: pk, pointerVals: pv,
+        hasLedgerDigest: ldv.kind == JSON_STRING, ledgerDigest: jsonStr(ldv),
+    };
+    if (ledger.hasLedgerDigest) {
+        let comp = distLedgerDigest(ledger);
+        if (comp != ledger.ledgerDigest) {
+            return err<ReleaseLedger, string>("Release ledger cryptographic integrity check failed: expected digest '" + ledger.ledgerDigest + "', computed '" + comp + "'.");
+        }
+    }
+    return ok<ReleaseLedger, string>(ledger);
+}
+
+pub func distLedgerLoad(path: string) -> Result<ReleaseLedger, string> {
+    let bkpPath = path + ".bkp";
+    if (!pathExists(path)) {
+        if (pathExists(bkpPath)) {
+            let br = readStr(bkpPath);
+            if (!br.is_ok) { return err<ReleaseLedger, string>("Failed to read release ledger backup " + bkpPath); }
+            let bjr = jsonParse(br.value);
+            if (!bjr.is_ok || bjr.value.kind != JSON_OBJECT) { return err<ReleaseLedger, string>("Failed to parse release ledger backup '" + bkpPath + "'"); }
+            return distLedgerParseJsonObj(bjr.value);
+        }
+        return ok<ReleaseLedger, string>(ReleaseLedger {
+            schemaVersion: "salivo.ledger.v1",
+            releases: vecNew<ReleaseRecord>(), pointerKeys: vecNew<string>(), pointerVals: vecNew<string>(),
+            hasLedgerDigest: false, ledgerDigest: "",
+        });
+    }
+    let rr = readStr(path);
+    if (!rr.is_ok) { return err<ReleaseLedger, string>("Failed to read release ledger " + path); }
+    let jr = jsonParse(rr.value);
+    if (!jr.is_ok || jr.value.kind != JSON_OBJECT) {
+        if (pathExists(bkpPath)) {
+            let br = readStr(bkpPath);
+            if (!br.is_ok) { return err<ReleaseLedger, string>("Failed to read release ledger backup " + bkpPath); }
+            let bjr = jsonParse(br.value);
+            if (bjr.is_ok && bjr.value.kind == JSON_OBJECT) {
+                return distLedgerParseJsonObj(bjr.value);
+            }
+        }
+        return err<ReleaseLedger, string>("Failed to parse release ledger '" + path + "'");
+    }
+    return distLedgerParseJsonObj(jr.value);
+}
+
+pub func distLedgerSave(l0: ReleaseLedger, path: string) -> Result<bool, string> {
+    let par = parent(path);
+    if (par != "" && par != ".") {
+        if (!tmplMkdirAll(par)) {
+            return err<bool, string>("Failed to create release ledger directory " + par);
+        }
+    }
+    let mut l = l0;
+    let dig = distLedgerDigest(l);
+    l.hasLedgerDigest = true; l.ledgerDigest = dig;
+    let mut ra = "[";
+    for (let mut i = 0; i < veclen<ReleaseRecord>(l.releases); i = i + 1) {
+        if (i > 0) { ra = ra + ","; }
+        let r = get<ReleaseRecord>(l.releases, i);
+        let mut act = "false"; if (r.isActive) { act = "true"; }
+        let mut rb = "false"; if (r.rolledBack) { rb = "true"; }
+        let mut rrJ = "null"; if (r.hasRollbackReason) { rrJ = jsonString(r.rollbackReason); }
+        let mut rtJ = "null"; if (r.hasRolledBackAt) { rtJ = intstr(r.rolledBackAtUnix); }
+        let mut ltJ = "null"; if (r.hasLts) { ltJ = drLtsToJson(r.lts); }
+        ra = ra + "{\"release_id\":" + jsonString(r.releaseId) +
+            ",\"version\":" + jsonString(r.version) + ",\"channel\":" + jsonString(r.channel) +
+            ",\"target_triple\":" + jsonString(r.targetTriple) + ",\"artifact_name\":" + jsonString(r.artifactName) +
+            ",\"artifact_sha256\":" + jsonString(r.artifactSha256) + ",\"manifest_sha256\":" + jsonString(r.manifestSha256) +
+            ",\"provenance_sha256\":" + jsonString(r.provenanceSha256) + ",\"publisher_key\":" + jsonString(r.publisherKey) +
+            ",\"published_at_unix\":" + intstr(r.publishedAtUnix) + ",\"source_commit_sha\":" + jsonString(r.sourceCommitSha) +
+            ",\"is_active\":" + act + ",\"rolled_back\":" + rb +
+            ",\"rollback_reason\":" + rrJ + ",\"rolled_back_at_unix\":" + rtJ + ",\"lts_info\":" + ltJ + "}";
+    }
+    ra = ra + "]";
+    let mut cps = "{";
+    for (let mut i = 0; i < veclen<string>(l.pointerKeys); i = i + 1) {
+        if (i > 0) { cps = cps + ","; }
+        cps = cps + jsonString(get<string>(l.pointerKeys, i)) + ":" + jsonString(get<string>(l.pointerVals, i));
+    }
+    cps = cps + "}";
+    let txt = jsonPretty("{\"schema_version\":" + jsonString(l.schemaVersion) +
+        ",\"ledger_digest\":" + jsonString(l.ledgerDigest) +
+        ",\"channel_pointers\":" + cps +
+        ",\"releases\":" + ra + "}", 2);
+    let tmpPath = path + ".tmp." + drTmpId();
+    let wt = writeStr(tmpPath, txt);
+    if (!wt.is_ok) {
+        if (pathExists(tmpPath)) { let _rmt = removeFile(tmpPath); }
+        return err<bool, string>("Failed to write temporary release ledger at " + tmpPath);
+    }
+    if (pathExists(path)) {
+        let prevR = readStr(path);
+        if (!prevR.is_ok) {
+            let _rmt = removeFile(tmpPath);
+            return err<bool, string>("Failed to read existing release ledger for backup: " + path);
+        }
+        let wb = writeStr(path + ".bkp", prevR.value);
+        if (!wb.is_ok) {
+            let _rmt = removeFile(tmpPath);
+            return err<bool, string>("Failed to write release ledger backup at " + path + ".bkp");
+        }
+    }
+    let rn = rename(tmpPath, path);
+    if (rn != 0) {
+        if (pathExists(tmpPath)) { let _rmt = removeFile(tmpPath); }
+        return err<bool, string>("Failed to rename temporary release ledger to " + path);
+    }
+    return ok<bool, string>(true);
+}
+
+pub func distLedgerSetPtr(l0: ReleaseLedger, key: string, val: string) -> ReleaseLedger {
+    let mut l = l0;
+    let mut nk = vecNew<string>(); let mut nv = vecNew<string>();
+    let mut replaced = false;
+    for (let mut i = 0; i < veclen<string>(l.pointerKeys); i = i + 1) {
+        let k = get<string>(l.pointerKeys, i);
+        if (k == key) { nk = push<string>(nk, k); nv = push<string>(nv, val); replaced = true; }
+        else { nk = push<string>(nk, k); nv = push<string>(nv, get<string>(l.pointerVals, i)); }
+    }
+    if (!replaced) { nk = push<string>(nk, key); nv = push<string>(nv, val); }
+    l.pointerKeys = nk; l.pointerVals = nv;
+    return l;
+}
+
+pub func distLedgerRemovePtr(l0: ReleaseLedger, key: string) -> ReleaseLedger {
+    let mut l = l0;
+    let mut nk = vecNew<string>(); let mut nv = vecNew<string>();
+    for (let mut i = 0; i < veclen<string>(l.pointerKeys); i = i + 1) {
+        let k = get<string>(l.pointerKeys, i);
+        if (k != key) { nk = push<string>(nk, k); nv = push<string>(nv, get<string>(l.pointerVals, i)); }
+    }
+    l.pointerKeys = nk; l.pointerVals = nv;
+    return l;
+}
+
+pub func distLedgerPublish(l0: ReleaseLedger, rec0: ReleaseRecord) -> Result<ReleaseLedger, string> {
+    let mut l = l0;
+    for (let mut i = 0; i < veclen<ReleaseRecord>(l.releases); i = i + 1) {
+        let ex = get<ReleaseRecord>(l.releases, i);
+        if (ex.releaseId == rec0.releaseId || (ex.version == rec0.version && ex.channel == rec0.channel && ex.targetTriple == rec0.targetTriple)) {
+            if (ex.artifactSha256 != rec0.artifactSha256 || ex.manifestSha256 != rec0.manifestSha256 || ex.sourceCommitSha != rec0.sourceCommitSha) {
+                return err<ReleaseLedger, string>("Release mutation rejected: release '" + rec0.version + "/" + rec0.channel + "' for target '" + rec0.targetTriple + "' already exists with different digests");
+            }
+            return ok<ReleaseLedger, string>(l);
+        }
+    }
+    let mut next = vecNew<ReleaseRecord>();
+    for (let mut i = 0; i < veclen<ReleaseRecord>(l.releases); i = i + 1) {
+        let mut ex = get<ReleaseRecord>(l.releases, i);
+        if (ex.channel == rec0.channel && ex.targetTriple == rec0.targetTriple) { ex.isActive = false; }
+        next = push<ReleaseRecord>(next, ex);
+    }
+    let mut rec = rec0;
+    rec.isActive = true; rec.rolledBack = false;
+    next = push<ReleaseRecord>(next, rec);
+    l.releases = next;
+    l = distLedgerSetPtr(l, rec.channel + ":" + rec.targetTriple, rec.releaseId);
+    return ok<ReleaseLedger, string>(l);
+}

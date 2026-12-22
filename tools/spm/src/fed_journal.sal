@@ -1,0 +1,583 @@
+module spm.fed_journal;
+
+><salivo.std.core::{Result, ok, err};
+><salivo.std.collections::{Vec, vecNew, push, get, veclen};
+><salivo.std.convert::{intstr};
+><salivo.std.fs::{pathExists, dirExists, rename, removeFile};
+><salivo.std.io::{readStr, writeStr};
+><salivo.std.json::{
+    Json, jsonParse, jsonGet, jsonStr, jsonInt, jsonItems, jsonString, jsonPretty, jsonMinify,
+    jsonRaw, jsonSet, JSON_MISSING, JSON_NULL, JSON_OBJECT, JSON_ARRAY, JSON_STRING, JSON_NUMBER
+};
+><salivo.std.text::{findFrom, byteAtUnchecked, isDigit};
+><salivo.std.time::{epoch};
+><spm.archive::{ArchiveEntry, archValidateRelPath, archFromRawFiles};
+><spm.ed25519::{edGenerateSeed, edPublicFromSeed, edSign, edVerifyStrict, edHexEncode, edHexDecode};
+><spm.http_client::{httpRequest};
+><spm.manifest::{validatePackageName};
+><spm.reg_srv_store::{
+    rsUnixSecs, rsStrBytes, rsOptStr, rsOptInt, rsOptBool, rsAtomicWriteText, rsAtomicWritePrivateText, rsSaveOwnersMap
+};
+><spm.semver::{semverParse};
+><spm.sha256::{sha256Digest, sha256AppendBe64, sha256AppendStr};
+><spm.templates::{projNativeJoin, projIsFile, tmplMkdirAll};
+
+const ZERO_DIGEST = "sha256:0000000000000000000000000000000000000000000000000000000000000000";
+
+func fedCopyToBackup(srcPath: string) -> Result<bool, string> {
+    if (!pathExists(srcPath)) { return ok<bool, string>(true); }
+    let rr = readStr(srcPath);
+    if (!rr.is_ok) { return err<bool, string>("Failed to read " + srcPath + " for backup"); }
+    return rsAtomicWriteText(srcPath + ".bkp", rr.value);
+}
+
+func fedAtomicSaveWithBkp(path: string, content: string) -> Result<bool, string> {
+    let _bk = fedCopyToBackup(path)?;
+    return rsAtomicWriteText(path, content);
+}
+
+func fedReadWithBkp(path: string) -> Result<string, string> {
+    if (pathExists(path)) {
+        let rr = readStr(path);
+        if (rr.is_ok) {
+            let jr = jsonParse(rr.value);
+            if (jr.is_ok && jr.value.kind == JSON_OBJECT) { return ok<string, string>(rr.value); }
+        }
+        let bkp = path + ".bkp";
+        if (pathExists(bkp)) {
+            let br = readStr(bkp);
+            if (br.is_ok) {
+                let bjr = jsonParse(br.value);
+                if (bjr.is_ok && bjr.value.kind == JSON_OBJECT) { return ok<string, string>(br.value); }
+            }
+        }
+        return err<string, string>("Corrupted JSON state at " + path);
+    }
+    let bkp = path + ".bkp";
+    if (pathExists(bkp)) {
+        let br = readStr(bkp);
+        if (br.is_ok) {
+            let bjr = jsonParse(br.value);
+            if (bjr.is_ok && bjr.value.kind == JSON_OBJECT) { return ok<string, string>(br.value); }
+        }
+        return err<string, string>("Corrupted JSON backup at " + bkp);
+    }
+    return ok<string, string>("");
+}
+
+pub func fedLoadOrCreateSeed(dbDir: string, createIfMissing: bool) -> Result<Vec<int>, string> {
+    let keyFile = projNativeJoin(dbDir, "federation_key.json");
+    if (pathExists(keyFile)) {
+        let rr = readStr(keyFile);
+        if (!rr.is_ok) { return err<Vec<int>, string>("Failed to read federation_key.json"); }
+        let jr = jsonParse(rr.value);
+        if (!jr.is_ok || jr.value.kind != JSON_STRING) {
+            return err<Vec<int>, string>("Corrupted federation_key.json");
+        }
+        return edHexDecode(jsonStr(jr.value), 32, "federation secret key");
+    }
+    if (!createIfMissing) {
+        return err<Vec<int>, string>("Missing federation_key.json");
+    }
+    if (!tmplMkdirAll(dbDir)) { return err<Vec<int>, string>("Cannot create registry db dir"); }
+    let seed = edGenerateSeed()?;
+    let _wr = rsAtomicWritePrivateText(keyFile, jsonString(edHexEncode(seed)))?;
+    return ok<Vec<int>, string>(seed);
+}
+
+pub func fedIdentityJson(dbDir: string, endpointUrl: string) -> Result<string, string> {
+    let idFile = projNativeJoin(dbDir, "registry_identity.json");
+    if (pathExists(idFile)) {
+        let rr = readStr(idFile);
+        if (!rr.is_ok) { return err<string, string>("Failed to read registry_identity.json"); }
+        let jr = jsonParse(rr.value);
+        if (!jr.is_ok || jr.value.kind != JSON_OBJECT) {
+            return err<string, string>("Corrupted registry identity file at '" + idFile + "'");
+        }
+        let regId = rsOptStr(jr.value, "registry_id", "");
+        let pk = rsOptStr(jr.value, "public_key", "");
+        let ep = rsOptStr(jr.value, "endpoint_url", "");
+        if (regId == "" || pk == "" || ep == "") {
+            return err<string, string>("Corrupted registry identity file at '" + idFile + "'");
+        }
+        return ok<string, string>(jsonMinify(rr.value));
+    }
+    let seed = fedLoadOrCreateSeed(dbDir, true)?;
+    let pubHex = edHexEncode(edPublicFromSeed(seed));
+    let mut epUrl = endpointUrl;
+    if (epUrl == "") { epUrl = "http://127.0.0.1:8090"; }
+    let obj = "{\"registry_id\":\"salivo-reg-primary\",\"public_key\":" + jsonString(pubHex) +
+        ",\"endpoint_url\":" + jsonString(epUrl) +
+        ",\"role\":\"Authoritative\",\"protocol_version\":\"salivo.federation.v1\",\"region\":\"default\"," +
+        "\"capabilities\":[\"packages\",\"releases\",\"advisories\",\"incremental_sync\",\"merkle_journal\",\"single_flight_download\"]}";
+    if (!tmplMkdirAll(dbDir)) {
+        return err<string, string>("Failed to write registry identity file: cannot create db dir");
+    }
+    let _wr = rsAtomicWritePrivateText(idFile, jsonPretty(obj, 2))?;
+    return ok<string, string>(obj);
+}
+
+pub func fedEventCanonicalHex(seq: int, eventId: string, prevDigest: string, ts: int, sourceRegId: string, compactPayload: string) -> string {
+    let mut buf = vecNew<int>();
+    buf = sha256AppendBe64(buf, seq);
+    buf = sha256AppendStr(buf, eventId);
+    buf = sha256AppendStr(buf, prevDigest);
+    buf = sha256AppendBe64(buf, ts);
+    buf = sha256AppendStr(buf, sourceRegId);
+    buf = sha256AppendStr(buf, compactPayload);
+    return sha256Digest(buf);
+}
+
+pub func fedEventSelfDigest(canonHex: string, hasSig: bool, sigHex: string) -> string {
+    let mut buf = sha256AppendStr(vecNew<int>(), canonHex);
+    if (hasSig) { buf = sha256AppendStr(buf, sigHex); }
+    return "sha256:" + sha256Digest(buf);
+}
+
+func fedJsonFieldOr(obj: Json, key: string, fallbackJson: string) -> string {
+    let v = jsonGet(obj, key);
+    if (v.kind == JSON_MISSING) { return fallbackJson; }
+    return jsonMinify(jsonRaw(v));
+}
+
+func fedHasVal(obj: Json, key: string) -> bool {
+    let v = jsonGet(obj, key);
+    return v.kind != JSON_MISSING && v.kind != JSON_NULL;
+}
+
+func fedCanonicalAttestationJson(sa: Json) -> string {
+    let att = jsonGet(sa, "attestation");
+    let prov = jsonGet(att, "provenance");
+    let provStr = "{\"source_repo\":" + fedJsonFieldOr(prov, "source_repo", "\"\"") +
+        ",\"source_rev\":" + fedJsonFieldOr(prov, "source_rev", "\"\"") +
+        ",\"builder\":" + fedJsonFieldOr(prov, "builder", "\"\"") +
+        ",\"build_command\":" + fedJsonFieldOr(prov, "build_command", "\"\"") +
+        ",\"reproducible\":" + fedJsonFieldOr(prov, "reproducible", "false") + "}";
+    let attStr = "{\"name\":" + fedJsonFieldOr(att, "name", "\"\"") +
+        ",\"version\":" + fedJsonFieldOr(att, "version", "\"\"") +
+        ",\"publisher\":" + fedJsonFieldOr(att, "publisher", "\"\"") +
+        ",\"key_id\":" + fedJsonFieldOr(att, "key_id", "\"\"") +
+        ",\"algorithm\":" + fedJsonFieldOr(att, "algorithm", "\"\"") +
+        ",\"target\":" + fedJsonFieldOr(att, "target", "\"\"") +
+        ",\"artifact_kind\":" + fedJsonFieldOr(att, "artifact_kind", "\"\"") +
+        ",\"artifact_digest\":" + fedJsonFieldOr(att, "artifact_digest", "\"\"") +
+        ",\"registry\":" + fedJsonFieldOr(att, "registry", "\"\"") +
+        ",\"provenance\":" + provStr +
+        ",\"dependencies\":" + fedJsonFieldOr(att, "dependencies", "{}") + "}";
+    return "{\"attestation\":" + attStr + ",\"signature\":" + fedJsonFieldOr(sa, "signature", "\"\"") + "}";
+}
+
+// Reconstructs Rust serde_json struct-declaration field order when an upstream registry serves sorted JSON keys.
+func fedCanonicalRustPayloadJson(payload: Json) -> string {
+    let pubJ = jsonGet(payload, "PackagePublished");
+    if (pubJ.kind == JSON_OBJECT) {
+        let meta = jsonGet(pubJ, "metadata");
+        let mut ms = "{\"name\":" + fedJsonFieldOr(meta, "name", "\"\"") +
+            ",\"version\":" + fedJsonFieldOr(meta, "version", "\"\"") +
+            ",\"description\":" + fedJsonFieldOr(meta, "description", "\"\"") +
+            ",\"authors\":" + fedJsonFieldOr(meta, "authors", "[]") +
+            ",\"license\":" + fedJsonFieldOr(meta, "license", "\"MIT\"") +
+            ",\"checksum\":" + fedJsonFieldOr(meta, "checksum", "\"\"") +
+            ",\"signature_hex\":" + fedJsonFieldOr(meta, "signature_hex", "\"\"") +
+            ",\"publisher_pubkey_hex\":" + fedJsonFieldOr(meta, "publisher_pubkey_hex", "\"\"") +
+            ",\"publisher_identity\":" + fedJsonFieldOr(meta, "publisher_identity", "\"\"") +
+            ",\"published_at\":" + fedJsonFieldOr(meta, "published_at", "0") +
+            ",\"is_yanked\":" + fedJsonFieldOr(meta, "is_yanked", "false") +
+            ",\"dependencies\":" + fedJsonFieldOr(meta, "dependencies", "{}");
+        if (fedHasVal(meta, "deprecation")) {
+            ms = ms + ",\"deprecation\":" + fedJsonFieldOr(meta, "deprecation", "null");
+        }
+        ms = ms + ",\"api_stability\":" + fedJsonFieldOr(meta, "api_stability", "\"Stable\"");
+        if (fedHasVal(meta, "abi_metadata")) {
+            ms = ms + ",\"abi_metadata\":" + fedJsonFieldOr(meta, "abi_metadata", "null");
+        }
+        if (fedHasVal(meta, "attestation")) {
+            ms = ms + ",\"attestation\":" + fedCanonicalAttestationJson(jsonGet(meta, "attestation"));
+        }
+        ms = ms + "}";
+        return "{\"PackagePublished\":{\"metadata\":" + ms +
+            ",\"archive_checksum\":" + fedJsonFieldOr(pubJ, "archive_checksum", "\"\"") +
+            ",\"archive_size\":" + fedJsonFieldOr(pubJ, "archive_size", "0") +
+            ",\"archive_url\":" + fedJsonFieldOr(pubJ, "archive_url", "\"\"") + "}}";
+    }
+    let yJ = jsonGet(payload, "PackageYanked");
+    if (yJ.kind == JSON_OBJECT) {
+        return "{\"PackageYanked\":{\"name\":" + fedJsonFieldOr(yJ, "name", "\"\"") +
+            ",\"version\":" + fedJsonFieldOr(yJ, "version", "\"\"") +
+            ",\"reason\":" + fedJsonFieldOr(yJ, "reason", "\"\"") + "}}";
+    }
+    let uyJ = jsonGet(payload, "PackageUnyanked");
+    if (uyJ.kind == JSON_OBJECT) {
+        return "{\"PackageUnyanked\":{\"name\":" + fedJsonFieldOr(uyJ, "name", "\"\"") +
+            ",\"version\":" + fedJsonFieldOr(uyJ, "version", "\"\"") + "}}";
+    }
+    let udJ = jsonGet(payload, "PackageUndeprecated");
+    if (udJ.kind == JSON_OBJECT) {
+        return "{\"PackageUndeprecated\":{\"name\":" + fedJsonFieldOr(udJ, "name", "\"\"") +
+            ",\"version\":" + fedJsonFieldOr(udJ, "version", "\"\"") + "}}";
+    }
+    let otJ = jsonGet(payload, "OwnershipTransferred");
+    if (otJ.kind == JSON_OBJECT) {
+        return "{\"OwnershipTransferred\":{\"name\":" + fedJsonFieldOr(otJ, "name", "\"\"") +
+            ",\"owners\":" + fedJsonFieldOr(otJ, "owners", "[]") +
+            ",\"maintainers\":" + fedJsonFieldOr(otJ, "maintainers", "[]") + "}}";
+    }
+    return "";
+}
+
+func fedVerifyEventSig(ev: Json, authPubHex: string) -> Result<string, string> {
+    let seq = rsOptInt(ev, "sequence_id", 0);
+    let sigJ = jsonGet(ev, "signature");
+    if (sigJ.kind != JSON_STRING || jsonStr(sigJ) == "") {
+        return err<string, string>("Replication event #" + intstr(seq) + " is unsigned");
+    }
+    let sigHex = jsonStr(sigJ);
+    let pkR = edHexDecode(authPubHex, 32, "authoritative public key");
+    if (!pkR.is_ok) { return err<string, string>("Invalid authoritative public key: " + pkR.error); }
+    let sigR = edHexDecode(sigHex, 64, "event signature");
+    if (!sigR.is_ok) { return err<string, string>("Invalid event signature hex: " + sigR.error); }
+    let payloadJ = jsonGet(ev, "payload");
+    if (payloadJ.kind != JSON_OBJECT) {
+        return err<string, string>("Replication event #" + intstr(seq) + " has invalid payload");
+    }
+    let evId = rsOptStr(ev, "event_id", "");
+    let prevDig = rsOptStr(ev, "prev_digest", "");
+    let ts = rsOptInt(ev, "timestamp_unix", 0);
+    let srcReg = rsOptStr(ev, "source_registry_id", "");
+    let wireCanon = fedEventCanonicalHex(seq, evId, prevDig, ts, srcReg, jsonMinify(jsonRaw(payloadJ)));
+    if (edVerifyStrict(pkR.value, rsStrBytes(wireCanon), sigR.value)) {
+        return ok<string, string>(fedEventSelfDigest(wireCanon, true, sigHex));
+    }
+    let rustPayload = fedCanonicalRustPayloadJson(payloadJ);
+    if (rustPayload != "") {
+        let rustCanon = fedEventCanonicalHex(seq, evId, prevDig, ts, srcReg, rustPayload);
+        if (edVerifyStrict(pkR.value, rsStrBytes(rustCanon), sigR.value)) {
+            return ok<string, string>(fedEventSelfDigest(rustCanon, true, sigHex));
+        }
+    }
+    return err<string, string>("Replication event #" + intstr(seq) + " cryptographic signature verification failed against authoritative key");
+}
+
+func fedLoadJournalJson(dbDir: string) -> Result<Json, string> {
+    let jPath = projNativeJoin(dbDir, "federation_journal.json");
+    let raw = fedReadWithBkp(jPath)?;
+    if (raw == "") {
+        let defJ = "{\"schema_version\":\"salivo.replication_journal.v1\",\"authoritative_registry_id\":\"default-authority\",\"latest_sequence\":0,\"latest_digest\":" +
+            jsonString(ZERO_DIGEST) + ",\"events\":[]}";
+        return ok<Json, string>(jsonParse(defJ).value);
+    }
+    return jsonParse(raw);
+}
+
+pub func fedAppendPayload(dbDir: string, compactPayload: string) -> Result<bool, string> {
+    if (!tmplMkdirAll(dbDir)) { return err<bool, string>("Cannot create registry db dir"); }
+    let seed = fedLoadOrCreateSeed(dbDir, true)?;
+    let pk = edPublicFromSeed(seed);
+    let j = fedLoadJournalJson(dbDir)?;
+    let schema = rsOptStr(j, "schema_version", "salivo.replication_journal.v1");
+    let regId = rsOptStr(j, "authoritative_registry_id", "default-authority");
+    let prevSeq = rsOptInt(j, "latest_sequence", 0);
+    let prevDigest = rsOptStr(j, "latest_digest", ZERO_DIGEST);
+    let evs = jsonItems(jsonGet(j, "events"));
+    let seq = prevSeq + 1;
+    let ts = rsUnixSecs();
+    let eventId = "evt-" + intstr(seq) + "-" + intstr(epoch());
+    let canonHex = fedEventCanonicalHex(seq, eventId, prevDigest, ts, regId, compactPayload);
+    let sigHex = edHexEncode(edSign(seed, pk, rsStrBytes(canonHex)));
+    let digest = fedEventSelfDigest(canonHex, true, sigHex);
+
+    let newEv = "{\"sequence_id\":" + intstr(seq) +
+        ",\"event_id\":" + jsonString(eventId) +
+        ",\"prev_digest\":" + jsonString(prevDigest) +
+        ",\"timestamp_unix\":" + intstr(ts) +
+        ",\"source_registry_id\":" + jsonString(regId) +
+        ",\"payload\":" + compactPayload +
+        ",\"signature\":" + jsonString(sigHex) + "}";
+
+    let mut arr = "[";
+    for (let mut i = 0; i < veclen<Json>(evs); i = i + 1) {
+        if (i > 0) { arr = arr + ","; }
+        arr = arr + jsonRaw(get<Json>(evs, i));
+    }
+    if (veclen<Json>(evs) > 0) { arr = arr + ","; }
+    arr = arr + newEv + "]";
+
+    let out = "{\"schema_version\":" + jsonString(schema) +
+        ",\"authoritative_registry_id\":" + jsonString(regId) +
+        ",\"latest_sequence\":" + intstr(seq) +
+        ",\"latest_digest\":" + jsonString(digest) +
+        ",\"events\":" + arr + "}";
+    return fedAtomicSaveWithBkp(projNativeJoin(dbDir, "federation_journal.json"), jsonPretty(out, 2));
+}
+
+pub func fedSyncJson(dbDir: string, since: int, limit: int) -> Result<string, string> {
+    let j = fedLoadJournalJson(dbDir)?;
+    let latestSeq = rsOptInt(j, "latest_sequence", 0);
+    let latestDigest = rsOptStr(j, "latest_digest", ZERO_DIGEST);
+    let evs = jsonItems(jsonGet(j, "events"));
+    let mut lim = limit;
+    if (lim <= 0) { lim = 100; }
+    if (lim > 500) { lim = 500; }
+    let mut arr = "[";
+    let mut count = 0;
+    for (let mut i = 0; i < veclen<Json>(evs); i = i + 1) {
+        let ev = get<Json>(evs, i);
+        if (rsOptInt(ev, "sequence_id", 0) > since) {
+            if (count >= lim) { break; }
+            if (count > 0) { arr = arr + ","; }
+            arr = arr + jsonMinify(jsonRaw(ev));
+            count = count + 1;
+        }
+    }
+    arr = arr + "]";
+    return ok<string, string>("{\"latest_sequence\":" + intstr(latestSeq) +
+        ",\"latest_digest\":" + jsonString(latestDigest) +
+        ",\"since\":" + intstr(since) +
+        ",\"count\":" + intstr(count) +
+        ",\"events\":" + arr + "}");
+}
+
+func fedSaveCheckpoint(dbDir: string, regId: string, pubHex: string, seq: int, digest: string, syncUnix: int, statusJson: string, errCount: int) -> Result<bool, string> {
+    if (!tmplMkdirAll(dbDir)) { return err<bool, string>("Cannot create registry db dir"); }
+    let obj = "{\"upstream_registry_id\":" + jsonString(regId) +
+        ",\"upstream_public_key\":" + jsonString(pubHex) +
+        ",\"last_applied_sequence\":" + intstr(seq) +
+        ",\"last_event_digest\":" + jsonString(digest) +
+        ",\"last_sync_unix\":" + intstr(syncUnix) +
+        ",\"sync_status\":" + statusJson +
+        ",\"error_count\":" + intstr(errCount) + "}";
+    return fedAtomicSaveWithBkp(projNativeJoin(dbDir, "mirror_checkpoint.json"), jsonPretty(obj, 2));
+}
+
+func fedHexUpperDigit(n: int) -> string {
+    let hex = "0123456789ABCDEF";
+    let d = n & 15;
+    return slice(hex, d, d + 1);
+}
+
+func fedUrlEncode(s: string) -> string {
+    let mut out = "";
+    let n = len(s);
+    for (let mut i = 0; i < n; i = i + 1) {
+        let ch = byteAtUnchecked(s, i);
+        let okChar = (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122) || isDigit(ch) || ch == 45 || ch == 95 || ch == 46 || ch == 126;
+        if (okChar) {
+            out = out + slice(s, i, i + 1);
+        } else {
+            out = out + "%" + fedHexUpperDigit(ch >> 4) + fedHexUpperDigit(ch);
+        }
+    }
+    return out;
+}
+
+func fedSafePkgPathComp(s: string) -> bool {
+    if (len(s) == 0 || findFrom(s, "..", 0) >= 0 || findFrom(s, "\\", 0) >= 0 ||
+        startswith(s, ".") || findFrom(s, ":", 0) >= 0 || startswith(s, "/")) {
+        return false;
+    }
+    if (findFrom(s, "/", 0) >= 0) {
+        if (startswith(s, "@")) {
+            let sl = findFrom(s, "/", 1);
+            let sl2 = findFrom(s, "/", sl + 1);
+            return sl > 1 && sl2 < 0 && sl + 1 < len(s);
+        }
+        return false;
+    }
+    return true;
+}
+
+func fedApplyPackagePublished(p: Json, dbDir: string) -> Result<bool, string> {
+    let metaJ = jsonGet(p, "metadata");
+    if (metaJ.kind != JSON_OBJECT) { return err<bool, string>("Invalid PackagePublished metadata"); }
+    let name = rsOptStr(metaJ, "name", "");
+    let ver = rsOptStr(metaJ, "version", "");
+    if (!fedSafePkgPathComp(name) || !fedSafePkgPathComp(ver) || !validatePackageName(name).is_ok || !semverParse(ver).is_ok) {
+        return err<bool, string>("Unsafe package name or version in replication event: '" + name + "@" + ver + "'");
+    }
+    let archChecksum = rsOptStr(p, "archive_checksum", "");
+    let archUrl = rsOptStr(p, "archive_url", "");
+    let verDir = projNativeJoin(projNativeJoin(projNativeJoin(dbDir, "packages"), name), ver);
+    if (!tmplMkdirAll(verDir)) { return err<bool, string>("Failed to create mirror package directory"); }
+    let _wm = rsAtomicWriteText(projNativeJoin(verDir, "metadata.json"), jsonPretty(jsonRaw(metaJ), 2))?;
+
+    let archJsonPath = projNativeJoin(verDir, "archive.json");
+    if (archUrl != "" && !projIsFile(archJsonPath)) {
+        let dlPath = "/api/v1/packages/" + fedUrlEncode(name) + "/" + ver + "/download";
+        let resp = httpRequest("GET", archUrl, dlPath, false, "", "")?;
+        if (resp.statusCode != 200) {
+            return err<bool, string>("Failed to fetch archive for " + name + " v" + ver + " from '" + archUrl + "': HTTP " + intstr(resp.statusCode));
+        }
+        let ar = jsonParse(resp.body);
+        if (!ar.is_ok || ar.value.kind != JSON_OBJECT) {
+            return err<bool, string>("Invalid archive JSON downloaded for " + name + " v" + ver);
+        }
+        let filesArr = jsonItems(jsonGet(ar.value, "files"));
+        let mut files = vecNew<ArchiveEntry>();
+        for (let mut i = 0; i < veclen<Json>(filesArr); i = i + 1) {
+            let pair = jsonItems(get<Json>(filesArr, i));
+            if (veclen<Json>(pair) != 2) { return err<bool, string>("Invalid archive entry in replicated package"); }
+            let rp = archValidateRelPath(jsonStr(get<Json>(pair, 0)))?;
+            let bs = jsonItems(get<Json>(pair, 1));
+            let mut fbytes = vecNew<int>();
+            for (let mut k = 0; k < veclen<Json>(bs); k = k + 1) { fbytes = push<int>(fbytes, jsonInt(get<Json>(bs, k))); }
+            files = push<ArchiveEntry>(files, ArchiveEntry { path: rp, bytes: fbytes });
+        }
+        let calc = archFromRawFiles(name, ver, files);
+        if (calc.checksum != archChecksum) {
+            return err<bool, string>("Archive checksum mismatch during replication of " + name + " v" + ver + ": expected " + archChecksum + ", got " + calc.checksum);
+        }
+        let _wa = rsAtomicWriteText(archJsonPath, jsonPretty(resp.body, 2))?;
+    }
+    return ok<bool, string>(true);
+}
+
+func fedApplySinglePayload(payload: Json, dbDir: string) -> Result<bool, string> {
+    let pubJ = jsonGet(payload, "PackagePublished");
+    if (pubJ.kind == JSON_OBJECT) { return fedApplyPackagePublished(pubJ, dbDir); }
+
+    let yankJ = jsonGet(payload, "PackageYanked");
+    if (yankJ.kind == JSON_OBJECT) {
+        let name = rsOptStr(yankJ, "name", "");
+        let ver = rsOptStr(yankJ, "version", "");
+        if (!fedSafePkgPathComp(name) || !fedSafePkgPathComp(ver)) { return err<bool, string>("Unsafe name/version in PackageYanked"); }
+        let mf = projNativeJoin(projNativeJoin(projNativeJoin(projNativeJoin(dbDir, "packages"), name), ver), "metadata.json");
+        if (projIsFile(mf)) {
+            let rr = readStr(mf);
+            if (!rr.is_ok) { return err<bool, string>("Failed to read mirror metadata"); }
+            let jr = jsonParse(rr.value);
+            if (jr.is_ok && jr.value.kind == JSON_OBJECT) {
+                let _sw = rsAtomicWriteText(mf, jsonPretty(jsonSet(rr.value, "is_yanked", "true"), 2))?;
+            }
+        }
+        return ok<bool, string>(true);
+    }
+
+    let unyankJ = jsonGet(payload, "PackageUnyanked");
+    if (unyankJ.kind == JSON_OBJECT) {
+        let name = rsOptStr(unyankJ, "name", "");
+        let ver = rsOptStr(unyankJ, "version", "");
+        if (!fedSafePkgPathComp(name) || !fedSafePkgPathComp(ver)) { return err<bool, string>("Unsafe name/version in PackageUnyanked"); }
+        let mf = projNativeJoin(projNativeJoin(projNativeJoin(projNativeJoin(dbDir, "packages"), name), ver), "metadata.json");
+        if (projIsFile(mf)) {
+            let rr = readStr(mf);
+            if (!rr.is_ok) { return err<bool, string>("Failed to read mirror metadata"); }
+            let _sw = rsAtomicWriteText(mf, jsonPretty(jsonSet(rr.value, "is_yanked", "false"), 2))?;
+        }
+        return ok<bool, string>(true);
+    }
+
+    let depJ = jsonGet(payload, "PackageDeprecated");
+    if (depJ.kind == JSON_OBJECT) {
+        let name = rsOptStr(depJ, "name", "");
+        let ver = rsOptStr(depJ, "version", "");
+        if (!fedSafePkgPathComp(name) || !fedSafePkgPathComp(ver)) { return err<bool, string>("Unsafe name/version in PackageDeprecated"); }
+        let mf = projNativeJoin(projNativeJoin(projNativeJoin(projNativeJoin(dbDir, "packages"), name), ver), "metadata.json");
+        if (projIsFile(mf)) {
+            let rr = readStr(mf);
+            if (!rr.is_ok) { return err<bool, string>("Failed to read mirror metadata"); }
+            let depObj = jsonGet(depJ, "deprecation");
+            if (depObj.kind == JSON_OBJECT) {
+                let _sw = rsAtomicWriteText(mf, jsonPretty(jsonSet(rr.value, "deprecation", jsonRaw(depObj)), 2))?;
+            }
+        }
+        return ok<bool, string>(true);
+    }
+
+    let ownJ = jsonGet(payload, "OwnershipTransferred");
+    if (ownJ.kind == JSON_OBJECT) {
+        let name = rsOptStr(ownJ, "name", "");
+        if (!fedSafePkgPathComp(name)) { return err<bool, string>("Unsafe package name in OwnershipTransferred"); }
+        let mut owners = vecNew<string>();
+        let mut maints = vecNew<string>();
+        let oArr = jsonItems(jsonGet(ownJ, "owners"));
+        for (let mut i = 0; i < veclen<Json>(oArr); i = i + 1) { owners = push<string>(owners, jsonStr(get<Json>(oArr, i))); }
+        let mArr = jsonItems(jsonGet(ownJ, "maintainers"));
+        for (let mut i = 0; i < veclen<Json>(mArr); i = i + 1) { maints = push<string>(maints, jsonStr(get<Json>(mArr, i))); }
+        return rsSaveOwnersMap(dbDir, name, owners, maints);
+    }
+    return ok<bool, string>(true);
+}
+
+pub func fedApplyEvents(evs: Vec<Json>, authPubHex: string, upstreamRegId: string, dbDir: string) -> Result<int, string> {
+    let cpPath = projNativeJoin(dbDir, "mirror_checkpoint.json");
+    let rawCp = fedReadWithBkp(cpPath)?;
+    let mut regId = upstreamRegId;
+    let mut pubHex = authPubHex;
+    let mut lastSeq = 0;
+    let mut lastDigest = ZERO_DIGEST;
+    let mut errCount = 0;
+    if (rawCp != "") {
+        let cjr = jsonParse(rawCp);
+        if (!cjr.is_ok || cjr.value.kind != JSON_OBJECT) {
+            return err<int, string>("Mirror checkpoint corrupted: manual recovery required");
+        }
+        let cid = rsOptStr(cjr.value, "upstream_registry_id", "");
+        if (cid != "" && regId == "") { regId = cid; }
+        let cpk = rsOptStr(cjr.value, "upstream_public_key", "");
+        if (cpk != "" && pubHex == "") { pubHex = cpk; }
+        lastSeq = rsOptInt(cjr.value, "last_applied_sequence", 0);
+        lastDigest = rsOptStr(cjr.value, "last_event_digest", ZERO_DIGEST);
+        errCount = rsOptInt(cjr.value, "error_count", 0);
+    }
+
+    let mut applied = 0;
+    for (let mut i = 0; i < veclen<Json>(evs); i = i + 1) {
+        let ev = get<Json>(evs, i);
+        let seq = rsOptInt(ev, "sequence_id", 0);
+        if (seq <= lastSeq) { continue; }
+        if (seq != lastSeq + 1) {
+            let msg = "Replication sequence gap detected: expected event #" + intstr(lastSeq + 1) + ", got #" + intstr(seq);
+            let _sv = fedSaveCheckpoint(dbDir, regId, pubHex, lastSeq, lastDigest, rsUnixSecs(), "{\"Error\":{\"message\":" + jsonString(msg) + "}}", errCount + 1);
+            return err<int, string>(msg);
+        }
+        let prevD = rsOptStr(ev, "prev_digest", "");
+        if (prevD != lastDigest) {
+            let msg = "Replication hash chain mismatch at event #" + intstr(seq) + ": expected prev " + lastDigest + ", got " + prevD;
+            let _sv = fedSaveCheckpoint(dbDir, regId, pubHex, lastSeq, lastDigest, rsUnixSecs(), "{\"Error\":{\"message\":" + jsonString(msg) + "}}", errCount + 1);
+            return err<int, string>(msg);
+        }
+        let selfDigest = fedVerifyEventSig(ev, pubHex)?;
+        let _ap = fedApplySinglePayload(jsonGet(ev, "payload"), dbDir)?;
+        lastSeq = seq;
+        lastDigest = selfDigest;
+        let _sv = fedSaveCheckpoint(dbDir, regId, pubHex, lastSeq, lastDigest, rsUnixSecs(), "\"Synced\"", errCount)?;
+        applied = applied + 1;
+    }
+    return ok<int, string>(applied);
+}
+
+pub func fedHealthJson(dbDir: string) -> string {
+    let jR = fedLoadJournalJson(dbDir);
+    if (!jR.is_ok) {
+        return "{\"status\":" + jsonString("unavailable: replication journal corrupted: " + jR.error) +
+            ",\"role\":\"authoritative\",\"protocol_version\":\"salivo.federation.v1\",\"sequence\":0,\"lag\":0,\"storage_healthy\":false}";
+    }
+    let latestSeq = rsOptInt(jR.value, "latest_sequence", 0);
+    let cpPath = projNativeJoin(dbDir, "mirror_checkpoint.json");
+    if (!pathExists(cpPath)) {
+        return "{\"status\":\"healthy\",\"role\":\"authoritative\",\"protocol_version\":\"salivo.federation.v1\",\"sequence\":" + intstr(latestSeq) + ",\"lag\":0,\"storage_healthy\":true}";
+    }
+    let rr = readStr(cpPath);
+    if (!rr.is_ok) {
+        return "{\"status\":\"unavailable: checkpoint unreadable\",\"role\":\"mirror\",\"protocol_version\":\"salivo.federation.v1\",\"sequence\":" + intstr(latestSeq) + ",\"lag\":0,\"storage_healthy\":false}";
+    }
+    let cjr = jsonParse(rr.value);
+    if (!cjr.is_ok || cjr.value.kind != JSON_OBJECT) {
+        return "{\"status\":\"unavailable: checkpoint corrupted\",\"role\":\"mirror\",\"protocol_version\":\"salivo.federation.v1\",\"sequence\":" + intstr(latestSeq) + ",\"lag\":0,\"storage_healthy\":false}";
+    }
+    let cpSeq = rsOptInt(cjr.value, "last_applied_sequence", 0);
+    let mut lag = latestSeq - cpSeq;
+    if (lag < 0) { lag = 0; }
+    let stJ = jsonGet(cjr.value, "sync_status");
+    if (stJ.kind == JSON_OBJECT) {
+        let errObj = jsonGet(stJ, "Error");
+        if (errObj.kind == JSON_OBJECT) {
+            return "{\"status\":" + jsonString("unavailable: sync error: " + rsOptStr(errObj, "message", "")) +
+                ",\"role\":\"mirror\",\"protocol_version\":\"salivo.federation.v1\",\"sequence\":" + intstr(latestSeq) + ",\"lag\":" + intstr(lag) + ",\"storage_healthy\":false}";
+        }
+    }
+    let mut statusStr = "healthy";
+    if (lag > 100) { statusStr = "stale"; }
+    else if (lag > 5) { statusStr = "degraded"; }
+    return "{\"status\":" + jsonString(statusStr) + ",\"role\":\"mirror\",\"protocol_version\":\"salivo.federation.v1\",\"sequence\":" + intstr(latestSeq) + ",\"lag\":" + intstr(lag) + ",\"storage_healthy\":true}";
+}

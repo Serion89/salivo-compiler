@@ -1,0 +1,799 @@
+module spm.reg_srv_store;
+
+><salivo.std.core::{Result, ok, err, Option, some, none};
+><salivo.std.collections::{Vec, vecNew, push, get, set, veclen};
+><salivo.std.convert::{intstr};
+><salivo.std.fs::{pathExists, dirExists, rename, removeFile, chmod};
+><salivo.std.io::{readStr, writeStr, dirlist};
+><salivo.std.json::{
+    Json, jsonParse, jsonGet, jsonStr, jsonInt, jsonBool, jsonItems, jsonKeys, jsonString, jsonPretty,
+    jsonRaw, JSON_OBJECT, JSON_ARRAY, JSON_STRING, JSON_NUMBER, JSON_BOOL, JSON_NULL
+};
+><salivo.std.text::{byteAtUnchecked, findFrom, isDigit, split};
+><salivo.std.time::{epoch};
+><spm.binio::{binReadBytes, binWriteBytes, binAppendStr, binWritePrivateStr};
+><spm.http_client::{httpAsciiLower};
+><spm.registry_cfg::{regSalivoDir};
+><spm.semver::{semverParse, semverCmp};
+><spm.sha256::{
+    sha256Digest, sha256AppendBe64, sha256AppendStr,
+    shaRandomBytes, shaHexEncode, shaHexDecode, pbkdf2Sha256Bytes, sha256CtEqBytes, sha256CtEqStr
+};
+><spm.templates::{projNativeJoin, projIsFile, projSortStrings, tmplMkdirAll};
+
+const PBKDF2_ITERATIONS: int = 100000;
+const PBKDF2_PREFIX: string = "pbkdf2-sha256$";
+
+pub struct RsPassVerify {
+    bool matched;
+    bool upgraded;
+    string newHash;
+}
+
+pub struct RsUser {
+    string username;
+    string passwordHash;
+    string token;
+    Vec<string> pubkeys;
+    string role;
+}
+
+pub struct RsOrgMember {
+    string username;
+    string role;
+    int addedAt;
+}
+
+pub struct RsOrg {
+    string name;
+    bool hasDisplay;
+    string displayName;
+    bool hasDesc;
+    string description;
+    int createdAt;
+    Vec<RsOrgMember> members;
+}
+
+pub func rsDbDir() -> string {
+    return projNativeJoin(regSalivoDir(), "registry_db");
+}
+
+pub func rsUnixSecs() -> int {
+    let s = epoch() / 1000;
+    if (s < 1000000000) { return 1700000000; }
+    return s;
+}
+
+pub func rsStrBytes(s: string) -> Vec<int> {
+    let n = len(s);
+    let mut b = vecNew<int>();
+    for (let mut i = 0; i < n; i = i + 1) { b = push<int>(b, byteAtUnchecked(s, i)); }
+    return b;
+}
+
+func rsParsePosInt(s: string) -> int {
+    let n = len(s);
+    if (n == 0) { return 0; }
+    let mut acc = 0;
+    for (let mut i = 0; i < n; i = i + 1) {
+        let ch = byteAtUnchecked(s, i);
+        if (!isDigit(ch)) { return 0; }
+        let d = ch - 48;
+        if (acc > 214748364 || (acc == 214748364 && d > 7)) { return 0; }
+        acc = acc * 10 + d;
+    }
+    return acc;
+}
+
+func rsIsHex64(s: string) -> bool {
+    if (len(s) != 64) { return false; }
+    for (let mut i = 0; i < 64; i = i + 1) {
+        let ch = byteAtUnchecked(s, i);
+        let okHex = isDigit(ch) || (ch >= 97 && ch <= 102) || (ch >= 65 && ch <= 70);
+        if (!okHex) { return false; }
+    }
+    return true;
+}
+
+pub func rsPassHash(rawPass: string) -> Result<string, string> {
+    let salt = shaRandomBytes(16)?;
+    let dk = pbkdf2Sha256Bytes(rsStrBytes(rawPass), salt, PBKDF2_ITERATIONS, 32);
+    return ok<string, string>(PBKDF2_PREFIX + intstr(PBKDF2_ITERATIONS) + "$" + shaHexEncode(salt) + "$" + shaHexEncode(dk));
+}
+
+pub func rsVerifyPassword(rawPass: string, stored: string) -> RsPassVerify {
+    if (startswith(stored, PBKDF2_PREFIX)) {
+        let rest = slice(stored, len(PBKDF2_PREFIX), len(stored));
+        let parts = split(rest, "$");
+        if (veclen<string>(parts) != 3) {
+            return RsPassVerify { matched: false, upgraded: false, newHash: "" };
+        }
+        let iters = rsParsePosInt(get<string>(parts, 0));
+        if (iters <= 0) {
+            return RsPassVerify { matched: false, upgraded: false, newHash: "" };
+        }
+        let saltOpt = shaHexDecode(get<string>(parts, 1));
+        let wantOpt = shaHexDecode(get<string>(parts, 2));
+        if (!saltOpt.is_some || !wantOpt.is_some) {
+            return RsPassVerify { matched: false, upgraded: false, newHash: "" };
+        }
+        let got = pbkdf2Sha256Bytes(rsStrBytes(rawPass), saltOpt.value, iters, veclen<int>(wantOpt.value));
+        let okEq = sha256CtEqBytes(got, wantOpt.value);
+        return RsPassVerify { matched: okEq, upgraded: false, newHash: "" };
+    }
+    if (rsIsHex64(stored)) {
+        let leg = sha256Digest(rsStrBytes("salivo_pass_salt:" + rawPass));
+        if (sha256CtEqStr(leg, httpAsciiLower(stored))) {
+            let nhR = rsPassHash(rawPass);
+            if (nhR.is_ok) {
+                return RsPassVerify { matched: true, upgraded: true, newHash: nhR.value };
+            }
+            return RsPassVerify { matched: true, upgraded: false, newHash: "" };
+        }
+        return RsPassVerify { matched: false, upgraded: false, newHash: "" };
+    }
+    return RsPassVerify { matched: false, upgraded: false, newHash: "" };
+}
+
+pub func rsGenToken() -> Result<string, string> {
+    let rb = shaRandomBytes(32)?;
+    return ok<string, string>("salivo_token_" + shaHexEncode(rb));
+}
+
+pub func rsOptStr(j: Json, k: string, fb: string) -> string {
+    let v = jsonGet(j, k);
+    if (v.kind == JSON_STRING) { return jsonStr(v); }
+    return fb;
+}
+
+pub func rsOptInt(j: Json, k: string, fb: int) -> int {
+    let v = jsonGet(j, k);
+    if (v.kind == JSON_NUMBER) { return jsonInt(v); }
+    return fb;
+}
+
+pub func rsOptBool(j: Json, k: string, fb: bool) -> bool {
+    let v = jsonGet(j, k);
+    if (v.kind == JSON_BOOL) { return jsonBool(v); }
+    return fb;
+}
+
+pub func rsLoadUsers(dbDir: string) -> Vec<RsUser> {
+    let mut out = vecNew<RsUser>();
+    let fp = projNativeJoin(dbDir, "users.json");
+    if (!pathExists(fp)) { return out; }
+    let rr = readStr(fp);
+    if (!rr.is_ok) { return out; }
+    let jr = jsonParse(rr.value);
+    if (!jr.is_ok || jr.value.kind != JSON_ARRAY) { return out; }
+    let items = jsonItems(jr.value);
+    for (let mut i = 0; i < veclen<Json>(items); i = i + 1) {
+        let u = get<Json>(items, i);
+        let mut pks = vecNew<string>();
+        let pkItems = jsonItems(jsonGet(u, "pubkeys"));
+        for (let mut k = 0; k < veclen<Json>(pkItems); k = k + 1) {
+            pks = push<string>(pks, jsonStr(get<Json>(pkItems, k)));
+        }
+        out = push<RsUser>(out, RsUser {
+            username: rsOptStr(u, "username", ""),
+            passwordHash: rsOptStr(u, "password_hash", ""),
+            token: rsOptStr(u, "token", ""),
+            pubkeys: pks,
+            role: rsOptStr(u, "role", "Developer"),
+        });
+    }
+    return out;
+}
+
+pub func rsSaveUsers(users: Vec<RsUser>, dbDir: string) -> Result<bool, string> {
+    if (!tmplMkdirAll(dbDir)) { return err<bool, string>("Cannot create registry db dir"); }
+    let mut arr = "[";
+    for (let mut i = 0; i < veclen<RsUser>(users); i = i + 1) {
+        if (i > 0) { arr = arr + ","; }
+        let u = get<RsUser>(users, i);
+        let mut pks = "[";
+        for (let mut k = 0; k < veclen<string>(u.pubkeys); k = k + 1) {
+            if (k > 0) { pks = pks + ","; }
+            pks = pks + jsonString(get<string>(u.pubkeys, k));
+        }
+        pks = pks + "]";
+        arr = arr + "{\"username\":" + jsonString(u.username) +
+            ",\"password_hash\":" + jsonString(u.passwordHash) +
+            ",\"token\":" + jsonString(u.token) +
+            ",\"pubkeys\":" + pks +
+            ",\"role\":" + jsonString(u.role) + "}";
+    }
+    let wr = rsAtomicWritePrivateText(projNativeJoin(dbDir, "users.json"), jsonPretty(arr + "]", 2));
+    if (!wr.is_ok) { return err<bool, string>("Failed to save users.json"); }
+    return ok<bool, string>(true);
+}
+
+pub func rsAuthBearer(authHeader: string, dbDir: string) -> Result<RsUser, string> {
+    if (!startswith(authHeader, "Bearer ")) {
+        return err<RsUser, string>("401:Missing or invalid Authorization header");
+    }
+    let tok = trim(slice(authHeader, 7, len(authHeader)));
+    let users = rsLoadUsers(dbDir);
+    for (let mut i = 0; i < veclen<RsUser>(users); i = i + 1) {
+        let u = get<RsUser>(users, i);
+        if (sha256CtEqStr(u.token, tok) && u.token != "") { return ok<RsUser, string>(u); }
+    }
+    return err<RsUser, string>("401:Invalid or expired authentication token");
+}
+
+pub func rsListDirNames(dir: string) -> Vec<string> {
+    let mut out = vecNew<string>();
+    if (!dirExists(dir)) { return out; }
+    let dl = dirlist(dir);
+    if (!dl.is_ok) { return out; }
+    let parts = split(dl.value, "\n");
+    for (let mut i = 0; i < veclen<string>(parts); i = i + 1) {
+        let nm = trim(get<string>(parts, i));
+        if (nm != "" && nm != "." && nm != ".." && !startswith(nm, ".")) {
+            out = push<string>(out, nm);
+        }
+    }
+    return projSortStrings(out);
+}
+
+pub func rsIncDownloads(dbDir: string, pkgName: string) -> Result<int, string> {
+    let fp = projNativeJoin(dbDir, "downloads.json");
+    let mut tot = 0;
+    let mut ks = vecNew<string>();
+    let mut vs = vecNew<int>();
+    if (pathExists(fp)) {
+        let rr = readStr(fp);
+        if (rr.is_ok) {
+            let jr = jsonParse(rr.value);
+            if (jr.is_ok && jr.value.kind == JSON_OBJECT) {
+                tot = rsOptInt(jr.value, "total", 0);
+                let po = jsonGet(jr.value, "packages");
+                if (po.kind == JSON_OBJECT) {
+                    let keys = jsonKeys(po);
+                    for (let mut i = 0; i < veclen<string>(keys); i = i + 1) {
+                        let k = get<string>(keys, i);
+                        ks = push<string>(ks, k);
+                        vs = push<int>(vs, jsonInt(jsonGet(po, k)));
+                    }
+                }
+            }
+        }
+    }
+    tot = tot + 1;
+    let mut found = false;
+    for (let mut i = 0; i < veclen<string>(ks); i = i + 1) {
+        if (get<string>(ks, i) == pkgName) {
+            set<int>(vs, i, get<int>(vs, i) + 1);
+            found = true;
+            break;
+        }
+    }
+    if (!found) { ks = push<string>(ks, pkgName); vs = push<int>(vs, 1); }
+    let mut pJson = "{";
+    for (let mut i = 0; i < veclen<string>(ks); i = i + 1) {
+        if (i > 0) { pJson = pJson + ","; }
+        pJson = pJson + jsonString(get<string>(ks, i)) + ":" + intstr(get<int>(vs, i));
+    }
+    pJson = pJson + "}";
+    if (!tmplMkdirAll(dbDir)) { return err<int, string>("Cannot create registry db dir"); }
+    let _wr = rsAtomicWriteText(fp, jsonPretty("{\"total\":" + intstr(tot) + ",\"packages\":" + pJson + "}", 2))?;
+    return ok<int, string>(tot);
+}
+
+pub func rsGetTotalDownloads(dbDir: string) -> int {
+    let fp = projNativeJoin(dbDir, "downloads.json");
+    if (!pathExists(fp)) { return 0; }
+    let rr = readStr(fp);
+    if (!rr.is_ok) { return 0; }
+    let jr = jsonParse(rr.value);
+    if (!jr.is_ok || jr.value.kind != JSON_OBJECT) { return 0; }
+    return rsOptInt(jr.value, "total", 0);
+}
+
+pub func rsLoadOwnersDoc(dbDir: string) -> Json {
+    let fp = projNativeJoin(dbDir, "package_owners.json");
+    if (pathExists(fp)) {
+        let rr = readStr(fp);
+        if (rr.is_ok) {
+            let jr = jsonParse(rr.value);
+            if (jr.is_ok && jr.value.kind == JSON_OBJECT) { return jr.value; }
+        }
+    }
+    return jsonParse("{\"owners\":{},\"maintainers\":{}}").value;
+}
+
+func rsMapContains(obj: Json, pkg: string, user: string) -> bool {
+    if (obj.kind != JSON_OBJECT) { return false; }
+    let arr = jsonGet(obj, pkg);
+    if (arr.kind != JSON_ARRAY) { return false; }
+    let items = jsonItems(arr);
+    for (let mut i = 0; i < veclen<Json>(items); i = i + 1) {
+        if (jsonStr(get<Json>(items, i)) == user) { return true; }
+    }
+    return false;
+}
+
+pub func rsSaveOwnersMap(dbDir: string, pkg: string, owners: Vec<string>, maints: Vec<string>) -> Result<bool, string> {
+    let doc = rsLoadOwnersDoc(dbDir);
+    let oo = jsonGet(doc, "owners");
+    let mo = jsonGet(doc, "maintainers");
+    let mut oPairs = ""; let mut oc = 0;
+    if (oo.kind == JSON_OBJECT) {
+        let keys = jsonKeys(oo);
+        for (let mut i = 0; i < veclen<string>(keys); i = i + 1) {
+            let k = get<string>(keys, i);
+            if (k == pkg) { continue; }
+            if (oc > 0) { oPairs = oPairs + ","; }
+            oPairs = oPairs + jsonString(k) + ":" + jsonRaw(jsonGet(oo, k));
+            oc = oc + 1;
+        }
+    }
+    if (veclen<string>(owners) > 0) {
+        if (oc > 0) { oPairs = oPairs + ","; }
+        let mut s = "[";
+        for (let mut i = 0; i < veclen<string>(owners); i = i + 1) {
+            if (i > 0) { s = s + ","; }
+            s = s + jsonString(get<string>(owners, i));
+        }
+        oPairs = oPairs + jsonString(pkg) + ":" + s + "]";
+    }
+    let mut mPairs = ""; let mut mc = 0;
+    if (mo.kind == JSON_OBJECT) {
+        let keys = jsonKeys(mo);
+        for (let mut i = 0; i < veclen<string>(keys); i = i + 1) {
+            let k = get<string>(keys, i);
+            if (k == pkg) { continue; }
+            if (mc > 0) { mPairs = mPairs + ","; }
+            mPairs = mPairs + jsonString(k) + ":" + jsonRaw(jsonGet(mo, k));
+            mc = mc + 1;
+        }
+    }
+    if (veclen<string>(maints) > 0) {
+        if (mc > 0) { mPairs = mPairs + ","; }
+        let mut s = "[";
+        for (let mut i = 0; i < veclen<string>(maints); i = i + 1) {
+            if (i > 0) { s = s + ","; }
+            s = s + jsonString(get<string>(maints, i));
+        }
+        mPairs = mPairs + jsonString(pkg) + ":" + s + "]";
+    }
+    if (!tmplMkdirAll(dbDir)) { return err<bool, string>("Cannot create registry db dir"); }
+    return rsAtomicWriteText(projNativeJoin(dbDir, "package_owners.json"), jsonPretty("{\"owners\":{" + oPairs + "},\"maintainers\":{" + mPairs + "}}", 2));
+}
+
+pub func rsOwnersListFor(doc: Json, pkg: string, roleField: string) -> Vec<string> {
+    let mut out = vecNew<string>();
+    let obj = jsonGet(doc, roleField);
+    if (obj.kind != JSON_OBJECT) { return out; }
+    let arr = jsonGet(obj, pkg);
+    if (arr.kind != JSON_ARRAY) { return out; }
+    let items = jsonItems(arr);
+    for (let mut i = 0; i < veclen<Json>(items); i = i + 1) {
+        out = push<string>(out, jsonStr(get<Json>(items, i)));
+    }
+    return out;
+}
+
+pub func rsPkgHasOwners(doc: Json, pkg: string) -> bool {
+    let oo = jsonGet(doc, "owners");
+    let mo = jsonGet(doc, "maintainers");
+    return (oo.kind == JSON_OBJECT && jsonGet(oo, pkg).kind == JSON_ARRAY) ||
+        (mo.kind == JSON_OBJECT && jsonGet(mo, pkg).kind == JSON_ARRAY);
+}
+
+pub func rsPkgIsOwnerOrMaint(doc: Json, pkg: string, user: string) -> bool {
+    return rsMapContains(jsonGet(doc, "owners"), pkg, user) || rsMapContains(jsonGet(doc, "maintainers"), pkg, user);
+}
+
+pub func rsPkgIsFullOwner(doc: Json, pkg: string, user: string) -> bool {
+    return rsMapContains(jsonGet(doc, "owners"), pkg, user);
+}
+
+pub func rsLoadOrgs(dbDir: string) -> Vec<RsOrg> {
+    let mut out = vecNew<RsOrg>();
+    let fp = projNativeJoin(dbDir, "organizations.json");
+    if (!pathExists(fp)) { return out; }
+    let rr = readStr(fp);
+    if (!rr.is_ok) { return out; }
+    let jr = jsonParse(rr.value);
+    if (!jr.is_ok || jr.value.kind != JSON_OBJECT) { return out; }
+    let orgsObj = jsonGet(jr.value, "orgs");
+    if (orgsObj.kind != JSON_OBJECT) { return out; }
+    let keys = jsonKeys(orgsObj);
+    for (let mut i = 0; i < veclen<string>(keys); i = i + 1) {
+        let o = jsonGet(orgsObj, get<string>(keys, i));
+        let dv = jsonGet(o, "display_name");
+        let sv = jsonGet(o, "description");
+        let mut mems = vecNew<RsOrgMember>();
+        let ma = jsonItems(jsonGet(o, "members"));
+        for (let mut m = 0; m < veclen<Json>(ma); m = m + 1) {
+            let mj = get<Json>(ma, m);
+            mems = push<RsOrgMember>(mems, RsOrgMember {
+                username: rsOptStr(mj, "username", ""),
+                role: rsOptStr(mj, "role", "Member"),
+                addedAt: rsOptInt(mj, "added_at", 0),
+            });
+        }
+        out = push<RsOrg>(out, RsOrg {
+            name: rsOptStr(o, "name", get<string>(keys, i)),
+            hasDisplay: dv.kind == JSON_STRING, displayName: jsonStr(dv),
+            hasDesc: sv.kind == JSON_STRING, description: jsonStr(sv),
+            createdAt: rsOptInt(o, "created_at", 0),
+            members: mems,
+        });
+    }
+    return out;
+}
+
+pub func rsOrgToJson(o: RsOrg) -> string {
+    let mut dJ = "null"; if (o.hasDisplay) { dJ = jsonString(o.displayName); }
+    let mut sJ = "null"; if (o.hasDesc) { sJ = jsonString(o.description); }
+    let mut ms = "[";
+    for (let mut i = 0; i < veclen<RsOrgMember>(o.members); i = i + 1) {
+        if (i > 0) { ms = ms + ","; }
+        let m = get<RsOrgMember>(o.members, i);
+        ms = ms + "{\"username\":" + jsonString(m.username) + ",\"role\":" + jsonString(m.role) + ",\"added_at\":" + intstr(m.addedAt) + "}";
+    }
+    return "{\"name\":" + jsonString(o.name) + ",\"display_name\":" + dJ + ",\"description\":" + sJ +
+        ",\"members\":" + ms + "],\"created_at\":" + intstr(o.createdAt) + "}";
+}
+
+pub func rsSaveOrgs(orgs: Vec<RsOrg>, dbDir: string) -> Result<bool, string> {
+    if (!tmplMkdirAll(dbDir)) { return err<bool, string>("Cannot create registry db dir"); }
+    let mut pairs = "{";
+    for (let mut i = 0; i < veclen<RsOrg>(orgs); i = i + 1) {
+        if (i > 0) { pairs = pairs + ","; }
+        let o = get<RsOrg>(orgs, i);
+        pairs = pairs + jsonString(o.name) + ":" + rsOrgToJson(o);
+    }
+    return rsAtomicWriteText(projNativeJoin(dbDir, "organizations.json"), jsonPretty("{\"orgs\":" + pairs + "}}", 2));
+}
+
+pub func rsSortVers(vs: Vec<string>) -> Vec<string> {
+    let mut out = vs;
+    let n = veclen<string>(out);
+    for (let mut i = 0; i < n; i = i + 1) {
+        for (let mut j = i + 1; j < n; j = j + 1) {
+            let a = get<string>(out, i);
+            let b = get<string>(out, j);
+            let pa = semverParse(a);
+            let pb = semverParse(b);
+            let mut gt = a > b;
+            if (pa.is_ok && pb.is_ok) { gt = semverCmp(pa.value, pb.value) > 0; }
+            if (gt) {
+                set<string>(out, i, b);
+                set<string>(out, j, a);
+            }
+        }
+    }
+    return out;
+}
+
+func rsOrgCallerRole(o: RsOrg, uname: string) -> string {
+    for (let mut m = 0; m < veclen<RsOrgMember>(o.members); m = m + 1) {
+        let mb = get<RsOrgMember>(o.members, m);
+        if (mb.username == uname) { return mb.role; }
+    }
+    return "";
+}
+
+pub func rsOrgAddMember(dbDir: string, caller: RsUser, oname: string, target: string, roleIn: string) -> Result<string, string> {
+    let users = rsLoadUsers(dbDir);
+    let mut uOk = false;
+    for (let mut i = 0; i < veclen<RsUser>(users); i = i + 1) {
+        if (get<RsUser>(users, i).username == target) { uOk = true; }
+    }
+    if (!uOk) { return err<string, string>("404:Target user '" + target + "' not found in registry"); }
+    let orgs = rsLoadOrgs(dbDir);
+    let isAdm = caller.role == "Admin";
+    let mut foundO = false;
+    let mut nextOrgs = vecNew<RsOrg>();
+    let lowR = httpAsciiLower(roleIn);
+    let mut memRole = "Member";
+    if (lowR == "owner") { memRole = "Owner"; }
+    else if (lowR == "admin") { memRole = "Admin"; }
+    for (let mut i = 0; i < veclen<RsOrg>(orgs); i = i + 1) {
+        let mut o = get<RsOrg>(orgs, i);
+        if (o.name == oname) {
+            foundO = true;
+            let cr = rsOrgCallerRole(o, caller.username);
+            if (!isAdm && cr != "Owner" && cr != "Admin") {
+                return err<string, string>("403:Only organization owners or admins can add members");
+            }
+            if ((memRole == "Owner" || memRole == "Admin") && !isAdm && cr != "Owner") {
+                return err<string, string>("403:Only organization owners or registry administrators can assign the Owner or Admin role");
+            }
+            let mut nextM = vecNew<RsOrgMember>();
+            for (let mut m = 0; m < veclen<RsOrgMember>(o.members); m = m + 1) {
+                let mb = get<RsOrgMember>(o.members, m);
+                if (mb.username != target) { nextM = push<RsOrgMember>(nextM, mb); }
+            }
+            nextM = push<RsOrgMember>(nextM, RsOrgMember { username: target, role: memRole, addedAt: rsUnixSecs() });
+            o.members = nextM;
+        }
+        nextOrgs = push<RsOrg>(nextOrgs, o);
+    }
+    if (!foundO) { return err<string, string>("404:Organization not found"); }
+    let _sv = rsSaveOrgs(nextOrgs, dbDir)?;
+    return ok<string, string>("{\"status\":\"added\",\"org\":" + jsonString(oname) +
+        ",\"username\":" + jsonString(target) + ",\"role\":" + jsonString(memRole) + "}");
+}
+
+pub func rsOrgRemoveMember(dbDir: string, caller: RsUser, oname: string, target: string) -> Result<string, string> {
+    let orgs = rsLoadOrgs(dbDir);
+    let isAdm = caller.role == "Admin";
+    let mut foundO = false;
+    let mut nextOrgs = vecNew<RsOrg>();
+    for (let mut i = 0; i < veclen<RsOrg>(orgs); i = i + 1) {
+        let mut o = get<RsOrg>(orgs, i);
+        if (o.name == oname) {
+            foundO = true;
+            let cr = rsOrgCallerRole(o, caller.username);
+            let tr = rsOrgCallerRole(o, target);
+            if (tr == "") { return err<string, string>("404:Member '" + target + "' not found in organization '" + oname + "'"); }
+            if (!isAdm && caller.username != target && cr != "Owner" && cr != "Admin") {
+                return err<string, string>("403:Only organization owners or admins can remove members");
+            }
+            if (tr == "Owner") {
+                let mut ownersCnt = 0;
+                for (let mut m = 0; m < veclen<RsOrgMember>(o.members); m = m + 1) {
+                    if (get<RsOrgMember>(o.members, m).role == "Owner") { ownersCnt = ownersCnt + 1; }
+                }
+                if (ownersCnt <= 1) { return err<string, string>("400:Cannot remove the last organization owner"); }
+                if (!isAdm && cr != "Owner") { return err<string, string>("403:Cannot remove organization owner"); }
+            }
+            let mut nextM = vecNew<RsOrgMember>();
+            for (let mut m = 0; m < veclen<RsOrgMember>(o.members); m = m + 1) {
+                let mb = get<RsOrgMember>(o.members, m);
+                if (mb.username != target) { nextM = push<RsOrgMember>(nextM, mb); }
+            }
+            o.members = nextM;
+        }
+        nextOrgs = push<RsOrg>(nextOrgs, o);
+    }
+    if (!foundO) { return err<string, string>("404:Organization not found"); }
+    let _sv = rsSaveOrgs(nextOrgs, dbDir)?;
+    return ok<string, string>("{\"status\":\"removed\"}");
+}
+
+global let mut rsTmpSeq: int = 0;
+
+pub func rsTmpSuffix() -> string {
+    rsTmpSeq = rsTmpSeq + 1;
+    return intstr(rsTmpSeq) + "_" + intstr(epoch());
+}
+
+pub func rsAtomicWriteText(destPath: string, content: string) -> Result<bool, string> {
+    let tmp = destPath + ".tmp." + rsTmpSuffix();
+    let wr = writeStr(tmp, content);
+    if (!wr.is_ok) {
+        if (pathExists(tmp)) { let _rm = removeFile(tmp); }
+        return err<bool, string>("Failed to write temporary file for " + destPath);
+    }
+    if (pathExists(destPath)) {
+        let _rm2 = removeFile(destPath);
+    }
+    let rn = rename(tmp, destPath);
+    if (rn != 0) {
+        if (pathExists(tmp)) { let _rm3 = removeFile(tmp); }
+        return err<bool, string>("Failed to rename temporary file to " + destPath);
+    }
+    return ok<bool, string>(true);
+}
+
+/// Atomic owner-only write (0o600 on Unix; Windows relies on the profile ACL).
+pub func rsAtomicWritePrivateText(destPath: string, content: string) -> Result<bool, string> {
+    let tmp = destPath + ".tmp." + rsTmpSuffix();
+    let wr = binWritePrivateStr(tmp, content);
+    if (!wr.is_ok) {
+        if (pathExists(tmp)) { let _rm = removeFile(tmp); }
+        return err<bool, string>("Failed to write temporary file for " + destPath);
+    }
+    if (pathExists(destPath)) {
+        let _rm2 = removeFile(destPath);
+    }
+    let rn = rename(tmp, destPath);
+    if (rn != 0) {
+        if (pathExists(tmp)) { let _rm3 = removeFile(tmp); }
+        return err<bool, string>("Failed to rename temporary file to " + destPath);
+    }
+    let _cm = chmod(destPath, 384);
+    return ok<bool, string>(true);
+}
+
+pub func rsOrgCanPublish(dbDir: string, orgName: string, username: string) -> bool {
+    let orgs = rsLoadOrgs(dbDir);
+    for (let mut i = 0; i < veclen<RsOrg>(orgs); i = i + 1) {
+        let o = get<RsOrg>(orgs, i);
+        if (o.name == orgName) {
+            let r = rsOrgCallerRole(o, username);
+            return r == "Owner" || r == "Admin";
+        }
+    }
+    return false;
+}
+
+pub func rsLoadRevokedDoc(dbDir: string) -> Json {
+    let fp = projNativeJoin(dbDir, "revoked_keys.json");
+    if (pathExists(fp)) {
+        let rr = readStr(fp);
+        if (rr.is_ok) {
+            let jr = jsonParse(rr.value);
+            if (jr.is_ok && jr.value.kind == JSON_OBJECT) { return jr.value; }
+        }
+    }
+    return jsonParse("{\"revoked\":[]}").value;
+}
+
+pub func rsIsKeyRevoked(dbDir: string, pubkeyHex: string) -> bool {
+    let doc = rsLoadRevokedDoc(dbDir);
+    let arr = jsonItems(jsonGet(doc, "revoked"));
+    for (let mut i = 0; i < veclen<Json>(arr); i = i + 1) {
+        if (rsOptStr(get<Json>(arr, i), "pubkey_hex", "") == pubkeyHex) { return true; }
+    }
+    return false;
+}
+
+pub func rsRevokeKey(dbDir: string, pubkeyHex: string, revokedBy: string, reason: string) -> Result<bool, string> {
+    if (!tmplMkdirAll(dbDir)) { return err<bool, string>("Cannot create registry db dir"); }
+    let doc = rsLoadRevokedDoc(dbDir);
+    let arr = jsonItems(jsonGet(doc, "revoked"));
+    for (let mut i = 0; i < veclen<Json>(arr); i = i + 1) {
+        if (rsOptStr(get<Json>(arr, i), "pubkey_hex", "") == pubkeyHex) { return ok<bool, string>(true); }
+    }
+    let mut out = "[";
+    for (let mut i = 0; i < veclen<Json>(arr); i = i + 1) {
+        if (i > 0) { out = out + ","; }
+        out = out + jsonRaw(get<Json>(arr, i));
+    }
+    if (veclen<Json>(arr) > 0) { out = out + ","; }
+    out = out + "{\"pubkey_hex\":" + jsonString(pubkeyHex) + ",\"revoked_by\":" + jsonString(revokedBy) +
+        ",\"reason\":" + jsonString(reason) + ",\"revoked_at\":" + intstr(rsUnixSecs()) + "}";
+    return rsAtomicWriteText(projNativeJoin(dbDir, "revoked_keys.json"), jsonPretty("{\"revoked\":" + out + "]}", 2));
+}
+
+pub func rsAuditComputeHash(prevH: string, id: string, actor: string, action: string, ttype: string, tid: string, metaCanonical: string, ts: int) -> string {
+    let raw = prevH + ":" + id + ":" + actor + ":" + action + ":" + ttype + ":" + tid + ":" + metaCanonical + ":";
+    let mut bs = sha256AppendStr(vecNew<int>(), raw);
+    bs = sha256AppendBe64(bs, ts);
+    return "sha256:" + sha256Digest(bs);
+}
+
+pub func rsAuditRecord(dbDir: string, actor: string, action: string, ttype: string, tid: string, mKeys: Vec<string>, mVals: Vec<string>) -> Result<bool, string> {
+    if (!tmplMkdirAll(dbDir)) { return err<bool, string>("Cannot create registry db dir"); }
+    let fp = projNativeJoin(dbDir, "audit_logs.json");
+    let mut entries = vecNew<Json>();
+    if (pathExists(fp)) {
+        let rr = readStr(fp);
+        if (rr.is_ok) {
+            let jr = jsonParse(rr.value);
+            if (jr.is_ok && jr.value.kind == JSON_OBJECT) { entries = jsonItems(jsonGet(jr.value, "entries")); }
+        }
+    }
+    let n = veclen<Json>(entries);
+    let mut prevH = "0000000000000000000000000000000000000000000000000000000000000000";
+    if (n > 0) {
+        let last = get<Json>(entries, n - 1);
+        let eh = rsOptStr(last, "entry_hash", "");
+        if (eh != "") { prevH = eh; }
+    }
+    let ts = rsUnixSecs();
+    let id = "audit_" + intstr(ts) + "_" + intstr(epoch()) + "_" + intstr(n);
+    let mut mCanon = ""; let mut mObj = "{";
+    for (let mut i = 0; i < veclen<string>(mKeys); i = i + 1) {
+        let k = get<string>(mKeys, i); let v = get<string>(mVals, i);
+        mCanon = mCanon + k + "=" + v + ";";
+        if (i > 0) { mObj = mObj + ","; }
+        mObj = mObj + jsonString(k) + ":" + jsonString(v);
+    }
+    mObj = mObj + "}";
+    let entryH = rsAuditComputeHash(prevH, id, actor, action, ttype, tid, mCanon, ts);
+    let mut arr = "[";
+    for (let mut i = 0; i < n; i = i + 1) {
+        if (i > 0) { arr = arr + ","; }
+        arr = arr + jsonRaw(get<Json>(entries, i));
+    }
+    if (n > 0) { arr = arr + ","; }
+    arr = arr + "{\"id\":" + jsonString(id) + ",\"actor\":" + jsonString(actor) +
+        ",\"action\":" + jsonString(action) + ",\"target_type\":" + jsonString(ttype) +
+        ",\"target_id\":" + jsonString(tid) + ",\"metadata\":" + mObj +
+        ",\"timestamp\":" + intstr(ts) + ",\"prev_hash\":" + jsonString(prevH) +
+        ",\"entry_hash\":" + jsonString(entryH) + "}";
+    return rsAtomicWriteText(fp, jsonPretty("{\"entries\":" + arr + "]}", 2));
+}
+
+pub func rsAuditQueryJson(dbDir: string, actorF: string, actionF: string) -> Result<string, string> {
+    let fp = projNativeJoin(dbDir, "audit_logs.json");
+    if (!pathExists(fp)) { return ok<string, string>("[]"); }
+    let rr = readStr(fp);
+    if (!rr.is_ok) { return err<string, string>("Failed to read audit_logs.json"); }
+    let jr = jsonParse(rr.value);
+    if (!jr.is_ok || jr.value.kind != JSON_OBJECT) { return err<string, string>("Corrupt audit_logs.json"); }
+    let entries = jsonItems(jsonGet(jr.value, "entries"));
+    let mut out = "["; let mut c = 0;
+    for (let mut i = 0; i < veclen<Json>(entries); i = i + 1) {
+        let e = get<Json>(entries, i);
+        if (actorF != "" && rsOptStr(e, "actor", "") != actorF) { continue; }
+        if (actionF != "" && rsOptStr(e, "action", "") != actionF) { continue; }
+        if (c > 0) { out = out + ","; }
+        out = out + jsonRaw(e);
+        c = c + 1;
+    }
+    return ok<string, string>(out + "]");
+}
+
+pub func rsAuditVerifyJson(dbDir: string) -> Result<string, string> {
+    let fp = projNativeJoin(dbDir, "audit_logs.json");
+    if (!pathExists(fp)) {
+        return ok<string, string>("{\"verified\":true,\"entry_count\":0,\"latest_hash\":\"0000000000000000000000000000000000000000000000000000000000000000\"}");
+    }
+    let rr = readStr(fp);
+    if (!rr.is_ok) { return err<string, string>("500:Failed to read audit_logs.json"); }
+    let jr = jsonParse(rr.value);
+    if (!jr.is_ok || jr.value.kind != JSON_OBJECT) { return err<string, string>("409:Corrupt audit_logs.json"); }
+    let entries = jsonItems(jsonGet(jr.value, "entries"));
+    let mut expPrev = "0000000000000000000000000000000000000000000000000000000000000000";
+    for (let mut i = 0; i < veclen<Json>(entries); i = i + 1) {
+        let e = get<Json>(entries, i);
+        if (rsOptStr(e, "prev_hash", "") != expPrev) {
+            return err<string, string>("409:Audit log prev_hash mismatch at index " + intstr(i));
+        }
+        let mObj = jsonGet(e, "metadata");
+        let mKeys = projSortStrings(jsonKeys(mObj));
+        let mut mCanon = "";
+        for (let mut k = 0; k < veclen<string>(mKeys); k = k + 1) {
+            let key = get<string>(mKeys, k);
+            mCanon = mCanon + key + "=" + jsonStr(jsonGet(mObj, key)) + ";";
+        }
+        let expH = rsAuditComputeHash(expPrev, rsOptStr(e, "id", ""), rsOptStr(e, "actor", ""),
+            rsOptStr(e, "action", ""), rsOptStr(e, "target_type", ""), rsOptStr(e, "target_id", ""),
+            mCanon, rsOptInt(e, "timestamp", 0));
+        let eh = rsOptStr(e, "entry_hash", "");
+        if (eh != "" && eh != expH) {
+            return err<string, string>("409:Audit log hash tamper detected at index " + intstr(i));
+        }
+        expPrev = expH;
+    }
+    return ok<string, string>("{\"verified\":true,\"entry_count\":" + intstr(veclen<Json>(entries)) + ",\"latest_hash\":" + jsonString(expPrev) + "}");
+}
+
+pub func rsValidateDeprecateBody(rawBody: string) -> Result<string, string> {
+    let trimmed = trim(rawBody);
+    if (trimmed == "") {
+        return ok<string, string>("{\"is_deprecated\":true}");
+    }
+    let jr = jsonParse(trimmed);
+    if (!jr.is_ok || jr.value.kind != JSON_OBJECT) {
+        return err<string, string>("Invalid deprecation JSON payload");
+    }
+    let obj = jr.value;
+    let keys = jsonKeys(obj);
+    for (let mut i = 0; i < veclen<string>(keys); i = i + 1) {
+        let k = get<string>(keys, i);
+        let v = jsonGet(obj, k);
+        if (k == "is_deprecated") {
+            if (v.kind != JSON_BOOL) { return err<string, string>("Invalid type for 'is_deprecated'"); }
+        } else if (k == "reason" || k == "message") {
+            if (v.kind != JSON_STRING) { return err<string, string>("Invalid type for '" + k + "'"); }
+        } else if (k == "replacement" || k == "deprecated_since" || k == "removal_version") {
+            if (v.kind != JSON_STRING && v.kind != JSON_NULL) { return err<string, string>("Invalid type for '" + k + "'"); }
+        } else {
+            return err<string, string>("Unknown field in deprecation payload: '" + k + "'");
+        }
+    }
+    let mut isDep = "true";
+    let depJ = jsonGet(obj, "is_deprecated");
+    if (depJ.kind == JSON_BOOL && !jsonBool(depJ)) { isDep = "false"; }
+    let mut out = "{\"is_deprecated\":" + isDep;
+    let rJ = jsonGet(obj, "reason");
+    if (rJ.kind == JSON_STRING) { out = out + ",\"reason\":" + jsonString(jsonStr(rJ)); }
+    let mJ = jsonGet(obj, "message");
+    if (mJ.kind == JSON_STRING) { out = out + ",\"message\":" + jsonString(jsonStr(mJ)); }
+    let rpJ = jsonGet(obj, "replacement");
+    if (rpJ.kind == JSON_STRING) { out = out + ",\"replacement\":" + jsonString(jsonStr(rpJ)); }
+    let dsJ = jsonGet(obj, "deprecated_since");
+    if (dsJ.kind == JSON_STRING) { out = out + ",\"deprecated_since\":" + jsonString(jsonStr(dsJ)); }
+    let rvJ = jsonGet(obj, "removal_version");
+    if (rvJ.kind == JSON_STRING) { out = out + ",\"removal_version\":" + jsonString(jsonStr(rvJ)); }
+    return ok<string, string>(out + "}");
+}

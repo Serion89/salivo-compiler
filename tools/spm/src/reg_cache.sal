@@ -1,0 +1,355 @@
+module spm.reg_cache;
+
+><salivo.std.core::{Result, ok, err};
+><salivo.std.collections::{Vec, vecNew, push, get, set, veclen};
+><salivo.std.fs::{pathExists, dirExists};
+><salivo.std.io::{outln};
+><salivo.std.json::{Json, jsonParse, jsonGet, jsonHas, jsonStr, jsonBool, jsonInt, jsonItems, jsonKind, jsonRaw, JSON_ARRAY, JSON_OBJECT, JSON_STRING, JSON_NULL};
+><salivo.std.text::{byteAtUnchecked, findFrom};
+><spm.templates::{tmplMkdirAll, projNativeJoin, projRmDirAll};
+><spm.registry_cfg::{regCacheDir};
+><spm.http_client::{httpRequest};
+><spm.archive::{ArchiveEntry, PackageArchive, archCreateFromDir, archExtractTo, archFromRawFiles};
+><spm.ed25519::{edVerifyStrict, edHexDecode};
+><spm.supply_chain::{scEnforceInstall};
+><spm.semver::{semverParse, semverCmp, versionReqParse, versionReqMatches};
+><spm.lockfile::{LockedPkg, lockLoadPackages};
+
+pub struct RegResolvedDep {
+    string version;
+    string path;
+}
+
+struct RcMetaItem {
+    string version;
+    string checksum;
+    string signatureHex;
+    bool isYanked;
+}
+
+pub func rcStrBytes(s: string) -> Vec<int> {
+    let n = len(s);
+    let mut out = vecNew<int>();
+    for (let mut i = 0; i < n; i = i + 1) {
+        out = push<int>(out, byteAtUnchecked(s, i));
+    }
+    return out;
+}
+
+pub func rcValidatePathComp(s: string) -> Result<bool, string> {
+    if (len(s) == 0 || findFrom(s, "..", 0) >= 0 || findFrom(s, "\\", 0) >= 0 ||
+        startswith(s, ".") || findFrom(s, ":", 0) >= 0 || startswith(s, "/")) {
+        return err<bool, string>("Path traversal or invalid path component: '" + s + "'");
+    }
+    if (findFrom(s, "/", 0) >= 0) {
+        if (startswith(s, "@")) {
+            let slash = findFrom(s, "/", 1);
+            let second = findFrom(s, "/", slash + 1);
+            if (slash > 1 && second < 0 && slash + 1 < len(s) && findFrom(s, ".", 0) < 0) {
+                return ok<bool, string>(true);
+            }
+        }
+        return err<bool, string>("Path traversal or invalid path component: '" + s + "'");
+    }
+    return ok<bool, string>(true);
+}
+
+pub func rcCachePkgDir(name: string, version: string) -> string {
+    let pkgsDir = projNativeJoin(regCacheDir(), "packages");
+    let namedDir = projNativeJoin(pkgsDir, name);
+    return projNativeJoin(namedDir, version);
+}
+
+pub func rcCacheHasPkg(name: string, version: string) -> bool {
+    if (!rcValidatePathComp(name).is_ok || !rcValidatePathComp(version).is_ok) {
+        return false;
+    }
+    let dir = rcCachePkgDir(name, version);
+    return dirExists(dir) && pathExists(projNativeJoin(dir, "salivo.toml"));
+}
+
+pub func rcCacheStoreArchive(name: string, version: string, arch: PackageArchive) -> Result<string, string> {
+    let _v1 = rcValidatePathComp(name)?;
+    let _v2 = rcValidatePathComp(version)?;
+    let _mkc = tmplMkdirAll(projNativeJoin(regCacheDir(), "packages"));
+    let _mki = tmplMkdirAll(projNativeJoin(regCacheDir(), "index"));
+    let pkgDir = rcCachePkgDir(name, version);
+    if (dirExists(pkgDir)) {
+        let _rm = projRmDirAll(pkgDir);
+    }
+    if (!tmplMkdirAll(pkgDir)) {
+        return err<string, string>("Failed to create cache directory " + pkgDir);
+    }
+    let _ex = archExtractTo(arch, pkgDir)?;
+    return ok<string, string>(pkgDir);
+}
+
+pub func rcSemverMatches(verStr: string, reqStr: string) -> bool {
+    let vr = semverParse(verStr);
+    if (!vr.is_ok) { return false; }
+    let rr = versionReqParse(reqStr);
+    if (!rr.is_ok) { return false; }
+    return versionReqMatches(rr.value, vr.value);
+}
+
+func rcCmpVerStr(a: string, b: string) -> int {
+    let pa = semverParse(a);
+    let pb = semverParse(b);
+    if (pa.is_ok && pb.is_ok) { return semverCmp(pa.value, pb.value); }
+    if (pa.is_ok && !pb.is_ok) { return 1; }
+    if (!pa.is_ok && pb.is_ok) { return 0 - 1; }
+    return 0;
+}
+
+func rcParseArchiveJson(name: string, version: string, body: string) -> Result<PackageArchive, string> {
+    let docR = jsonParse(body);
+    if (!docR.is_ok) {
+        return err<PackageArchive, string>("Invalid archive download JSON: " + docR.error);
+    }
+    let mut root = docR.value;
+    let archObj = jsonGet(root, "archive");
+    if (archObj.kind == JSON_OBJECT) { root = archObj; }
+    let filesVal = jsonGet(root, "files");
+    if (filesVal.kind != JSON_ARRAY) {
+        return err<PackageArchive, string>("Invalid archive download JSON: missing files array");
+    }
+    let entries = jsonItems(filesVal);
+    let nf = veclen<Json>(entries);
+    let mut files = vecNew<ArchiveEntry>();
+    for (let mut i = 0; i < nf; i = i + 1) {
+        let pair = jsonItems(get<Json>(entries, i));
+        if (veclen<Json>(pair) != 2) {
+            return err<PackageArchive, string>("Invalid archive entry tuple");
+        }
+        let pVal = get<Json>(pair, 0);
+        let bVal = get<Json>(pair, 1);
+        if (pVal.kind != JSON_STRING || bVal.kind != JSON_ARRAY) {
+            return err<PackageArchive, string>("Invalid archive entry types");
+        }
+        let rel = jsonStr(pVal);
+        let byteItems = jsonItems(bVal);
+        let nb = veclen<Json>(byteItems);
+        let mut bs = vecNew<int>();
+        for (let mut k = 0; k < nb; k = k + 1) {
+            bs = push<int>(bs, jsonInt(get<Json>(byteItems, k)));
+        }
+        files = push<ArchiveEntry>(files, ArchiveEntry { path: rel, bytes: bs });
+    }
+    return ok<PackageArchive, string>(archFromRawFiles(name, version, files));
+}
+
+pub func rcInstallVerified(
+    regUrl: string,
+    name: string,
+    version: string,
+    hasExpChk: bool,
+    expChk: string,
+    hasExpSig: bool,
+    expSig: string,
+    offline: bool
+) -> Result<string, string> {
+    if (rcCacheHasPkg(name, version)) {
+        let pkgDir = rcCachePkgDir(name, version);
+        let mut cacheValid = true;
+        if (hasExpChk) {
+            let ar = archCreateFromDir(pkgDir);
+            if (ar.is_ok && ar.value.checksum != expChk) {
+                cacheValid = false;
+                outln("   Corrupted cache detected for " + name + " v" + version + "! Purging and redownloading...");
+                let _rm = projRmDirAll(pkgDir);
+            }
+        }
+        if (cacheValid) {
+            outln("   Using cached " + name + " v" + version);
+            return ok<string, string>(pkgDir);
+        }
+    }
+
+    let mut cands = vecNew<string>();
+    cands = push<string>(cands, projNativeJoin("packages", name));
+    cands = push<string>(cands, projNativeJoin(projNativeJoin("packages", "@salivo"), name));
+    cands = push<string>(cands, projNativeJoin("..", name));
+    for (let mut ci = 0; ci < veclen<string>(cands); ci = ci + 1) {
+        let cand = get<string>(cands, ci);
+        if (dirExists(cand) && pathExists(projNativeJoin(cand, "salivo.toml"))) {
+            let ar = archCreateFromDir(cand);
+            if (ar.is_ok) {
+                let arch = ar.value;
+                if (arch.version == version || version == "*") {
+                    outln("   Installing " + name + " v" + arch.version + " from local path " + cand);
+                    let pkgDir = rcCacheStoreArchive(name, arch.version, arch)?;
+                    outln("  Installed " + name + " v" + arch.version + " into cache");
+                    return ok<string, string>(pkgDir);
+                }
+            }
+        }
+    }
+
+    if (offline) {
+        return err<string, string>("Package " + name + " v" + version + " not found in local cache (offline mode active)");
+    }
+
+    outln("   Downloading " + name + " v" + version + " from registry " + regUrl);
+
+    let metaResp = httpRequest("GET", regUrl, "/api/v1/packages/" + name + "/" + version, false, "", "")?;
+    if (metaResp.statusCode != 200) {
+        return err<string, string>("Package '" + name + "' v" + version + " not found on registry (HTTP/1.1 " + metaResp.statusText + ")");
+    }
+    let metaR = jsonParse(metaResp.body);
+    if (!metaR.is_ok) { return err<string, string>("Invalid metadata JSON: " + metaR.error); }
+    let metaJ = metaR.value;
+    let metaChk = jsonStr(jsonGet(metaJ, "checksum"));
+    let metaPubHex = jsonStr(jsonGet(metaJ, "publisher_pubkey_hex"));
+    let metaSigHex = jsonStr(jsonGet(metaJ, "signature_hex"));
+    let attVal = jsonGet(metaJ, "attestation");
+    let hasAtt = attVal.kind != JSON_NULL && jsonKind(attVal) == JSON_OBJECT;
+    let mut attJson = "";
+    if (hasAtt) { attJson = jsonRaw(attVal); }
+
+    let dlResp = httpRequest("GET", regUrl, "/api/v1/packages/" + name + "/" + version + "/download", false, "", "")?;
+    if (dlResp.statusCode != 200) {
+        return err<string, string>("Package download failed for '" + name + "' v" + version + " (HTTP/1.1 " + dlResp.statusText + ")");
+    }
+    let remoteArch = rcParseArchiveJson(name, version, dlResp.body)?;
+    let calcChk = remoteArch.checksum;
+
+    if (calcChk != metaChk) {
+        return err<string, string>("Checksum mismatch on download! Expected " + metaChk + ", calculated " + calcChk);
+    }
+    if (hasExpChk && calcChk != expChk) {
+        return err<string, string>("Lockfile checksum mismatch for " + name + " v" + version + "! Expected " + expChk + ", got " + calcChk);
+    }
+
+    let pk = edHexDecode(metaPubHex, 32, "Invalid publisher public key")?;
+    let sig = edHexDecode(metaSigHex, 64, "Invalid signature")?;
+    if (hasExpSig && metaSigHex != expSig) {
+        return err<string, string>("Signature mismatch against lockfile for " + name + " v" + version + "!");
+    }
+    if (!edVerifyStrict(pk, rcStrBytes(metaChk), sig)) {
+        return err<string, string>("Ed25519 signature verification failed! Package signature is invalid or tampered.");
+    }
+
+    let _enf = scEnforceInstall(name, version, calcChk, hasAtt, attJson)?;
+
+    outln("    Checksum verified: " + calcChk);
+    outln("    Ed25519 signature verified via RFC 8032 curve25519 engine (Publisher: " + metaPubHex + ")");
+
+    let pkgDir = rcCacheStoreArchive(name, version, remoteArch)?;
+    outln("  Installed " + name + " v" + version + " into cache");
+    return ok<string, string>(pkgDir);
+}
+
+pub func rcMaterializePkg(name: string, version: string, projectDir: string) -> Result<string, string> {
+    let cachedDir = rcCachePkgDir(name, version);
+    if (!dirExists(cachedDir)) {
+        return err<string, string>("Package " + name + " v" + version + " not found in global cache");
+    }
+    let pkgsDir = projNativeJoin(projectDir, "packages");
+    let targetDir = projNativeJoin(pkgsDir, name);
+    if (dirExists(targetDir)) {
+        let _rm = projRmDirAll(targetDir);
+    }
+    if (!tmplMkdirAll(targetDir)) {
+        return err<string, string>("Failed to create materialize directory " + targetDir);
+    }
+    let arch = archCreateFromDir(cachedDir)?;
+    let _ex = archExtractTo(arch, targetDir)?;
+    return ok<string, string>(targetDir);
+}
+
+pub func rcResolveDep(
+    rootDir: string,
+    regUrl: string,
+    depName: string,
+    reqVer: string,
+    allReqs: Vec<string>,
+    directMin: bool
+) -> Result<RegResolvedDep, string> {
+    let lockPath = projNativeJoin(rootDir, "salivo.lock");
+    let mut hasPin = false;
+    let mut pinVer = "";
+    let mut pinChk = "";
+    if (pathExists(lockPath) && !directMin) {
+        let lr = lockLoadPackages(lockPath);
+        if (lr.is_ok) {
+            let locked = lr.value;
+            for (let mut i = 0; i < veclen<LockedPkg>(locked); i = i + 1) {
+                let p = get<LockedPkg>(locked, i);
+                if (p.name == depName && rcSemverMatches(p.version, reqVer)) {
+                    let mut okPin = true;
+                    for (let mut ri = 0; ri < veclen<string>(allReqs); ri = ri + 1) {
+                        if (!rcSemverMatches(p.version, get<string>(allReqs, ri))) { okPin = false; break; }
+                    }
+                    if (okPin) {
+                        hasPin = true;
+                        pinVer = p.version;
+                        pinChk = p.checksum;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    let mut selVer = "";
+    let mut matDir = "";
+    if (hasPin) {
+        let _pd = rcInstallVerified(regUrl, depName, pinVer, true, pinChk, false, "", false)?;
+        matDir = rcMaterializePkg(depName, pinVer, rootDir)?;
+        selVer = pinVer;
+    } else {
+        let resp = httpRequest("GET", regUrl, "/api/v1/packages/" + depName, false, "", "")?;
+        if (resp.statusCode != 200) {
+            return err<RegResolvedDep, string>("Failed to resolve dependency '" + depName + "' from registry " + regUrl + ": Package '" + depName + "' not found on registry");
+        }
+        let docR = jsonParse(resp.body);
+        if (!docR.is_ok) {
+            return err<RegResolvedDep, string>("Failed to resolve dependency '" + depName + "' from registry " + regUrl + ": Invalid package index JSON: " + docR.error);
+        }
+        let versVal = jsonGet(docR.value, "versions");
+        let items = jsonItems(versVal);
+        let mut matching = vecNew<RcMetaItem>();
+        for (let mut i = 0; i < veclen<Json>(items); i = i + 1) {
+            let it = get<Json>(items, i);
+            let yanked = jsonBool(jsonGet(it, "is_yanked"));
+            let ver = jsonStr(jsonGet(it, "version"));
+            if (!yanked && rcSemverMatches(ver, reqVer)) {
+                let mut okAll = true;
+                for (let mut ri = 0; ri < veclen<string>(allReqs); ri = ri + 1) {
+                    if (!rcSemverMatches(ver, get<string>(allReqs, ri))) { okAll = false; }
+                }
+                if (okAll) {
+                    matching = push<RcMetaItem>(matching, RcMetaItem {
+                        version: ver,
+                        checksum: jsonStr(jsonGet(it, "checksum")),
+                        signatureHex: jsonStr(jsonGet(it, "signature_hex")),
+                        isYanked: false,
+                    });
+                }
+            }
+        }
+        let nm = veclen<RcMetaItem>(matching);
+        if (nm == 0) {
+            return err<RegResolvedDep, string>("No compatible version found for dependency '" + depName + "' matching requirement '" + reqVer + "'");
+        }
+        for (let mut i = 1; i < nm; i = i + 1) {
+            let key = get<RcMetaItem>(matching, i);
+            let mut j = i - 1;
+            while (j >= 0) {
+                let c = rcCmpVerStr(get<RcMetaItem>(matching, j).version, key.version);
+                let mut swap = false;
+                if (directMin) { swap = c > 0; } else { swap = c < 0; }
+                if (!swap) { break; }
+                set<RcMetaItem>(matching, j + 1, get<RcMetaItem>(matching, j));
+                j = j - 1;
+            }
+            set<RcMetaItem>(matching, j + 1, key);
+        }
+        let best = get<RcMetaItem>(matching, 0);
+        let _pd = rcInstallVerified(regUrl, depName, best.version, true, best.checksum, true, best.signatureHex, false)?;
+        matDir = rcMaterializePkg(depName, best.version, rootDir)?;
+        selVer = best.version;
+    }
+
+    return ok<RegResolvedDep, string>(RegResolvedDep { version: selVer, path: matDir });
+}

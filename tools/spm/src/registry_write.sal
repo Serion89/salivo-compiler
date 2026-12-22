@@ -1,0 +1,554 @@
+module spm.registry_write;
+
+><salivo.std.core::{Result, ok, err};
+><salivo.std.collections::{Vec, vecNew, push, get, veclen};
+><salivo.std.convert::{intstr};
+><salivo.std.fs::{pathExists, dirExists};
+><salivo.std.io::{outln, errOutln};
+><salivo.std.json::{
+    Json, jsonParse, jsonGet, jsonStr, jsonItems, jsonString, jsonPretty,
+    JSON_ARRAY, JSON_STRING
+};
+><salivo.std.process::{cwd, run};
+><salivo.std.text::{byteAtUnchecked, chr, findFrom, split};
+><salivo.std.time::{epoch};
+><spm.archive::{PackageArchive, archCreateFromDir, archFileCount, archFilePath, archFileBytes};
+><spm.binio::{binAppendStr};
+><spm.dep_cmds::{cmdAdd};
+><spm.deprecation::{PackageDeprecation, depReasonFromStr, depToJson};
+><spm.ed25519::{edPublicFromSeed, edSign, edHexEncode};
+><spm.http_client::{httpRequest, httpRequestBytes, httpAsciiLower};
+><spm.key::{keyDefaultDir, keyLoadSeedFromDir};
+><spm.manifest::{Manifest, NamedDep, loadManifestFile, validatePackageName, depGetVersion};
+><spm.project::{ResolvedNode, projResolveWorkspace, projSaveLockfile};
+><spm.reg_cache::{rcStrBytes, rcSemverMatches};
+><spm.registry_cfg::{RegCredentials, regConfigLoad, regCredsLoad, regCredsSave, regCredsClear};
+><spm.semver::{semverParse};
+><spm.supply_chain::{Provenance, Attestation, scAttestSign, scAttestToJson};
+><spm.templates::{projNativeJoin, projQuoteShellArg};
+
+func rwOptStr(j: Json, key: string, fallback: string) -> string {
+    let v = jsonGet(j, key);
+    if (v.kind == JSON_STRING) { return jsonStr(v); }
+    return fallback;
+}
+
+func rwHasStr(j: Json, key: string) -> bool {
+    return jsonGet(j, key).kind == JSON_STRING;
+}
+
+func rwAsciiUpper(s: string) -> string {
+    let n = len(s);
+    let mut out = "";
+    for (let mut i = 0; i < n; i = i + 1) {
+        let c = byteAtUnchecked(s, i);
+        if (c >= 97 && c <= 122) { out = out + chr(c - 32); }
+        else { out = out + slice(s, i, i + 1); }
+    }
+    return out;
+}
+
+pub func rwGitOut(pkgDir: string, subCmd: string) -> string {
+    let qGit = projQuoteShellArg("git");
+    if (!qGit.is_ok) { return ""; }
+    let qDir = projQuoteShellArg(pkgDir);
+    if (!qDir.is_ok) { return ""; }
+    let mut cmdLine = qGit.value + " -C " + qDir.value;
+    let parts = split(subCmd, " ");
+    for (let mut i = 0; i < veclen<string>(parts); i = i + 1) {
+        let p = get<string>(parts, i);
+        if (p != "") {
+            let qp = projQuoteShellArg(p);
+            if (!qp.is_ok) { return ""; }
+            cmdLine = cmdLine + " " + qp.value;
+        }
+    }
+    let pr = run(cmdLine);
+    if (!pr.started || pr.code != 0) { return ""; }
+    return trim(pr.stdout);
+}
+
+func rwActiveToken(errCtx: string) -> Result<string, string> {
+    let creds = regCredsLoad();
+    if (!creds.is_some) { return err<string, string>(errCtx); }
+    return ok<string, string>(creds.value.token);
+}
+
+func rwJsonStrArr(items: Vec<string>) -> string {
+    let mut out = "[";
+    for (let mut i = 0; i < veclen<string>(items); i = i + 1) {
+        if (i > 0) { out = out + ","; }
+        out = out + jsonString(get<string>(items, i));
+    }
+    return out + "]";
+}
+
+pub func cmdRegister(hasUser: bool, userArg: string, hasPass: bool, passArg: string) -> Result<bool, string> {
+    let mut username = "developer";
+    if (hasUser) { username = userArg; }
+    let mut password = "password123";
+    if (hasPass) { password = passArg; }
+    let seed = keyLoadSeedFromDir(keyDefaultDir(), "default")?;
+    let pkHex = edHexEncode(edPublicFromSeed(seed));
+    let regUrl = regConfigLoad().defaultRegistry;
+    let body = "{\"username\":" + jsonString(username) +
+        ",\"password\":" + jsonString(password) +
+        ",\"pubkey_hex\":" + jsonString(pkHex) + "}";
+    let resp = httpRequest("POST", regUrl, "/api/v1/auth/register", false, "", body)?;
+    if (resp.statusCode != 200 && resp.statusCode != 201) {
+        return err<bool, string>("Registration failed (HTTP/1.1 " + resp.statusText + "): " + resp.body);
+    }
+    let jr = jsonParse(resp.body);
+    if (!jr.is_ok) { return err<bool, string>("Invalid registration response: " + jr.error); }
+    let token = rwOptStr(jr.value, "token", "");
+    if (token == "") { return err<bool, string>("Invalid registration response: missing token"); }
+    let _sv = regCredsSave(RegCredentials { username: username, token: token, registry: regUrl })?;
+    outln("   Successfully registered and authenticated as '" + username + "' at " + regUrl);
+    return ok<bool, string>(true);
+}
+
+pub func cmdLogin(hasUser: bool, userArg: string, hasPass: bool, passArg: string) -> Result<bool, string> {
+    let mut username = "developer";
+    if (hasUser) { username = userArg; }
+    let mut password = "password123";
+    if (hasPass) { password = passArg; }
+    let regUrl = regConfigLoad().defaultRegistry;
+    let body = "{\"username\":" + jsonString(username) + ",\"password\":" + jsonString(password) + "}";
+    let resp = httpRequest("POST", regUrl, "/api/v1/auth/login", false, "", body)?;
+    if (resp.statusCode != 200) {
+        return err<bool, string>("Login failed (HTTP/1.1 " + resp.statusText + "): " + resp.body);
+    }
+    let jr = jsonParse(resp.body);
+    if (!jr.is_ok) { return err<bool, string>("Invalid login response: " + jr.error); }
+    let token = rwOptStr(jr.value, "token", "");
+    if (token == "") { return err<bool, string>("Invalid login response: missing token"); }
+    let _sv = regCredsSave(RegCredentials { username: username, token: token, registry: regUrl })?;
+    outln("   Successfully authenticated as '" + username + "' at " + regUrl);
+    return ok<bool, string>(true);
+}
+
+pub func cmdLogout() -> Result<bool, string> {
+    let _cl = regCredsClear()?;
+    outln("   Logged out successfully");
+    return ok<bool, string>(true);
+}
+
+pub func cmdPublish(dryRun: bool, offline: bool) -> Result<bool, string> {
+    let pkgDir = cwd();
+    outln("   Packaging " + pkgDir);
+    let tomlPath = projNativeJoin(pkgDir, "salivo.toml");
+    if (!pathExists(tomlPath)) {
+        return err<bool, string>("File Error: salivo.toml missing in " + pkgDir);
+    }
+    let m = loadManifestFile(tomlPath)?;
+    if (!m.hasPackage) { return err<bool, string>("Package manifest missing [package] section"); }
+    let pm = m.package;
+    let _vn = validatePackageName(pm.name)?;
+    let _sv = semverParse(pm.version)?;
+    if (!dirExists(projNativeJoin(pkgDir, "src"))) {
+        return err<bool, string>("File Error: Package 'src' directory missing in " + pkgDir);
+    }
+
+    let arch = archCreateFromDir(pkgDir)?;
+    let seed = keyLoadSeedFromDir(keyDefaultDir(), "default")?;
+    let pk = edPublicFromSeed(seed);
+    let sig = edSign(seed, pk, rcStrBytes(arch.checksum));
+    let pkHex = edHexEncode(pk);
+    let sigHex = edHexEncode(sig);
+
+    outln("    Validating manifest and checksums");
+    outln("     Archive file count: " + intstr(archFileCount(arch)));
+    outln("     Calculated checksum: " + arch.checksum);
+    outln("     Ed25519 signature: " + sigHex);
+
+    if (dryRun) {
+        outln("    Finished dry-run publish for " + arch.name + " v" + arch.version);
+        return ok<bool, string>(true);
+    }
+    if (offline) { return err<bool, string>("Cannot publish package in offline mode"); }
+
+    let credsOpt = regCredsLoad();
+    if (!credsOpt.is_some) { return err<bool, string>("Not logged in! Run 'spm login' before publishing."); }
+    let creds = credsOpt.value;
+    let regUrl = regConfigLoad().defaultRegistry;
+
+    let mut desc = "Salivo package " + arch.name;
+    if (pm.hasDescription && pm.description != "") { desc = pm.description; }
+    let mut authors = vecNew<string>();
+    if (pm.hasAuthors && veclen<string>(pm.authors) > 0) { authors = pm.authors; }
+    else { authors = push<string>(authors, creds.username); }
+    let mut lic = "MIT";
+    if (pm.hasLicense && pm.license != "") { lic = pm.license; }
+
+    let mut depsJson = "{";
+    let mut dc = 0;
+    for (let mut i = 0; i < veclen<NamedDep>(m.dependencies); i = i + 1) {
+        let nd = get<NamedDep>(m.dependencies, i);
+        let dv = depGetVersion(nd.dep);
+        if (dv != "") {
+            if (dc > 0) { depsJson = depsJson + ","; }
+            depsJson = depsJson + jsonString(nd.name) + ":" + jsonString(dv);
+            dc = dc + 1;
+        }
+    }
+    depsJson = depsJson + "}";
+
+    let pubAt = epoch() / 1000;
+    let srcRepo = rwGitOut(pkgDir, "config --get remote.origin.url");
+    let srcRev = rwGitOut(pkgDir, "rev-parse HEAD");
+
+    let att = Attestation {
+        name: arch.name,
+        version: arch.version,
+        publisher: httpAsciiLower(creds.username),
+        keyId: "",
+        algorithm: "",
+        target: "any",
+        artifactKind: "package",
+        artifactDigest: arch.checksum,
+        registry: regUrl,
+        provenance: Provenance {
+            sourceRepo: srcRepo,
+            sourceRev: srcRev,
+            builder: "spm 1.0.0",
+            buildCommand: "spm publish",
+            reproducible: false,
+        },
+        depNames: vecNew<string>(),
+        depDigests: vecNew<string>(),
+    };
+    let signedAtt = scAttestSign(att, seed)?;
+    let attJson = scAttestToJson(signedAtt);
+
+    let mut bodyBytes = vecNew<int>();
+    bodyBytes = binAppendStr(bodyBytes, "{\"metadata\":{\"name\":" + jsonString(arch.name) +
+        ",\"version\":" + jsonString(arch.version) +
+        ",\"description\":" + jsonString(desc) +
+        ",\"authors\":" + rwJsonStrArr(authors) +
+        ",\"license\":" + jsonString(lic) +
+        ",\"checksum\":" + jsonString(arch.checksum) +
+        ",\"signature_hex\":" + jsonString(sigHex) +
+        ",\"publisher_pubkey_hex\":" + jsonString(pkHex) +
+        ",\"publisher_identity\":" + jsonString(creds.username) +
+        ",\"published_at\":" + intstr(pubAt) +
+        ",\"is_yanked\":false" +
+        ",\"dependencies\":" + depsJson +
+        ",\"api_stability\":\"experimental\"" +
+        ",\"abi_metadata\":null" +
+        ",\"attestation\":" + attJson +
+        "},\"archive\":{\"files\":[");
+    let nf = archFileCount(arch);
+    for (let mut fi = 0; fi < nf; fi = fi + 1) {
+        if (fi > 0) { bodyBytes = binAppendStr(bodyBytes, ","); }
+        bodyBytes = binAppendStr(bodyBytes, "[" + jsonString(archFilePath(arch, fi)) + ",[");
+        let fb = archFileBytes(arch, fi);
+        let nb = veclen<int>(fb);
+        for (let mut k = 0; k < nb; k = k + 1) {
+            if (k > 0) { bodyBytes = binAppendStr(bodyBytes, ","); }
+            bodyBytes = binAppendStr(bodyBytes, intstr(get<int>(fb, k)));
+        }
+        bodyBytes = binAppendStr(bodyBytes, "]]");
+    }
+    bodyBytes = binAppendStr(bodyBytes, "]}}");
+
+    let resp = httpRequestBytes("POST", regUrl, "/api/v1/packages/publish", true, creds.token, bodyBytes)?;
+    if (resp.statusCode != 200 && resp.statusCode != 201) {
+        return err<bool, string>("Publish failed (HTTP/1.1 " + resp.statusText + "): " + resp.body);
+    }
+    outln("   Published " + arch.name + " v" + arch.version + " to " + regUrl);
+    return ok<bool, string>(true);
+}
+
+pub func cmdYank(name: string, version: string) -> Result<bool, string> {
+    let tok = rwActiveToken("Not logged in! Run 'spm login' before yanking.")?;
+    let regUrl = regConfigLoad().defaultRegistry;
+    let resp = httpRequest("POST", regUrl, "/api/v1/packages/" + name + "/" + version + "/yank", true, tok, "")?;
+    if (resp.statusCode != 200) {
+        return err<bool, string>("Yank failed (HTTP/1.1 " + resp.statusText + "): " + resp.body);
+    }
+    outln("   Yanked " + name + " v" + version + " from " + regUrl);
+    return ok<bool, string>(true);
+}
+
+pub func cmdUnyank(name: string, version: string) -> Result<bool, string> {
+    let tok = rwActiveToken("Not logged in! Run 'spm login' before unyanking.")?;
+    let regUrl = regConfigLoad().defaultRegistry;
+    let resp = httpRequest("POST", regUrl, "/api/v1/packages/" + name + "/" + version + "/unyank", true, tok, "")?;
+    if (resp.statusCode != 200) {
+        return err<bool, string>("Unyank failed (HTTP/1.1 " + resp.statusText + "): " + resp.body);
+    }
+    outln("   Unyanked " + name + " v" + version + " from " + regUrl);
+    return ok<bool, string>(true);
+}
+
+pub func cmdDeprecate(
+    name: string, version: string,
+    hasReason: bool, reasonArg: string,
+    hasMsg: bool, msgArg: string,
+    hasRepl: bool, replArg: string,
+    hasSince: bool, sinceArg: string,
+    hasRemoval: bool, removalArg: string
+) -> Result<bool, string> {
+    let tok = rwActiveToken("No active authentication credentials found. Please run 'spm login' first.")?;
+    let regUrl = regConfigLoad().defaultRegistry;
+    let mut reason = 0;
+    if (hasReason) { reason = depReasonFromStr(reasonArg); }
+    let mut msg = "This package version is deprecated.";
+    if (hasMsg) { msg = msgArg; }
+    let dep = PackageDeprecation {
+        isDeprecated: true,
+        reason: reason,
+        message: msg,
+        hasReplacement: hasRepl,
+        replacement: replArg,
+        hasSince: hasSince,
+        deprecatedSince: sinceArg,
+        hasRemoval: hasRemoval,
+        removalVersion: removalArg,
+    };
+    let resp = httpRequest("POST", regUrl, "/api/v1/packages/" + name + "/" + version + "/deprecate", true, tok, depToJson(dep))?;
+    if (resp.statusCode != 200) {
+        return err<bool, string>("Deprecate failed (HTTP/1.1 " + resp.statusText + "): " + resp.body);
+    }
+    outln("Package '" + name + "@" + version + "' has been successfully deprecated.");
+    return ok<bool, string>(true);
+}
+
+pub func cmdUndeprecate(name: string, version: string) -> Result<bool, string> {
+    let tok = rwActiveToken("No active authentication credentials found. Please run 'spm login' first.")?;
+    let regUrl = regConfigLoad().defaultRegistry;
+    let resp = httpRequest("POST", regUrl, "/api/v1/packages/" + name + "/" + version + "/undeprecate", true, tok, "")?;
+    if (resp.statusCode != 200) {
+        return err<bool, string>("Undeprecate failed (HTTP/1.1 " + resp.statusText + "): " + resp.body);
+    }
+    outln("Package '" + name + "@" + version + "' has been successfully undeprecated (restored to active).");
+    return ok<bool, string>(true);
+}
+
+pub func cmdOwner(action: string, package: string, hasUser: bool, username: string, hasRole: bool, roleArg: string) -> Result<bool, string> {
+    let regUrl = regConfigLoad().defaultRegistry;
+    let path = "/api/v1/packages/" + package + "/owners";
+    if (action == "list") {
+        let resp = httpRequest("GET", regUrl, path, false, "", "")?;
+        if (resp.statusCode != 200) {
+            return err<bool, string>("Failed to get package owners (HTTP/1.1 " + resp.statusText + "): " + resp.body);
+        }
+        let jr = jsonParse(resp.body);
+        if (!jr.is_ok) { return err<bool, string>("Invalid owners response: " + jr.error); }
+        let owners = jsonItems(jsonGet(jr.value, "owners"));
+        outln("Owners and maintainers for package '" + package + "':");
+        for (let mut i = 0; i < veclen<Json>(owners); i = i + 1) {
+            let o = get<Json>(owners, i);
+            outln("  - " + rwOptStr(o, "username", "") + " (Role: " + rwOptStr(o, "role", "") + ")");
+        }
+        return ok<bool, string>(true);
+    }
+    if (action == "add") {
+        if (!hasUser) { return err<bool, string>("Usage: spm owner add <package> <username> [--role <owner|maintainer>]"); }
+        let tok = rwActiveToken("Not logged in! Run 'spm login' before modifying owners.")?;
+        let mut role = "owner";
+        if (hasRole) { role = roleArg; }
+        let body = "{\"package\":" + jsonString(package) + ",\"username\":" + jsonString(username) + ",\"role\":" + jsonString(role) + "}";
+        let resp = httpRequest("POST", regUrl, path, true, tok, body)?;
+        if (resp.statusCode != 200) {
+            return err<bool, string>("Failed to add package owner (HTTP/1.1 " + resp.statusText + "): " + resp.body);
+        }
+        outln("Added user '" + username + "' as '" + role + "' to package '" + package + "'");
+        return ok<bool, string>(true);
+    }
+    if (action == "remove") {
+        if (!hasUser) { return err<bool, string>("Usage: spm owner remove <package> <username>"); }
+        let tok = rwActiveToken("Not logged in! Run 'spm login' before modifying owners.")?;
+        let body = "{\"package\":" + jsonString(package) + ",\"username\":" + jsonString(username) + "}";
+        let resp = httpRequest("DELETE", regUrl, path, true, tok, body)?;
+        if (resp.statusCode != 200) {
+            return err<bool, string>("Failed to remove package owner (HTTP/1.1 " + resp.statusText + "): " + resp.body);
+        }
+        outln("Removed user '" + username + "' from package '" + package + "'");
+        return ok<bool, string>(true);
+    }
+    return err<bool, string>("Unknown owner action. Valid actions: list, add, remove");
+}
+
+pub func cmdOrg(
+    action: string, org: string,
+    hasUser: bool, username: string,
+    hasRole: bool, roleArg: string,
+    hasDisp: bool, dispArg: string,
+    hasDesc: bool, descArg: string
+) -> Result<bool, string> {
+    let regUrl = regConfigLoad().defaultRegistry;
+    if (action == "create") {
+        let tok = rwActiveToken("Not logged in! Run 'spm login' before creating organizations.")?;
+        let mut dJson = "null";
+        if (hasDisp) { dJson = jsonString(dispArg); }
+        let mut descJson = "null";
+        if (hasDesc) { descJson = jsonString(descArg); }
+        let body = "{\"name\":" + jsonString(org) + ",\"display_name\":" + dJson + ",\"description\":" + descJson + "}";
+        let resp = httpRequest("POST", regUrl, "/api/v1/orgs", true, tok, body)?;
+        if (resp.statusCode != 200 && resp.statusCode != 201) {
+            return err<bool, string>("Failed to create organization (HTTP/1.1 " + resp.statusText + "): " + resp.body);
+        }
+        let jr = jsonParse(resp.body);
+        if (!jr.is_ok) { return err<bool, string>("Invalid create org response: " + jr.error); }
+        let mut dispFmt = "None";
+        if (rwHasStr(jr.value, "display_name")) {
+            dispFmt = "Some(" + jsonString(rwOptStr(jr.value, "display_name", "")) + ")";
+        }
+        outln("Created organization '" + rwOptStr(jr.value, "name", org) + "' (Display: " + dispFmt + ")");
+        return ok<bool, string>(true);
+    }
+    if (action == "info" || action == "get") {
+        let resp = httpRequest("GET", regUrl, "/api/v1/orgs/" + org, false, "", "")?;
+        if (resp.statusCode != 200) {
+            return err<bool, string>("Failed to get organization (HTTP/1.1 " + resp.statusText + "): " + resp.body);
+        }
+        let jr = jsonParse(resp.body);
+        if (!jr.is_ok) { return err<bool, string>("Invalid get org response: " + jr.error); }
+        outln("Organization: " + rwOptStr(jr.value, "name", org));
+        if (rwHasStr(jr.value, "display_name")) { outln("  Display Name: " + rwOptStr(jr.value, "display_name", "")); }
+        if (rwHasStr(jr.value, "description")) { outln("  Description:  " + rwOptStr(jr.value, "description", "")); }
+        outln("  Members:");
+        let mems = jsonItems(jsonGet(jr.value, "members"));
+        for (let mut i = 0; i < veclen<Json>(mems); i = i + 1) {
+            let m = get<Json>(mems, i);
+            outln("    - " + rwOptStr(m, "username", "") + " (Role: " + rwOptStr(m, "role", "") + ")");
+        }
+        return ok<bool, string>(true);
+    }
+    if (action == "add-member") {
+        if (!hasUser) { return err<bool, string>("Usage: spm org add-member <org> <username> [--role <role>]"); }
+        let tok = rwActiveToken("Not logged in! Run 'spm login' before modifying organizations.")?;
+        let mut role = "member";
+        if (hasRole) { role = roleArg; }
+        let body = "{\"username\":" + jsonString(username) + ",\"role\":" + jsonString(role) + "}";
+        let resp = httpRequest("POST", regUrl, "/api/v1/orgs/" + org + "/members", true, tok, body)?;
+        if (resp.statusCode != 200) {
+            return err<bool, string>("Failed to add org member (HTTP/1.1 " + resp.statusText + "): " + resp.body);
+        }
+        outln("Added member '" + username + "' (" + role + ") to organization '" + org + "'");
+        return ok<bool, string>(true);
+    }
+    if (action == "remove-member") {
+        if (!hasUser) { return err<bool, string>("Usage: spm org remove-member <org> <username>"); }
+        let tok = rwActiveToken("Not logged in! Run 'spm login' before modifying organizations.")?;
+        let resp = httpRequest("DELETE", regUrl, "/api/v1/orgs/" + org + "/members/" + username, true, tok, "")?;
+        if (resp.statusCode != 200) {
+            return err<bool, string>("Failed to remove org member (HTTP/1.1 " + resp.statusText + "): " + resp.body);
+        }
+        outln("Removed member '" + username + "' from organization '" + org + "'");
+        return ok<bool, string>(true);
+    }
+    if (action == "packages") {
+        let resp = httpRequest("GET", regUrl, "/api/v1/orgs/" + org + "/packages", false, "", "")?;
+        if (resp.statusCode != 200) {
+            return err<bool, string>("Failed to get org packages (HTTP/1.1 " + resp.statusText + "): " + resp.body);
+        }
+        let jr = jsonParse(resp.body);
+        if (!jr.is_ok) { return err<bool, string>("Invalid org packages response: " + jr.error); }
+        outln("Packages in organization '@" + org + "':");
+        let pkgs = jsonItems(jsonGet(jr.value, "packages"));
+        for (let mut i = 0; i < veclen<Json>(pkgs); i = i + 1) {
+            outln("  - " + jsonStr(get<Json>(pkgs, i)));
+        }
+        return ok<bool, string>(true);
+    }
+    return err<bool, string>("Unknown org action. Valid actions: create, info, add-member, remove-member, packages");
+}
+
+pub func cmdInstall(name: string, hasVer: bool, verArg: string, _offline: bool) -> Result<bool, string> {
+    let cur = cwd();
+    if (trim(name) != "") {
+        let mut req = "^1.0.0";
+        if (hasVer) { req = verArg; }
+        return cmdAdd(name, false, "", true, req);
+    }
+    outln("    Resolving dependencies for workspace...");
+    let ws = projResolveWorkspace(cur, false, vecNew<string>(), false, false);
+    if (!ws.okFlag) { return err<bool, string>(ws.errMsg); }
+    let _sv = projSaveLockfile(ws, projNativeJoin(cur, "salivo.lock"))?;
+    outln("    Installed " + intstr(veclen<ResolvedNode>(ws.nodes) - 1) + " package dependency node(s)");
+    return ok<bool, string>(true);
+}
+
+pub func cmdAudit(jsonOutput: bool, deny: bool) -> Result<bool, string> {
+    let cur = cwd();
+    let ws = projResolveWorkspace(cur, false, vecNew<string>(), false, false);
+    if (!ws.okFlag) { return err<bool, string>(ws.errMsg); }
+    let regUrl = regConfigLoad().defaultRegistry;
+    let respR = httpRequest("GET", regUrl, "/api/v1/advisories", false, "", "");
+    if (!respR.is_ok || respR.value.statusCode != 200) {
+        let mut errStr = "HTTP error";
+        if (!respR.is_ok) { errStr = respR.error; } else { errStr = "Failed to fetch security advisories: HTTP/1.1 " + respR.value.statusText; }
+        if (jsonOutput) {
+            errOutln(jsonPretty("{\"error\":" + jsonString("Failed to retrieve security advisory database from registry: " + errStr) + "}", 2));
+        } else {
+            errOutln("⚠️  Security Audit Error: Could not connect to advisory registry to obtain security database: " + errStr);
+        }
+        return err<bool, string>(errStr);
+    }
+    let jr = jsonParse(respR.value.body);
+    if (!jr.is_ok || jr.value.kind != JSON_ARRAY) {
+        return err<bool, string>("Invalid advisories JSON response");
+    }
+    let advs = jsonItems(jr.value);
+    let mut fJson = "[";
+    let mut fCount = 0;
+    let mut fLines = vecNew<string>();
+    for (let mut ni = 0; ni < veclen<ResolvedNode>(ws.nodes); ni = ni + 1) {
+        let nd = get<ResolvedNode>(ws.nodes, ni);
+        for (let mut ai = 0; ai < veclen<Json>(advs); ai = ai + 1) {
+            let adv = get<Json>(advs, ai);
+            let pkg = rwOptStr(adv, "package", "");
+            let aff = rwOptStr(adv, "affected_versions", "");
+            if (pkg == nd.name && rcSemverMatches(nd.version, aff)) {
+                let id = rwOptStr(adv, "id", "");
+                let sev = rwOptStr(adv, "severity", "");
+                let title = rwOptStr(adv, "title", "");
+                let desc = rwOptStr(adv, "description", "");
+                let url = rwOptStr(adv, "advisory_url", "");
+                let patItems = jsonItems(jsonGet(adv, "patched_versions"));
+                let mut patVec = vecNew<string>();
+                let mut patJoined = "";
+                for (let mut pi = 0; pi < veclen<Json>(patItems); pi = pi + 1) {
+                    let pv = jsonStr(get<Json>(patItems, pi));
+                    patVec = push<string>(patVec, pv);
+                    if (pi > 0) { patJoined = patJoined + ", "; }
+                    patJoined = patJoined + pv;
+                }
+                if (fCount > 0) { fJson = fJson + ","; }
+                fJson = fJson + "{\"id\":" + jsonString(id) + ",\"package\":" + jsonString(pkg) +
+                    ",\"version\":" + jsonString(nd.version) + ",\"severity\":" + jsonString(sev) +
+                    ",\"title\":" + jsonString(title) + ",\"description\":" + jsonString(desc) +
+                    ",\"advisory_url\":" + jsonString(url) + ",\"affected_versions\":" + jsonString(aff) +
+                    ",\"patched_versions\":" + rwJsonStrArr(patVec) + "}";
+                fCount = fCount + 1;
+                fLines = push<string>(fLines, "  [" + id + "] " + pkg + " v" + nd.version + " (Severity: " + rwAsciiUpper(sev) + ")");
+                fLines = push<string>(fLines, "    Title:        " + title);
+                fLines = push<string>(fLines, "    Affected:     " + aff);
+                fLines = push<string>(fLines, "    Advisory URL: " + url);
+                if (patJoined != "") { fLines = push<string>(fLines, "    Patched in:   " + patJoined); }
+                fLines = push<string>(fLines, "");
+            }
+        }
+    }
+    fJson = fJson + "]";
+    if (jsonOutput) {
+        outln(jsonPretty(fJson, 2));
+    } else {
+        outln("    Auditing dependencies for security advisories across workspace '" + ws.rootName + "'...");
+        outln("    Evaluated " + intstr(veclen<ResolvedNode>(ws.nodes)) + " dependencies against " + intstr(veclen<Json>(advs)) + " registry advisories");
+        if (fCount == 0) {
+            outln("    Audit status: clean (0 known vulnerabilities found)");
+        } else {
+            errOutln("\n⚠️  Security Audit Alert: " + intstr(fCount) + " vulnerability/vulnerabilities detected!\n");
+            for (let mut li = 0; li < veclen<string>(fLines); li = li + 1) {
+                errOutln(get<string>(fLines, li));
+            }
+        }
+    }
+    if (deny && fCount > 0) {
+        return err<bool, string>("Security audit check failed: " + intstr(fCount) + " vulnerability/vulnerabilities detected with --deny enabled");
+    }
+    return ok<bool, string>(true);
+}

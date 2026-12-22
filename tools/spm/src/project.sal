@@ -7,14 +7,19 @@ module spm.project;
 ><salivo.std.io::{readStr, dirlist, rmdir};
 ><salivo.std.process::{cwd};
 ><salivo.std.text::{byteAtUnchecked, split, findFrom};
+><spm.templates::{
+    projIsWindows, projNativeJoin, projNormalizeSep, projIsFile, projRmDirAll, projSortStrings, projStrLt
+};
 ><spm.manifest::{
     Manifest, NamedDep, NamedFeature, NamedTarget,
-    loadManifestDirect, depGetPath, depGetVersion, depIsOptional, depGetDefaultFeatures
+    loadManifestFile, depGetPath, depGetVersion, depIsOptional, depGetDefaultFeatures
 };
 ><spm.semver::{semverParse, versionReqParse, versionReqMatches};
 ><spm.lockfile::{LockedPkg, projArchiveChecksum, lockSavePackages};
+><spm.registry_cfg::{regConfigLoad};
+><spm.reg_cache::{rcResolveDep};
 
-// TODO(B3): scalar-only structs inside Vecs avoid Stage 3 struct-Vec drop aliasing
+// TODO(B7): Flat depPool/offsets worked around Stage 3 set<StructWithVec> drop aliasing when mutating ws.nodes[idx] in place
 pub struct ResolvedNode {
     string name;
     string version;
@@ -34,42 +39,18 @@ pub struct WorkspaceRes {
     Vec<int> buildOrder;
     Vec<LockedPkg> locked;
     Vec<string> depPool;
+    Vec<string> reqKeys;
+    Vec<string> reqVals;
+    bool downgraded;
 }
 
-pub func projIsWindows() -> bool {
-    return env("OS", "") == "Windows_NT" || findFrom(cwd(), "\\", 0) >= 0;
-}
-
-pub func projNativeJoin(a: string, b: string) -> string {
-    if (a == "") { return b; }
-    if (b == "") { return a; }
-    let mut sep = "/";
-    if (projIsWindows()) { sep = "\\"; }
-    let na = len(a);
-    let last = byteAtUnchecked(a, na - 1);
-    let fb = byteAtUnchecked(b, 0);
-    if (last == 47 || last == 92) {
-        if (fb == 47 || fb == 92) { return a + slice(b, 1, len(b)); }
-        return a + b;
-    }
-    if (fb == 47 || fb == 92) { return a + slice(b, 1, len(b)); }
-    return a + sep + b;
-}
-
-pub func projNormalizeSep(p: string) -> string {
-    if (!projIsWindows()) { return p; }
-    let n = len(p);
-    let mut out = "";
-    let mut start = 0;
-    let mut i = 0;
-    while (i < n) {
-        if (byteAtUnchecked(p, i) == 47) {
-            out = out + slice(p, start, i) + "\\";
-            start = i + 1;
-        }
-        i = i + 1;
-    }
-    return out + slice(p, start, n);
+struct ExpandedDep {
+    string name;
+    string path;
+    string ver;
+    bool defFeats;
+    bool isDev;
+    Vec<string> features;
 }
 
 pub func projResolvePath(base: string, rel: string) -> string {
@@ -125,34 +106,6 @@ pub func projResolvePath(base: string, rel: string) -> string {
     return out;
 }
 
-pub func projIsFile(path: string) -> bool {
-    return pathExists(path) && !dirExists(path);
-}
-
-pub func projRmDirAll(path: string) -> bool {
-    if (!dirExists(path)) { return true; }
-    let dl = dirlist(path);
-    if (dl.is_ok) {
-        let items = split(dl.value, "\n");
-        let n = veclen<string>(items);
-        let mut i = 0;
-        while (i < n) {
-            let name = trim(get<string>(items, i));
-            if (name != "" && name != "." && name != "..") {
-                let child = projNativeJoin(path, name);
-                if (dirExists(child)) {
-                    let _ok = projRmDirAll(child);
-                } else {
-                    let _rm = removeFile(child);
-                }
-            }
-            i = i + 1;
-        }
-    }
-    let _rd = rmdir(path);
-    return !dirExists(path);
-}
-
 pub func projIsNonSourceDir(name: string, atRoot: bool) -> bool {
     if (name == "packages" || name == "target" || name == "node_modules" || startswith(name, ".")) {
         return true;
@@ -205,38 +158,6 @@ pub func projCollectTestFiles(dir: string, out: Vec<string>) -> Vec<string> {
         i = i + 1;
     }
     return out;
-}
-
-pub func projSortStrings(v: Vec<string>) -> Vec<string> {
-    let n = veclen<string>(v);
-    let mut i = 1;
-    while (i < n) {
-        let key = get<string>(v, i);
-        let mut j = i - 1;
-        while (j >= 0 && projStrLt(key, get<string>(v, j))) {
-            set<string>(v, j + 1, get<string>(v, j));
-            j = j - 1;
-        }
-        set<string>(v, j + 1, key);
-        i = i + 1;
-    }
-    return v;
-}
-
-func projStrLt(a: string, b: string) -> bool {
-    let na = len(a);
-    let nb = len(b);
-    let mut m = na;
-    if (nb < m) { m = nb; }
-    let mut i = 0;
-    while (i < m) {
-        let ca = byteAtUnchecked(a, i);
-        let cb = byteAtUnchecked(b, i);
-        if (ca < cb) { return true; }
-        if (ca > cb) { return false; }
-        i = i + 1;
-    }
-    return na < nb;
 }
 
 func projHasStr(v: Vec<string>, s: string) -> bool {
@@ -339,7 +260,7 @@ pub func projFindNode(nodes: Vec<ResolvedNode>, name: string) -> int {
 }
 
 pub func projSaveLockfile(ws: WorkspaceRes, lockPath: string) -> Result<bool, string> {
-    return lockSavePackages(ws.locked, ws.depPool, projIsWindows(), lockPath);
+    return lockSavePackages(ws.locked, projIsWindows(), lockPath);
 }
 
 func projWsFail(ws: WorkspaceRes, msg: string) -> WorkspaceRes {
@@ -348,8 +269,31 @@ func projWsFail(ws: WorkspaceRes, msg: string) -> WorkspaceRes {
     return ws;
 }
 
+func projRecordReq(ws0: WorkspaceRes, name: string, req: string) -> WorkspaceRes {
+    let mut ws = ws0;
+    if (req == "") { return ws; }
+    for (let mut i = 0; i < veclen<string>(ws.reqKeys); i = i + 1) {
+        if (get<string>(ws.reqKeys, i) == name && get<string>(ws.reqVals, i) == req) {
+            return ws;
+        }
+    }
+    ws.reqKeys = push<string>(ws.reqKeys, name);
+    ws.reqVals = push<string>(ws.reqVals, req);
+    return ws;
+}
+
+func projGatherReqs(ws: WorkspaceRes, name: string) -> Vec<string> {
+    let mut out = vecNew<string>();
+    for (let mut i = 0; i < veclen<string>(ws.reqKeys); i = i + 1) {
+        if (get<string>(ws.reqKeys, i) == name) {
+            out = push<string>(out, get<string>(ws.reqVals, i));
+        }
+    }
+    return out;
+}
+
 func projExpandNode(
-    ws: WorkspaceRes,
+    ws0: WorkspaceRes,
     rootDir: string,
     nodeIdx: int,
     m: Manifest,
@@ -359,9 +303,10 @@ func projExpandNode(
     allFeats: bool,
     noDef: bool
 ) -> WorkspaceRes {
+    let mut ws = ws0;
     let mut nd = get<ResolvedNode>(ws.nodes, nodeIdx);
     let mut active = vecNew<string>();
-    if (isRoot) {
+    if (isRoot && nd.featLen == 0) {
         active = projSortStrings(projResolveFeatures(m, userFeats, allFeats, noDef));
         let fStart = veclen<string>(ws.depPool);
         let fLen = veclen<string>(active);
@@ -380,16 +325,7 @@ func projExpandNode(
         }
     }
 
-    // TODO(B3): flatten NamedDep into scalar Vecs + index sort to avoid struct-Vec drop aliasing
-    let mut eNames = vecNew<string>();
-    let mut ePaths = vecNew<string>();
-    let mut eVers = vecNew<string>();
-    let mut eDefFeats = vecNew<bool>();
-    let mut eDev = vecNew<bool>();
-    let mut eFeatStart = vecNew<int>();
-    let mut eFeatLen = vecNew<int>();
-    let mut eFeatPool = vecNew<string>();
-
+    let mut exp = vecNew<ExpandedDep>();
     let nDeps = veclen<NamedDep>(m.dependencies);
     let mut di = 0;
     while (di < nDeps) {
@@ -397,17 +333,10 @@ func projExpandNode(
         let skip = depIsOptional(d.dep) && !allFeats &&
             !projHasStr(active, d.name) && !projHasStr(active, "dep:" + d.name);
         if (!skip) {
-            eNames = push<string>(eNames, d.name);
-            ePaths = push<string>(ePaths, depGetPath(d.dep));
-            eVers = push<string>(eVers, depGetVersion(d.dep));
-            eDefFeats = push<bool>(eDefFeats, depGetDefaultFeatures(d.dep));
-            eDev = push<bool>(eDev, false);
-            let fs = veclen<string>(eFeatPool);
-            let fl = veclen<string>(d.dep.features);
-            eFeatStart = push<int>(eFeatStart, fs);
-            eFeatLen = push<int>(eFeatLen, fl);
-            let mut fi = 0;
-            while (fi < fl) { eFeatPool = push<string>(eFeatPool, get<string>(d.dep.features, fi)); fi = fi + 1; }
+            exp = push<ExpandedDep>(exp, ExpandedDep {
+                name: d.name, path: depGetPath(d.dep), ver: depGetVersion(d.dep),
+                defFeats: depGetDefaultFeatures(d.dep), isDev: false, features: d.dep.features,
+            });
         }
         di = di + 1;
     }
@@ -423,17 +352,10 @@ func projExpandNode(
                 let skipT = depIsOptional(td.dep) && !allFeats &&
                     !projHasStr(active, td.name) && !projHasStr(active, "dep:" + td.name);
                 if (!skipT) {
-                    eNames = push<string>(eNames, td.name);
-                    ePaths = push<string>(ePaths, depGetPath(td.dep));
-                    eVers = push<string>(eVers, depGetVersion(td.dep));
-                    eDefFeats = push<bool>(eDefFeats, depGetDefaultFeatures(td.dep));
-                    eDev = push<bool>(eDev, false);
-                    let fs = veclen<string>(eFeatPool);
-                    let fl = veclen<string>(td.dep.features);
-                    eFeatStart = push<int>(eFeatStart, fs);
-                    eFeatLen = push<int>(eFeatLen, fl);
-                    let mut fi = 0;
-                    while (fi < fl) { eFeatPool = push<string>(eFeatPool, get<string>(td.dep.features, fi)); fi = fi + 1; }
+                    exp = push<ExpandedDep>(exp, ExpandedDep {
+                        name: td.name, path: depGetPath(td.dep), ver: depGetVersion(td.dep),
+                        defFeats: depGetDefaultFeatures(td.dep), isDev: false, features: td.dep.features,
+                    });
                 }
                 tdi = tdi + 1;
             }
@@ -445,33 +367,30 @@ func projExpandNode(
         let mut ddi = 0;
         while (ddi < ndd) {
             let dd = get<NamedDep>(m.devDependencies, ddi);
-            if (!projHasStr(eNames, dd.name)) {
-                eNames = push<string>(eNames, dd.name);
-                ePaths = push<string>(ePaths, depGetPath(dd.dep));
-                eVers = push<string>(eVers, depGetVersion(dd.dep));
-                eDefFeats = push<bool>(eDefFeats, depGetDefaultFeatures(dd.dep));
-                eDev = push<bool>(eDev, true);
-                let fs = veclen<string>(eFeatPool);
-                let fl = veclen<string>(dd.dep.features);
-                eFeatStart = push<int>(eFeatStart, fs);
-                eFeatLen = push<int>(eFeatLen, fl);
-                let mut fi = 0;
-                while (fi < fl) { eFeatPool = push<string>(eFeatPool, get<string>(dd.dep.features, fi)); fi = fi + 1; }
+            let mut seen = false;
+            for (let mut xi = 0; xi < veclen<ExpandedDep>(exp); xi = xi + 1) {
+                if (get<ExpandedDep>(exp, xi).name == dd.name) { seen = true; break; }
+            }
+            if (!seen) {
+                exp = push<ExpandedDep>(exp, ExpandedDep {
+                    name: dd.name, path: depGetPath(dd.dep), ver: depGetVersion(dd.dep),
+                    defFeats: depGetDefaultFeatures(dd.dep), isDev: true, features: dd.dep.features,
+                });
             }
             ddi = ddi + 1;
         }
     }
 
-    let ne = veclen<string>(eNames);
+    let ne = veclen<ExpandedDep>(exp);
     let mut eOrder = vecNew<int>();
     let mut oi = 0;
     while (oi < ne) { eOrder = push<int>(eOrder, oi); oi = oi + 1; }
     let mut si = 1;
     while (si < ne) {
         let keyIdx = get<int>(eOrder, si);
-        let keyName = get<string>(eNames, keyIdx);
+        let keyName = get<ExpandedDep>(exp, keyIdx).name;
         let mut sj = si - 1;
-        while (sj >= 0 && projStrLt(keyName, get<string>(eNames, get<int>(eOrder, sj)))) {
+        while (sj >= 0 && projStrLt(keyName, get<ExpandedDep>(exp, get<int>(eOrder, sj)).name)) {
             set<int>(eOrder, sj + 1, get<int>(eOrder, sj));
             sj = sj - 1;
         }
@@ -482,39 +401,43 @@ func projExpandNode(
     let mut depNames = vecNew<string>();
     let mut ei = 0;
     while (ei < ne) {
-        let idx = get<int>(eOrder, ei);
-        let depName = get<string>(eNames, idx);
-        let relP = get<string>(ePaths, idx);
-        let reqVer = get<string>(eVers, idx);
-        let defFeats = get<bool>(eDefFeats, idx);
-        let depIsDev = get<bool>(eDev, idx);
-        depNames = projPushUnique(depNames, depName);
-        if (relP == "") {
-            return projWsFail(ws, "File Error: Failed to resolve non-path dependency '" + depName + "' (offline/registry disabled in P6)");
-        }
-        let depDir = projResolvePath(nd.path, relP);
-        let depToml = projNativeJoin(depDir, "salivo.toml");
-        if (!pathExists(depToml)) {
-            return projWsFail(ws, "File Error: Manifest salivo.toml not found for dependency '" + depName + "' at path " + depDir);
-        }
-        let existIdx = projFindNode(ws.nodes, depName);
+        let ed = get<ExpandedDep>(exp, get<int>(eOrder, ei));
+        depNames = projPushUnique(depNames, ed.name);
+        ws = projRecordReq(ws, ed.name, ed.ver);
+        let allReqs = projGatherReqs(ws, ed.name);
+        let existIdx = projFindNode(ws.nodes, ed.name);
         if (existIdx < 0) {
-            let dm = loadManifestDirect(depToml);
-            if (!dm.parseOk) { return projWsFail(ws, "File Error: " + dm.parseErr); }
+            let mut depDir = "";
+            let mut resolvedVer = ed.ver;
+            let mut hasResolvedVer = false;
+            if (ed.path == "") {
+                let mut effReq = ed.ver;
+                if (effReq == "") { effReq = "*"; }
+                let regUrl = regConfigLoad().defaultRegistry;
+                let rr = rcResolveDep(rootDir, regUrl, ed.name, effReq, allReqs, false);
+                if (!rr.is_ok) { return projWsFail(ws, rr.error); }
+                depDir = rr.value.path;
+                resolvedVer = rr.value.version;
+                hasResolvedVer = true;
+            } else {
+                depDir = projResolvePath(nd.path, ed.path);
+            }
+            let depToml = projNativeJoin(depDir, "salivo.toml");
+            if (!pathExists(depToml)) {
+                return projWsFail(ws, "File Error: Manifest salivo.toml not found for dependency '" + ed.name + "' at path " + depDir);
+            }
+            let dmr = loadManifestFile(depToml);
+            if (!dmr.is_ok) { return projWsFail(ws, "File Error: " + dmr.error); }
+            let dm = dmr.value;
+            let mut ver = resolvedVer;
+            if (!hasResolvedVer && dm.hasPackage) { ver = dm.package.version; }
+            if (!hasResolvedVer && ed.ver != "" && !projSemverMatches(ver, ed.ver)) {
+                return projWsFail(ws, "File Error: Version conflict for package '" + ed.name + "': required " + ed.ver + ", found " + ver);
+            }
             if (dm.hasPackage && dm.package.hasSalivoVersion && !projSemverMatches("1.0.0", dm.package.salivoVersion)) {
                 return projWsFail(ws, "File Error: Package '" + dm.package.name + "' requires Salivo compiler version '" + dm.package.salivoVersion + "', but current compiler version is '1.0.0'");
             }
-            let mut ver = reqVer;
-            if (dm.hasPackage) { ver = dm.package.version; }
-            if (reqVer != "" && !projSemverMatches(ver, reqVer)) {
-                return projWsFail(ws, "File Error: Version conflict for package '" + depName + "': required " + reqVer + ", found " + ver);
-            }
-            let mut dfList = vecNew<string>();
-            let fs = get<int>(eFeatStart, idx);
-            let fl = get<int>(eFeatLen, idx);
-            let mut fi = 0;
-            while (fi < fl) { dfList = push<string>(dfList, get<string>(eFeatPool, fs + fi)); fi = fi + 1; }
-            let cFeats = projSortStrings(projResolveFeatures(dm, dfList, allFeats, !defFeats));
+            let cFeats = projSortStrings(projResolveFeatures(dm, ed.features, allFeats, !ed.defFeats));
             let cfStart = veclen<string>(ws.depPool);
             let cfLen = veclen<string>(cFeats);
             let mut cfi = 0;
@@ -523,13 +446,40 @@ func projExpandNode(
                 cfi = cfi + 1;
             }
             ws.nodes = push<ResolvedNode>(ws.nodes, ResolvedNode {
-                name: depName, version: ver, path: depDir,
-                depStart: 0, depLen: 0, featStart: cfStart, featLen: cfLen, isDev: depIsDev,
+                name: ed.name, version: ver, path: depDir,
+                depStart: 0, depLen: 0, featStart: cfStart, featLen: cfLen, isDev: ed.isDev,
             });
-        } else if (reqVer != "") {
+        } else if (ed.ver != "") {
             let ex = get<ResolvedNode>(ws.nodes, existIdx);
-            if (!projSemverMatches(ex.version, reqVer)) {
-                return projWsFail(ws, "File Error: Version conflict for package '" + depName + "': required " + reqVer + ", found " + ex.version);
+            if (!projSemverMatches(ex.version, ed.ver)) {
+                if (ed.path == "") {
+                    let regUrl = regConfigLoad().defaultRegistry;
+                    let rr = rcResolveDep(rootDir, regUrl, ed.name, ed.ver, allReqs, false);
+                    if (!rr.is_ok) { return projWsFail(ws, rr.error); }
+                    let depDir = rr.value.path;
+                    let depToml = projNativeJoin(depDir, "salivo.toml");
+                    if (!pathExists(depToml)) {
+                        return projWsFail(ws, "File Error: Manifest salivo.toml not found for dependency '" + ed.name + "' at path " + depDir);
+                    }
+                    let dmr = loadManifestFile(depToml);
+                    if (!dmr.is_ok) { return projWsFail(ws, "File Error: " + dmr.error); }
+                    let dm = dmr.value;
+                    let cFeats = projSortStrings(projResolveFeatures(dm, ed.features, allFeats, !ed.defFeats));
+                    let cfStart = veclen<string>(ws.depPool);
+                    let cfLen = veclen<string>(cFeats);
+                    let mut cfi = 0;
+                    while (cfi < cfLen) {
+                        ws.depPool = push<string>(ws.depPool, get<string>(cFeats, cfi));
+                        cfi = cfi + 1;
+                    }
+                    set<ResolvedNode>(ws.nodes, existIdx, ResolvedNode {
+                        name: ed.name, version: rr.value.version, path: depDir,
+                        depStart: 0, depLen: 0, featStart: cfStart, featLen: cfLen, isDev: ex.isDev,
+                    });
+                    if (existIdx <= nodeIdx) { ws.downgraded = true; }
+                } else {
+                    return projWsFail(ws, "File Error: Version conflict for package '" + ed.name + "': required " + ed.ver + ", found " + ex.version);
+                }
             }
         }
         ei = ei + 1;
@@ -638,18 +588,60 @@ func projLockSourceRel(depPath: string, rootPath: string) -> string {
     return "local+" + rel;
 }
 
+pub func projPruneUnreachableNodes(ws0: WorkspaceRes, numRoots: int) -> WorkspaceRes {
+    let mut ws = ws0;
+    let nn0 = veclen<ResolvedNode>(ws.nodes);
+    let mut reach = vecNew<int>();
+    let mut ri = 0;
+    while (ri < nn0) { reach = push<int>(reach, 0); ri = ri + 1; }
+    let mut rq = vecNew<int>();
+    ri = 0;
+    while (ri < numRoots && ri < nn0) {
+        set<int>(reach, ri, 1);
+        rq = push<int>(rq, ri);
+        ri = ri + 1;
+    }
+    let mut rh = 0;
+    while (rh < veclen<int>(rq)) {
+        let u = get<int>(rq, rh);
+        rh = rh + 1;
+        let und = get<ResolvedNode>(ws.nodes, u);
+        let mut di = 0;
+        while (di < und.depLen) {
+            let v = projFindNode(ws.nodes, get<string>(ws.depPool, und.depStart + di));
+            if (v >= 0 && get<int>(reach, v) == 0) {
+                set<int>(reach, v, 1);
+                rq = push<int>(rq, v);
+            }
+            di = di + 1;
+        }
+    }
+    let mut kept = vecNew<ResolvedNode>();
+    ri = 0;
+    while (ri < nn0) {
+        if (get<int>(reach, ri) != 0) {
+            kept = push<ResolvedNode>(kept, get<ResolvedNode>(ws.nodes, ri));
+        }
+        ri = ri + 1;
+    }
+    ws.nodes = kept;
+    return ws;
+}
+
 pub func projResolveWorkspace(rootDir: string, includeDev: bool, userFeats: Vec<string>, allFeats: bool, noDef: bool) -> WorkspaceRes {
     let mut ws = WorkspaceRes {
         okFlag: true, errMsg: "", rootName: "workspace_root",
         nodes: vecNew<ResolvedNode>(), buildOrder: vecNew<int>(),
         locked: vecNew<LockedPkg>(), depPool: vecNew<string>(),
+        reqKeys: vecNew<string>(), reqVals: vecNew<string>(), downgraded: false,
     };
     let rootToml = projNativeJoin(rootDir, "salivo.toml");
     if (!pathExists(rootToml)) {
         return projWsFail(ws, "File Error: salivo.toml not found in " + rootDir);
     }
-    let rootM = loadManifestDirect(rootToml);
-    if (!rootM.parseOk) { return projWsFail(ws, "File Error: " + rootM.parseErr); }
+    let rmr = loadManifestFile(rootToml);
+    if (!rmr.is_ok) { return projWsFail(ws, "File Error: " + rmr.error); }
+    let rootM = rmr.value;
 
     let mut pendingPaths = vecNew<string>();
     let mut pendingFeats = vecNew<string>();
@@ -674,8 +666,9 @@ pub func projResolveWorkspace(rootDir: string, includeDev: bool, userFeats: Vec<
             let memDir = projNativeJoin(rootDir, projNormalizeSep(get<string>(members, mi)));
             let memToml = projNativeJoin(memDir, "salivo.toml");
             if (pathExists(memToml)) {
-                let mm = loadManifestDirect(memToml);
-                if (!mm.parseOk) { return projWsFail(ws, "File Error: " + mm.parseErr); }
+                let mmr = loadManifestFile(memToml);
+                if (!mmr.is_ok) { return projWsFail(ws, "File Error: " + mmr.error); }
+                let mm = mmr.value;
                 if (mm.hasPackage) {
                     ws.nodes = push<ResolvedNode>(ws.nodes, ResolvedNode {
                         name: mm.package.name, version: mm.package.version, path: memDir,
@@ -694,15 +687,20 @@ pub func projResolveWorkspace(rootDir: string, includeDev: bool, userFeats: Vec<
     let mut qi = 0;
     while (qi < veclen<ResolvedNode>(ws.nodes)) {
         let curPath = get<ResolvedNode>(ws.nodes, qi).path;
-        let cm = loadManifestDirect(projNativeJoin(curPath, "salivo.toml"));
-        if (!cm.parseOk) { return projWsFail(ws, cm.parseErr); }
+        let cmr = loadManifestFile(projNativeJoin(curPath, "salivo.toml"));
+        if (!cmr.is_ok) { return projWsFail(ws, cmr.error); }
+        let cm = cmr.value;
         if (cm.hasPackage && cm.package.hasSalivoVersion && !projSemverMatches("1.0.0", cm.package.salivoVersion)) {
             return projWsFail(ws, "Package '" + cm.package.name + "' requires Salivo compiler version '" + cm.package.salivoVersion + "', but current compiler version is '1.0.0'");
         }
+        ws.downgraded = false;
         ws = projExpandNode(ws, rootDir, qi, cm, qi < numRoots, includeDev, userFeats, allFeats, noDef);
         if (!ws.okFlag) { return ws; }
-        qi = qi + 1;
+        if (ws.downgraded) { qi = 0; }
+        else { qi = qi + 1; }
     }
+
+    ws = projPruneUnreachableNodes(ws, numRoots);
 
     let nn = veclen<ResolvedNode>(ws.nodes);
     let mut state = vecNew<int>();
@@ -717,6 +715,7 @@ pub func projResolveWorkspace(rootDir: string, includeDev: bool, userFeats: Vec<
         ni = ni + 1;
     }
 
+    let regUrl = regConfigLoad().defaultRegistry;
     let nbo = veclen<int>(ws.buildOrder);
     let mut bi = 0;
     while (bi < nbo) {
@@ -725,10 +724,24 @@ pub func projResolveWorkspace(rootDir: string, includeDev: bool, userFeats: Vec<
         let cr = projArchiveChecksum(nd.path, projIsWindows());
         if (!cr.is_ok) { return projWsFail(ws, cr.error); }
         let mut src = "local+root";
-        if (nd.name != ws.rootName) { src = projLockSourceRel(nd.path, rootDir); }
+        if (nd.name != ws.rootName) {
+            let np = "/" + projNormalizeSep(nd.path) + "/";
+            if (findFrom(np, "/packages/", 0) >= 0 || findFrom(np, "\\packages\\", 0) >= 0 ||
+                findFrom(np, "/cache/", 0) >= 0 || findFrom(np, "\\cache\\", 0) >= 0) {
+                src = "registry+" + regUrl;
+            } else {
+                src = projLockSourceRel(nd.path, rootDir);
+            }
+        }
+        let mut lpDeps = vecNew<string>();
+        let mut ldi = 0;
+        while (ldi < nd.depLen) {
+            lpDeps = push<string>(lpDeps, get<string>(ws.depPool, nd.depStart + ldi));
+            ldi = ldi + 1;
+        }
         ws.locked = push<LockedPkg>(ws.locked, LockedPkg {
             name: nd.name, version: nd.version, source: src, checksum: cr.value,
-            depStart: nd.depStart, depLen: nd.depLen,
+            dependencies: lpDeps,
         });
         bi = bi + 1;
     }

@@ -1,0 +1,345 @@
+module spm.federation;
+
+><salivo.std.core::{Result, ok, err};
+><salivo.std.collections::{Vec, vecNew, push, get, veclen};
+><salivo.std.convert::{intstr};
+><salivo.std.fs::{pathExists};
+><salivo.std.io::{outln, readStr, writeStr};
+><salivo.std.json::{
+    Json, jsonParse, jsonGet, jsonStr, jsonInt, jsonItems, jsonString, jsonPretty,
+    JSON_ARRAY, JSON_OBJECT, JSON_STRING, JSON_NUMBER
+};
+><salivo.std.text::{findFrom, byteAtUnchecked, isDigit};
+><salivo.std.time::{epoch};
+><spm.fed_journal::{fedApplyEvents};
+><spm.http_client::{httpRequest, httpAsciiLower};
+><spm.reg_server::{regServerRun};
+><spm.registry_cfg::{RegConfig, RegEndpoint, regConfigLoad, regConfigSave, regSalivoDir};
+><spm.templates::{tmplMkdirAll, projNativeJoin};
+><spm.toml::{
+    TomlTableMeta, tomlParse, tomlTableGet, TOML_STR, TOML_INT, TOML_BOOL
+};
+
+pub struct MirrorConfig {
+    string name;
+    string url;
+    int priority;
+    string region;
+    bool enabled;
+}
+
+pub struct FederationConfig {
+    string authoritativeRegistry;
+    string authoritativePublicKey;
+    string preferredRegion;
+    Vec<MirrorConfig> mirrors;
+    int maxAcceptableLagEvents;
+}
+
+func fedEscToml(s: string) -> string {
+    let n = len(s);
+    let mut out = "";
+    for (let mut i = 0; i < n; i = i + 1) {
+        let ch = slice(s, i, i + 1);
+        if (ch == "\\") { out = out + "\\\\"; }
+        else if (ch == "\"") { out = out + "\\\""; }
+        else if (ch == "\n") { out = out + "\\n"; }
+        else if (ch == "\r") { out = out + "\\r"; }
+        else if (ch == "\t") { out = out + "\\t"; }
+        else { out = out + ch; }
+    }
+    return out;
+}
+
+func fedSalivoDir() -> string {
+    let sh = env("SALIVO_HOME", "");
+    if (sh != "") { return projNativeJoin(sh, ".salivo"); }
+    return regSalivoDir();
+}
+
+pub func fedConfigPath() -> string {
+    return projNativeJoin(fedSalivoDir(), "federation.toml");
+}
+
+func fedDefaultConfig() -> FederationConfig {
+    return FederationConfig {
+        authoritativeRegistry: "http://127.0.0.1:8090",
+        authoritativePublicKey: "",
+        preferredRegion: "local",
+        mirrors: vecNew<MirrorConfig>(),
+        maxAcceptableLagEvents: 50,
+    };
+}
+
+pub func fedConfigSave(cfg: FederationConfig) -> Result<bool, string> {
+    let dir = fedSalivoDir();
+    if (!tmplMkdirAll(dir)) {
+        return err<bool, string>("Failed to create federation config directory " + dir);
+    }
+    let mut txt = "authoritative_registry = \"" + fedEscToml(cfg.authoritativeRegistry) + "\"\n" +
+        "authoritative_public_key = \"" + fedEscToml(cfg.authoritativePublicKey) + "\"\n" +
+        "preferred_region = \"" + fedEscToml(cfg.preferredRegion) + "\"\n" +
+        "max_acceptable_lag_events = " + intstr(cfg.maxAcceptableLagEvents) + "\n";
+    let nm = veclen<MirrorConfig>(cfg.mirrors);
+    for (let mut i = 0; i < nm; i = i + 1) {
+        let m = get<MirrorConfig>(cfg.mirrors, i);
+        let mut enStr = "false";
+        if (m.enabled) { enStr = "true"; }
+        txt = txt + "\n[[mirrors]]\n" +
+            "name = \"" + fedEscToml(m.name) + "\"\n" +
+            "url = \"" + fedEscToml(m.url) + "\"\n" +
+            "priority = " + intstr(m.priority) + "\n" +
+            "region = \"" + fedEscToml(m.region) + "\"\n" +
+            "enabled = " + enStr + "\n";
+    }
+    let wr = writeStr(fedConfigPath(), txt);
+    if (!wr.is_ok) { return err<bool, string>("Failed to write federation config"); }
+    return ok<bool, string>(true);
+}
+
+pub func fedConfigLoad() -> Result<FederationConfig, string> {
+    let path = fedConfigPath();
+    if (!pathExists(path)) {
+        let cfg = fedDefaultConfig();
+        let _sv = fedConfigSave(cfg)?;
+        return ok<FederationConfig, string>(cfg);
+    }
+    let rr = readStr(path);
+    if (!rr.is_ok) { return err<FederationConfig, string>("Failed to read federation config at '" + path + "'"); }
+    let pr = tomlParse(rr.value);
+    if (!pr.is_ok) {
+        return err<FederationConfig, string>("Corrupted federation config at '" + path + "': " + pr.error + ". Fix or delete the file to re-initialize.");
+    }
+    let doc = pr.value;
+    let mut authReg = "http://127.0.0.1:8090";
+    let vAuth = tomlTableGet(doc, 0, "authoritative_registry");
+    if (vAuth.is_some && vAuth.value.kind == TOML_STR) { authReg = vAuth.value.strVal; }
+    let mut authPk = "";
+    let vPk = tomlTableGet(doc, 0, "authoritative_public_key");
+    if (vPk.is_some && vPk.value.kind == TOML_STR) { authPk = vPk.value.strVal; }
+    let mut prefReg = "local";
+    let vPref = tomlTableGet(doc, 0, "preferred_region");
+    if (vPref.is_some && vPref.value.kind == TOML_STR) { prefReg = vPref.value.strVal; }
+    let mut maxLag = 50;
+    let vLag = tomlTableGet(doc, 0, "max_acceptable_lag_events");
+    if (vLag.is_some && vLag.value.kind == TOML_INT) { maxLag = vLag.value.intVal; }
+
+    let mut mirrors = vecNew<MirrorConfig>();
+    let nt = veclen<TomlTableMeta>(doc.tables);
+    for (let mut ti = 0; ti < nt; ti = ti + 1) {
+        let tm = get<TomlTableMeta>(doc.tables, ti);
+        if (tm.isArrayItem && veclen<string>(tm.path) == 1 && get<string>(tm.path, 0) == "mirrors") {
+            let nv = tomlTableGet(doc, ti, "name");
+            let uv = tomlTableGet(doc, ti, "url");
+            if (nv.is_some && nv.value.kind == TOML_STR && uv.is_some && uv.value.kind == TOML_STR) {
+                let mut pri = 1;
+                let pv = tomlTableGet(doc, ti, "priority");
+                if (pv.is_some && pv.value.kind == TOML_INT) { pri = pv.value.intVal; }
+                let mut reg = "default";
+                let rv = tomlTableGet(doc, ti, "region");
+                if (rv.is_some && rv.value.kind == TOML_STR) { reg = rv.value.strVal; }
+                let mut en = true;
+                let ev = tomlTableGet(doc, ti, "enabled");
+                if (ev.is_some && ev.value.kind == TOML_BOOL) { en = ev.value.boolVal; }
+                mirrors = push<MirrorConfig>(mirrors, MirrorConfig {
+                    name: nv.value.strVal, url: uv.value.strVal, priority: pri, region: reg, enabled: en,
+                });
+            }
+        }
+    }
+    return ok<FederationConfig, string>(FederationConfig {
+        authoritativeRegistry: authReg,
+        authoritativePublicKey: authPk,
+        preferredRegion: prefReg,
+        mirrors: mirrors,
+        maxAcceptableLagEvents: maxLag,
+    });
+}
+
+pub func cmdRegistry(action: string, hasName: bool, nameArg: string, hasUrl: bool, urlArg: string) -> Result<bool, string> {
+    let mut cfg = regConfigLoad();
+    if (action == "list") {
+        outln("Registries:");
+        for (let mut i = 0; i < veclen<RegEndpoint>(cfg.registries); i = i + 1) {
+            let r = get<RegEndpoint>(cfg.registries, i);
+            outln("  - " + r.name + " (" + r.url + ") priority: " + intstr(r.priority));
+        }
+        return ok<bool, string>(true);
+    }
+    if (action == "add") {
+        if (!hasName || !hasUrl) { return err<bool, string>("Usage: spm registry add <name> <url>"); }
+        let mut regs = cfg.registries;
+        regs = push<RegEndpoint>(regs, RegEndpoint {
+            name: nameArg, url: urlArg, priority: veclen<RegEndpoint>(regs) + 1,
+        });
+        let _sv = regConfigSave(RegConfig { defaultRegistry: cfg.defaultRegistry, registries: regs })?;
+        outln("Added registry '" + nameArg + "' (" + urlArg + ")");
+        return ok<bool, string>(true);
+    }
+    if (action == "remove") {
+        if (!hasName) { return err<bool, string>("Usage: spm registry remove <name>"); }
+        let mut regs = vecNew<RegEndpoint>();
+        for (let mut i = 0; i < veclen<RegEndpoint>(cfg.registries); i = i + 1) {
+            let r = get<RegEndpoint>(cfg.registries, i);
+            if (r.name != nameArg) { regs = push<RegEndpoint>(regs, r); }
+        }
+        let _sv = regConfigSave(RegConfig { defaultRegistry: cfg.defaultRegistry, registries: regs })?;
+        outln("Removed registry '" + nameArg + "'");
+        return ok<bool, string>(true);
+    }
+    if (action == "start") {
+        let mut pStr = "";
+        if (hasUrl) { pStr = urlArg; }
+        else if (hasName) { pStr = nameArg; }
+        let mut port = 8090;
+        let pn = len(pStr);
+        if (pn > 0) {
+            let mut acc = 0; let mut allDig = true;
+            for (let mut pi = 0; pi < pn; pi = pi + 1) {
+                let c = byteAtUnchecked(pStr, pi);
+                if (!isDigit(c)) { allDig = false; break; }
+                acc = acc * 10 + (c - 48);
+            }
+            if (allDig && acc > 0 && acc <= 65535) { port = acc; }
+        }
+        return regServerRun(port);
+    }
+    return err<bool, string>("Unknown registry action. Valid actions: list, add, remove, start");
+}
+
+func fedOptStr(j: Json, key: string, fallback: string) -> string {
+    let v = jsonGet(j, key);
+    if (v.kind == JSON_STRING) { return jsonStr(v); }
+    return fallback;
+}
+
+func fedOptInt(j: Json, key: string, fallback: int) -> int {
+    let v = jsonGet(j, key);
+    if (v.kind == JSON_NUMBER) { return jsonInt(v); }
+    return fallback;
+}
+
+func fedCheckMirrorHealth(url: string) -> string {
+    let rr = httpRequest("GET", url, "/api/v1/federation/health", false, "", "");
+    if (!rr.is_ok) { return "Unavailable (" + rr.error + ")"; }
+    let r = rr.value;
+    if (r.statusCode != 200) {
+        return "Unavailable { error: " + jsonString("HTTP status HTTP/1.1 " + r.statusText + ": " + r.body) + " }";
+    }
+    let jr = jsonParse(r.body);
+    if (!jr.is_ok) { return "Unavailable { error: " + jsonString("Failed to parse health response: " + jr.error) + " }"; }
+    let status = fedOptStr(jr.value, "status", "");
+    let seq = fedOptInt(jr.value, "sequence", 0);
+    let lag = fedOptInt(jr.value, "lag", 0);
+    if (startswith(status, "unavailable")) { return "Unavailable { error: " + jsonString(status) + " }"; }
+    if (lag > 100 || status == "stale") { return "Stale { sequence: " + intstr(seq) + ", lag: " + intstr(lag) + " }"; }
+    if (status == "healthy") { return "Healthy { sequence: " + intstr(seq) + ", lag: " + intstr(lag) + " }"; }
+    return "Degraded { sequence: " + intstr(seq) + ", lag: " + intstr(lag) + ", reason: " + jsonString(status) + " }";
+}
+
+pub func cmdMirror(
+    action: string,
+    hasName: bool, nameArg: string,
+    hasUrl: bool, urlArg: string,
+    hasPrio: bool, prioArg: int,
+    hasRegion: bool, regionArg: string
+) -> Result<bool, string> {
+    let mut cfg = fedConfigLoad()?;
+    if (action == "list") {
+        outln("Configured Federation Mirrors:");
+        let nm = veclen<MirrorConfig>(cfg.mirrors);
+        if (nm == 0) {
+            outln("  (No mirrors configured)");
+        } else {
+            for (let mut i = 0; i < nm; i = i + 1) {
+                let m = get<MirrorConfig>(cfg.mirrors, i);
+                let mut enStr = "false";
+                if (m.enabled) { enStr = "true"; }
+                outln("  - " + m.name + " (" + m.url + ") [priority: " + intstr(m.priority) + ", region: " + m.region + ", enabled: " + enStr + "]");
+            }
+        }
+        return ok<bool, string>(true);
+    }
+    if (action == "add") {
+        if (!hasName || !hasUrl) {
+            return err<bool, string>("Usage: spm mirror add <name> <url> [--priority <n>] [--region <reg>]");
+        }
+        let mut prio = veclen<MirrorConfig>(cfg.mirrors) + 1;
+        if (hasPrio) { prio = prioArg; }
+        let mut reg = "default";
+        if (hasRegion) { reg = regionArg; }
+        let mut kept = vecNew<MirrorConfig>();
+        for (let mut i = 0; i < veclen<MirrorConfig>(cfg.mirrors); i = i + 1) {
+            let m = get<MirrorConfig>(cfg.mirrors, i);
+            if (m.name != nameArg) { kept = push<MirrorConfig>(kept, m); }
+        }
+        kept = push<MirrorConfig>(kept, MirrorConfig {
+            name: nameArg, url: urlArg, priority: prio, region: reg, enabled: true,
+        });
+        cfg.mirrors = kept;
+        let _sv = fedConfigSave(cfg)?;
+        outln("Added mirror '" + nameArg + "' (" + urlArg + ")");
+        return ok<bool, string>(true);
+    }
+    if (action == "remove") {
+        if (!hasName) { return err<bool, string>("Usage: spm mirror remove <name>"); }
+        let mut kept = vecNew<MirrorConfig>();
+        for (let mut i = 0; i < veclen<MirrorConfig>(cfg.mirrors); i = i + 1) {
+            let m = get<MirrorConfig>(cfg.mirrors, i);
+            if (m.name != nameArg) { kept = push<MirrorConfig>(kept, m); }
+        }
+        cfg.mirrors = kept;
+        let _sv = fedConfigSave(cfg)?;
+        outln("Removed mirror '" + nameArg + "'");
+        return ok<bool, string>(true);
+    }
+    if (action == "health") {
+        outln("Evaluating Mirror Health:");
+        for (let mut i = 0; i < veclen<MirrorConfig>(cfg.mirrors); i = i + 1) {
+            let m = get<MirrorConfig>(cfg.mirrors, i);
+            outln("  - " + m.name + ": " + fedCheckMirrorHealth(m.url));
+        }
+        return ok<bool, string>(true);
+    }
+    if (action == "sync") {
+        outln("Synchronizing from upstream authoritative registry...");
+        let authUrl = cfg.authoritativeRegistry;
+        let idResp = httpRequest("GET", authUrl, "/api/v1/federation/identity", false, "", "")?;
+        if (idResp.statusCode != 200) {
+            return err<bool, string>("Failed to get federation identity (HTTP/1.1 " + idResp.statusText + "): " + idResp.body);
+        }
+        let syResp = httpRequest("GET", authUrl, "/api/v1/federation/sync?since=0&limit=100", false, "", "")?;
+        if (syResp.statusCode != 200) {
+            return err<bool, string>("Failed to get federation sync events (HTTP/1.1 " + syResp.statusText + "): " + syResp.body);
+        }
+        let idR = jsonParse(idResp.body);
+        let syR = jsonParse(syResp.body);
+        if (!idR.is_ok || !syR.is_ok) { return err<bool, string>("Invalid federation JSON response"); }
+        let proto = fedOptStr(idR.value, "protocol_version", "");
+        if (proto != "salivo.federation.v1") {
+            return err<bool, string>("Incompatible federation protocol version: " + proto);
+        }
+        let authPk = fedOptStr(idR.value, "public_key", "");
+        if (authPk == "") {
+            return err<bool, string>("Upstream registry returned empty authoritative public key");
+        }
+        let authRegId = fedOptStr(idR.value, "registry_id", "");
+        let dbDir = projNativeJoin(fedSalivoDir(), "registry_db");
+        let applied = fedApplyEvents(jsonItems(jsonGet(syR.value, "events")), authPk, authRegId, dbDir)?;
+        let mut lastSeq = fedOptInt(syR.value, "latest_sequence", 0);
+        let cpPath = projNativeJoin(dbDir, "mirror_checkpoint.json");
+        if (pathExists(cpPath)) {
+            let crr = readStr(cpPath);
+            if (crr.is_ok) {
+                let cjr = jsonParse(crr.value);
+                if (cjr.is_ok) {
+                    let cpSeq = fedOptInt(cjr.value, "last_applied_sequence", 0);
+                    if (cpSeq > lastSeq) { lastSeq = cpSeq; }
+                }
+            }
+        }
+        outln("Applied " + intstr(applied) + " new replication events. Latest sequence: #" + intstr(lastSeq));
+        return ok<bool, string>(true);
+    }
+    return err<bool, string>("Unknown mirror action. Valid actions: list, add, remove, health, sync");
+}

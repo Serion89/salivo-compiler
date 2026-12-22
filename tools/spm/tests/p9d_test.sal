@@ -1,0 +1,111 @@
+module p9d_test;
+
+><salivo.std.core::{assert};
+><salivo.std.collections::{vecNew, push, veclen, get};
+><salivo.std.fs::{removeFile};
+><salivo.std.io::{writeStr};
+><salivo.std.process::{envSet};
+><spm.archive::{archValidateRelPath};
+><spm.binio::{binCreateExclusiveStr};
+><spm.dist_archive::{distCreateFromWorkspace, distCurrentTarget, distIsTrustedPublisher};
+><spm.dist_release::{distLedgerLockAcquire, distLedgerLockRelease};
+><spm.lockfile::{LockedPkg};
+><spm.project::{ResolvedNode, WorkspaceRes, projPruneUnreachableNodes, projFindNode};
+><spm.reg_cache::{rcValidatePathComp};
+><spm.reg_srv_store::{rsValidateDeprecateBody};
+><spm.registry_write::{rwGitOut};
+><spm.templates::{projQuoteShellArg, projQuoteShellArgFor};
+
+func main() -> int {
+    // Item 1: archive relative path validation (both / and \)
+    assert(!archValidateRelPath("../evil.txt").is_ok, "reject forward slash traversal");
+    assert(!archValidateRelPath("..\\evil.txt").is_ok, "reject backslash traversal");
+    assert(!archValidateRelPath("C:\\evil.txt").is_ok, "reject drive letter");
+    assert(!archValidateRelPath("/etc/passwd").is_ok, "reject leading slash");
+    assert(archValidateRelPath("bin\\sf.exe").value == "bin/sf.exe", "normalize backslash");
+
+    // Item 6: package/version URL component validation
+    assert(!rcValidatePathComp("..").is_ok, "reject .. segment");
+    assert(!rcValidatePathComp("pkg/../evil").is_ok, "reject traversal segment");
+    assert(!rcValidatePathComp("1.0.0\\evil").is_ok, "reject backslash in component");
+    assert(!rcValidatePathComp(".hidden").is_ok, "reject dotfile");
+    assert(rcValidatePathComp("@acme/lib_a").is_ok, "accept scoped pkg");
+    assert(rcValidatePathComp("0.1.0").is_ok, "accept valid version");
+
+    // Item 7: deprecation JSON whitelist validation
+    assert(!rsValidateDeprecateBody("{\"evil\":1}").is_ok, "reject unknown deprecation field");
+    assert(!rsValidateDeprecateBody("{\"is_deprecated\":\"yes\"}").is_ok, "reject mistyped is_deprecated");
+    assert(!rsValidateDeprecateBody("[1,2]").is_ok, "reject non-object deprecation body");
+    assert(rsValidateDeprecateBody("").is_ok, "accept empty body as default");
+    let vr = rsValidateDeprecateBody("{\"is_deprecated\":true,\"reason\":\"security\",\"message\":\"Upgrade\",\"replacement\":\"pkg@2.0.0\"}");
+    assert(vr.is_ok, "accept valid deprecation payload");
+
+    // Item 8 / P9d2-1: shared shell quoting helper (Unix single-quotes + Windows metacharacter guard)
+    assert(projQuoteShellArgFor("$(rm -rf ~)", false).value == "'$(rm -rf ~)'", "unix single-quotes $(...)");
+    assert(projQuoteShellArgFor("a'b", false).value == "'a'\\''b'", "unix escapes single quote");
+    assert(projQuoteShellArgFor("`id` $HOME", false).value == "'`id` $HOME'", "unix single-quotes backticks and vars");
+    assert(!projQuoteShellArgFor("foo\"bar", true).is_ok, "win rejects double quote");
+    assert(!projQuoteShellArgFor("C:\\%VAR%\\pkg", true).is_ok, "win rejects %VAR%");
+    assert(!projQuoteShellArgFor("!FOO!", true).is_ok, "win rejects !VAR!");
+    assert(!projQuoteShellArgFor("a\nb", true).is_ok, "win rejects LF");
+    assert(!projQuoteShellArgFor("a\rb", true).is_ok, "win rejects CR");
+    assert(projQuoteShellArgFor("hello world", true).value == "\"hello world\"", "win quotes spaces");
+    assert(projQuoteShellArgFor("pkg/$(echo pwn)", true).value == "\"pkg/$(echo pwn)\"", "win quotes $(...)");
+    assert(rwGitOut("$(echo pwn)", "rev-parse HEAD") == "", "rwGitOut safe on $(...) path");
+    assert(rwGitOut("%TEMP%", "rev-parse HEAD") == "", "rwGitOut safe on %TEMP% path");
+
+    // Item 11 / P9d2-2 & Item 13: exclusive ledger lock + stale reclaim + workspace rt/stage3 bundling
+    let _rmOld = removeFile("target/p9d_lock_test.json.lock");
+    let lk = distLedgerLockAcquire("target/p9d_lock_test.json");
+    assert(lk.is_ok, "acquire ledger lock");
+    assert(!binCreateExclusiveStr(lk.value, "second"), "exclusive lock rejects second creator");
+    distLedgerLockRelease(lk.value);
+    let _sw = writeStr("target/p9d_lock_test.json.lock", "1000:stale");
+    let lk2 = distLedgerLockAcquire("target/p9d_lock_test.json");
+    assert(lk2.is_ok, "reclaim stale ledger lock");
+    distLedgerLockRelease(lk2.value);
+
+    let wsR = distCreateFromWorkspace("tests/fixtures/p9d_ws_rt", distCurrentTarget(), "1.1.30", false, "", false);
+    assert(wsR.is_ok, "distCreateFromWorkspace with rt and stage3 succeeds");
+    let mut hasRt = false;
+    let mut hasStage3 = false;
+    let mut hasSalivoc = false;
+    let ps = wsR.value.paths;
+    for (let mut i = 0; i < veclen<string>(ps); i = i + 1) {
+        let p = get<string>(ps, i);
+        if (p == "lib/salivo/rt/salivo_task_runtime.c") { hasRt = true; }
+        if (p == "stage3/compiler/stage3/runtime_shims.c") { hasStage3 = true; }
+        if (startswith(p, "bin/salivoc")) { hasSalivoc = true; }
+    }
+    assert(hasRt && hasStage3 && hasSalivoc, "dist archive includes rt, stage3 shims, and salivoc");
+
+    // Item 14 & 17: git provenance lookup + SALIVO_TRUSTED_RELEASE_KEY semicolon splitting
+    let rev = rwGitOut(".", "rev-parse HEAD");
+    assert(len(rev) == 40, "git rev-parse HEAD returns 40-char hash");
+    let _e1 = envSet("SALIVO_TRUSTED_RELEASE_KEY", "deadbeef;8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c");
+    assert(distIsTrustedPublisher("8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c", false, ""), "trust key splits on semicolon");
+    let _e2 = envSet("SALIVO_TRUSTED_RELEASE_KEY", "");
+
+    // P9d2-3: diamond downgrade prunes orphaned transitive dependency node
+    let mut ddPool = vecNew<string>();
+    ddPool = push<string>(ddPool, "a_left"); ddPool = push<string>(ddPool, "z_mid");
+    ddPool = push<string>(ddPool, "b_shared");
+    ddPool = push<string>(ddPool, "z_right");
+    ddPool = push<string>(ddPool, "b_shared");
+    let mut ddNodes = vecNew<ResolvedNode>();
+    ddNodes = push<ResolvedNode>(ddNodes, ResolvedNode { name: "app", version: "0.1.0", path: ".", depStart: 0, depLen: 2, featStart: 0, featLen: 0, isDev: false });
+    ddNodes = push<ResolvedNode>(ddNodes, ResolvedNode { name: "a_left", version: "0.1.0", path: ".", depStart: 2, depLen: 1, featStart: 0, featLen: 0, isDev: false });
+    ddNodes = push<ResolvedNode>(ddNodes, ResolvedNode { name: "z_mid", version: "0.1.0", path: ".", depStart: 3, depLen: 1, featStart: 0, featLen: 0, isDev: false });
+    ddNodes = push<ResolvedNode>(ddNodes, ResolvedNode { name: "b_shared", version: "1.0.0", path: ".", depStart: 0, depLen: 0, featStart: 0, featLen: 0, isDev: false });
+    ddNodes = push<ResolvedNode>(ddNodes, ResolvedNode { name: "z_right", version: "0.1.0", path: ".", depStart: 4, depLen: 1, featStart: 0, featLen: 0, isDev: false });
+    ddNodes = push<ResolvedNode>(ddNodes, ResolvedNode { name: "c_extra", version: "0.1.0", path: ".", depStart: 0, depLen: 0, featStart: 0, featLen: 0, isDev: false });
+    let ddWs = WorkspaceRes {
+        okFlag: true, errMsg: "", rootName: "app", nodes: ddNodes, buildOrder: vecNew<int>(),
+        locked: vecNew<LockedPkg>(), depPool: ddPool, reqKeys: vecNew<string>(), reqVals: vecNew<string>(), downgraded: false,
+    };
+    let prunedWs = projPruneUnreachableNodes(ddWs, 1);
+    assert(veclen<ResolvedNode>(prunedWs.nodes) == 5, "pruned unreachable c_extra");
+    assert(projFindNode(prunedWs.nodes, "c_extra") < 0, "c_extra absent after prune");
+    assert(projFindNode(prunedWs.nodes, "b_shared") >= 0, "b_shared kept after prune");
+    return 0;
+}

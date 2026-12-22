@@ -1,0 +1,789 @@
+module spm.dist_cmds;
+
+><salivo.std.core::{Result, ok, err, Option, some, none};
+><salivo.std.collections::{Vec, vecNew, push, get, veclen};
+><salivo.std.convert::{intstr};
+><salivo.std.fs::{pathExists, dirExists, parent, removeFile, rename};
+><salivo.std.io::{outln, errOutln, readStr, writeStr, dirlist, rmdir};
+><salivo.std.process::{cwd, run};
+><salivo.std.text::{split};
+><salivo.std.time::{epoch};
+><spm.archive::{archValidateRelPath};
+><spm.binio::{binReadBytes, binWriteBytes};
+><spm.dist_archive::{
+    DistTarget, DistManifest, ToolchainArchive,
+    distGetVersion, distComputeSha256, distUnixSecs, distCurrentTarget, distTargetFromTriple,
+    distTargetCompatible, distStripShaPrefix, distBaseStem,
+    distIsOfficialRoot, distOfficialKeyId, distIsTrustedPublisher,
+    distManifestSelfDigest, distManifestSign, distManifestVerifySig, distManifestToJson, distManifestFromJson,
+    distArchiveBytes, distArchiveFindFileChecksum, distVerifyIntegrity, distLoadFromFile, distSaveToDir,
+    distCreateFromWorkspace
+};
+><spm.dist_release::{
+    LtsDesignation, ReleaseProvenance, ReleaseRecord, ReleaseLedger,
+    distParseChannel, distCanPromote, distNewLts,
+    distComputeReleaseId, distProvSelfDigest, distSignProvenance, distVerifyProvChain,
+    distProvToJson, distProvFromJson,
+    distLedgerPath, distLedgerLoad, distLedgerSave, distLedgerPublish, distLedgerSetPtr, distLedgerRemovePtr,
+    distLedgerLockAcquire, distLedgerLockRelease
+};
+><spm.ed25519::{edPublicFromSeed, edHexEncode, edHexDecode};
+><spm.http_client::{httpAsciiLower};
+><spm.key::{keyDefaultDir, keyLoadSeedFromDir};
+><spm.templates::{projIsWindows, projNativeJoin, projIsFile, projRmDirAll, tmplMkdirAll, projQuoteShellArg};
+
+func dcResolveSeed(hasKf: bool, kf: string, hasKey: bool, keyArg: string) -> Result<Option<Vec<int>>, string> {
+    if (hasKf) {
+        let rr = readStr(kf);
+        if (!rr.is_ok) { return err<Option<Vec<int>>, string>("File Error: cannot read key file " + kf); }
+        let s = edHexDecode(trim(rr.value), 32, "Invalid Ed25519 secret key in file '" + kf + "'")?;
+        return ok<Option<Vec<int>>, string>(some<Vec<int>>(s));
+    }
+    if (hasKey) {
+        if (projIsFile(keyArg)) {
+            let rr = readStr(keyArg);
+            if (!rr.is_ok) { return err<Option<Vec<int>>, string>("File Error: cannot read key file " + keyArg); }
+            let s = edHexDecode(trim(rr.value), 32, "Invalid Ed25519 secret key in file '" + keyArg + "'")?;
+            return ok<Option<Vec<int>>, string>(some<Vec<int>>(s));
+        }
+        if (len(keyArg) == 64) {
+            errOutln("Warning: Passing raw private keys via '--key' CLI argument is discouraged. Use '--key-file <PATH>' or 'SALIVO_RELEASE_SIGNING_KEY' environment variable to prevent process inspection leaks.");
+            let s = edHexDecode(keyArg, 32, "Invalid Ed25519 secret key")?;
+            return ok<Option<Vec<int>>, string>(some<Vec<int>>(s));
+        }
+        let s = keyLoadSeedFromDir(keyDefaultDir(), keyArg)?;
+        return ok<Option<Vec<int>>, string>(some<Vec<int>>(s));
+    }
+    let envK = trim(env("SALIVO_RELEASE_SIGNING_KEY", ""));
+    if (envK != "") {
+        if (len(envK) == 64) {
+            let s = edHexDecode(envK, 32, "Invalid Ed25519 secret key in SALIVO_RELEASE_SIGNING_KEY")?;
+            return ok<Option<Vec<int>>, string>(some<Vec<int>>(s));
+        }
+        let s = keyLoadSeedFromDir(keyDefaultDir(), envK)?;
+        return ok<Option<Vec<int>>, string>(some<Vec<int>>(s));
+    }
+    return ok<Option<Vec<int>>, string>(none<Vec<int>>());
+}
+
+func dcCheckOfficialKey(seedOpt: Option<Vec<int>>, reqOfficial: bool) -> Result<bool, string> {
+    let envReq = httpAsciiLower(env("SALIVO_REQUIRE_OFFICIAL_RELEASE_KEY", ""));
+    if (!reqOfficial && envReq != "1" && envReq != "true") { return ok<bool, string>(true); }
+    if (!seedOpt.is_some) {
+        return err<bool, string>("Official release distribution packaging requires an authoritative release signing key (--key-file or SALIVO_RELEASE_SIGNING_KEY).");
+    }
+    let pubHex = edHexEncode(edPublicFromSeed(seedOpt.value));
+    if (!distIsOfficialRoot(pubHex)) {
+        return err<bool, string>("Release signing validation failed: derived public key '" + pubHex + "' is not registered in OFFICIAL_SALIVO_RELEASE_KEYS.");
+    }
+    return ok<bool, string>(true);
+}
+
+func dcDefaultPrefix() -> string {
+    let mut home = env("USERPROFILE", "");
+    if (home == "") { home = env("HOME", ""); }
+    if (home == "") { home = "."; }
+    return projNativeJoin(home, ".salivo");
+}
+
+func dcPruneEmptyDirs(dir: string) -> bool {
+    if (!dirExists(dir)) { return true; }
+    let mut nonEmpty = false;
+    let dl = dirlist(dir);
+    if (dl.is_ok) {
+        let items = split(dl.value, "\n");
+        for (let mut i = 0; i < veclen<string>(items); i = i + 1) {
+            let nm = trim(get<string>(items, i));
+            if (nm == "" || nm == "." || nm == "..") { continue; }
+            let full = projNativeJoin(dir, nm);
+            if (dirExists(full)) {
+                if (!dcPruneEmptyDirs(full)) { nonEmpty = true; }
+            } else { nonEmpty = true; }
+        }
+    }
+    if (!nonEmpty) {
+        let _rd = rmdir(dir);
+        return !dirExists(dir);
+    }
+    return false;
+}
+
+func dcStripTarGz(p: string) -> string {
+    if (endswith(p, ".tar.gz")) { return slice(p, 0, len(p) - 7); }
+    return p;
+}
+
+pub func cmdDist(
+    hasTarget: bool, targetArg: string,
+    hasOut: bool, outArg: string,
+    allowDebug: bool,
+    hasKey: bool, keyArg: string,
+    hasKeyFile: bool, keyFileArg: string,
+    reqOfficial: bool
+) -> Result<bool, string> {
+    let mut plat = distCurrentTarget();
+    if (hasTarget) { plat = distTargetFromTriple(targetArg); }
+    let mut outDir = "dist";
+    if (hasOut) { outDir = outArg; }
+    let ver = distGetVersion();
+    let mut arch = distCreateFromWorkspace(cwd(), plat, ver, false, "", allowDebug)?;
+    let seedOpt = dcResolveSeed(hasKeyFile, keyFileArg, hasKey, keyArg)?;
+    let _ck = dcCheckOfficialKey(seedOpt, reqOfficial)?;
+    if (seedOpt.is_some) {
+        arch.manifest = distManifestSign(arch.manifest, seedOpt.value);
+        outln("   Signed release manifest with Ed25519 key (public key: " + arch.manifest.publisherKey + ")");
+    }
+    let archPath = distSaveToDir(arch, outDir, false, "")?;
+    outln("Distribution package created successfully:\n  Archive: " + archPath + "\n  Target:  " + plat.triple + "\n  Version: " + ver);
+    return ok<bool, string>(true);
+}
+
+global let mut dcTmpSeq: int = 0;
+
+func dcTmpSuffix() -> string {
+    dcTmpSeq = dcTmpSeq + 1;
+    return intstr(dcTmpSeq) + "_" + intstr(epoch());
+}
+
+func dcAtomicDirectoryCommit(stagingDir: string, prefix: string, backupDir: string) -> Result<bool, string> {
+    if (!tmplMkdirAll(prefix) || !tmplMkdirAll(backupDir)) {
+        return err<bool, string>("Failed to create install or backup directory");
+    }
+    let dl = dirlist(stagingDir);
+    if (!dl.is_ok) {
+        return err<bool, string>("Failed to list staged directory " + stagingDir);
+    }
+    let raw = split(dl.value, "\n");
+    let mut movedBkp = vecNew<string>();
+    let mut movedBkpDst = vecNew<string>();
+    let mut movedStg = vecNew<string>();
+    let mut movedStgDst = vecNew<string>();
+    let mut okCommit = true;
+    let mut errMsg = "";
+    for (let mut i = 0; i < veclen<string>(raw); i = i + 1) {
+        let nm = trim(get<string>(raw, i));
+        if (nm == "" || nm == "." || nm == "..") { continue; }
+        let sp = projNativeJoin(stagingDir, nm);
+        let tp = projNativeJoin(prefix, nm);
+        if (pathExists(tp) || dirExists(tp)) {
+            let bp = projNativeJoin(backupDir, nm);
+            if (rename(tp, bp) != 0) {
+                okCommit = false;
+                errMsg = "Failed to back up existing installation entry '" + tp + "'";
+                break;
+            }
+            movedBkp = push<string>(movedBkp, bp);
+            movedBkpDst = push<string>(movedBkpDst, tp);
+        }
+        if (rename(sp, tp) != 0) {
+            okCommit = false;
+            errMsg = "Failed to commit staged entry '" + tp + "'";
+            break;
+        }
+        movedStg = push<string>(movedStg, tp);
+        movedStgDst = push<string>(movedStgDst, sp);
+    }
+    if (!okCommit) {
+        for (let mut i = veclen<string>(movedStg) - 1; i >= 0; i = i - 1) {
+            let _rb1 = rename(get<string>(movedStg, i), get<string>(movedStgDst, i));
+        }
+        for (let mut i = veclen<string>(movedBkp) - 1; i >= 0; i = i - 1) {
+            let _rb2 = rename(get<string>(movedBkp, i), get<string>(movedBkpDst, i));
+        }
+        return err<bool, string>(errMsg);
+    }
+    return ok<bool, string>(true);
+}
+
+func dcStageInstallFiles(arch: ToolchainArchive, stagingDir: string) -> Result<int, string> {
+    if (!tmplMkdirAll(stagingDir)) {
+        return err<int, string>("Failed to create staging directory " + stagingDir);
+    }
+    let mut bins = 0;
+    let nf = veclen<string>(arch.paths);
+    for (let mut i = 0; i < nf; i = i + 1) {
+        let rel = archValidateRelPath(get<string>(arch.paths, i))?;
+        let dest = projNativeJoin(stagingDir, rel);
+        let par = parent(dest);
+        if (par != "" && par != stagingDir) {
+            if (!tmplMkdirAll(par)) {
+                return err<int, string>("Failed to create staged parent directory " + par);
+            }
+        }
+        let bs = distArchiveBytes(arch, i);
+        let _wb = binWriteBytes(dest, bs)?;
+        let expSha = distArchiveFindFileChecksum(arch.manifest, rel);
+        if (expSha != "") {
+            let readBack = binReadBytes(dest)?;
+            if (distComputeSha256(readBack) != expSha) {
+                return err<int, string>("Integrity check failed during staging for '" + rel + "'");
+            }
+        }
+        if (startswith(rel, "bin/")) { bins = bins + 1; }
+    }
+    let wm = writeStr(projNativeJoin(stagingDir, "dist_manifest.json"), distManifestToJson(arch.manifest));
+    if (!wm.is_ok) {
+        return err<int, string>("Failed to write staged dist_manifest.json");
+    }
+    return ok<int, string>(bins);
+}
+
+func dcInstallFromArchive(archPath: string, prefix: string, force: bool, hasKey: bool, keyArg: string, reqSig: bool) -> Result<bool, string> {
+    if (!pathExists(archPath)) { return err<bool, string>("Archive not found: " + archPath); }
+    let stem = dcStripTarGz(archPath);
+    let shaCand = stem + ".sha256";
+    if (projIsFile(shaCand)) {
+        let sr = readStr(shaCand);
+        if (sr.is_ok) {
+            let parts = split(trim(sr.value), " ");
+            let expSha = httpAsciiLower(trim(get<string>(parts, 0)));
+            if (expSha != "") {
+                let comp = httpAsciiLower(distStripShaPrefix(distComputeSha256(binReadBytes(archPath)?)));
+                if (comp != expSha) {
+                    return err<bool, string>("External archive SHA-256 checksum verification failed for '" + archPath + "' against companion file '" + shaCand + "': expected " + expSha + ", computed " + comp);
+                }
+            }
+        }
+    }
+    let mut hasCompSig = false; let mut compSig = ""; let mut compPub = "";
+    let sigCand = stem + ".sig";
+    if (projIsFile(sigCand)) {
+        let sgr = readStr(sigCand);
+        if (sgr.is_ok) {
+            let parts = split(trim(sgr.value), " ");
+            let mut nonEmp = vecNew<string>();
+            for (let mut i = 0; i < veclen<string>(parts); i = i + 1) {
+                let p = trim(get<string>(parts, i));
+                if (p != "") { nonEmp = push<string>(nonEmp, p); }
+            }
+            if (veclen<string>(nonEmp) >= 2) {
+                hasCompSig = true; compSig = get<string>(nonEmp, 0); compPub = get<string>(nonEmp, 1);
+            }
+        }
+    }
+    let mut arch = distLoadFromFile(archPath)?;
+    if (!arch.manifest.hasSignature && hasCompSig) {
+        arch.manifest.hasSignature = true; arch.manifest.signature = compSig;
+        arch.manifest.hasPublisherKey = true; arch.manifest.publisherKey = compPub;
+    }
+    let _vi = distVerifyIntegrity(arch)?;
+    if (reqSig || hasKey) {
+        let _vs = distManifestVerifySig(arch.manifest, hasKey, keyArg, true)?;
+    }
+    let host = distCurrentTarget();
+    let tgt = distTargetFromTriple(arch.manifest.targetTriple);
+    if (!force && !distTargetCompatible(tgt, host)) {
+        return err<bool, string>("Target architecture/OS mismatch: archive target '" + arch.manifest.targetTriple + "' is incompatible with host '" + host.arch + "-" + host.os + "' (use --force to override)");
+    }
+    if (!tmplMkdirAll(prefix)) { return err<bool, string>("Failed to create prefix directory " + prefix); }
+    let suf = dcTmpSuffix();
+    let stagingDir = projNativeJoin(prefix, ".staging_" + suf);
+    let backupDir = projNativeJoin(prefix, ".backup_" + suf);
+    let binsR = dcStageInstallFiles(arch, stagingDir);
+    if (!binsR.is_ok) {
+        let _rms = projRmDirAll(stagingDir);
+        return err<bool, string>(binsR.error);
+    }
+    let comR = dcAtomicDirectoryCommit(stagingDir, prefix, backupDir);
+    if (!comR.is_ok) {
+        let _rms = projRmDirAll(stagingDir);
+        if (dirExists(backupDir)) { let _rmb = projRmDirAll(backupDir); }
+        return err<bool, string>(comR.error);
+    }
+    if (dirExists(backupDir)) { let _rmb = projRmDirAll(backupDir); }
+    let _rms = projRmDirAll(stagingDir);
+    let nf = veclen<string>(arch.paths);
+    let mut pathInst = "Add to PATH: export PATH=\"$HOME/.salivo/bin:$PATH\"";
+    if (projIsWindows()) { pathInst = "Add to PATH: setx PATH \"%USERPROFILE%\\.salivo\\bin;%PATH%\""; }
+    outln("Salivo toolchain v" + arch.manifest.version + " (" + arch.manifest.targetTriple + ") installed successfully to '" + prefix + "'\n  Installed binaries: " + intstr(binsR.value) + "\n  Total files: " + intstr(nf) + "\n  " + pathInst);
+    return ok<bool, string>(true);
+}
+
+func dcStatus(prefix: string) -> Result<bool, string> {
+    let manPath = projNativeJoin(prefix, "dist_manifest.json");
+    if (!pathExists(manPath)) {
+        outln("Salivo Toolchain Status at '" + prefix + "':");
+        outln("  Installed:           false");
+        outln("  Compiler (sf):       MISSING (Operational: NO)");
+        outln("  Package Manager:     MISSING (Operational: NO)");
+        outln("  Standard Library:    MISSING");
+        outln("  Runtime Components:  MISSING");
+        outln("  Integrity Verified:  FAILED");
+        outln("  Authenticity:        UNSIGNED / UNVERIFIED");
+        return ok<bool, string>(true);
+    }
+    let rr = readStr(manPath);
+    let mr = distManifestFromJson(rr.value);
+    if (!mr.is_ok) {
+        outln("Salivo Toolchain Status at '" + prefix + "':");
+        outln("  Installed:           true");
+        outln("  Compiler (sf):       MISSING (Operational: NO)");
+        outln("  Package Manager:     MISSING (Operational: NO)");
+        outln("  Standard Library:    MISSING");
+        outln("  Runtime Components:  MISSING");
+        outln("  Integrity Verified:  FAILED");
+        outln("  Authenticity:        UNSIGNED / UNVERIFIED");
+        outln("  Issues Detected:\n    - dist_manifest.json (corrupted)");
+        return ok<bool, string>(true);
+    }
+    let m = mr.value;
+    let mut ext = ""; if (projIsWindows()) { ext = ".exe"; }
+    let sfBin = projNativeJoin(projNativeJoin(prefix, "bin"), "sf" + ext);
+    let spmBin = projNativeJoin(projNativeJoin(prefix, "bin"), "spm" + ext);
+    let stdDir = projNativeJoin(projNativeJoin(projNativeJoin(prefix, "lib"), "salivo"), "std");
+    let rtDir = projNativeJoin(projNativeJoin(projNativeJoin(prefix, "lib"), "salivo"), "rt");
+    let mut corrupted = vecNew<string>();
+    for (let mut i = 0; i < veclen<string>(m.filePaths); i = i + 1) {
+        let rel = get<string>(m.filePaths, i);
+        let fp = projNativeJoin(prefix, rel);
+        if (!pathExists(fp)) { corrupted = push<string>(corrupted, rel + " (missing)"); }
+        else {
+            let br = binReadBytes(fp);
+            if (!br.is_ok) { corrupted = push<string>(corrupted, rel + " (unreadable)"); }
+            else if (distComputeSha256(br.value) != get<string>(m.fileChecksums, i)) {
+                corrupted = push<string>(corrupted, rel + " (checksum mismatch)");
+            }
+        }
+    }
+    let integ = veclen<string>(corrupted) == 0;
+    let sigOk = distManifestVerifySig(m, false, "", false).is_ok;
+    let trustOk = distManifestVerifySig(m, false, "", true).is_ok;
+    let compat = distTargetCompatible(distTargetFromTriple(m.targetTriple), distCurrentTarget());
+    let mut sfOp = false;
+    if (compat && projIsFile(sfBin)) {
+        let qSf = projQuoteShellArg(sfBin);
+        if (qSf.is_ok) { let pr = run(qSf.value + " --version"); sfOp = pr.started && pr.code == 0; }
+    }
+    let mut spmOp = false;
+    if (compat && projIsFile(spmBin)) {
+        let qSpm = projQuoteShellArg(spmBin);
+        if (qSpm.is_ok) { let pr = run(qSpm.value + " --version"); spmOp = pr.started && pr.code == 0; }
+    }
+
+    outln("Salivo Toolchain Status at '" + prefix + "':");
+    outln("  Installed:           true");
+    outln("  Version:             " + m.version);
+    outln("  Target:              " + m.targetTriple);
+    let mut sfTag = "MISSING"; if (projIsFile(sfBin)) { sfTag = "OK"; }
+    let mut sfOpTag = "NO"; if (sfOp) { sfOpTag = "YES"; }
+    let mut spmTag = "MISSING"; if (projIsFile(spmBin)) { spmTag = "OK"; }
+    let mut spmOpTag = "NO"; if (spmOp) { spmOpTag = "YES"; }
+    let mut stdTag = "MISSING"; if (dirExists(stdDir)) { stdTag = "OK"; }
+    let mut rtTag = "MISSING"; if (dirExists(rtDir)) { rtTag = "OK"; }
+    let mut intTag = "FAILED"; if (integ) { intTag = "PASSED"; }
+    outln("  Compiler (sf):       " + sfTag + " (Operational: " + sfOpTag + ")");
+    outln("  Package Manager:     " + spmTag + " (Operational: " + spmOpTag + ")");
+    outln("  Standard Library:    " + stdTag);
+    outln("  Runtime Components:  " + rtTag);
+    outln("  Integrity Verified:  " + intTag);
+    let mut pubKey = "none"; if (m.hasPublisherKey) { pubKey = m.publisherKey; }
+    if (sigOk && trustOk) { outln("  Authenticity:        OFFICIALLY AUTHENTICATED (Publisher: " + pubKey + ")"); }
+    else if (sigOk) { outln("  Authenticity:        VALID SIGNATURE (Untrusted Root: " + pubKey + ")"); }
+    else { outln("  Authenticity:        UNSIGNED / UNVERIFIED"); }
+    if (veclen<string>(corrupted) > 0) {
+        outln("  Issues Detected:");
+        for (let mut i = 0; i < veclen<string>(corrupted); i = i + 1) { outln("    - " + get<string>(corrupted, i)); }
+    }
+    return ok<bool, string>(true);
+}
+
+pub func cmdToolchain(action: string, hasPath: bool, pathArg: string, hasPrefix: bool, prefixArg: string, force: bool, hasKey: bool, keyArg: string, reqSig: bool) -> Result<bool, string> {
+    let mut prefix = dcDefaultPrefix();
+    if (hasPrefix) { prefix = prefixArg; }
+    let act = httpAsciiLower(action);
+    if (act == "install") {
+        if (!hasPath) { return err<bool, string>("Missing archive file path for toolchain install (usage: spm toolchain install <path/to/archive.tar.gz> [--prefix <dir>] [--key <trusted_pubkey>])"); }
+        return dcInstallFromArchive(pathArg, prefix, force, hasKey, keyArg, reqSig);
+    }
+    if (act == "uninstall") {
+        let manPath = projNativeJoin(prefix, "dist_manifest.json");
+        if (!pathExists(manPath)) { return err<bool, string>("No active Salivo toolchain installation found in '" + prefix + "'"); }
+        let rr = readStr(manPath);
+        if (!rr.is_ok) { return err<bool, string>("Failed to read dist_manifest.json"); }
+        let m = distManifestFromJson(rr.value)?;
+        let mut removedCnt = 0;
+        let mut failed = vecNew<string>();
+        for (let mut i = 0; i < veclen<string>(m.filePaths); i = i + 1) {
+            let rel = archValidateRelPath(get<string>(m.filePaths, i))?;
+            let fp = projNativeJoin(prefix, rel);
+            if (projIsFile(fp)) {
+                let rmR = removeFile(fp);
+                if (rmR != 0 || pathExists(fp)) { failed = push<string>(failed, rel); }
+                else { removedCnt = removedCnt + 1; }
+            }
+        }
+        if (projIsFile(manPath)) {
+            let rmM = removeFile(manPath);
+            if (rmM != 0 || pathExists(manPath)) { failed = push<string>(failed, "dist_manifest.json"); }
+        }
+        if (veclen<string>(failed) > 0) {
+            let mut msg = "Uninstallation incomplete: failed to remove " + intstr(veclen<string>(failed)) + " file(s):";
+            for (let mut fi = 0; fi < veclen<string>(failed); fi = fi + 1) { msg = msg + "\n  " + get<string>(failed, fi); }
+            return err<bool, string>(msg);
+        }
+        let _d1 = dcPruneEmptyDirs(projNativeJoin(prefix, "bin"));
+        let _d2 = dcPruneEmptyDirs(projNativeJoin(projNativeJoin(projNativeJoin(prefix, "lib"), "salivo"), "std"));
+        let _d3 = dcPruneEmptyDirs(projNativeJoin(projNativeJoin(projNativeJoin(prefix, "lib"), "salivo"), "rt"));
+        let _d4 = dcPruneEmptyDirs(projNativeJoin(projNativeJoin(prefix, "lib"), "salivo"));
+        let _d5 = dcPruneEmptyDirs(projNativeJoin(prefix, "lib"));
+        let mut presCnt = 0;
+        let mut subs = vecNew<string>();
+        subs = push<string>(subs, "packages"); subs = push<string>(subs, "registry_cache");
+        subs = push<string>(subs, "keys"); subs = push<string>(subs, "config.toml");
+        for (let mut i = 0; i < veclen<string>(subs); i = i + 1) {
+            if (pathExists(projNativeJoin(prefix, get<string>(subs, i)))) { presCnt = presCnt + 1; }
+        }
+        outln("Salivo toolchain v" + m.version + " uninstalled successfully from '" + prefix + "'\n  Removed files: " + intstr(removedCnt) + "\n  Preserved user directories: " + intstr(presCnt));
+        return ok<bool, string>(true);
+    }
+    if (act == "status" || act == "doctor") { return dcStatus(prefix); }
+    return err<bool, string>("Unknown toolchain action '" + action + "'. Supported actions: install, uninstall, status");
+}
+
+pub func cmdReleaseBuild(
+    chArg: string, hasTgt: bool, tgtArg: string, hasOut: bool, outArg: string,
+    hasCommit: bool, commitArg: string, hasKey: bool, keyArg: string,
+    hasKf: bool, kfArg: string, reqOfficial: bool, hasLts: bool, ltsArg: string,
+    hasLedger: bool, ledgerArg: string, allowDebug: bool
+) -> Result<bool, string> {
+    let channel = distParseChannel(chArg)?;
+    let mut plat = distCurrentTarget();
+    if (hasTgt) { plat = distTargetFromTriple(tgtArg); }
+    let mut outDir = "dist";
+    if (hasOut) { outDir = outArg; }
+    let ver = distGetVersion();
+    let mut arch = distCreateFromWorkspace(cwd(), plat, ver, true, channel, allowDebug)?;
+    let mut commit = "0000000000000000000000000000000000000000";
+    if (hasCommit) { commit = commitArg; }
+    else {
+        let gsha = trim(env("GITHUB_SHA", ""));
+        if (gsha != "") { commit = gsha; }
+        else {
+            let qGit = projQuoteShellArg("git");
+            let qRev = projQuoteShellArg("rev-parse");
+            let qHead = projQuoteShellArg("HEAD");
+            if (qGit.is_ok && qRev.is_ok && qHead.is_ok) {
+                let gr = run(qGit.value + " " + qRev.value + " " + qHead.value);
+                if (gr.started && gr.code == 0 && trim(gr.stdout) != "") { commit = trim(gr.stdout); }
+            }
+        }
+    }
+    let seedOpt = dcResolveSeed(hasKf, kfArg, hasKey, keyArg)?;
+    let _ck = dcCheckOfficialKey(seedOpt, reqOfficial)?;
+    if (seedOpt.is_some) {
+        arch.manifest = distManifestSign(arch.manifest, seedOpt.value);
+    }
+    let archPath = distSaveToDir(arch, outDir, false, "")?;
+    let artSha = distComputeSha256(binReadBytes(archPath)?);
+    let manSha = distManifestSelfDigest(arch.manifest);
+    let relId = distComputeReleaseId(ver, channel, plat.triple, commit, artSha);
+    let nowU = distUnixSecs();
+    let mut pubHex = "unsigned";
+    let mut hasKid = false; let mut kid = "";
+    if (seedOpt.is_some) {
+        pubHex = edHexEncode(edPublicFromSeed(seedOpt.value));
+        let okid = distOfficialKeyId(pubHex);
+        if (okid != "") { hasKid = true; kid = okid; }
+    }
+    let mut hasLtsInfo = channel == "lts" || hasLts;
+    let mut ltsSer = "2026-LTS";
+    if (hasLts) { ltsSer = ltsArg; }
+    let ltsObj = distNewLts(ltsSer, ver, nowU);
+    let mut shortSha = commit;
+    if (len(commit) >= 8) { shortSha = slice(commit, 0, 8); }
+    let mut prov = ReleaseProvenance {
+        schemaVersion: "salivo.provenance.v1", releaseId: relId, projectName: "salivo",
+        version: ver, channel: channel, targetTriple: plat.triple,
+        sourceRepository: "https://github.com/salivo/salivo", sourceCommitSha: commit,
+        sourceRevision: "refs/commits/" + shortSha, buildTimestampUnix: nowU,
+        builderToolchain: "spm " + ver, buildMode: "release",
+        artifactName: distBaseStem(ver, plat.triple) + ".tar.gz",
+        artifactSha256: artSha, manifestSha256: manSha,
+        publisherPublicKey: pubHex, hasKeyId: hasKid, publisherKeyId: kid,
+        hasSignature: false, signature: "", isReproducible: false,
+        hasLts: hasLtsInfo, lts: ltsObj,
+    };
+    if (seedOpt.is_some) { prov = distSignProvenance(prov, seedOpt.value); }
+    let provPath = projNativeJoin(outDir, distBaseStem(ver, plat.triple) + ".provenance.json");
+    let wp = writeStr(provPath, distProvToJson(prov));
+    if (!wp.is_ok) { return err<bool, string>("Failed to write provenance file " + provPath); }
+    let mut lDir = outDir;
+    if (hasLedger) { lDir = ledgerArg; }
+    let lPath = distLedgerPath(lDir);
+    let lk = distLedgerLockAcquire(lPath)?;
+    let mut lr = distLedgerLoad(lPath);
+    if (lr.is_ok) {
+        let pr = distLedgerPublish(lr.value, ReleaseRecord {
+            releaseId: relId, version: ver, channel: channel, targetTriple: plat.triple,
+            artifactName: prov.artifactName, artifactSha256: artSha, manifestSha256: manSha,
+            provenanceSha256: distProvSelfDigest(prov), publisherKey: pubHex,
+            publishedAtUnix: nowU, sourceCommitSha: commit, isActive: true, rolledBack: false,
+            hasRollbackReason: false, rollbackReason: "", hasRolledBackAt: false, rolledBackAtUnix: 0,
+            hasLts: hasLtsInfo, lts: ltsObj,
+        });
+        if (pr.is_ok) {
+            let sr = distLedgerSave(pr.value, lPath);
+            distLedgerLockRelease(lk);
+            if (!sr.is_ok) { return err<bool, string>(sr.error); }
+        } else {
+            distLedgerLockRelease(lk);
+            return err<bool, string>(pr.error);
+        }
+    } else {
+        distLedgerLockRelease(lk);
+        return err<bool, string>(lr.error);
+    }
+    outln("Salivo Production Release Built & Registered Successfully:");
+    outln("  Release ID:    " + relId);
+    outln("  Channel:       " + channel);
+    outln("  Version:       " + ver);
+    outln("  Target:        " + plat.triple);
+    outln("  Artifact:      " + archPath);
+    outln("  Artifact SHA:  " + artSha);
+    outln("  Provenance:    " + provPath);
+    outln("  Release Ledger:" + lPath);
+    return ok<bool, string>(true);
+}
+
+pub func cmdReleaseVerify(targetPath: string, hasKey: bool, keyArg: string) -> Result<bool, string> {
+    if (!pathExists(targetPath)) { return err<bool, string>("Path '" + targetPath + "' does not exist"); }
+    if (endswith(targetPath, ".provenance.json")) {
+        let rr = readStr(targetPath);
+        if (!rr.is_ok) { return err<bool, string>("Failed to read provenance file " + targetPath); }
+        let prov = distProvFromJson(rr.value)?;
+        let mut par = parent(targetPath);
+        if (par == "") { par = "."; }
+        let archPath = projNativeJoin(par, prov.artifactName);
+        let _vc = distVerifyProvChain(prov, archPath, hasKey, keyArg)?;
+        outln("Release Provenance & Cryptographic Chain Verified Successfully:");
+        outln("  Release ID:    " + prov.releaseId);
+        outln("  Channel:       " + prov.channel);
+        outln("  Target:        " + prov.targetTriple);
+        outln("  Artifact:      " + archPath);
+        outln("  Artifact SHA:  " + prov.artifactSha256);
+        outln("  Manifest SHA:  " + prov.manifestSha256);
+        outln("  Publisher Key: " + prov.publisherPublicKey);
+        outln("  Authenticity:  VERIFIED");
+        return ok<bool, string>(true);
+    }
+    if (endswith(targetPath, ".tar.gz")) {
+        let arch = distLoadFromFile(targetPath)?;
+        let _vi = distVerifyIntegrity(arch)?;
+        let _vs = distManifestVerifySig(arch.manifest, hasKey, keyArg, true)?;
+        let mut pubKey = "none"; if (arch.manifest.hasPublisherKey) { pubKey = arch.manifest.publisherKey; }
+        outln("Release Distribution Archive Verified Successfully:");
+        outln("  Archive:       " + targetPath);
+        outln("  Version:       " + arch.manifest.version);
+        outln("  Target:        " + arch.manifest.targetTriple);
+        outln("  Integrity:     PASSED (" + intstr(veclen<string>(arch.paths)) + " files verified)");
+        outln("  Publisher Key: " + pubKey);
+        outln("  Authenticity:  VERIFIED");
+        return ok<bool, string>(true);
+    }
+    return err<bool, string>("Expected a .provenance.json or .tar.gz file for release verification");
+}
+
+func dcReleasePromoteLocked(lPath: string, lDir: string, relId: string, toCh: string, hasLts: bool, ltsArg: string, hasKey: bool, keyArg: string) -> Result<bool, string> {
+    let mut ledger = distLedgerLoad(lPath)?;
+    let mut found = false;
+    let mut srcIdx = 0;
+    for (let mut i = 0; i < veclen<ReleaseRecord>(ledger.releases); i = i + 1) {
+        if (get<ReleaseRecord>(ledger.releases, i).releaseId == relId) { found = true; srcIdx = i; break; }
+    }
+    if (!found) { return err<bool, string>("Source release '" + relId + "' not found in release ledger for promotion"); }
+    let src = get<ReleaseRecord>(ledger.releases, srcIdx);
+    if (!distCanPromote(src.channel, toCh)) {
+        return err<bool, string>("Invalid release channel promotion: cannot promote from '" + src.channel + "' to '" + toCh + "'. Allowed promotions are: nightly -> beta, beta -> stable, stable -> lts");
+    }
+    if (src.rolledBack) {
+        let mut rsn = "none"; if (src.hasRollbackReason) { rsn = src.rollbackReason; }
+        return err<bool, string>("Promotion rejected: source release '" + relId + "' was rolled back (reason: " + rsn + ")");
+    }
+    let archPath = projNativeJoin(lDir, src.artifactName);
+    if (!pathExists(archPath)) {
+        return err<bool, string>("Promotion verification failed: underlying distribution archive '" + src.artifactName + "' does not exist on disk at '" + archPath + "'");
+    }
+    let compArt = distComputeSha256(binReadBytes(archPath)?);
+    if (compArt != src.artifactSha256) {
+        return err<bool, string>("Promotion verification failed: artifact hash on disk (" + compArt + ") does not match ledger record (" + src.artifactSha256 + ")");
+    }
+    let arch = distLoadFromFile(archPath)?;
+    let _vi = distVerifyIntegrity(arch)?;
+    if (src.provenanceSha256 != "") {
+        let pp = projNativeJoin(lDir, distBaseStem(src.version, src.targetTriple) + ".provenance.json");
+        if (!pathExists(pp)) { return err<bool, string>("Promotion verification failed: required release provenance file is missing at '" + pp + "'"); }
+        let rrP = readStr(pp);
+        if (!rrP.is_ok) { return err<bool, string>("Failed to read provenance file " + pp); }
+        let prov = distProvFromJson(rrP.value)?;
+        let _vc = distVerifyProvChain(prov, archPath, hasKey, keyArg)?;
+    }
+    let newId = distComputeReleaseId(src.version, toCh, src.targetTriple, src.sourceCommitSha, src.artifactSha256);
+    let nowU = distUnixSecs();
+    let hasLtsInfo = toCh == "lts" || hasLts;
+    let mut ltsSer = "2026-LTS"; if (hasLts) { ltsSer = ltsArg; }
+    let promRec = ReleaseRecord {
+        releaseId: newId, version: src.version, channel: toCh, targetTriple: src.targetTriple,
+        artifactName: src.artifactName, artifactSha256: src.artifactSha256,
+        manifestSha256: src.manifestSha256, provenanceSha256: src.provenanceSha256,
+        publisherKey: src.publisherKey, publishedAtUnix: nowU, sourceCommitSha: src.sourceCommitSha,
+        isActive: true, rolledBack: false, hasRollbackReason: false, rollbackReason: "",
+        hasRolledBackAt: false, rolledBackAtUnix: 0,
+        hasLts: hasLtsInfo, lts: distNewLts(ltsSer, src.version, nowU),
+    };
+    ledger = distLedgerPublish(ledger, promRec)?;
+    let _sl = distLedgerSave(ledger, lPath)?;
+    outln("Release Promotion Succeeded:");
+    outln("  Source ID:     " + relId);
+    outln("  Promoted ID:   " + newId);
+    outln("  Target Channel:" + toCh);
+    outln("  Artifact Hash: " + promRec.artifactSha256 + " (UNMODIFIED)");
+    outln("  Manifest Hash: " + promRec.manifestSha256 + " (UNMODIFIED)");
+    outln("  Source Commit: " + promRec.sourceCommitSha);
+    return ok<bool, string>(true);
+}
+
+pub func cmdReleasePromote(relId: string, toChArg: string, hasLts: bool, ltsArg: string, hasLedger: bool, ledgerArg: string, hasKey: bool, keyArg: string) -> Result<bool, string> {
+    let toCh = distParseChannel(toChArg)?;
+    let mut lDir = "dist"; if (hasLedger) { lDir = ledgerArg; }
+    let lPath = distLedgerPath(lDir);
+    let lk = distLedgerLockAcquire(lPath)?;
+    let res = dcReleasePromoteLocked(lPath, lDir, relId, toCh, hasLts, ltsArg, hasKey, keyArg);
+    distLedgerLockRelease(lk);
+    return res;
+}
+
+func dcReleaseRollbackLocked(lPath: string, lDir: string, ch: string, triple: string, reason: string, hasKey: bool, keyArg: string) -> Result<bool, string> {
+    let mut ledger = distLedgerLoad(lPath)?;
+    let key = ch + ":" + triple;
+    let mut activeId = "";
+    for (let mut i = 0; i < veclen<string>(ledger.pointerKeys); i = i + 1) {
+        if (get<string>(ledger.pointerKeys, i) == key) { activeId = get<string>(ledger.pointerVals, i); break; }
+    }
+    if (activeId == "") { return err<bool, string>("No active release found for channel '" + ch + "' on target '" + triple + "'"); }
+    let mut hasPrev = false; let mut prevIdx = 0;
+    let nr = veclen<ReleaseRecord>(ledger.releases);
+    for (let mut i = nr - 1; i >= 0; i = i - 1) {
+        let r = get<ReleaseRecord>(ledger.releases, i);
+        if (r.channel == ch && r.targetTriple == triple && !r.rolledBack && r.releaseId != activeId) {
+            hasPrev = true; prevIdx = i; break;
+        }
+    }
+    let mut prevId = ""; let mut prevVer = "";
+    if (hasPrev) {
+        let prev = get<ReleaseRecord>(ledger.releases, prevIdx);
+        prevId = prev.releaseId; prevVer = prev.version;
+        let archPath = projNativeJoin(lDir, prev.artifactName);
+        if (!pathExists(archPath)) {
+            return err<bool, string>("Rollback candidate verification failed: previous release archive '" + prev.artifactName + "' does not exist on disk at '" + archPath + "'");
+        }
+        let compSha = distComputeSha256(binReadBytes(archPath)?);
+        if (compSha != prev.artifactSha256) {
+            return err<bool, string>("Rollback candidate verification failed: archive SHA on disk (" + compSha + ") does not match ledger (" + prev.artifactSha256 + ")");
+        }
+        let arch = distLoadFromFile(archPath)?;
+        let _vi = distVerifyIntegrity(arch)?;
+        if (prev.provenanceSha256 != "") {
+            let pp = projNativeJoin(lDir, distBaseStem(prev.version, prev.targetTriple) + ".provenance.json");
+            if (!pathExists(pp)) {
+                return err<bool, string>("Rollback candidate verification failed: required companion provenance file is missing on disk at '" + pp + "'");
+            }
+            let rrP = readStr(pp);
+            if (!rrP.is_ok) { return err<bool, string>("Failed to read provenance file " + pp); }
+            let prov = distProvFromJson(rrP.value)?;
+            let provDig = distProvSelfDigest(prov);
+            if (provDig != prev.provenanceSha256) {
+                return err<bool, string>("Rollback candidate verification failed: provenance digest on disk (" + provDig + ") does not match ledger (" + prev.provenanceSha256 + ")");
+            }
+            let _vc = distVerifyProvChain(prov, archPath, hasKey, keyArg)?;
+        }
+    }
+    let nowU = distUnixSecs();
+    let mut nextRels = vecNew<ReleaseRecord>();
+    for (let mut i = 0; i < nr; i = i + 1) {
+        let mut r = get<ReleaseRecord>(ledger.releases, i);
+        if (r.releaseId == activeId) {
+            r.isActive = false; r.rolledBack = true;
+            r.hasRollbackReason = true; r.rollbackReason = reason;
+            r.hasRolledBackAt = true; r.rolledBackAtUnix = nowU;
+        } else if (hasPrev && r.releaseId == prevId) { r.isActive = true; }
+        nextRels = push<ReleaseRecord>(nextRels, r);
+    }
+    ledger.releases = nextRels;
+    if (hasPrev) { ledger = distLedgerSetPtr(ledger, key, prevId); }
+    else { ledger = distLedgerRemovePtr(ledger, key); }
+    let _sl = distLedgerSave(ledger, lPath)?;
+    outln("Release Rollback Succeeded for channel '" + ch + "' on target '" + triple + "':");
+    outln("  Rollback Reason: " + reason);
+    if (hasPrev) { outln("  Restored Active Release: " + prevId + " (v" + prevVer + ")"); }
+    else { outln("  No previous release available; channel has no active release."); }
+    return ok<bool, string>(true);
+}
+
+pub func cmdReleaseRollback(chArg: string, hasTgt: bool, tgtArg: string, reason: string, hasLedger: bool, ledgerArg: string, hasKey: bool, keyArg: string) -> Result<bool, string> {
+    let ch = distParseChannel(chArg)?;
+    let mut plat = distCurrentTarget();
+    if (hasTgt) { plat = distTargetFromTriple(tgtArg); }
+    let mut lDir = "dist"; if (hasLedger) { lDir = ledgerArg; }
+    let lPath = distLedgerPath(lDir);
+    let lk = distLedgerLockAcquire(lPath)?;
+    let res = dcReleaseRollbackLocked(lPath, lDir, ch, plat.triple, reason, hasKey, keyArg);
+    distLedgerLockRelease(lk);
+    return res;
+}
+
+pub func cmdReleaseList(hasCh: bool, chArg: string, hasLedger: bool, ledgerArg: string) -> Result<bool, string> {
+    let mut chFilt = "";
+    if (hasCh) { chFilt = distParseChannel(chArg)?; }
+    let mut lDir = "dist"; if (hasLedger) { lDir = ledgerArg; }
+    let ledger = distLedgerLoad(distLedgerPath(lDir))?;
+    let mut shown = vecNew<ReleaseRecord>();
+    for (let mut i = 0; i < veclen<ReleaseRecord>(ledger.releases); i = i + 1) {
+        let r = get<ReleaseRecord>(ledger.releases, i);
+        if (!hasCh || r.channel == chFilt) { shown = push<ReleaseRecord>(shown, r); }
+    }
+    outln("Published Salivo Releases (Total: " + intstr(veclen<ReleaseRecord>(shown)) + "):");
+    for (let mut i = 0; i < veclen<ReleaseRecord>(shown); i = i + 1) {
+        let r = get<ReleaseRecord>(shown, i);
+        let mut st = "HISTORICAL";
+        if (r.rolledBack) {
+            let mut rsn = "unknown"; if (r.hasRollbackReason) { rsn = r.rollbackReason; }
+            st = "ROLLED_BACK (" + rsn + ")";
+        } else if (r.isActive) { st = "ACTIVE"; }
+        let mut cShort = r.sourceCommitSha;
+        if (len(cShort) >= 8) { cShort = slice(cShort, 0, 8); }
+        outln("  [" + st + "] " + r.releaseId + " | v" + r.version + " | " + r.channel + " | target: " + r.targetTriple + " | commit: " + cShort + " | artifact: " + r.artifactName);
+    }
+    return ok<bool, string>(true);
+}
+
+pub func cmdReleaseStatus(hasLedger: bool, ledgerArg: string) -> Result<bool, string> {
+    let mut lDir = "dist"; if (hasLedger) { lDir = ledgerArg; }
+    let ledger = distLedgerLoad(distLedgerPath(lDir))?;
+    outln("Salivo Active Release Channel Status:");
+    let mut chs = vecNew<string>();
+    chs = push<string>(chs, "stable"); chs = push<string>(chs, "beta");
+    chs = push<string>(chs, "nightly"); chs = push<string>(chs, "lts");
+    let mut chUp = vecNew<string>();
+    chUp = push<string>(chUp, "STABLE"); chUp = push<string>(chUp, "BETA");
+    chUp = push<string>(chUp, "NIGHTLY"); chUp = push<string>(chUp, "LTS");
+    for (let mut ci = 0; ci < 4; ci = ci + 1) {
+        let ch = get<string>(chs, ci);
+        outln("\n  Channel: " + get<string>(chUp, ci));
+        let mut any = false;
+        for (let mut pi = 0; pi < veclen<string>(ledger.pointerKeys); pi = pi + 1) {
+            let pk = get<string>(ledger.pointerKeys, pi);
+            let pv = get<string>(ledger.pointerVals, pi);
+            if (startswith(pk, ch + ":")) {
+                for (let mut ri = 0; ri < veclen<ReleaseRecord>(ledger.releases); ri = ri + 1) {
+                    let r = get<ReleaseRecord>(ledger.releases, ri);
+                    if (r.releaseId == pv && r.isActive) {
+                        any = true;
+                        outln("    Target " + r.targetTriple + ": " + r.releaseId + " (v" + r.version + ", artifact " + r.artifactName + ")");
+                    }
+                }
+            }
+        }
+        if (!any) { outln("    (no active release currently published)"); }
+    }
+    return ok<bool, string>(true);
+}
