@@ -1,5 +1,4 @@
 #!/usr/bin/env bash
-# SPDX-License-Identifier: FSL-1.1-ALv2
 # Fetches the Stage 3 compiler a CI machine starts its bootstrap from, and prints its path on the last line.
 #
 #   bash scripts/ci_seed.sh OUT_DIR
@@ -11,14 +10,14 @@
 # After a release, set SEED_VERSION and the four checksums (SHA256SUMS.txt of that release). An older seed fails as
 # soon as compiler/stage3 or std uses a language feature that it does not know.
 set -euo pipefail
-SEED_VERSION=1.2.31
+SEED_VERSION=1.2.32
 out=${1:?usage: ci_seed.sh OUT_DIR}
 mkdir -p "$out"; out=$(cd "$out" && pwd)
 case "$(uname -s)-$(uname -m)" in
-    Darwin-arm64) name=salivo-sdk-$SEED_VERSION-macos-arm64.tar.gz; exe=; sha=972f7e2aa93d0eac740a2ffa5262229d16cd3a3189bdd800b67d29bd593a803c ;;
-    Linux-x86_64) name=salivo-sdk-$SEED_VERSION-linux-x64.tar.gz; exe=; sha=a99cf7b4f53bf5dd2073f627bd75fc60697d35ca844b97a6cbbd54ced9121f70 ;;
-    Linux-aarch64) name=salivo-sdk-$SEED_VERSION-linux-arm64.tar.gz; exe=; sha=a1f16710ad202f0ec595a98be37c6fa087573525780ea669d557746627abda68 ;;
-    MINGW*|MSYS*) name=salivo-sdk-$SEED_VERSION-windows-x64.zip; exe=.exe; sha=5cfba9a9b0c12aa85fe687b4a5ebaeba1d8b095bcec32045331d0a63b9344a56 ;;
+    Darwin-arm64) name=salivo-sdk-$SEED_VERSION-macos-arm64.tar.gz; exe=; sha=65658f4d9615e71a2d30be35e1837f249e3838fcfd8ade1e3aeb153f9923abbc ;;
+    Linux-x86_64) name=salivo-sdk-$SEED_VERSION-linux-x64.tar.gz; exe=; sha=2f55116d3dbd46a206140d4ccacf873a2d91dc4bb00f0733977105445e20f328 ;;
+    Linux-aarch64) name=salivo-sdk-$SEED_VERSION-linux-arm64.tar.gz; exe=; sha=75062f46c6c89266d17000d02349177a1abb24bdaff565160e8a234610b53f3d ;;
+    MINGW*|MSYS*) name=salivo-sdk-$SEED_VERSION-windows-x64.zip; exe=.exe; sha=211f6fba62839ecdc4247ddaa197ecc817bf4dcb0f9937850dfb2d0264493e77 ;;
     *) echo "ci_seed: no released SDK for $(uname -s) $(uname -m)" >&2; exit 1 ;;
 esac
 native() { if command -v cygpath >/dev/null 2>&1; then cygpath -m "$1"; else printf '%s' "$1"; fi; }
