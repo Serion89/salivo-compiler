@@ -1,6 +1,6 @@
 # Salivo Programming Language for Visual Studio Code
 
-Salivo is a compiled, general-purpose programming language for native programs. The current version is 1.2.31. Salivo runs on Windows x64, Linux x64, Linux arm64 and macOS arm64 (Apple Silicon). Intel Macs are not supported. The compiler is self-hosted: it is written in Salivo and compiles itself, and so are the command-line tools. Salivo has its own native backend, Kiln, which builds executables without LLVM. Kiln is opt-in; LLVM is the default backend. Salivo is released under the Functional Source License (FSL-1.1-ALv2). Install it from [salivo.pages.dev](https://salivo.pages.dev).
+Salivo is a compiled, general-purpose programming language for native programs. The current version is 1.2.32. Salivo runs on Windows x64, Linux x64, Linux arm64 and macOS arm64 (Apple Silicon). Intel Macs are not supported. The compiler is self-hosted: it is written in Salivo and compiles itself, and so are the command-line tools. Salivo has its own native backend, Kiln, which builds executables without LLVM. Kiln is opt-in; LLVM is the default backend. Salivo is released under the Functional Source License (FSL-1.1-ALv2). Install it from [salivo.pages.dev](https://salivo.pages.dev).
 
 This extension adds editor support for Salivo `.sal` files: language server diagnostics, one-key run, build, check, format, lint and test, syntax highlighting and snippets.
 
@@ -244,7 +244,7 @@ The extension has no setting for the backend. It runs its commands in a terminal
 
 Kiln also provides checks that need a compiler that owns the whole path from source to machine code. The command-line flags below select Kiln by themselves:
 
-- **Capability policies** (`sf build --deny net,thread`, or `SALIVO_DENY`) make a build fail if the program can reach a capability you denied, and name the call chain that does it. `--caps FILE` (`SALIVO_CAP_MANIFEST`) lists the capabilities a program can reach. In 1.2.31, `--deny fs`, `process`, `env` and `dynload` refuse every program, because the crash handler built into each program uses those calls; a later version fixes this.
+- **Capability policies** (`sf build --deny net,thread`, or `SALIVO_DENY`) make a build fail if the program can reach a capability you denied, and name the call chain that does it. `--caps FILE` (`SALIVO_CAP_MANIFEST`) lists the capabilities a program can reach.
 - **The resource Ledger and the machine-code certificate** (`--budget FILE`, `--certify`, or `SALIVO_BUDGET`, `SALIVO_CERTIFY`).
 - **Instruction bounds** (`--sla N` or `SALIVO_SLA_INSNS`) fail the build unless Kiln proves `main` runs at most N instructions. Instructions in C code are not counted.
 
@@ -252,23 +252,24 @@ These work on every Kiln target.
 
 ---
 
-## What is new in 1.2.31
+## What is new in 1.2.32
 
-The extension version matches the SDK version.
+The extension version matches the SDK version. This version fixes bugs.
 
-- **`total func`** marks a function that cannot panic, and the compiler checks it. New standard library functions support it: `tryGet`, `checkedDiv`, `checkedRem`, `wrappingAdd`, `wrappingSub` and `wrappingMul`.
-- **The tools are written in Salivo:** `sf`, `spm`, `salivofmt`, `salivolint`, `salivodoc` and `salivo-lsp`. On macOS they no longer need Homebrew's `llvm@16`. Building for `wasm32` on a Mac still needs an LLVM with a WebAssembly target.
-- **`sf check`, `sf build` and `sf run` report the same errors**, with file, line and column, also inside packages.
-- **New modules:** `salivo.std.toml` and `salivo.std.jsonrpc`.
-- **Fixed wrong results and crashes:**
-  - Struct literals whose fields are in another order than the declaration.
-  - A value stored in a vector, struct or `Option` and read after that object was gone.
-  - Types named like a generic parameter (`struct T`, `enum E`).
-  - `match` inside a `match` arm.
-- **Fixed memory leaks:** the leak check over the test programs finds none on either backend.
-- **Fixed `--deny net` on Windows,** which let some programs with network calls through.
+- **Names:** a parameter or local variable may have the name of a `global let`, two modules may use the same function, constant or type name, and a program may declare its own type with the name of a standard one.
+- **Globals** can hold structs, strings, vectors, maps, `Option` and `Result`.
+- **Fixed crashes and wrong results:**
+  - Reading `.error` of an `ok`, or `.value` of an `err` or `none`.
+  - Writing into a vector that is inside another vector.
+  - A parameter that is assigned a field of another one.
+- **`--deny fs`, `process`, `env` and `dynload`** no longer refuse every program, and they catch more calls that belong to a denied category.
+- **Memory:** the bytes of a `String` are freed, also on `wasm32`.
+- **Speed:** the text, JSON, CSV, TOML and regex modules take time in proportion to the length of the text.
+- **Windows:** paths of more than 260 characters and file names in any script work.
+- **macOS:** `salivo.std.sys` gives processes, memory, CPU time and disk capacity.
+- **New functions:** `dirEntries`, `fileKind` and `pathClean` in `salivo.std.fs`, `stdoutOk` in `salivo.std.io`, `tomlFindSubTable` in `salivo.std.toml`.
 
-**Check when you update:** a directory without `salivo.toml` is now an error that names the fix. Coming from 1.0, also read the breaking changes of 1.1.29 in the changelog, such as immutable `let` bindings.
+**Check when you update:** the result of a function that returns nothing can no longer be used as a value, and `assertEq` no longer accepts strings (use `assertStrEq`). Both compiled before but gave wrong results.
 
 The full list is in the [changelog](https://github.com/Serion89/Salivo/releases).
 

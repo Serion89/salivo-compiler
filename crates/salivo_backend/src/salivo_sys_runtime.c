@@ -1324,22 +1324,64 @@ long long salivo_sys_reveal(const char* path) {
 
 #include <errno.h>
 
-#if defined(__linux__)
-#include <dirent.h>
-#include <time.h>
-#include <unistd.h>
-#if !defined(SALIVO_RT_MODULES) /* ported to std/runtime/sysinfolinux.sal */
-/* ---------- Linux: processes, memory, CPU time from /proc (no strings for the caller to keep) ---------- */
+#if (defined(__linux__) && !defined(SALIVO_RT_MODULES)) || defined(__APPLE__)
+/* ---------- Linux and macOS: the process snapshots behind the handles ---------- */
 
 typedef struct {
     int used;
     long long n;
     long long* ints;   /* SYS_PROC_INTS per process */
     char (*names)[64];
-} SysLxSnap;
+} SysSnap;
 #define SYS_PROC_INTS 15
 #define SYS_MAX_SNAPS 16
-static SysLxSnap g_lx_snaps[SYS_MAX_SNAPS + 1];
+static SysSnap g_snaps[SYS_MAX_SNAPS + 1];
+
+static long long snap_slot(void) {
+    for (int i = 1; i <= SYS_MAX_SNAPS; i++) if (!g_snaps[i].used) return i;
+    return 0;
+}
+static long long snap_keep(long long h, long long n, long long* ints, char (*names)[64]) {
+    g_snaps[h].used = 1;
+    g_snaps[h].n = n;
+    g_snaps[h].ints = ints;
+    g_snaps[h].names = names;
+    return h;
+}
+
+static SysSnap* snap_get(long long h) { return h >= 1 && h <= SYS_MAX_SNAPS && g_snaps[h].used ? &g_snaps[h] : NULL; }
+
+static long long sys_unlocked_proc_count(long long h) { SysSnap* s = snap_get(h); return s ? s->n : SYS_INVALID_HANDLE; }
+
+static long long sys_unlocked_proc_int(long long h, long long i, long long f) {
+    SysSnap* s = snap_get(h);
+    if (!s) return SYS_INVALID_HANDLE;
+    if (i < 0 || i >= s->n || f < 0 || f >= SYS_PROC_INTS) return SYS_INVALID_ARG;
+    return s->ints[i * SYS_PROC_INTS + f];
+}
+
+static char* sys_unlocked_proc_text(long long h, long long i, long long f) {
+    SysSnap* s = snap_get(h);
+    if (!s || i < 0 || i >= s->n || f != 0) return out_cstr("");
+    return out_cstr(s->names[i]);
+}
+
+static long long sys_unlocked_proc_free(long long h) {
+    SysSnap* s = snap_get(h);
+    if (!s) return SYS_INVALID_HANDLE;
+    free(s->ints);
+    free(s->names);
+    memset(s, 0, sizeof *s);
+    return 0;
+}
+#endif
+
+#if defined(__linux__)
+#include <dirent.h>
+#include <time.h>
+#include <unistd.h>
+#if !defined(SALIVO_RT_MODULES) /* ported to std/runtime/sysinfolinux.sal */
+/* ---------- Linux: processes, memory, CPU time from /proc (no strings for the caller to keep) ---------- */
 
 static long long lx_ticks_per_sec(void) { long t = sysconf(_SC_CLK_TCK); return t > 0 ? t : 100; }
 
@@ -1354,8 +1396,7 @@ static size_t lx_slurp(const char* path, char* buf, size_t cap) {
 }
 
 static long long sys_unlocked_proc_snap(void) {
-    long long h = 0;
-    for (int i = 1; i <= SYS_MAX_SNAPS; i++) if (!g_lx_snaps[i].used) { h = i; break; }
+    long long h = snap_slot();
     if (!h) return -11;
     DIR* d = opendir("/proc");
     if (!d) return SYS_OS;
@@ -1419,37 +1460,7 @@ static long long sys_unlocked_proc_snap(void) {
         n++;
     }
     closedir(d);
-    g_lx_snaps[h].used = 1;
-    g_lx_snaps[h].n = (long long)n;
-    g_lx_snaps[h].ints = ints;
-    g_lx_snaps[h].names = names;
-    return h;
-}
-
-static SysLxSnap* lx_snap(long long h) { return h >= 1 && h <= SYS_MAX_SNAPS && g_lx_snaps[h].used ? &g_lx_snaps[h] : NULL; }
-
-static long long sys_unlocked_proc_count(long long h) { SysLxSnap* s = lx_snap(h); return s ? s->n : SYS_INVALID_HANDLE; }
-
-static long long sys_unlocked_proc_int(long long h, long long i, long long f) {
-    SysLxSnap* s = lx_snap(h);
-    if (!s) return SYS_INVALID_HANDLE;
-    if (i < 0 || i >= s->n || f < 0 || f >= SYS_PROC_INTS) return SYS_INVALID_ARG;
-    return s->ints[i * SYS_PROC_INTS + f];
-}
-
-static char* sys_unlocked_proc_text(long long h, long long i, long long f) {
-    SysLxSnap* s = lx_snap(h);
-    if (!s || i < 0 || i >= s->n || f != 0) return out_cstr("");
-    return out_cstr(s->names[i]);
-}
-
-static long long sys_unlocked_proc_free(long long h) {
-    SysLxSnap* s = lx_snap(h);
-    if (!s) return SYS_INVALID_HANDLE;
-    free(s->ints);
-    free(s->names);
-    memset(s, 0, sizeof *s);
-    return 0;
+    return snap_keep(h, (long long)n, ints, names);
 }
 
 char* salivo_sys_proc_path(long long pid) {
@@ -1510,6 +1521,192 @@ long long salivo_sys_cpu(long long which) {
 }
 #endif /* ported to std/runtime/sysinfolinux.sal */
 
+#elif defined(__APPLE__)
+#include <libproc.h>
+#include <mach/mach.h>
+#include <mach/mach_time.h>
+#include <net/if.h>
+#include <net/route.h>
+#include <sys/mount.h>
+#include <sys/param.h>
+#include <sys/resource.h>
+#include <sys/socket.h>
+#include <sys/sysctl.h>
+#include <time.h>
+#include <unistd.h>
+/* ---------- macOS: processes, memory, CPU time and machine counters from sysctl, libproc and the Mach host ---------- */
+
+/* A list the kernel returns through sysctl, with its size in bytes; the caller frees it. NULL when it is refused. */
+static char* mac_sysctl_list(int* mib, unsigned count, size_t* size) {
+    char* list = NULL;
+    for (;;) {
+        *size = 0;
+        if (sysctl(mib, count, NULL, size, NULL, 0) != 0) break;
+        /* the list may grow between the two calls: leave room, and ask again when that was not enough */
+        *size += *size / 8 + 16384;
+        char* more = (char*)realloc(list, *size);
+        if (!more) break;
+        list = more;
+        if (sysctl(mib, count, list, size, NULL, 0) == 0) return list;
+        if (errno != ENOMEM) break;
+    }
+    free(list);
+    return NULL;
+}
+
+/* The fields of the Linux snapshot. The kernel gives threads, memory, CPU time and traffic only for processes of the same
+   user (all of them to root); for the others these fields are 0. */
+static long long sys_unlocked_proc_snap(void) {
+    long long h = snap_slot();
+    if (!h) return -11;
+    int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_ALL, 0 };
+    size_t size;
+    struct kinfo_proc* list = (struct kinfo_proc*)mac_sysctl_list(mib, 4, &size);
+    if (!list) return SYS_OS;
+    size_t n = size / sizeof *list;
+    long long* ints = (long long*)calloc(n + 1, SYS_PROC_INTS * sizeof(long long));
+    char (*names)[64] = calloc(n + 1, 64);
+    if (!ints || !names) { free(ints); free(names); free(list); return SYS_OS; }
+    struct timeval boot = { 0, 0 };
+    size_t boot_size = sizeof boot;
+    sysctlbyname("kern.boottime", &boot, &boot_size, NULL, 0);
+    /* CPU times are in Mach ticks: 1 ns on Intel, 125/3 ns on Apple silicon */
+    mach_timebase_info_data_t tick = { 1, 1 };
+    mach_timebase_info(&tick);
+    for (size_t i = 0; i < n; i++) {
+        struct extern_proc* p = &list[i].kp_proc;
+        int pid = p->p_pid;
+        long long* v = ints + i * SYS_PROC_INTS;
+        if (proc_name(pid, names[i], 63) <= 0) memcpy(names[i], p->p_comm, sizeof p->p_comm < 63 ? sizeof p->p_comm : 63);
+        v[0] = pid;
+        v[1] = list[i].kp_eproc.e_ppid;
+        pid_t session = pid > 0 ? getsid(pid) : 0;
+        v[4] = session > 0 ? session : 0;
+        long long start = ((long long)p->p_starttime.tv_sec - boot.tv_sec) * 10000000 + ((long long)p->p_starttime.tv_usec - boot.tv_usec) * 10;
+        v[8] = start > 0 ? start : 0;   /* 100 ns units since boot, like Linux */
+        v[9] = p->p_stat == SSTOP ? 1 : 0;
+        v[14] = p->p_stat == SSTOP ? 'T' : p->p_stat == SZOMB ? 'Z' : p->p_stat == SSLEEP ? 'S' : 'R';
+        struct proc_taskinfo task;
+        if (proc_pidinfo(pid, PROC_PIDTASKINFO, 0, &task, sizeof task) == (int)sizeof task) {
+            v[2] = task.pti_threadnum;
+            v[5] = v[6] = (long long)task.pti_resident_size;
+            v[7] = (long long)((task.pti_total_user + task.pti_total_system) * tick.numer / tick.denom / 100);
+            /* the kernel calls every live process running: one without a running thread sleeps */
+            if (v[14] == 'R' && task.pti_numrunning == 0) v[14] = 'S';
+        }
+        struct rusage_info_v2 use;
+        if (proc_pid_rusage(pid, RUSAGE_INFO_V2, (rusage_info_t*)&use) == 0) {
+            v[6] = (long long)use.ri_phys_footprint;
+            v[11] = (long long)use.ri_diskio_bytesread;
+            v[12] = (long long)use.ri_diskio_byteswritten;
+        }
+    }
+    free(list);
+    return snap_keep(h, (long long)n, ints, names);
+}
+
+char* salivo_sys_proc_path(long long pid) {
+    char path[PROC_PIDPATHINFO_MAXSIZE];
+    /* proc_pidpath takes an int: a larger id is no process, not the one its low bits name */
+    if (pid <= 0 || pid > INT32_MAX || proc_pidpath((int)pid, path, sizeof path) <= 0) return out_cstr("");
+    return out_cstr(path);
+}
+
+static long long mac_sysctl_ll(const char* name) {
+    long long v = 0;
+    size_t size = sizeof v;
+    return sysctlbyname(name, &v, &size, NULL, 0) == 0 ? v : 0;
+}
+
+/* 0 physical 1 available 2 installed 3 committed 4 commit limit 5 file cache (bytes) 9 processes 10 threads. macOS does not
+   count committed memory: 3 is the memory programs and the kernel hold, in RAM and swap; 4 is RAM and swap together. */
+long long salivo_sys_mem(long long f) {
+    if (f < 0 || f > 10) return SYS_INVALID_ARG;
+    if (f >= 6 && f <= 8) return 0;
+    mach_port_t host = mach_host_self();
+    long long r = 0;
+    if (f == 9 || f == 10) {
+        processor_set_name_t set;
+        struct processor_set_load_info load;
+        mach_msg_type_number_t n = PROCESSOR_SET_LOAD_INFO_COUNT;
+        if (processor_set_default(host, &set) == KERN_SUCCESS) {
+            if (processor_set_statistics(set, PROCESSOR_SET_LOAD_INFO, (processor_set_info_t)&load, &n) == KERN_SUCCESS)
+                r = f == 9 ? load.task_count : load.thread_count;
+            mach_port_deallocate(mach_task_self(), set);
+        }
+    } else if (f == 0 || f == 2) {
+        r = mac_sysctl_ll("hw.memsize");
+    } else {
+        vm_statistics64_data_t vm;
+        mach_msg_type_number_t n = HOST_VM_INFO64_COUNT;
+        vm_size_t page = 0;
+        struct xsw_usage swap;
+        size_t swap_size = sizeof swap;
+        if (sysctlbyname("vm.swapusage", &swap, &swap_size, NULL, 0) != 0) memset(&swap, 0, sizeof swap);
+        if (f == 4) r = mac_sysctl_ll("hw.memsize") + (long long)swap.xsu_total;
+        else if (host_page_size(host, &page) == KERN_SUCCESS && host_statistics64(host, HOST_VM_INFO64, (host_info64_t)&vm, &n) == KERN_SUCCESS) {
+            long long pages = f == 1 ? (long long)vm.free_count + vm.inactive_count
+                            : f == 3 ? (long long)vm.internal_page_count + vm.wire_count + vm.compressor_page_count
+                            : (long long)vm.external_page_count;
+            r = pages * (long long)page + (f == 3 ? (long long)swap.xsu_used : 0);
+        }
+    }
+    mach_port_deallocate(mach_task_self(), host);
+    return r;
+}
+
+/* All CPUs since boot in 1/100 s: 0 busy, 1 idle; 2 logical CPUs. Per CPU, because the sum the kernel offers is 32 bits. */
+long long salivo_sys_cpu(long long which) {
+    if (which == 2) { long n = sysconf(_SC_NPROCESSORS_ONLN); return n > 0 ? n : 1; }
+    if (which != 0 && which != 1) return SYS_INVALID_ARG;
+    natural_t cpus = 0;
+    processor_info_array_t info = NULL;
+    mach_msg_type_number_t n = 0;
+    mach_port_t host = mach_host_self();
+    kern_return_t got = host_processor_info(host, PROCESSOR_CPU_LOAD_INFO, &cpus, &info, &n);
+    mach_port_deallocate(mach_task_self(), host);
+    if (got != KERN_SUCCESS) return SYS_OS;
+    long long busy = 0, idle = 0, hz = sysconf(_SC_CLK_TCK);
+    if (hz <= 0) hz = 100;
+    for (natural_t c = 0; c < cpus; c++) {
+        unsigned int* ticks = ((processor_cpu_load_info_t)info)[c].cpu_ticks;
+        busy += (long long)ticks[CPU_STATE_USER] + ticks[CPU_STATE_SYSTEM] + ticks[CPU_STATE_NICE];
+        idle += ticks[CPU_STATE_IDLE];
+    }
+    vm_deallocate(mach_task_self(), (vm_address_t)info, n * sizeof(integer_t));
+    return (which == 0 ? busy : idle) * 100 / hz;
+}
+
+/* The fields of the Linux counters that sysctl and statfs know: 3 capacity of the disk that holds /, 4 and 5 network bytes.
+   The clock, link, GPU, battery and mains fields give their "unknown"; the others have none and report -12. */
+long long salivo_sys_stat(long long f) {
+    if (f == 3) {
+        struct statfs root;
+        return statfs("/", &root) == 0 ? (long long)root.f_blocks * root.f_bsize : SYS_OS;
+    }
+    if (f == 4 || f == 5) {
+        int mib[6] = { CTL_NET, PF_ROUTE, 0, 0, NET_RT_IFLIST2, 0 };
+        size_t size;
+        char* list = mac_sysctl_list(mib, 6, &size);
+        if (!list) return SYS_OS;
+        long long total = 0;
+        struct if_msghdr head;   /* its first fields, the length and the type, are those of every message */
+        for (size_t at = 0; at + sizeof head <= size; at += head.ifm_msglen) {
+            memcpy(&head, list + at, sizeof head);
+            if (head.ifm_msglen == 0) break;
+            struct if_msghdr2 link;
+            if (head.ifm_type != RTM_IFINFO2 || at + sizeof link > size) continue;
+            memcpy(&link, list + at, sizeof link);
+            if (!(link.ifm_flags & IFF_LOOPBACK)) total += (long long)(f == 4 ? link.ifm_data.ifi_ibytes : link.ifm_data.ifi_obytes);
+        }
+        free(list);
+        return total;
+    }
+    if (f == 6 || f == 7) return 0;
+    if (f == 8 || f == 10 || f == 12) return -1;
+    return f >= 0 && f <= 13 ? SYS_UNSUPPORTED : SYS_INVALID_ARG;
+}
+
 #else
 #include <time.h>
 #include <unistd.h>
@@ -1520,11 +1717,13 @@ static char* sys_unlocked_proc_text(long long h, long long i, long long f) { (vo
 static long long sys_unlocked_proc_free(long long h) { (void)h; return SYS_UNSUPPORTED; }
 char* salivo_sys_proc_path(long long pid) { (void)pid; return out_cstr(""); }
 long long salivo_sys_mem(long long f) { (void)f; return SYS_UNSUPPORTED; }
+long long salivo_sys_cpu(long long which) { (void)which; return SYS_UNSUPPORTED; }
+#endif
+#if !defined(__linux__)
 long long salivo_sys_uptime_ms(void) {
     struct timespec ts;
     return clock_gettime(CLOCK_MONOTONIC, &ts) == 0 ? (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000 : SYS_OS;
 }
-long long salivo_sys_cpu(long long which) { (void)which; return SYS_UNSUPPORTED; }
 #endif
 #if defined(__linux__)
 #include <signal.h>
@@ -1553,8 +1752,30 @@ long long salivo_sys_terminate(long long pid) {
 long long salivo_sys_alive(long long pid) { return pid > 0 && (kill((pid_t)pid, 0) == 0 || errno == EPERM) ? 1 : 0; }
 #endif
 #else
-long long salivo_sys_terminate(long long pid) { (void)pid; return SYS_UNSUPPORTED; }
-long long salivo_sys_alive(long long pid) { (void)pid; return SYS_UNSUPPORTED; }
+/* macOS and other POSIX systems: the behavior of std/runtime/processlinux.sal, without /proc */
+#include <signal.h>
+/* 1 while the process exists and has not exited (a zombie waiting for its parent counts as ended) */
+static int posix_running(long long pid) {
+    if (kill((pid_t)pid, 0) != 0 && errno != EPERM) return 0;
+#if defined(__APPLE__)
+    struct kinfo_proc info;
+    size_t size = sizeof info;
+    int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_PID, (int)pid };
+    if (sysctl(mib, 4, &info, &size, 0, 0) == 0 && (size == 0 || info.kp_proc.p_stat == SZOMB)) return 0;
+#endif
+    return 1;
+}
+long long salivo_sys_terminate(long long pid) {
+    if (pid <= 1 || pid > 0x7fffffff) return SYS_INVALID_ARG;
+    if (kill((pid_t)pid, SIGTERM) != 0) return -errno;
+    for (int i = 0; i < 30; i++) {
+        struct timespec ts = { 0, 10000000 };
+        nanosleep(&ts, 0);
+        if (!posix_running(pid)) return 0;
+    }
+    return kill((pid_t)pid, SIGKILL) == 0 || errno == ESRCH ? 0 : -errno;
+}
+long long salivo_sys_alive(long long pid) { return pid > 0 && pid <= 0x7fffffff && (kill((pid_t)pid, 0) == 0 || errno == EPERM) ? 1 : 0; }
 #endif
 #if !defined(SALIVO_RT_MODULES) || !defined(__linux__) /* Linux: std/runtime/sysinfolinux.sal */
 static long long sys_unlocked_pdh_open(void) { return SYS_UNSUPPORTED; }
@@ -1577,11 +1798,14 @@ static long long sys_unlocked_svc_count(long long h) { (void)h; return SYS_UNSUP
 static long long sys_unlocked_svc_int(long long h, long long i, long long f) { (void)h; (void)i; (void)f; return SYS_UNSUPPORTED; }
 static char* sys_unlocked_svc_text(long long h, long long i, long long f) { (void)h; (void)i; (void)f; return out_cstr(""); }
 static long long sys_unlocked_svc_free(long long h) { (void)h; return SYS_UNSUPPORTED; }
-static char* sys_unlocked_info(const char* k) { (void)k; return out_cstr(""); }
+static char* sys_unlocked_info(const char* k) {
+    char name[257] = { 0 }; /* the last byte stays 0 when a longer name is cut off */
+    return out_cstr(k && strcmp(k, "computer") == 0 && gethostname(name, 256) == 0 ? name : "");
+}
 static long long sys_unlocked_info_int(const char* k) { return k && strcmp(k, "pid") == 0 ? (long long)getpid() : SYS_UNSUPPORTED; }
 long long salivo_sys_heap_blocks(long long a, long long b, long long w) { (void)a; (void)b; (void)w; return SYS_UNSUPPORTED; }
 #endif
-#if !defined(SALIVO_RT_MODULES) || !defined(__linux__) /* Linux: std/runtime/fslinux.sal */
+#if !defined(__APPLE__) && (!defined(SALIVO_RT_MODULES) || !defined(__linux__)) /* Linux: std/runtime/fslinux.sal; macOS: next to salivo_sys_exec */
 long long salivo_sys_open(const char* t) { (void)t; return SYS_UNSUPPORTED; }
 long long salivo_sys_reveal(const char* p) { (void)p; return SYS_UNSUPPORTED; }
 #endif
@@ -1664,23 +1888,54 @@ long long salivo_sys_hostname(const char* name) {
 }
 #endif
 
+#endif
+
+#if defined(__linux__) || defined(__APPLE__)
 /* Pseudo-terminals: a terminal emulator written in Salivo drives a shell through these. */
-#include <termios.h>
+#include <fcntl.h>
+#include <poll.h>
 #include <signal.h>
+#include <sys/ioctl.h>
+#include <sys/select.h>
+#include <sys/wait.h>
+#include <termios.h>
+#include <unistd.h>
 /* Left in C: salivo_gfx_linux.inc polls g_pty[] in salivo_sys_ev_wait. The functions are renamed
-   salivo_sys_x_pty_*; the public salivo_sys_pty_* symbols are the facade in std/runtime/process.sal. */
+   salivo_sys_x_pty_*; the public salivo_sys_pty_* symbols are the facade in std/runtime/process.sal (macOS: below). */
 typedef struct { int fd; pid_t pid; int alive; int hup; } SysPty;
 #define SYS_PTYS 16
 static SysPty g_pty[SYS_PTYS + 1];
 
 static SysPty* pty_get(long long h) { return h >= 1 && h <= SYS_PTYS && g_pty[h].fd > 0 ? &g_pty[h] : NULL; }
 
+/* Waits up to ms for the terminal to have output (or to have hung up), or to accept input; > 0 when it does */
+static int pty_wait(int fd, int output, int ms) {
+#if defined(__APPLE__)
+    /* poll does not support devices on macOS (poll(2), BUGS) */
+    if (fd < FD_SETSIZE) {
+        fd_set set;
+        FD_ZERO(&set);
+        FD_SET(fd, &set);
+        struct timeval tv = { ms / 1000, ms % 1000 * 1000 };
+        return select(fd + 1, output ? NULL : &set, output ? &set : NULL, NULL, &tv);
+    }
+#endif
+    struct pollfd pf = { fd, output ? POLLOUT : POLLIN, 0 };
+    return poll(&pf, 1, ms);
+}
+
 long long salivo_sys_x_pty_open(const char* path, const char* args, long long cols, long long rows) {
     if (!path || !*path || cols < 1 || rows < 1) return SYS_INVALID_ARG;
     long long h = 0;
     for (int i = 1; i <= SYS_PTYS; i++) if (g_pty[i].fd <= 0) { h = i; break; }
     if (!h) return -11;
+#if defined(__APPLE__)
+    /* posix_openpt documents only these two flags there */
+    int m = posix_openpt(O_RDWR | O_NOCTTY);
+    if (m >= 0) fcntl(m, F_SETFD, FD_CLOEXEC);
+#else
     int m = posix_openpt(O_RDWR | O_NOCTTY | O_CLOEXEC);
+#endif
     if (m < 0) return -errno;
     if (grantpt(m) != 0 || unlockpt(m) != 0) { int e = errno; close(m); return -e; }
     char* sname = ptsname(m);
@@ -1745,8 +2000,7 @@ char* salivo_sys_x_pty_read(long long h) {
 long long salivo_sys_x_pty_ready(long long h) {
     SysPty* p = pty_get(h);
     if (!p) return SYS_INVALID_HANDLE;
-    struct pollfd pf = { p->fd, POLLIN, 0 };
-    return poll(&pf, 1, 0) > 0 ? 1 : 0;
+    return pty_wait(p->fd, 0, 0) > 0 ? 1 : 0;
 }
 
 long long salivo_sys_x_pty_write(long long h, const char* text) {
@@ -1757,7 +2011,7 @@ long long salivo_sys_x_pty_write(long long h, const char* text) {
     while (done < n) {
         ssize_t r = write(p->fd, text + done, n - done);
         if (r < 0) {
-            if (errno == EAGAIN) { struct pollfd pf = { p->fd, POLLOUT, 0 }; poll(&pf, 1, 100); continue; }
+            if (errno == EAGAIN) { pty_wait(p->fd, 1, 100); continue; }
             return done ? (long long)done : -errno;
         }
         done += (size_t)r;
@@ -1794,8 +2048,8 @@ long long salivo_sys_x_pty_close(long long h) {
     return 0;
 }
 
-#if !defined(SALIVO_RT_MODULES)
-/* Compilers without runtime modules (the Rust pipeline, older Stage 3 seeds) get the public pty names here */
+#if !defined(SALIVO_RT_MODULES) || defined(__APPLE__)
+/* Compilers without runtime modules (the Rust pipeline, older Stage 3 seeds) and macOS get the public pty names here */
 long long salivo_sys_pty_open(const char* p, const char* a, long long c, long long r) { return salivo_sys_x_pty_open(p, a, c, r); }
 char* salivo_sys_pty_read(long long h) { return salivo_sys_x_pty_read(h); }
 long long salivo_sys_pty_ready(long long h) { return salivo_sys_x_pty_ready(h); }
@@ -1804,8 +2058,9 @@ long long salivo_sys_pty_resize(long long h, long long c, long long r) { return 
 long long salivo_sys_pty_state(long long h) { return salivo_sys_x_pty_state(h); }
 long long salivo_sys_pty_close(long long h) { return salivo_sys_x_pty_close(h); }
 #endif
+#endif
 
-#else
+#if !defined(__linux__)
 #if !defined(SALIVO_RT_MODULES) || !defined(_WIN32) /* Windows: std/runtime/{sysinfo,env,process}win.sal */
 
 long long salivo_sys_mount(const char* s, const char* t, const char* y, long long f) { (void)s; (void)t; (void)y; (void)f; return SYS_UNSUPPORTED; }
@@ -1813,6 +2068,7 @@ long long salivo_sys_spawn(const char* p, const char* a, const char* t) { (void)
 long long salivo_sys_reap(long long b) { (void)b; return SYS_UNSUPPORTED; }
 long long salivo_sys_power(long long m) { (void)m; return SYS_UNSUPPORTED; }
 long long salivo_sys_hostname(const char* n) { (void)n; return SYS_UNSUPPORTED; }
+#if !defined(__APPLE__)
 long long salivo_sys_pty_open(const char* p, const char* a, long long c, long long r) { (void)p; (void)a; (void)c; (void)r; return SYS_UNSUPPORTED; }
 char* salivo_sys_pty_read(long long h) { (void)h; return out_cstr(""); }
 long long salivo_sys_pty_ready(long long h) { (void)h; return SYS_UNSUPPORTED; }
@@ -1820,6 +2076,7 @@ long long salivo_sys_pty_write(long long h, const char* t) { (void)h; (void)t; r
 long long salivo_sys_pty_resize(long long h, long long c, long long r) { (void)h; (void)c; (void)r; return SYS_UNSUPPORTED; }
 long long salivo_sys_pty_state(long long h) { (void)h; return SYS_UNSUPPORTED; }
 long long salivo_sys_pty_close(long long h) { (void)h; return SYS_UNSUPPORTED; }
+#endif
 
 #endif
 #endif
@@ -1929,27 +2186,111 @@ static void args_load(void) {
 #if !defined(SALIVO_RT_MODULES) || (!defined(_WIN32) && !defined(__linux__)) /* Windows: std/runtime/fswin.sal, Linux: std/runtime/fslinux.sal */
 #include <sys/stat.h>
 #include <errno.h>
-/* 0 size, 1 modified time (Unix seconds), 2 directory flag; -errno when the path is missing */
+/* 0 size, 1 modified time (Unix seconds), 2 directory flag, 3 kind (see rtsysfilestat); -errno when the path is missing */
 long long salivo_sys_file_stat(const char* path, long long which) {
     if (!path || !*path) return SYS_INVALID_ARG;
 #ifdef _WIN32
     struct _stat64 st;
     if (_stat64(path, &st) != 0) return -errno;
     int dir = (st.st_mode & _S_IFDIR) != 0;
+    int kind = dir ? 2 : (st.st_mode & _S_IFMT) == _S_IFREG ? 1 : (st.st_mode & _S_IFMT) == _S_IFCHR ? 5 : (st.st_mode & _S_IFMT) == _S_IFIFO ? 3 : 0;
 #else
     struct stat st;
     if (stat(path, &st) != 0) return -errno;
     int dir = S_ISDIR(st.st_mode);
+    int kind = dir ? 2 : S_ISREG(st.st_mode) ? 1 : S_ISFIFO(st.st_mode) ? 3 : S_ISSOCK(st.st_mode) ? 4 :
+               S_ISCHR(st.st_mode) ? 5 : S_ISBLK(st.st_mode) ? 6 : 0;
 #endif
     if (which == 0) return (long long)st.st_size;
     if (which == 1) return (long long)st.st_mtime;
     if (which == 2) return dir;
+    if (which == 3) return kind;
     return SYS_INVALID_ARG;
+}
+
+/* Directory listing block (see rtsysdirread): long long count, used bytes, capacity, then the NUL-terminated names */
+#ifndef _WIN32
+#include <dirent.h>
+#endif
+static long long* dir_block_add(long long* b, const char* name) {
+    if (!strcmp(name, ".") || !strcmp(name, "..")) return b;
+    long long n = (long long)strlen(name) + 1;
+    if (b[1] + n > b[2]) {
+        long long cap = b[2];
+        while (b[1] + n > cap) cap *= 2;
+        long long* nb = (long long*)realloc(b, (size_t)cap);
+        if (!nb) { free(b); return 0; }
+        b = nb;
+        b[2] = cap;
+    }
+    memcpy((char*)b + b[1], name, (size_t)n);
+    b[1] += n;
+    b[0]++;
+    return b;
+}
+
+long long salivo_sys_dir_read(const char* path) {
+    if (!path || !*path) return -ENOENT;
+    int e = 0;
+    long long* b = (long long*)malloc(1024);
+    if (!b) return -ENOMEM;
+    b[0] = 0; b[1] = 24; b[2] = 1024;
+#ifdef _WIN32
+    size_t pn = strlen(path);
+    char* pat = (char*)malloc(pn + 3);
+    if (!pat) { free(b); return -ENOMEM; }
+    memcpy(pat, path, pn);
+    memcpy(pat + pn, "\\*", 3);
+    wchar_t* w = widen(pat);
+    free(pat);
+    WIN32_FIND_DATAW fd;
+    HANDLE h = w ? FindFirstFileW(w, &fd) : INVALID_HANDLE_VALUE;
+    DWORD we = 0;
+    if (h == INVALID_HANDLE_VALUE) {
+        struct _stat64 st;
+        we = w ? GetLastError() : ERROR_NOT_ENOUGH_MEMORY;
+        /* the root of an empty drive has no entries at all, not even "." */
+        if (we == ERROR_FILE_NOT_FOUND && _stat64(path, &st) == 0 && (st.st_mode & _S_IFDIR)) we = 0;
+    } else {
+        do {
+            char name[784];
+            name[0] = 0;
+            WideCharToMultiByte(CP_UTF8, 0, fd.cFileName, -1, name, sizeof name, 0, 0);
+            b = dir_block_add(b, name);
+        } while (b && FindNextFileW(h, &fd));
+        if (b) we = GetLastError();
+        if (we == ERROR_NO_MORE_FILES) we = 0;
+        FindClose(h);
+    }
+    free(w);
+    if (we == ERROR_ACCESS_DENIED) e = EACCES;
+    else if (we == ERROR_DIRECTORY) e = ENOTDIR;
+    else if (we == ERROR_FILE_NOT_FOUND || we == ERROR_PATH_NOT_FOUND) e = ENOENT;
+    else if (we) e = EIO;
+#else
+    DIR* d = opendir(path);
+    if (!d) { e = errno; free(b); return -e; }
+    while (b) {
+        errno = 0; /* readdir gives NULL at the end and on an error, which only errno tells apart */
+        struct dirent* de = readdir(d);
+        if (!de) { e = errno; break; }
+        b = dir_block_add(b, de->d_name);
+    }
+    closedir(d);
+#endif
+    if (!b) return -ENOMEM;
+    if (e) { free(b); return -e; }
+    return (long long)(intptr_t)b;
+}
+
+long long salivo_sys_dir_free(long long block) {
+    if (block > 0) free((void*)(intptr_t)block);
+    return 0;
 }
 #endif
 
 #if !defined(SALIVO_RT_MODULES) || (!defined(_WIN32) && !defined(__linux__)) /* Windows: std/runtime/fswin.sal, Linux: std/runtime/fslinux.sal */
-/* Whole-machine counters for a task manager (Linux; -12 elsewhere):
+/* Whole-machine counters for a task manager (Linux; some on macOS; -12 elsewhere):
    0 disk bytes read 1 disk bytes written 2 disk busy time (ms) 3 disk capacity (bytes)
    4 network bytes received 5 network bytes sent 6 fastest link (Mbps; 0 unknown, -1 no link up)
    7 CPU clock (MHz, average of the cores; 0 unknown) 8 GPU busy (%; -1 unknown)
@@ -2081,7 +2422,7 @@ long long salivo_sys_stat(long long f) {
     }
     return SYS_INVALID_ARG;
 }
-#else
+#elif !defined(__APPLE__) /* macOS: above */
 long long salivo_sys_stat(long long f) { (void)f; return SYS_UNSUPPORTED; }
 #endif
 #endif
@@ -2235,6 +2576,31 @@ long long salivo_sys_exec(const char* enc, const char* input) {
     long long h = run_captured(NULL, argv, input);
     free(argv);
     return h;
+}
+#endif
+#if defined(__APPLE__)
+/* /usr/bin/open [flag] target, without a shell and without its messages; 0, or -8 when it could not open the target */
+static long long mac_open(char* flag, const char* target) {
+    size_t n = strlen(target);
+    char* safe = (char*)malloc(n + 3);
+    if (!safe) return SYS_OS;
+    /* a file name that starts with "-" is not an option */
+    snprintf(safe, n + 3, "%s%s", target[0] == '-' ? "./" : "", target);
+    char* argv[4] = { "/usr/bin/open", flag ? flag : safe, flag ? safe : NULL, NULL };
+    int null = open("/dev/null", O_RDWR | O_CLOEXEC);
+    pid_t pid = null >= 0 ? posix_argv_spawn(argv, null, null, null) : -1;
+    if (null >= 0) close(null);
+    free(safe);
+    if (pid < 0) return SYS_OS;
+    int st = 0;
+    pid_t w;
+    while ((w = waitpid(pid, &st, 0)) < 0 && errno == EINTR) {}
+    return w == pid && WIFEXITED(st) && WEXITSTATUS(st) == 0 ? 0 : SYS_OS;
+}
+long long salivo_sys_open(const char* target) { return target && *target ? mac_open(NULL, target) : SYS_INVALID_ARG; }
+long long salivo_sys_reveal(const char* path) {
+    struct stat st;
+    return path && *path && lstat(path, &st) == 0 ? mac_open("-R", path) : SYS_INVALID_ARG;
 }
 #endif
 /* the job-object memory cap exists on Windows only (std/runtime/processwin.sal) */

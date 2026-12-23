@@ -548,19 +548,26 @@ pub fn build_package_in_dir(dir: &Path, opts: &BuildOptions) -> Result<(), Compi
                 }
 
                 let stem = entry.file_stem().and_then(|s| s.to_str()).unwrap_or("main");
+                // sf names a program with .exe on Windows only
+                let exe = std::env::consts::EXE_SUFFIX;
                 let pkg_exe = node
                     .path
                     .join("target")
                     .join("debug")
-                    .join(format!("{}.exe", node.name));
+                    .join(format!("{}{}", node.name, exe));
                 let built_exe = if pkg_exe.exists() {
                     pkg_exe
                 } else {
-                    cwd.join("build").join(format!("{}.exe", stem))
+                    cwd.join("build").join(format!("{}{}", stem, exe))
                 };
                 if built_exe.exists() {
-                    let target_exe = target_dir.join(format!("{}.exe", node.name));
-                    let _ = fs::copy(&built_exe, &target_exe);
+                    let target_exe = target_dir.join(format!("{}{}", node.name, exe));
+                    // a debug build of this package is in place already; copying it onto itself would empty it
+                    let in_place = fs::canonicalize(&target_exe)
+                        .is_ok_and(|t| fs::canonicalize(&built_exe).is_ok_and(|b| b == t));
+                    if !in_place {
+                        fs::copy(&built_exe, &target_exe).map_err(CompilerError::IoError)?;
+                    }
                     last_bin_path = Some(built_exe);
                 }
             }

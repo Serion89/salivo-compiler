@@ -10,9 +10,9 @@ module compiler.stage3.main;
 ><salivo.std.mem::{activeAllocations, arenaMark, arenaReset, scratchCacheGet, scratchCachePut};
 ><compiler.stage3.tokens::{Token, TokenKind, Span, intToStr, strConcat, createToken};
 ><compiler.stage3.ast::{AstNode, AstNodeKind, createAstNodeFull};
-><compiler.stage3.lexer::{tokenize, lexDiagnostics, declDiagnostics, hasSyntaxErrorToken, injectTraitDefaults, desugarMatches, pushTokenRange, skipBracketGroup, findTopLevel, findChar, genericCallArgsEnd, truncateTokens, dcErr, dcHas};
+><compiler.stage3.lexer::{tokenize, lexDiagnostics, declDiagnostics, hasSyntaxErrorToken, injectTraitDefaults, desugarMatches, pushTokenRange, skipBracketGroup, findTopLevel, findChar, genericCallArgsEnd, truncateTokens, dcErr, dcHas, dcArms};
 ><compiler.stage3.parser::{parseProgram, collectEnumDeclTokens, appendTokens, parserGlobalFormOk, parserGlobalError};
-><compiler.stage3.semantic::{SemanticModel, StructDef, analyzeSemantics, reportSemanticErrorAt, makeFunctionSymbolKey, isKnownBuiltin, getPrimitiveTypeSize, resolveCollectionCallee, isStringsShadowedName, splitGenericArgs, extractBaseType, canonicalTypeName, runtimeIntrinsicPart, rtmWrapKey, rtmExtKey};
+><compiler.stage3.semantic::{SemanticModel, isPrimitiveTypeName, StructDef, analyzeSemantics, reportSemanticErrorAt, makeFunctionSymbolKey, isKnownBuiltin, getPrimitiveTypeSize, resolveCollectionCallee, isStringsShadowedName, splitGenericArgs, extractBaseType, canonicalTypeName, runtimeIntrinsicPart, rtmWrapKey, rtmExtKey};
 ><compiler.stage3.hir::{HirProgram, HirItem, HirItemKind, lowerToHir, renameRedeclaredBindings};
 ><compiler.stage3.mir::{MirProgram, MirFunction, MirBlock, MirInstruction, MirTerminator, MirTerminatorKind, lowerToMir, validateMir};
 ><compiler.stage3.ssa::{SsaProgram, SsaFunction, SsaInstruction, SsaPhi, SsaPhiIncoming, countPredecessors, getPredecessors, transformToSsa, validateSsa};
@@ -2567,6 +2567,145 @@ pub func inlineModuleNames(toks: Vec<Token>) -> HashMap<string, int> {
     return out;
 }
 
+/// Path of the import at i as written (`a.b` in `><a.b::{f};`)
+func importPathAt(toks: Vec<Token>, i: int) -> string {
+    let n = veclen<Token>(toks);
+    let mut path = "";
+    let mut j = i + 1;
+    while (j < n && get<Token>(toks, j).kind != TokenKind::Semicolon && get<Token>(toks, j).kind != TokenKind::ColonColon) {
+        path = path + get<Token>(toks, j).text;
+        j = j + 1;
+    }
+    return path;
+}
+
+/// fieldLabelMarks, and 1 for each variant name in an enum's declaration (`enum Shape { Circle(Circle) }`: the first)
+func declaredLabelMarks(toks: Vec<Token>) -> Vec<int> {
+    let marks = fieldLabelMarks(toks);
+    let n = veclen<Token>(toks);
+    let mut i = 0;
+    while (i < n) {
+        if (get<Token>(toks, i).kind == TokenKind::KeywordEnum) {
+            while (i < n && get<Token>(toks, i).kind != TokenKind::OpenBrace) { i = i + 1; }
+            let mut depth = 1;
+            i = i + 1;
+            while (i < n && depth > 0) {
+                let k = get<Token>(toks, i).kind;
+                let before = get<Token>(toks, i - 1).kind;
+                if (k == TokenKind::OpenBrace || k == TokenKind::OpenParen) { depth = depth + 1; }
+                if (k == TokenKind::CloseBrace || k == TokenKind::CloseParen) { depth = depth - 1; }
+                if (depth == 1 && k == TokenKind::Identifier && (before == TokenKind::OpenBrace || before == TokenKind::Comma)) { set<int>(marks, i, 1); }
+                i = i + 1;
+            }
+        } else {
+            i = i + 1;
+        }
+    }
+    return marks;
+}
+
+/// The modules of a package are joined into one source, where a function, constant or type name means one thing. A name that
+/// two modules declare, or that one declares while another imports it from std, becomes `user_m<k>_<name>` in the k-th
+/// module: everywhere in that module (so a local that hides it still does), and in the modules that import it from there.
+func separateModuleNames(toks: Vec<Token>) -> Vec<Token> {
+    let n = veclen<Token>(toks);
+    let mut starts = vecNew<int>();
+    let mut index = mapNew<string, int>();
+    for (let mut i = 0; i < n; i = i + 1) {
+        if (get<Token>(toks, i).kind == TokenKind::KeywordModule) {
+            index = put<string, int>(index, modulePathAt(toks, i), veclen<int>(starts));
+            starts = push<int>(starts, i);
+        }
+    }
+    let count = veclen<int>(starts);
+    if (count < 2) { return toks; }
+    starts = push<int>(starts, n);
+    // name -> how many modules declare it or import it from std; "k|name" -> module k declares it
+    let mut uses = mapNew<string, int>();
+    let mut decl = mapNew<string, int>();
+    for (let mut k = 0; k < count; k = k + 1) {
+        let from = get<int>(starts, k);
+        let stop = get<int>(starts, k + 1);
+        // a `salivo<name>` package gets its own prefix (namespaceInlinePackages)
+        if (isPackageQualifier(modulePathAt(toks, from))) { continue; }
+        let mut section = vecNew<Token>();
+        for (let mut i = from; i < stop; i = i + 1) { section = push<Token>(section, get<Token>(toks, i)); }
+        let items = splitTopItems(section, 0);
+        for (let mut q = 0; q < veclen<TopItem>(items); q = q + 1) {
+            let it = get<TopItem>(items, q);
+            let key = $"{k}|{it.name}";
+            let trait_at = it.category == "other" && (get<Token>(section, it.start).kind == TokenKind::KeywordTrait || get<Token>(section, it.start + 1).kind == TokenKind::KeywordTrait);
+            if ((it.category == "func" || it.category == "const" || it.category == "type" || trait_at) && it.name != "main" && !has<string, int>(decl, key)) {
+                decl = put<string, int>(decl, key, 1);
+                uses = put<string, int>(uses, it.name, lookupOr<string, int>(uses, it.name, 0) + 1);
+            }
+        }
+        for (let mut i = from; i < stop; i = i + 1) {
+            if (get<Token>(toks, i).kind != TokenKind::StreamImportOp || !isImportAt(toks, i) || has<string, int>(index, importPathAt(toks, i))) { continue; }
+            while (i < stop && get<Token>(toks, i).kind != TokenKind::Semicolon) {
+                let t = get<Token>(toks, i);
+                let after = get<Token>(toks, i - 1).kind;
+                if ((after == TokenKind::OpenBrace || after == TokenKind::Comma) && !has<string, int>(decl, $"{k}|{t.text}")) {
+                    uses = put<string, int>(uses, t.text, lookupOr<string, int>(uses, t.text, 0) + 1);
+                }
+                i = i + 1;
+            }
+        }
+    }
+    let fields = declaredLabelMarks(toks);
+    let mut out = veccap<Token>(n);
+    for (let mut i = 0; i < get<int>(starts, 0); i = i + 1) { out = push<Token>(out, get<Token>(toks, i)); }
+    for (let mut k = 0; k < count; k = k + 1) {
+        let from = get<int>(starts, k);
+        let stop = get<int>(starts, k + 1);
+        // name in this module -> the module whose declaration it means; "q.name" for a module imported whole
+        let mut owner = mapNew<string, int>();
+        let mut wholes = mapNew<string, int>();
+        for (let mut i = from; i < stop; i = i + 1) {
+            if (get<Token>(toks, i).kind != TokenKind::StreamImportOp || !isImportAt(toks, i)) { continue; }
+            let path = importPathAt(toks, i);
+            let m = lookupOr<string, int>(index, path, 0 - 1);
+            if (m < 0) { continue; }
+            wholes = put<string, int>(wholes, lastPathSegment(path), m);
+            while (i < stop && get<Token>(toks, i).kind != TokenKind::Semicolon) {
+                let t = get<Token>(toks, i);
+                if (has<string, int>(decl, $"{m}|{t.text}")) { owner = put<string, int>(owner, t.text, m); }
+                i = i + 1;
+            }
+        }
+        let mut import_from = 0 - 1;
+        for (let mut i = from; i < stop; i = i + 1) {
+            let t = get<Token>(toks, i);
+            if (t.kind == TokenKind::StreamImportOp && isImportAt(toks, i)) { import_from = lookupOr<string, int>(index, importPathAt(toks, i), count); }
+            if (t.kind == TokenKind::Semicolon) { import_from = 0 - 1; }
+            let mut m = 0 - 1;
+            if (t.kind == TokenKind::Identifier && lookupOr<string, int>(uses, t.text, 0) > 1) {
+                if (import_from >= 0) {
+                    let after = get<Token>(toks, i - 1).kind;
+                    if (after == TokenKind::OpenBrace || after == TokenKind::Comma) { m = import_from; }
+                } else if (get<Token>(toks, i - 1).kind == TokenKind::Dot) {
+                    if (i - 2 > from && callOpensAt(toks, i + 1) && get<Token>(toks, i - 2).kind == TokenKind::Identifier) { m = lookupOr<string, int>(wholes, get<Token>(toks, i - 2).text, 0 - 1); }
+                } else if (get<int>(fields, i) == 0 && !isTypeUse(toks, i) && get<Token>(toks, i - 1).kind != TokenKind::ColonColon) {
+                    m = lookupOr<string, int>(owner, t.text, 0 - 1);
+                    if (has<string, int>(decl, $"{k}|{t.text}")) { m = k; }
+                }
+            }
+            if (m >= 0 && has<string, int>(decl, $"{m}|{t.text}")) {
+                out = push<Token>(out, createToken(TokenKind::Identifier, $"user_m{m}_{t.text}", t.span.line, t.span.column));
+            } else {
+                out = push<Token>(out, t);
+            }
+        }
+    }
+    return out;
+}
+
+/// True when the name at i is a primitive type used as a type (`x: bool`), not the program's function `bool`
+func isTypeUse(toks: Vec<Token>, i: int) -> bool {
+    return isPrimitiveTypeName(get<Token>(toks, i).text) && !(i > 0 && get<Token>(toks, i - 1).kind == TokenKind::KeywordFunc) &&
+        !(i + 1 < veclen<Token>(toks) && get<Token>(toks, i + 1).kind == TokenKind::OpenParen);
+}
+
 /// Namespaces each package module declared in the source itself (`module salivoweb;`, as `sf` joins a
 /// package's dependencies), like a package loaded from disk: its functions become `salivoweb__f`, so two
 /// packages may both define `config`
@@ -2779,11 +2918,8 @@ pub func splitTopItems(toks: Vec<Token>, base: int) -> Vec<TopItem> {
             let mut item_name = get<Token>(toks, i + 1).text;
             if (kind == "other" && (k == TokenKind::KeywordGlobal || k == TokenKind::KeywordLet)) {
                 // `global let [mut] name` / `let mut name`: a runtime global, pulled in like any item it names
-                let mut ni = i + 1;
-                while (ni < n && (get<Token>(toks, ni).kind == TokenKind::KeywordLet || get<Token>(toks, ni).kind == TokenKind::KeywordMut)) {
-                    ni = ni + 1;
-                }
-                if (ni < n) {
+                let ni = globalNameAt(toks, i);
+                if (ni >= 0) {
                     item_name = get<Token>(toks, ni).text;
                     kind = "global";
                 }
@@ -2887,7 +3023,9 @@ pub func runtimeFunctionNames() -> HashMap<string, int> {
             while (j < n && rtcharat(hdr, j) != 40 && rtcharat(hdr, j) != 32 && rtcharat(hdr, j) != 44) {
                 j = j + 1;
             }
-            if (j < n && rtcharat(hdr, j) == 40 && !isRuntimeModuleSymbol(slice(hdr, i + 1, j))) {
+            // std.process's `system` is the std function: the C one, which the header only declares, neither flushes files
+            // written before the call nor takes a UTF-8 command on Windows
+            if (j < n && rtcharat(hdr, j) == 40 && !isRuntimeModuleSymbol(slice(hdr, i + 1, j)) && slice(hdr, i + 1, j) != "system") {
                 names = put<string, int>(names, slice(hdr, i + 1, j), 1);
             }
             i = j;
@@ -4364,7 +4502,7 @@ pub func functionValues(toks: Vec<Token>) -> Vec<Token> {
         }
         i = i + 1;
     }
-    // Names bound by `let`, parameters (`name: T` / `T name`) are variables, never function values.
+    // Names bound by `let`, parameters (`name: T` / `T name`) and match patterns are variables, never function values.
     // They are scoped to the enclosing function (key `name#func`; top level `name#`): a local in one
     // function (say a runtime module's `let client`) must not hide a function used as a value elsewhere.
     let scopes = functionValueScopes(toks);
@@ -4380,6 +4518,19 @@ pub func functionValues(toks: Vec<Token>) -> Vec<Token> {
             let c_param = (prev == TokenKind::Identifier || prev == TokenKind::Greater) && (next == TokenKind::Comma || next == TokenKind::CloseParen);
             if (after_let || param_colon || c_param) {
                 bound = put<string, int>(bound, t.text + "#" + functionValueScopeName(toks, scopes, i), 1);
+            }
+        } else if (t.kind == TokenKind::KeywordMatch) {
+            let arms = dcArms(toks, findTopLevel(toks, i + 1, n, TokenKind::OpenBrace), n);
+            let mut q = 0;
+            while (q + 3 < veclen<int>(arms)) {
+                let mut p = get<int>(arms, q);
+                while (p < get<int>(arms, q + 2)) {
+                    if (isPatternBindingAt(toks, p) && has<string, int>(funcs, get<Token>(toks, p).text)) {
+                        bound = put<string, int>(bound, get<Token>(toks, p).text + "#" + functionValueScopeName(toks, scopes, p), 1);
+                    }
+                    p = p + 1;
+                }
+                q = q + 4;
             }
         }
         i = i + 1;
@@ -4542,8 +4693,12 @@ pub func isRuntimeTypeName(name: string) -> bool {
 /// Accessor suffix for a global of the given declared type or initializer: "" (64-bit word), "str" or "float"
 pub func globalAccessorKind(toks: Vec<Token>, name_at: int, end: int) -> string {
     let mut i = name_at + 1;
-    if (i < end && get<Token>(toks, i).kind == TokenKind::Colon && i + 1 < end) {
-        let ty = get<Token>(toks, i + 1).text;
+    // `global int x = v;` names its type in front, `global let x: int = v;` behind the name
+    let mut ty_at = 0 - 1;
+    if (name_at > 1 && get<Token>(toks, name_at - 2).kind == TokenKind::KeywordGlobal && get<Token>(toks, name_at - 1).kind == TokenKind::Identifier) { ty_at = name_at - 1; }
+    if (i < end && get<Token>(toks, i).kind == TokenKind::Colon && i + 1 < end) { ty_at = i + 1; }
+    if (ty_at >= 0) {
+        let ty = get<Token>(toks, ty_at).text;
         if (ty == "string" || ty == "str") { return "str"; }
         if (ty == "float" || ty == "f64" || ty == "double") { return "float"; }
         return "";
@@ -4559,40 +4714,415 @@ pub func globalAccessorKind(toks: Vec<Token>, name_at: int, end: int) -> string 
     return "";
 }
 
+/// The type tokens toks[from, end) joined by spaces, up to the `=` or the end of the type
+func typeTextAt(toks: Vec<Token>, from: int, end: int) -> string {
+    let mut text = "";
+    let mut depth = 0;
+    let mut i = from;
+    while (i < end) {
+        let t = get<Token>(toks, i);
+        if (t.kind == TokenKind::Less) { depth = depth + 1; }
+        if (t.kind == TokenKind::Greater) { depth = depth - 1; }
+        if (depth < 0 || (depth == 0 && t.kind != TokenKind::Identifier && t.kind != TokenKind::Greater)) { return text; }
+        text = text + t.text + " ";
+        i = i + 1;
+    }
+    return text;
+}
+
+/// Type of a global that holds more than a word: a struct, enum, container, Option or Result ("Vec < int > "), from its
+/// annotation or its initial value; "bool"; "" for the other scalars and when the value does not tell
+func globalValueType(toks: Vec<Token>, name_at: int, end: int) -> string {
+    let mut ty = "";
+    let mut eq = name_at;
+    while (eq < end && get<Token>(toks, eq).kind != TokenKind::Equal) { eq = eq + 1; }
+    if (name_at > 1 && get<Token>(toks, name_at - 2).kind == TokenKind::KeywordGlobal && get<Token>(toks, name_at - 1).kind == TokenKind::Identifier) {
+        ty = get<Token>(toks, name_at - 1).text + " ";
+    } else if (get<Token>(toks, name_at + 1).kind == TokenKind::Colon) {
+        ty = typeTextAt(toks, name_at + 2, eq);
+    } else if (eq + 2 == end) {
+        if (get<Token>(toks, eq + 1).kind == TokenKind::BoolLiteral) { return "bool"; }
+    } else if (eq + 2 < end) {
+        let v = get<Token>(toks, eq + 1);
+        let nk = get<Token>(toks, eq + 2).kind;
+        if (v.kind != TokenKind::Identifier) { return ""; }
+        if (nk == TokenKind::OpenBrace) {
+            ty = v.text + " ";
+        } else if (nk == TokenKind::ColonColon && eq + 5 >= end) {
+            ty = v.text + " ";
+        } else if (nk == TokenKind::Less || nk == TokenKind::OpenParen) {
+            let mut open = eq + 2;
+            let mut args = "";
+            if (nk == TokenKind::Less) {
+                open = genericCallArgsEnd(toks, open, end) + 1;
+                if (open == 0) { return ""; }
+                for (let mut a = eq + 3; a < open - 1; a = a + 1) { args = args + get<Token>(toks, a).text + " "; }
+            }
+            // the call must be the whole value
+            let mut depth = 0;
+            let mut close = open;
+            while (close < end) {
+                let ck = get<Token>(toks, close).kind;
+                if (ck == TokenKind::OpenParen) { depth = depth + 1; }
+                if (ck == TokenKind::CloseParen) { depth = depth - 1; }
+                if (depth == 0) { break; }
+                close = close + 1;
+            }
+            if (close + 1 != end) { return ""; }
+            if (args != "") {
+                let made = resolveGlobalCallType(v.text, args);
+                if (made != "") { return made; }
+                return "";
+            }
+            for (let mut f = 0; f + 2 < veclen<Token>(toks); f = f + 1) {
+                if (get<Token>(toks, f).kind == TokenKind::KeywordFunc && get<Token>(toks, f + 1).text == v.text && get<Token>(toks, f + 2).kind == TokenKind::OpenParen) {
+                    let body = findTopLevel(toks, f, veclen<Token>(toks), TokenKind::OpenBrace);
+                    let arrow = findTopLevel(toks, f, body, TokenKind::Arrow);
+                    if (arrow < body) { ty = typeTextAt(toks, arrow + 1, body); }
+                    break;
+                }
+            }
+        }
+    }
+    let base = removeSpaces(ty);
+    if (base == "bool") { return "bool"; }
+    if (base == "" || base == "void" || base == "var" || base == "str" || base == "Any" || base == "double" || base == "f64" || base == "f32" || base == "u32" || base == "u16" ||
+        base == "u64" || base == "usize" || base == "i8" || base == "i16" || isPrimitiveTypeName(base)) { return ""; }
+    return ty;
+}
+
+/// Type a generic constructor call builds, or ""
+func resolveGlobalCallType(name: string, args: string) -> string {
+    if (name == "some" || name == "none") { return "Option < " + args + "> "; }
+    if (name == "ok" || name == "err") { return "Result < " + args + "> "; }
+    if (name == "vecNew" || name == "vecCap" || name == "veccap" || name == "vecnew") { return "Vec < " + args + "> "; }
+    if (name == "mapNew" || name == "mapWithCapacity" || name == "mapnew") { return "HashMap < " + args + "> "; }
+    if (name == "setNew" || name == "setnew") { return "HashSet < " + args + "> "; }
+    if (name == "deqNew" || name == "dequeNew" || name == "deqnew" || name == "dequeWithCapacity") { return "Deque < " + args + "> "; }
+    return "";
+}
+
+func removeSpaces(s: string) -> string {
+    let mut out = "";
+    for (let mut i = 0; i < len(s); i = i + 1) {
+        if (slice(s, i, i + 1) != " ") { out = out + slice(s, i, i + 1); }
+    }
+    return out;
+}
+
+/// Appends the tokens of text at the position of t
+func appendTextAt(out: Vec<Token>, text: string, t: Token) -> Vec<Token> {
+    let made = tokenize(text);
+    let mut res = out;
+    for (let mut i = 0; i < veclen<Token>(made); i = i + 1) {
+        let m = get<Token>(made, i);
+        if (m.kind != TokenKind::Eof) { res = push<Token>(res, createToken(m.kind, m.text, t.span.line, t.span.column)); }
+    }
+    return res;
+}
+
+/// True when the token at i, inside a match pattern, is a name the pattern binds: not a type, a variant or a field label
+func isPatternBindingAt(toks: Vec<Token>, i: int) -> bool {
+    if (get<Token>(toks, i).kind != TokenKind::Identifier || get<Token>(toks, i - 1).kind == TokenKind::ColonColon) { return false; }
+    let nk = get<Token>(toks, i + 1).kind;
+    return nk != TokenKind::ColonColon && nk != TokenKind::Colon && nk != TokenKind::OpenParen;
+}
+
+/// A name that hides a global of the same name in toks[from, until)
+struct NameScope {
+    string name;
+    int from;
+    int until;
+}
+
+/// Index of the name bound by the mutable top-level declaration at i (`global let [mut] x`, `global int x`, `let mut x`),
+/// or -1 when toks[i] starts no such declaration
+func globalNameAt(toks: Vec<Token>, i: int) -> int {
+    let n = veclen<Token>(toks);
+    let k = get<Token>(toks, i).kind;
+    let mut at = i + 1;
+    if (k == TokenKind::KeywordGlobal) {
+        if (at < n && get<Token>(toks, at).kind == TokenKind::KeywordLet) {
+            at = at + 1;
+        } else if (at + 1 < n && get<Token>(toks, at).kind == TokenKind::Identifier && get<Token>(toks, at + 1).kind == TokenKind::Identifier) {
+            at = at + 1;
+        }
+    } else if (k != TokenKind::KeywordLet || at >= n || get<Token>(toks, at).kind != TokenKind::KeywordMut) {
+        return 0 - 1;
+    }
+    if (at < n && get<Token>(toks, at).kind == TokenKind::KeywordMut) { at = at + 1; }
+    if (at >= n) { return 0 - 1; }
+    return at;
+}
+
+/// Path of the `module a.b;` declaration at i, read as inlineModuleNames reads it
+func modulePathAt(toks: Vec<Token>, i: int) -> string {
+    let n = veclen<Token>(toks);
+    let line = get<Token>(toks, i).span.line;
+    let mut path = "";
+    let mut j = i + 1;
+    while (j < n && get<Token>(toks, j).kind != TokenKind::Semicolon && get<Token>(toks, j).span.line == line) {
+        path = path + get<Token>(toks, j).text;
+        j = j + 1;
+    }
+    return path;
+}
+
+/// scopes[0, top) with one more entry; slots past top are reused
+func openNameScope(scopes: Vec<NameScope>, top: int, name: string, from: int, until: int) -> Vec<NameScope> {
+    let entry = NameScope { name: name, from: from, until: until };
+    if (top < veclen<NameScope>(scopes)) {
+        set<NameScope>(scopes, top, entry);
+        return scopes;
+    }
+    return push<NameScope>(scopes, entry);
+}
+
+/// Index of the `}` that closes the block toks[from] is in
+func blockCloseAt(toks: Vec<Token>, from: int) -> int {
+    let n = veclen<Token>(toks);
+    let mut depth = 0;
+    let mut i = from;
+    while (i < n) {
+        let k = get<Token>(toks, i).kind;
+        if (k == TokenKind::OpenBrace) { depth = depth + 1; }
+        if (k == TokenKind::CloseBrace) {
+            if (depth == 0) { return i; }
+            depth = depth - 1;
+        }
+        i = i + 1;
+    }
+    return n;
+}
+
+/// Marks the tag and attribute names of the UI template whose `<` is at index at: outside its `{...}` every word is a name
+func markTemplateNames(toks: Vec<Token>, marks: Vec<int>, at: int) {
+    let n = veclen<Token>(toks);
+    let mut braces = 0;
+    let mut open_tags = 0;
+    let mut closing = false;
+    let mut i = at;
+    while (i < n) {
+        let k = get<Token>(toks, i).kind;
+        if (k == TokenKind::OpenBrace) { braces = braces + 1; }
+        if (k == TokenKind::CloseBrace) { braces = braces - 1; }
+        if (braces < 0) { return; }
+        if (braces == 0) {
+            if (k == TokenKind::Identifier) { set<int>(marks, i, 0 - 1); }
+            // the lexer reads the `><` between two tags as one token
+            if (k == TokenKind::Greater || k == TokenKind::StreamImportOp) {
+                if (closing || get<Token>(toks, i - 1).kind == TokenKind::Slash) { open_tags = open_tags - 1; }
+                closing = false;
+                if (open_tags == 0) { return; }
+            }
+            if (k == TokenKind::Less || k == TokenKind::StreamImportOp) {
+                if (i + 1 < n && get<Token>(toks, i + 1).kind == TokenKind::Slash) { closing = true; } else { open_tags = open_tags + 1; }
+            }
+        }
+        i = i + 1;
+    }
+}
+
+/// For every token: the slot number + 1 where it reads or writes a global, else 0 or less. A global is hidden by a parameter,
+/// a `let` and a match pattern in their scopes, and is never meant by a declared name, a label, a member or a callee.
+/// `slots` holds "module|name" for the program's modules and "|name" for std, whose code only sees its own globals;
+/// `names` holds every global's bare name with the slot a module uses that neither declares nor imports it.
+func globalUseMarks(toks: Vec<Token>, slots_in: HashMap<string, int>, names_in: HashMap<string, int>) -> Vec<int> {
+    let n = veclen<Token>(toks);
+    let mut slots = slots_in;
+    let mut names = names_in;
+    let mut marks = veccap<int>(n);
+    let mut i = 0;
+    while (i < n) {
+        marks = push<int>(marks, 0);
+        i = i + 1;
+    }
+    // Enclosing scopes that hide a global, outermost first: an inner one always ends before the ones below it
+    let mut scopes = vecNew<NameScope>();
+    let mut top = 0;
+    let mut mod_name = "";
+    let mut in_user = false;
+    let mut depth = 0;
+    i = 0;
+    while (i < n) {
+        while (top > 0 && get<NameScope>(scopes, top - 1).until <= i) { top = top - 1; }
+        let t = get<Token>(toks, i);
+        let k = t.kind;
+        if (k == TokenKind::OpenBrace) { depth = depth + 1; }
+        if (k == TokenKind::CloseBrace) { depth = depth - 1; }
+        if (k == TokenKind::KeywordModule) {
+            let path = modulePathAt(toks, i);
+            if (path == "userCodeBegins") { in_user = true; }
+            if (in_user) { mod_name = path; }
+            let line = t.span.line;
+            i = i + 1;
+            while (i < n && get<Token>(toks, i).kind != TokenKind::Semicolon && get<Token>(toks, i).span.line == line) { i = i + 1; }
+            continue;
+        }
+        if (k == TokenKind::StreamImportOp && isImportAt(toks, i)) {
+            // `><app.state::{hits, total as sum};`: the names mean that module's globals from here on
+            let mut path = "";
+            let mut in_names = false;
+            i = i + 1;
+            while (i < n && get<Token>(toks, i).kind != TokenKind::Semicolon) {
+                let it = get<Token>(toks, i);
+                if (it.kind == TokenKind::OpenBrace) { in_names = true; }
+                if (!in_names && it.kind != TokenKind::ColonColon) { path = path + it.text; }
+                if (in_names && in_user && it.kind == TokenKind::Identifier && has<string, int>(slots, path + "|" + it.text)) {
+                    let slot = lookupOr<string, int>(slots, path + "|" + it.text, 0);
+                    let mut local = it.text;
+                    if (i + 2 < n && get<Token>(toks, i + 1).text == "as") {
+                        local = get<Token>(toks, i + 2).text;
+                        i = i + 2;
+                    }
+                    if (!has<string, int>(names, local)) { names = put<string, int>(names, local, 0 - 1); }
+                    slots = put<string, int>(slots, mod_name + "|" + local, slot);
+                }
+                i = i + 1;
+            }
+            continue;
+        }
+        if (k == TokenKind::KeywordStruct || k == TokenKind::KeywordEnum) {
+            i = skipDeclaration(toks, i);
+            continue;
+        }
+        if (k == TokenKind::KeywordFunc) {
+            // the names of the function, its type parameters, parameters and types; the parameters hide a global in the body
+            let mut paren = i + 1;
+            while (paren < n && get<Token>(toks, paren).kind != TokenKind::OpenParen && get<Token>(toks, paren).kind != TokenKind::OpenBrace) { paren = paren + 1; }
+            let close = skipBracketGroup(toks, paren) - 1;
+            let mut body = close;
+            while (body < n && get<Token>(toks, body).kind != TokenKind::OpenBrace && get<Token>(toks, body).kind != TokenKind::Semicolon && get<Token>(toks, body).kind != TokenKind::Equal) { body = body + 1; }
+            let mut p = i + 1;
+            while (p < body) {
+                let pt = get<Token>(toks, p);
+                if (pt.kind == TokenKind::Identifier && has<string, int>(names, pt.text)) {
+                    set<int>(marks, p, 0 - 1);
+                    let pk = get<Token>(toks, p - 1).kind;
+                    let nk = get<Token>(toks, p + 1).kind;
+                    let typed_before = (nk == TokenKind::Comma || nk == TokenKind::CloseParen) && (pk == TokenKind::Identifier || pk == TokenKind::Greater || pk == TokenKind::CloseBracket);
+                    if (p > paren && p < close && (nk == TokenKind::Colon || typed_before) && body < n && get<Token>(toks, body).kind == TokenKind::OpenBrace) {
+                        scopes = openNameScope(scopes, top, pt.text, body, skipBracketGroup(toks, body));
+                        top = top + 1;
+                    }
+                }
+                p = p + 1;
+            }
+        }
+        // a top-level `let` declares a global, not a name that hides one
+        if (k == TokenKind::KeywordLet && depth > 0) {
+            let mut at = i + 1;
+            if (at < n && get<Token>(toks, at).kind == TokenKind::KeywordMut) { at = at + 1; }
+            if (at < n && get<Token>(toks, at).kind == TokenKind::Identifier && has<string, int>(names, get<Token>(toks, at).text)) {
+                set<int>(marks, at, 0 - 1);
+                // the initializer still means the global: `let x = x + 1;`
+                let from = findTopLevel(toks, at, n, TokenKind::Semicolon) + 1;
+                let mut until = 0;
+                if (i > 1 && get<Token>(toks, i - 1).kind == TokenKind::OpenParen && get<Token>(toks, i - 2).kind == TokenKind::KeywordFor) {
+                    until = skipBracketGroup(toks, skipBracketGroup(toks, i - 1));
+                } else {
+                    until = blockCloseAt(toks, from);
+                }
+                scopes = openNameScope(scopes, top, get<Token>(toks, at).text, from, until);
+                top = top + 1;
+            }
+        }
+        if (k == TokenKind::KeywordMatch) {
+            let arms = dcArms(toks, findTopLevel(toks, i + 1, n, TokenKind::OpenBrace), n);
+            // last arm first, so that the arm that ends first is on top
+            let mut q = veclen<int>(arms) - 4;
+            while (q >= 0) {
+                let guard_at = get<int>(arms, q + 2);
+                let mut p = get<int>(arms, q);
+                while (p < guard_at) {
+                    let pt = get<Token>(toks, p);
+                    if (pt.kind == TokenKind::Identifier && has<string, int>(names, pt.text)) {
+                        set<int>(marks, p, 0 - 1);
+                        if (isPatternBindingAt(toks, p)) {
+                            scopes = openNameScope(scopes, top, pt.text, guard_at, get<int>(arms, q + 3));
+                            top = top + 1;
+                        }
+                    }
+                    p = p + 1;
+                }
+                q = q - 4;
+            }
+        }
+        if (k == TokenKind::Less && i > 0) {
+            let pk = get<Token>(toks, i - 1).kind;
+            if (pk == TokenKind::KeywordReturn || pk == TokenKind::Equal || pk == TokenKind::OpenParen || pk == TokenKind::Comma || pk == TokenKind::FatArrow || pk == TokenKind::OpenBrace) {
+                markTemplateNames(toks, marks, i);
+            }
+        }
+        if (k == TokenKind::Identifier && get<int>(marks, i) == 0 && has<string, int>(names, t.text)) {
+            let mut nk = TokenKind::Semicolon;
+            if (i + 1 < n) { nk = get<Token>(toks, i + 1).kind; }
+            let mut pk = TokenKind::Semicolon;
+            if (i > 0) { pk = get<Token>(toks, i - 1).kind; }
+            // a function value cannot be a global's value, so `name(` is a call of the function `name`
+            let mut hidden = pk == TokenKind::Dot || pk == TokenKind::ColonColon || nk == TokenKind::Colon || nk == TokenKind::ColonColon ||
+                (i + 1 < n && callOpensAt(toks, i + 1));
+            let mut s = 0;
+            while (s < top && !hidden) {
+                let sc = get<NameScope>(scopes, s);
+                hidden = sc.from <= i && sc.name == t.text;
+                s = s + 1;
+            }
+            if (!hidden) {
+                let mut slot = 0 - 1;
+                if (in_user) { slot = lookupOr<string, int>(names, t.text, 0 - 1); }
+                slot = lookupOr<string, int>(slots, mod_name + "|" + t.text, slot);
+                set<int>(marks, i, slot + 1);
+            }
+        }
+        i = i + 1;
+    }
+    return marks;
+}
+
 /// Mutable top-level bindings (`global let x = v;`, `let mut x = v;`) live in runtime slots: reads become
 /// `rtglobalget(k)`, `x = e;` becomes `rtglobalset(k, (e));`, and `main` starts by storing every initializer.
+/// A global that holds more than a word (globalValueType) is the only element of a Vec in its slot, so reading and
+/// assigning it follow the ownership rules of `get` and `set`; `x.f = e;` writes through a view of that element.
 pub func lowerGlobals(toks: Vec<Token>) -> Vec<Token> {
     let n = veclen<Token>(toks);
     let mut slots = mapNew<string, int>();
-    let mut kinds = mapNew<string, string>();
+    let mut names = mapNew<string, int>();
+    let mut kinds = vecNew<string>();
+    let mut types = vecNew<string>();
     let mut init_starts = vecNew<int>();
     let mut init_ends = vecNew<int>();
-    let mut init_names = vecNew<string>();
+    let mut mod_name = "";
+    let mut in_user = false;
     let mut depth = 0;
     let mut i = 0;
     while (i < n) {
         let k = get<Token>(toks, i).kind;
         if (k == TokenKind::OpenBrace) { depth = depth + 1; }
         if (k == TokenKind::CloseBrace) { depth = depth - 1; }
+        if (k == TokenKind::KeywordModule) {
+            let path = modulePathAt(toks, i);
+            if (path == "userCodeBegins") { in_user = true; }
+            if (in_user) { mod_name = path; }
+        }
         if (depth == 0 && (k == TokenKind::KeywordGlobal || k == TokenKind::KeywordLet)) {
-            let mut name_at = i + 1;
-            if (k == TokenKind::KeywordGlobal && name_at < n && get<Token>(toks, name_at).kind == TokenKind::KeywordLet) {
-                name_at = name_at + 1;
-            }
-            let is_mut = name_at < n && get<Token>(toks, name_at).kind == TokenKind::KeywordMut;
-            if (is_mut) {
-                name_at = name_at + 1;
-            }
-            if (k == TokenKind::KeywordGlobal || is_mut) {
+            let name_at = globalNameAt(toks, i);
+            if (name_at >= 0) {
                 let end = findTopLevel(toks, name_at, n, TokenKind::Semicolon);
                 let name = get<Token>(toks, name_at).text;
-                slots = put<string, int>(slots, name, veclen<string>(init_names));
-                kinds = put<string, string>(kinds, name, globalAccessorKind(toks, name_at, end));
+                let slot = veclen<string>(kinds);
+                slots = put<string, int>(slots, mod_name + "|" + name, slot);
+                if (in_user) {
+                    names = put<string, int>(names, name, slot);
+                } else {
+                    names = put<string, int>(names, name, 0 - 1);
+                }
+                kinds = push<string>(kinds, globalAccessorKind(toks, name_at, end));
+                types = push<string>(types, globalValueType(toks, name_at, end));
                 let mut eq = name_at;
                 while (eq < end && get<Token>(toks, eq).kind != TokenKind::Equal) {
                     eq = eq + 1;
                 }
-                init_names = push<string>(init_names, name);
                 init_starts = push<int>(init_starts, eq + 1);
                 init_ends = push<int>(init_ends, end);
                 i = end;
@@ -4600,49 +5130,46 @@ pub func lowerGlobals(toks: Vec<Token>) -> Vec<Token> {
         }
         i = i + 1;
     }
-    if (veclen<string>(init_names) == 0) {
+    if (veclen<string>(kinds) == 0) {
         return toks;
     }
+    let marks = globalUseMarks(toks, slots, names);
+    // Copy the stream without the declarations, in pieces that end at each declaration and at main's `{`
     let mut out = vecNew<Token>();
+    let mut from = 0;
     depth = 0;
     i = 0;
     while (i < n) {
         let t = get<Token>(toks, i);
         let k = t.kind;
+        if (k == TokenKind::OpenBrace) { depth = depth + 1; }
+        if (k == TokenKind::CloseBrace) { depth = depth - 1; }
         if (depth == 0 && (k == TokenKind::KeywordGlobal || k == TokenKind::KeywordLet)) {
-            if (k == TokenKind::KeywordGlobal && !parserGlobalFormOk(toks, i)) {
-                out = push<Token>(out, createToken(TokenKind::SyntaxError, "SYN020 " + parserGlobalError(toks, i), t.span.line, t.span.column));
-            }
-            let mut name_at = i + 1;
-            if (k == TokenKind::KeywordGlobal && name_at < n && get<Token>(toks, name_at).kind == TokenKind::KeywordLet) {
-                name_at = name_at + 1;
-            }
-            if (name_at < n && get<Token>(toks, name_at).kind == TokenKind::KeywordMut) {
-                name_at = name_at + 1;
-            }
-            if (name_at < n && has<string, int>(slots, get<Token>(toks, name_at).text)) {
+            let name_at = globalNameAt(toks, i);
+            if (name_at >= 0) {
+                let mut stop = i;
+                if (i > 0 && get<Token>(toks, i - 1).kind == TokenKind::KeywordPub) { stop = i - 1; }
+                out = lowerGlobalUses(out, toks, marks, kinds, types, from, stop);
+                if (k == TokenKind::KeywordGlobal && !parserGlobalFormOk(toks, i)) {
+                    out = push<Token>(out, createToken(TokenKind::SyntaxError, "SYN020 " + parserGlobalError(toks, i), t.span.line, t.span.column));
+                }
                 i = findTopLevel(toks, name_at, n, TokenKind::Semicolon) + 1;
+                from = i;
                 continue;
             }
         }
-        if (k == TokenKind::OpenBrace) {
-            depth = depth + 1;
-        }
-        if (k == TokenKind::CloseBrace) {
-            depth = depth - 1;
-        }
-        out = push<Token>(out, t);
         // `func main(...) {`: store every initializer first
         if (k == TokenKind::OpenBrace && depth == 1 && isMainHeaderBefore(toks, i)) {
+            out = lowerGlobalUses(out, toks, marks, kinds, types, from, i + 1);
+            from = i + 1;
             let mut g = 0;
-            while (g < veclen<string>(init_names)) {
-                let name = get<string>(init_names, g);
-                out = push<Token>(out, createToken(TokenKind::Identifier, "rtglobalset" + lookupOr<string, string>(kinds, name, ""), t.span.line, t.span.column));
-                out = push<Token>(out, createToken(TokenKind::OpenParen, "(", t.span.line, t.span.column));
-                out = push<Token>(out, createToken(TokenKind::IntLiteral, intToStr(g), t.span.line, t.span.column));
-                out = push<Token>(out, createToken(TokenKind::Comma, ",", t.span.line, t.span.column));
-                out = push<Token>(out, createToken(TokenKind::OpenParen, "(", t.span.line, t.span.column));
-                out = pushTokenRange(out, toks, get<int>(init_starts, g), get<int>(init_ends, g));
+            while (g < veclen<string>(kinds)) {
+                let ty = get<string>(types, g);
+                let boxed = ty != "" && ty != "bool";
+                out = openGlobalStore(out, t, g, get<string>(kinds, g));
+                if (boxed) { out = appendTextAt(out, "push < " + ty + "> ( vecNew < " + ty + "> ( ) , (", t); }
+                out = lowerGlobalUses(out, toks, marks, kinds, types, get<int>(init_starts, g), get<int>(init_ends, g));
+                if (boxed) { out = appendTextAt(out, ") )", t); }
                 out = push<Token>(out, createToken(TokenKind::CloseParen, ")", t.span.line, t.span.column));
                 out = push<Token>(out, createToken(TokenKind::CloseParen, ")", t.span.line, t.span.column));
                 out = push<Token>(out, createToken(TokenKind::Semicolon, ";", t.span.line, t.span.column));
@@ -4651,56 +5178,124 @@ pub func lowerGlobals(toks: Vec<Token>) -> Vec<Token> {
         }
         i = i + 1;
     }
-    // Rewrite uses
-    let mut res = vecNew<Token>();
-    let m = veclen<Token>(out);
-    i = 0;
-    while (i < m) {
-        let t = get<Token>(out, i);
-        let after_member = i > 0 && (get<Token>(out, i - 1).kind == TokenKind::Dot || get<Token>(out, i - 1).kind == TokenKind::ColonColon);
-        let field_name = i + 1 < m && get<Token>(out, i + 1).kind == TokenKind::Colon;
-        if (t.kind == TokenKind::Identifier && !after_member && !field_name && has<string, int>(slots, t.text)) {
-            let slot = intToStr(lookupOr<string, int>(slots, t.text, 0));
-            let suffix = lookupOr<string, string>(kinds, t.text, "");
-            let stmt_start = i == 0 || get<Token>(out, i - 1).kind == TokenKind::Semicolon || get<Token>(out, i - 1).kind == TokenKind::OpenBrace || get<Token>(out, i - 1).kind == TokenKind::CloseBrace;
-            if (stmt_start && i + 1 < m && get<Token>(out, i + 1).kind == TokenKind::Equal) {
-                let end = findTopLevel(out, i + 2, m, TokenKind::Semicolon);
-                res = push<Token>(res, createToken(TokenKind::Identifier, "rtglobalset" + suffix, t.span.line, t.span.column));
-                res = push<Token>(res, createToken(TokenKind::OpenParen, "(", t.span.line, t.span.column));
-                res = push<Token>(res, createToken(TokenKind::IntLiteral, slot, t.span.line, t.span.column));
-                res = push<Token>(res, createToken(TokenKind::Comma, ",", t.span.line, t.span.column));
-                res = push<Token>(res, createToken(TokenKind::OpenParen, "(", t.span.line, t.span.column));
-                res = lowerGlobalReads(res, out, i + 2, end, slots, kinds);
-                res = push<Token>(res, createToken(TokenKind::CloseParen, ")", t.span.line, t.span.column));
-                res = push<Token>(res, createToken(TokenKind::CloseParen, ")", t.span.line, t.span.column));
-                i = end;
-                continue;
-            }
-        }
-        res = lowerGlobalReads(res, out, i, i + 1, slots, kinds);
-        i = i + 1;
+    out = lowerGlobalUses(out, toks, marks, kinds, types, from, n);
+    // A view of the global's struct, for each global whose fields are assigned (globalFieldAssign)
+    let mut viewed = mapNew<string, int>();
+    for (let mut j = 0; j < veclen<Token>(out); j = j + 1) {
+        let text = get<Token>(out, j).text;
+        if (len(text) > 22 && slice(text, 0, 22) == "slicegetview__rtglobal") { viewed = put<string, int>(viewed, text, 1); }
     }
-    return res;
+    let mut views = "";
+    for (let mut g = 0; g < veclen<string>(types); g = g + 1) {
+        let ty = get<string>(types, g);
+        let k = intToStr(g);
+        if (has<string, int>(viewed, "slicegetview__rtglobal" + k)) {
+            views = views + "func slicegetview__rtglobal" + k + "() -> " + ty + "{ return rtglobalany(rtmemreadi64(getRef < " + ty + "> (rtglobalget(" + k + "), 0), 0)); }\n";
+        }
+    }
+    if (views != "") { out = appendGeneratedTokens(out, "func rtglobalany(int x) -> Any { return x; }\n" + views); }
+    return out;
 }
 
-/// Appends toks[start, end) with every read of a global replaced by its slot accessor
-pub func lowerGlobalReads(out: Vec<Token>, toks: Vec<Token>, start: int, end: int, slots: HashMap<string, int>, kinds: HashMap<string, string>) -> Vec<Token> {
+/// Appends `rtglobalset(slot, (` at the position of t
+func openGlobalStore(out: Vec<Token>, t: Token, slot: int, kind: string) -> Vec<Token> {
+    let mut res = push<Token>(out, createToken(TokenKind::Identifier, "rtglobalset" + kind, t.span.line, t.span.column));
+    res = push<Token>(res, createToken(TokenKind::OpenParen, "(", t.span.line, t.span.column));
+    res = push<Token>(res, createToken(TokenKind::IntLiteral, intToStr(slot), t.span.line, t.span.column));
+    res = push<Token>(res, createToken(TokenKind::Comma, ",", t.span.line, t.span.column));
+    return push<Token>(res, createToken(TokenKind::OpenParen, "(", t.span.line, t.span.column));
+}
+
+/// End of the value of the assignment whose value starts at `start`: the `;` after it, the bracket that closes around it (a
+/// `for` clause), or in a match arm the `,`
+func assignedValueEnd(toks: Vec<Token>, start: int, end: int, in_arm: bool) -> int {
+    let mut stop = findTopLevel(toks, start, end, TokenKind::Semicolon);
+    if (in_arm) { stop = findTopLevel(toks, start, stop, TokenKind::Comma); }
+    let mut depth = 0;
+    let mut i = start;
+    while (i < stop) {
+        let k = get<Token>(toks, i).kind;
+        if (k == TokenKind::OpenParen || k == TokenKind::OpenBracket || k == TokenKind::OpenBrace) { depth = depth + 1; }
+        if (k == TokenKind::CloseParen || k == TokenKind::CloseBracket || k == TokenKind::CloseBrace) {
+            if (depth == 0) { return i; }
+            depth = depth - 1;
+        }
+        i = i + 1;
+    }
+    return stop;
+}
+
+/// Index of the `=` in `x.f = e` or `x.f.g = e` for the global x at i, else 0
+func globalFieldAssign(toks: Vec<Token>, i: int, end: int) -> int {
+    let mut j = i + 1;
+    while (j + 2 < end && get<Token>(toks, j).kind == TokenKind::Dot && get<Token>(toks, j + 1).kind == TokenKind::Identifier) { j = j + 2; }
+    if (j > i + 1 && get<Token>(toks, j).kind == TokenKind::Equal) { return j; }
+    return 0;
+}
+
+/// Appends toks[start, end) with every marked read of a global replaced by its slot accessor and every assignment by its store
+func lowerGlobalUses(out: Vec<Token>, toks: Vec<Token>, marks: Vec<int>, kinds: Vec<string>, types: Vec<string>, start: int, end: int) -> Vec<Token> {
     let mut res = out;
-    let m = veclen<Token>(toks);
     let mut i = start;
     while (i < end) {
         let t = get<Token>(toks, i);
-        let after_member = i > 0 && (get<Token>(toks, i - 1).kind == TokenKind::Dot || get<Token>(toks, i - 1).kind == TokenKind::ColonColon);
-        let field_name = i + 1 < m && get<Token>(toks, i + 1).kind == TokenKind::Colon;
-        if (t.kind == TokenKind::Identifier && !after_member && !field_name && has<string, int>(slots, t.text)) {
-            res = push<Token>(res, createToken(TokenKind::Identifier, "rtglobalget" + lookupOr<string, string>(kinds, t.text, ""), t.span.line, t.span.column));
-            res = push<Token>(res, createToken(TokenKind::OpenParen, "(", t.span.line, t.span.column));
-            res = push<Token>(res, createToken(TokenKind::IntLiteral, intToStr(lookupOr<string, int>(slots, t.text, 0)), t.span.line, t.span.column));
-            res = push<Token>(res, createToken(TokenKind::CloseParen, ")", t.span.line, t.span.column));
-        } else {
+        let slot = get<int>(marks, i) - 1;
+        if (slot < 0) {
             res = push<Token>(res, t);
+            i = i + 1;
+            continue;
         }
-        i = i + 1;
+        let kind = get<string>(kinds, slot);
+        let ty = get<string>(types, slot);
+        let boxed = ty != "" && ty != "bool";
+        let mut pk = TokenKind::Semicolon;
+        if (i > 0) { pk = get<Token>(toks, i - 1).kind; }
+        let in_arm = pk == TokenKind::FatArrow;
+        let stmt_start = in_arm || pk == TokenKind::Semicolon || pk == TokenKind::OpenBrace || pk == TokenKind::CloseBrace || pk == TokenKind::OpenParen;
+        if (stmt_start && i + 1 < end && get<Token>(toks, i + 1).kind == TokenKind::Equal) {
+            let stop = assignedValueEnd(toks, i + 2, end, in_arm);
+            if (boxed) {
+                res = appendTextAt(res, "set < " + ty + "> ( rtglobalget ( " + intToStr(slot) + " ) , 0 , (", t);
+            } else {
+                res = openGlobalStore(res, t, slot, kind);
+            }
+            res = lowerGlobalUses(res, toks, marks, kinds, types, i + 2, stop);
+            res = push<Token>(res, createToken(TokenKind::CloseParen, ")", t.span.line, t.span.column));
+            res = push<Token>(res, createToken(TokenKind::CloseParen, ")", t.span.line, t.span.column));
+            i = stop;
+        } else if (boxed && stmt_start && pk != TokenKind::OpenParen && globalFieldAssign(toks, i, end) > 0) {
+            // `x.f = e;`: e first, since it may replace x, unless it grows the field in place (`x.f = push(x.f, v)`)
+            let eq = globalFieldAssign(toks, i, end);
+            let stop = assignedValueEnd(toks, eq + 1, end, in_arm);
+            let mut open = eq + 2;
+            if (open < stop && get<Token>(toks, open).kind == TokenKind::Less) { open = genericCallArgsEnd(toks, open, stop) + 1; }
+            let grows = open > 0 && open + 1 < stop && get<Token>(toks, open).kind == TokenKind::OpenParen && get<int>(marks, open + 1) == slot + 1;
+            let k = intToStr(slot);
+            res = appendTextAt(res, "{", t);
+            if (!grows) {
+                res = appendTextAt(res, "let rtglobalval = (", t);
+                res = lowerGlobalUses(res, toks, marks, kinds, types, eq + 1, stop);
+                res = appendTextAt(res, ") ;", t);
+            }
+            res = appendTextAt(res, "let mut rtglobalref = slicegetview__rtglobal" + k + " ( ) ; rtglobalref", t);
+            for (let mut f = i + 1; f <= eq; f = f + 1) { res = push<Token>(res, get<Token>(toks, f)); }
+            if (grows) { res = lowerGlobalUses(res, toks, marks, kinds, types, eq + 1, stop); } else { res = appendTextAt(res, "rtglobalval", t); }
+            res = appendTextAt(res, "; }", t);
+            i = stop;
+            if (i < end && get<Token>(toks, i).kind == TokenKind::Semicolon) { i = i + 1; }
+        } else if (boxed) {
+            res = appendTextAt(res, "get < " + ty + "> ( rtglobalget ( " + intToStr(slot) + " ) , 0 )", t);
+            i = i + 1;
+        } else if (ty == "bool") {
+            res = appendTextAt(res, "( rtglobalget ( " + intToStr(slot) + " ) != 0 )", t);
+            i = i + 1;
+        } else {
+            res = push<Token>(res, createToken(TokenKind::Identifier, "rtglobalget" + kind, t.span.line, t.span.column));
+            res = push<Token>(res, createToken(TokenKind::OpenParen, "(", t.span.line, t.span.column));
+            res = push<Token>(res, createToken(TokenKind::IntLiteral, intToStr(slot), t.span.line, t.span.column));
+            res = push<Token>(res, createToken(TokenKind::CloseParen, ")", t.span.line, t.span.column));
+            i = i + 1;
+        }
     }
     return res;
 }
@@ -4728,7 +5323,8 @@ pub func isReservedTypeName(name: string) -> bool {
         name == "SsaFunction" || name == "SourceModule" || name == "ModuleGraph" || name == "CompilationArtifact" || name == "BackendArtifact";
 }
 
-/// A program type named like a Stage 3 internal type is renamed (`Span` -> `ProgramSpan`)
+/// A program type named like a Stage 3 internal type is renamed (`Span` -> `user_m0_Span`; messages
+/// show the name as written, see semUserNames)
 pub func renameReservedTypes(toks: Vec<Token>) -> Vec<Token> {
     let n = veclen<Token>(toks);
     let mut declared = mapNew<string, int>();
@@ -4752,7 +5348,66 @@ pub func renameReservedTypes(toks: Vec<Token>) -> Vec<Token> {
         let t = get<Token>(toks, i);
         let after_dot = i > 0 && get<Token>(toks, i - 1).kind == TokenKind::Dot;
         if (t.kind == TokenKind::Identifier && !after_dot && has<string, int>(declared, t.text)) {
-            out = push<Token>(out, createToken(TokenKind::Identifier, "Program" + t.text, t.span.line, t.span.column));
+            out = push<Token>(out, createToken(TokenKind::Identifier, "user_m0_" + t.text, t.span.line, t.span.column));
+        } else {
+            out = push<Token>(out, t);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+/// Generic types the compiler builds itself; a program may still declare its own plain type of that name
+func isBuiltinGeneric(name: string) -> bool {
+    return name == "Vec" || name == "Map" || name == "Option" || name == "Result" || name == "Slice";
+}
+
+func isBuiltinVariant(name: string) -> bool {
+    return name == "Some" || name == "None" || name == "Ok" || name == "Err";
+}
+
+/// A program's own plain `struct Vec` or `enum Result { Ok, Err }` is renamed (`Result` -> `user_m0_Result`): the
+/// built-in generic of that name (`Result<int, string>`) keeps its meaning. `Result::Ok` is the program's when the
+/// program's enum has that variant, and the built-in's otherwise.
+func renameBuiltinTypes(toks: Vec<Token>) -> Vec<Token> {
+    let n = veclen<Token>(toks);
+    let mut own = mapNew<string, int>();
+    let mut any_own = false;
+    let mut i = 0;
+    while (i + 2 < n) {
+        let k = get<Token>(toks, i).kind;
+        let name = get<Token>(toks, i + 1).text;
+        if ((k == TokenKind::KeywordStruct || k == TokenKind::KeywordEnum) && isBuiltinGeneric(name) && get<Token>(toks, i + 2).kind == TokenKind::OpenBrace) {
+            own = put<string, int>(own, name, 1);
+            any_own = true;
+            let mut j = i + 3;
+            while (j < n && get<Token>(toks, j).kind != TokenKind::CloseBrace) {
+                own = put<string, int>(own, name + "::" + get<Token>(toks, j).text, 1);
+                j = j + 1;
+            }
+        }
+        i = i + 1;
+    }
+    if (!any_own) {
+        return toks;
+    }
+    let mut out = vecNew<Token>();
+    let mut in_import = false;
+    i = 0;
+    while (i < n) {
+        let t = get<Token>(toks, i);
+        if (t.kind == TokenKind::StreamImportOp) { in_import = true; }
+        if (t.kind == TokenKind::Semicolon) { in_import = false; }
+        let mut mine = t.kind == TokenKind::Identifier && !in_import && has<string, int>(own, t.text) && i > 0 && i + 2 < n &&
+            get<Token>(toks, i - 1).kind != TokenKind::Dot;
+        if (mine) {
+            let nk = get<Token>(toks, i + 1).kind;
+            if (nk == TokenKind::Less || nk == TokenKind::Colon) { mine = false; }
+            if (nk == TokenKind::ColonColon && isBuiltinVariant(get<Token>(toks, i + 2).text) &&
+                !has<string, int>(own, t.text + "::" + get<Token>(toks, i + 2).text)) { mine = false; }
+        }
+        if (mine) {
+            out = push<Token>(out, createToken(TokenKind::Identifier, "user_m0_" + t.text, t.span.line, t.span.column));
         } else {
             out = push<Token>(out, t);
         }
@@ -5678,6 +6333,56 @@ pub func findConstItem(items: Vec<TopItem>, name: string) -> int {
     return 0 - 1;
 }
 
+func hasGlobalItem(items: Vec<TopItem>, name: string) -> bool {
+    let mut i = 0;
+    while (i < veclen<TopItem>(items)) {
+        if (get<TopItem>(items, i).category == "global" && get<TopItem>(items, i).name == name) { return true; }
+        i = i + 1;
+    }
+    return false;
+}
+
+/// Puts each struct after the structs and enums its fields name: the layout and the ownership of a struct are computed
+/// from theirs, and the files of a package come in the order of their names. A cycle keeps its order.
+func orderTypes(toks: Vec<Token>) -> Vec<Token> {
+    let items = splitTopItems(toks, 0);
+    let count = veclen<TopItem>(items);
+    let mut at = mapNew<string, int>();
+    for (let mut i = 0; i < count; i = i + 1) {
+        let it = get<TopItem>(items, i);
+        if (it.category == "type" && !has<string, int>(at, it.name)) { at = put<string, int>(at, it.name, i); }
+    }
+    let mut done = vecNew<int>();
+    for (let mut i = 0; i < count; i = i + 1) { done = push<int>(done, 0); }
+    let mut out = veccap<Token>(veclen<Token>(toks));
+    let mut from = 0;
+    for (let mut i = 0; i < count; i = i + 1) {
+        let it = get<TopItem>(items, i);
+        if (it.category != "type") { continue; }
+        while (from < it.start) { out = push<Token>(out, get<Token>(toks, from)); from = from + 1; }
+        out = appendTypeInOrder(out, toks, items, at, done, i);
+        from = it.end;
+    }
+    while (from < veclen<Token>(toks)) { out = push<Token>(out, get<Token>(toks, from)); from = from + 1; }
+    return out;
+}
+
+/// Appends type item i after the types it names; done marks the ones already appended
+func appendTypeInOrder(out: Vec<Token>, toks: Vec<Token>, items: Vec<TopItem>, at: HashMap<string, int>, done: Vec<int>, i: int) -> Vec<Token> {
+    let mut res = out;
+    if (get<int>(done, i) != 0) { return res; }
+    set<int>(done, i, 1);
+    let it = get<TopItem>(items, i);
+    for (let mut p = it.start; p < it.end; p = p + 1) {
+        let t = get<Token>(toks, p);
+        if (t.kind != TokenKind::Identifier) { continue; }
+        let dep = lookupOr<string, int>(at, t.text, 0 - 1);
+        if (dep > i) { res = appendTypeInOrder(res, toks, items, at, done, dep); }
+    }
+    for (let mut p = it.start; p < it.end; p = p + 1) { res = push<Token>(res, get<Token>(toks, p)); }
+    return res;
+}
+
 /// Appends toks[start, end) to out, replacing const references by their parenthesized values
 pub func emitWithConsts(out: Vec<Token>, toks: Vec<Token>, start: int, end: int, user: Vec<Token>, user_items: Vec<TopItem>, pool: Vec<Token>, std_items: Vec<TopItem>, depth: int) -> Vec<Token> {
     let mut res = out;
@@ -5721,6 +6426,8 @@ pub func emitWithConsts(out: Vec<Token>, toks: Vec<Token>, start: int, end: int,
                 item = get<TopItem>(user_items, idx);
             } else {
                 idx = findConstItem(std_items, t.text);
+                // a global of the program hides the std constant of the same name
+                if (idx >= 0 && hasGlobalItem(user_items, t.text)) { idx = 0 - 1; }
                 if (idx >= 0) {
                     item = get<TopItem>(std_items, idx);
                     src = pool;
@@ -6038,11 +6745,19 @@ pub func asyncFuncCode(toks: Vec<Token>, n: int, at: int) -> string {
     return code + entry;
 }
 
+/// Modules whose types the compiler knows by name (Option, Result, Vec, String, ...): a program that declares a type of
+/// that name replaces it there too
+func sharesTypeNames(module_name: string) -> bool {
+    return isRuntimeModuleName(module_name) || module_name == "prelude" || module_name == "core" || module_name == "collections" ||
+        module_name == "strings" || module_name == "mem";
+}
+
 /// Std modules (and the program) share one namespace: a bare name binds to its first top-level
 /// declaration (the program's own, then modules in load order). A later module that declares the
 /// same function still calls its own: in that module the name (declaration and references) becomes
 /// `<module>__<name>`, and a module or program importing it explicitly from that module gets the
-/// renamed function too. Returns the renames for the tokens of `owner` ("@program" for the program).
+/// renamed function too. A struct or enum becomes `<module>_<Name>` the same way, under the key "type <Name>".
+/// Returns the renames for the tokens of `owner` ("@program" for the program).
 pub func stdRenames(toks: Vec<Token>, owner: string, first_def: HashMap<string, string>, def_count: HashMap<string, int>,
                     defined_in: HashMap<string, int>, runtime_names: HashMap<string, int>) -> HashMap<string, string> {
     let mut out = mapNew<string, string>();
@@ -6053,6 +6768,9 @@ pub func stdRenames(toks: Vec<Token>, owner: string, first_def: HashMap<string, 
             let it = get<TopItem>(items, ii);
             if (it.category == "func" && sharedStdName(it.name, def_count, runtime_names) && lookupOr<string, string>(first_def, it.name, "") != owner) {
                 out = put<string, string>(out, it.name, moduleQualifier(owner) + "__" + it.name);
+            }
+            if (it.category == "type" && has<string, int>(defined_in, owner + "|type " + it.name) && lookupOr<string, string>(first_def, "type " + it.name, "") != owner) {
+                out = put<string, string>(out, "type " + it.name, moduleQualifier(owner) + "_" + it.name);
             }
             // std.strings' String versions of names Stage 3 also implements natively for C strings
             if (owner == "strings" && it.category == "func" && isStringsShadowedName(it.name)) {
@@ -6074,6 +6792,9 @@ pub func stdRenames(toks: Vec<Token>, owner: string, first_def: HashMap<string, 
                 if (in_list && t.kind == TokenKind::Identifier && !has<string, string>(out, t.text) && sharedStdName(t.text, def_count, runtime_names) &&
                     has<string, int>(defined_in, m + "|" + t.text) && lookupOr<string, string>(first_def, t.text, "") != m) {
                     out = put<string, string>(out, t.text, moduleQualifier(m) + "__" + t.text);
+                }
+                if (in_list && t.kind == TokenKind::Identifier && has<string, int>(defined_in, m + "|type " + t.text) && lookupOr<string, string>(first_def, "type " + t.text, "") != m) {
+                    out = put<string, string>(out, "type " + t.text, moduleQualifier(m) + "_" + t.text);
                 }
                 if (in_list && m == "strings" && t.kind == TokenKind::Identifier && isStringsShadowedName(t.text)) {
                     out = put<string, string>(out, t.text, "strings__" + t.text);
@@ -6100,6 +6821,7 @@ func sharedStdName(name: string, def_count: HashMap<string, int>, runtime_names:
 pub func renameStdRefs(toks: Vec<Token>, renames: HashMap<string, string>) -> Vec<Token> {
     if (maplen<string, string>(renames) == 0) { return toks; }
     let n = veclen<Token>(toks);
+    let labels = declaredLabelMarks(toks);
     let mut locals = mapNew<string, int>();
     let mut i = 0;
     while (i + 1 < n) {
@@ -6122,6 +6844,12 @@ pub func renameStdRefs(toks: Vec<Token>, renames: HashMap<string, string>) -> Ve
         if (t.kind == TokenKind::OpenBrace) { depth = depth + 1; }
         if (t.kind == TokenKind::CloseBrace) { depth = depth - 1; }
         let mut rename = false;
+        if (!in_import && t.kind == TokenKind::Identifier && get<int>(labels, i) == 0 && has<string, string>(renames, "type " + t.text) &&
+            (i == 0 || (get<Token>(toks, i - 1).kind != TokenKind::Dot && get<Token>(toks, i - 1).kind != TokenKind::ColonColon))) {
+            out = push<Token>(out, createToken(TokenKind::Identifier, lookupOr<string, string>(renames, "type " + t.text, t.text), t.span.line, t.span.column));
+            i = i + 1;
+            continue;
+        }
         if (!in_import && t.kind == TokenKind::Identifier && has<string, string>(renames, t.text)) {
             let prev_func = i > 0 && get<Token>(toks, i - 1).kind == TokenKind::KeywordFunc;
             let prev_dot = i > 0 && get<Token>(toks, i - 1).kind == TokenKind::Dot;
@@ -6261,6 +6989,15 @@ pub func runtimeRoots() -> Vec<string> {
     // The IR main installs the thread hooks
     roots = push<string>(roots, "salivo_thread_hooks");
     roots = push<string>(roots, "salivo_heap_hooks");
+    // The IR's salivo_deallocate hands the runtime allocator its blocks back
+    roots = push<string>(roots, "salivo_crt_salivo_deallocate");
+    // The file and environment built-ins of the IR text take UTF-8 names (getRuntimeHeader)
+    if (targetIsWindowsOs()) {
+        roots = push<string>(roots, "salivo_cfile_os_fopen");
+        roots = push<string>(roots, "salivo_cfile_os_remove");
+        roots = push<string>(roots, "salivo_cfile_os_access");
+        roots = push<string>(roots, "salivo_env_os_getenv");
+    }
     return roots;
 }
 
@@ -6684,7 +7421,7 @@ pub func withStdImports(raw_tokens: Vec<Token>) -> Vec<Token> {
     let test_hook = env("SALIVO_RUNTIME_TEST", "") == "1";
     let mut wrap_mode = 0;
     if (test_hook) { wrap_mode = 2; }
-    let source_tokens = namespaceInlinePackages(lowerRuntimeSyntax(desugarAsync(raw_tokens), wrap_mode, test_hook));
+    let source_tokens = namespaceInlinePackages(lowerRuntimeSyntax(desugarAsync(renameBuiltinTypes(separateModuleNames(raw_tokens))), wrap_mode, test_hook));
     let src_n = veclen<Token>(source_tokens) - 1;
     let eof = get<Token>(source_tokens, src_n);
     let std_dir = stdDirectory();
@@ -6791,7 +7528,7 @@ pub func withStdImports(raw_tokens: Vec<Token>) -> Vec<Token> {
             vi = vi + 1;
         } else if (!in_import && t.kind == TokenKind::Identifier && !prev_dot && has<string, string>(import_alias, t.text) && get<int>(user_field_marks, vi) == 0) {
             user_raw = push<Token>(user_raw, createToken(TokenKind::Identifier, lookupOr<string, string>(import_alias, t.text, t.text), t.span.line, t.span.column));
-        } else if (!in_import && t.kind == TokenKind::Identifier && !prev_dot && has<string, int>(renamed, t.text) && get<int>(user_field_marks, vi) == 0) {
+        } else if (!in_import && t.kind == TokenKind::Identifier && !prev_dot && has<string, int>(renamed, t.text) && get<int>(user_field_marks, vi) == 0 && !isTypeUse(source_tokens, vi)) {
             user_raw = push<Token>(user_raw, createToken(TokenKind::Identifier, "user_" + t.text, t.span.line, t.span.column));
         } else {
             user_raw = push<Token>(user_raw, t);
@@ -6815,6 +7552,9 @@ pub func withStdImports(raw_tokens: Vec<Token>) -> Vec<Token> {
         if (it.category == "func" && !has<string, string>(first_def, it.name)) {
             first_def = put<string, string>(first_def, it.name, "@program");
             def_count = put<string, int>(def_count, it.name, 1);
+        }
+        if (it.category == "type" && !has<string, string>(first_def, "type " + it.name)) {
+            first_def = put<string, string>(first_def, "type " + it.name, "@program");
         }
         sdi = sdi + 1;
     }
@@ -6867,6 +7607,12 @@ pub func withStdImports(raw_tokens: Vec<Token>) -> Vec<Token> {
                         def_count = put<string, int>(def_count, it.name, lookupOr<string, int>(def_count, it.name, 0) + 1);
                         if (!has<string, string>(first_def, it.name)) {
                             first_def = put<string, string>(first_def, it.name, module_name);
+                        }
+                    }
+                    if (it.category == "type" && !sharesTypeNames(module_name)) {
+                        defined_in = put<string, int>(defined_in, module_name + "|type " + it.name, 1);
+                        if (!has<string, string>(first_def, "type " + it.name)) {
+                            first_def = put<string, string>(first_def, "type " + it.name, module_name);
                         }
                     }
                     ii = ii + 1;
@@ -6931,7 +7677,8 @@ pub func withStdImports(raw_tokens: Vec<Token>) -> Vec<Token> {
     let mut defined = mapNew<string, int>();
     let mut di = 0;
     while (di < veclen<TopItem>(user_items)) {
-        if (get<TopItem>(user_items, di).category != "implm") {
+        // a global is a value: it does not stand in for the std function of the same name that std code calls
+        if (get<TopItem>(user_items, di).category != "implm" && get<TopItem>(user_items, di).category != "global") {
             defined = put<string, int>(defined, get<TopItem>(user_items, di).name, 1);
         }
         di = di + 1;
@@ -7058,11 +7805,13 @@ pub func withStdImports(raw_tokens: Vec<Token>) -> Vec<Token> {
     let mut out = vecNew<Token>();
     let mut rt_out_start = 0;
     let mut rt_out_end = 0;
+    let no_items = vecNew<TopItem>();
     let mut oi = 0;
     while (oi < item_count) {
         let it = get<TopItem>(std_items, oi);
         if (get<int>(chosen, oi) == 1 && it.category != "const") {
-            out = emitWithConsts(out, pool, it.start, it.end, user_raw, user_items, pool, std_items, 0);
+            // std code never means a constant of the program: its locals may carry the same name
+            out = emitWithConsts(out, pool, it.start, it.end, user_raw, no_items, pool, std_items, 0);
             if (oi < rt_item_start) {
                 rt_out_start = veclen<Token>(out);
             }
@@ -7131,7 +7880,7 @@ pub func withStdImports(raw_tokens: Vec<Token>) -> Vec<Token> {
     let erased = functionValues(typedIntrinsics(desugarAssocTypes(eraseGenerics(renameReservedTypes(lowerGlobals(lowerRuntimeStructLiterals(injectTraitDefaults(final_toks)))), userGenericStructs(user_raw, user_items)))));
     let enum_info = collectPayloadEnums(erased);
     let lowered = lowerPayloadEnums(desugarMatches(erased, enum_info), enum_info);
-    return push<Token>(appendTokens(decl_errors, lowered), eof);
+    return push<Token>(appendTokens(decl_errors, orderTypes(lowered)), eof);
 }
 
 /// Compiles a single source file (.sal) into a target native executable

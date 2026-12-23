@@ -382,6 +382,10 @@ pub func isInsertionArgument(raw_name: string, arg_pos: int) -> bool {
     if (name == "salivo_set_add") {
         return arg_pos == 1;
     }
+    // `g = v;` for a top-level binding: the slot keeps the value for the rest of the program (lowerGlobals)
+    if (name == "rtglobalset") {
+        return arg_pos == 1;
+    }
     return false;
 }
 
@@ -2283,11 +2287,43 @@ pub func objectPathText(items: Vec<HirItem>, idx: int, lower_bound: int) -> stri
     return "";
 }
 
-/// True when the set_field at idx stores the field's own value back after a pass-through update
-/// (`c.names = push(c.names, x)`): the handle stays the same, so nothing is cloned and the old value is not destroyed
+/// True when the expressions at a and b are written the same and give the same value: names, literals, operators,
+/// fields, container elements and globals, no other call
+func sameHirExpr(items: Vec<HirItem>, a: int, b: int, lower_bound: int) -> bool {
+    let a0 = hirSubtreeStart(items, a, lower_bound);
+    let b0 = hirSubtreeStart(items, b, lower_bound);
+    if (a0 < 0 || b0 < 0 || a - a0 != b - b0) { return false; }
+    let mut k = 0;
+    while (k <= a - a0) {
+        let x = get<HirItem>(items, a0 + k);
+        let y = get<HirItem>(items, b0 + k);
+        if (x.kind != y.kind || x.op != y.op || x.item_type != y.item_type || x.name != y.name || x.str_val != y.str_val || x.int_val != y.int_val) { return false; }
+        if (isHirCallLike(x) && !isBorrowingBuiltin(x.name) && !startsWithText(x.name, "rtglobalget")) { return false; }
+        k = k + 1;
+    }
+    return true;
+}
+
+/// True when the set_field or the Vec `set` at idx stores the field's or element's own value back after a pass-through
+/// update (`c.names = push(c.names, x)`, `set(v, i, push(get(v, i), x))`): the handle stays the same, so nothing is
+/// cloned and the old value is not destroyed
 pub func isSelfUpdateSet(items: Vec<HirItem>, idx: int, lower_bound: int, summaries: HashMap<string, int>) -> bool {
     let set_item = get<HirItem>(items, idx);
     let roots = hirOperandRoots(items, idx, lower_bound);
+    if (isHirCallLike(set_item)) {
+        if (collectionBaseName(set_item.name) != "set" || veclen<int>(roots) != 3) { return false; }
+        let mut at = get<int>(roots, 2);
+        while (true) {
+            let it = get<HirItem>(items, at);
+            if (!isHirCallLike(it)) { return false; }
+            let ops = hirOperandRoots(items, at, lower_bound);
+            if (collectionBaseName(it.name) == "get") {
+                return veclen<int>(ops) == 2 && sameHirExpr(items, get<int>(ops, 0), get<int>(roots, 0), lower_bound) && sameHirExpr(items, get<int>(ops, 1), get<int>(roots, 1), lower_bound);
+            }
+            if (!isPassThroughBuiltin(it.name) || veclen<int>(ops) == 0) { return false; }
+            at = get<int>(ops, 0);
+        }
+    }
     if (veclen<int>(roots) < 2) { return false; }
     let target = objectPathText(items, get<int>(roots, 1), lower_bound);
     if (target == "") { return false; }
@@ -2395,7 +2431,7 @@ pub func collectFieldSetFacts(items: Vec<HirItem>, f_indices: Vec<int>, facts_in
                 }
             } else if (it.kind == HirItemKind::Expression && isHirCallLike(it) && it.op != "struct" && it.item_type != "struct") {
                 let callee = lookupOr<string, int>(fn_pos, it.name, 0 - 1);
-                if (destroysElements(it.name)) {
+                if (destroysElements(it.name) && !isSelfUpdateSet(items, j, start + 1, facts)) {
                     direct_fn = push<int>(push<int>(direct_fn, fi), fi);
                     direct_field = push<string>(push<string>(direct_field, "[]"), "*");
                     facts = put<string, int>(put<string, int>(facts, "#setany:[]", 1), "#setany:*", 1);
@@ -2483,7 +2519,7 @@ func destroysViewed(items: Vec<HirItem>, j: int, key: string, lower_bound: int, 
     if (it.kind != HirItemKind::Expression) { return false; }
     if (it.op == "set_field") { return (it.name == key || key == "*") && !isSelfUpdateSet(items, j, lower_bound, facts); }
     if (!isHirCallLike(it)) { return false; }
-    if ((key == "[]" || key == "*") && destroysElements(it.name)) { return true; }
+    if ((key == "[]" || key == "*") && destroysElements(it.name) && !isSelfUpdateSet(items, j, lower_bound, facts)) { return true; }
     return callMayWriteField(facts, it.name, key);
 }
 
@@ -2492,12 +2528,15 @@ func destroysViewed(items: Vec<HirItem>, j: int, key: string, lower_bound: int, 
 func argumentEndangered(items: Vec<HirItem>, idx: int, par_idx: int, lower_bound: int, facts: HashMap<string, int>) -> bool {
     let start = hirSubtreeStart(items, idx, lower_bound);
     if (start < 0) { return false; }
+    // `set(get(vv, 0), i, x)` destroys an element of the container it is given, not the container
+    let mut last = par_idx;
+    if (destroysElements(get<HirItem>(items, par_idx).name) && get<int>(hirOperandRoots(items, par_idx, lower_bound), 0) == idx) { last = par_idx - 1; }
     let mut g = start;
     while (g <= idx) {
         let key = viewKey(get<HirItem>(items, g), facts);
         if (key != "" && has<string, int>(facts, "#setany:" + key)) {
             let mut j = idx + 1;
-            while (j <= par_idx) {
+            while (j <= last) {
                 if (destroysViewed(items, j, key, lower_bound, facts)) {
                     if (env("SALIVO_TRACE_OWN", "") != "") { outln("OWN-ARG a view of " + key + " passed to " + get<HirItem>(items, par_idx).name + " is copied: " + get<HirItem>(items, j).name + " may destroy it"); }
                     return true;
@@ -3880,6 +3919,12 @@ pub func lowerToMirPass(hir: HirProgram, summaries_in: HashMap<string, int>, qui
                                     (isHirCallLike(pa_item) && buildsOwnedCall(hir.items, scan2 - 1, fn_lower_bound, fresh_fns, temp_owned))) {
                                     want_own = push<string>(want_own, sub.name);
                                 }
+                                // `p2 = p1.b; p1.b = new;`: the write destroys the value p2 views, so p2 takes a copy, which it owns
+                                if (passThroughRootName(hir.items, scan2 - 1, fn_lower_bound, fresh_fns) != sub.name &&
+                                    viewKeepsOldField(hir.items, scan2 - 1, scan2, fn_lower_bound, next_item_idx, sub.name, fresh_fns, veclen<OwnershipLoopFrame>(loop_frames) > 0)) {
+                                    want_own = push<string>(want_own, sub.name);
+                                    want_copy = push<string>(want_copy, sub.name + "");
+                                }
                             }
                             if (assign_idx >= 0 && !uses_arena && scan2 - 1 >= fn_lower_bound) {
                                 // A borrowed value whose owner is the binding's own old value, or ends before the binding does,
@@ -4477,8 +4522,8 @@ pub func lowerToMirPass(hir: HirProgram, summaries_in: HashMap<string, int>, qui
                         let kept_bare = isHirBareIdentifier(kept);
                         let mut kept_own = 0 - 1;
                         if (kept_bare) { kept_own = findOwnedLocal(owned, "own." + kept.name); }
-                        let keeps = is_operand && (operandIsKept(par_item, par_k, par_sum) ||
-                            (par_item.op == "set_field" && par_k == 0 && !isSelfUpdateSet(hir.items, par_enc / 64, fn_lower_bound, fresh_fns)));
+                        let keeps = is_operand && (operandIsKept(par_item, par_k, par_sum) || (par_item.op == "set_field" && par_k == 0)) &&
+                            !isSelfUpdateSet(hir.items, par_enc / 64, fn_lower_bound, fresh_fns);
                         // A local stored in an object while later code still reads it stays an owner: the object may die first
                         let mut stays = 0;
                         if (kept_bare && is_operand && !par_item.is_move && par_sum < 200 && mixSharable(o_ty, fresh_fns) && (keeps || startsWithText(par_item.name, "rtnown__"))) {
@@ -4905,7 +4950,7 @@ pub func lowerToMirPass(hir: HirProgram, summaries_in: HashMap<string, int>, qui
                         if (get<OwnedLocal>(owned, oli).name == w_name) { w_ty = canonicalTypeName(get<OwnedLocal>(owned, oli).type_name); }
                         oli = oli + 1;
                     }
-                    if (w_ty == "" && w_kind == "own" && paramIndexOf(p_names, w_name) >= 0) { w_ty = canonicalTypeName(get<string>(p_types, paramIndexOf(p_names, w_name))); }
+                    if (w_ty == "" && paramIndexOf(p_names, w_name) >= 0) { w_ty = canonicalTypeName(get<string>(p_types, paramIndexOf(p_names, w_name))); }
                     let mut dropped = false;
                     let mut dgi = cur_item_idx + 1;
                     while (dgi < next_item_idx) {

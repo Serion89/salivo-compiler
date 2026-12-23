@@ -2923,3 +2923,181 @@ func main() -> int {
         body
     );
 }
+
+/// `sf build --deny CATS` of a program (Kiln enforces the policy at link time): whether it built, and the output
+fn build_denying(name: &str, source: &str, deny: &str) -> (bool, String) {
+    let dir = std::env::temp_dir().join(format!(
+        "salivo_test_dir_{}_{}_{}",
+        std::process::id(),
+        name,
+        deny.replace(',', "_")
+    ));
+    fs::create_dir_all(&dir).unwrap();
+    let file = dir.join(format!("{}.sal", name));
+    fs::write(&file, source).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_sf"))
+        .env("PATH", llvm_path())
+        .arg("build")
+        .arg(&file)
+        .args(["--deny", deny])
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    let _ = fs::remove_dir_all(&dir);
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    (output.status.success(), text)
+}
+
+/// The runtime's crash handling reads SALIVO_BACKTRACE, loads dbghelp.dll, opens the running executable (panic
+/// backtraces) and ends the process (stack overflow). None of it is the program's doing, so a program that only
+/// prints or panics builds under every policy.
+#[test]
+#[cfg(windows)]
+fn test_deny_accepts_programs_without_the_capability() {
+    let prints = r#"module main;
+><salivo.std.core::{outln};
+func main() -> int { outln("hi"); return 0; }
+"#;
+    let panics = r#"module main;
+><salivo.std.core::{outln, panic};
+func deep(n: int) -> int { if (n == 0) { panic("boom"); } return deep(n - 1) + 1; }
+func main() -> int { outln("start"); return deep(3); }
+"#;
+    for (name, source) in [("deny_prints", prints), ("deny_panics", panics)] {
+        for deny in [
+            "fs",
+            "process",
+            "env",
+            "dynload",
+            "net,fs,process,env,dynload",
+        ] {
+            let (built, text) = build_denying(name, source, deny);
+            assert!(
+                built,
+                "{} was refused under --deny {}:\n{}",
+                name, deny, text
+            );
+        }
+    }
+}
+
+/// A program's own use of a denied capability is refused with its call chain, also when it is the very import the
+/// runtime's crash handling uses (_wfopen, _wgetenv, TerminateProcess, GetProcAddress) or comes from a function with the runtime's name.
+#[test]
+#[cfg(windows)]
+fn test_deny_refuses_programs_with_the_capability() {
+    let cases = [
+        (
+            "deny_reads_file",
+            r#"module main;
+><salivo.std.core::{outln};
+><salivo.std.io::{readStr};
+func load() -> int { let r = readStr("x.txt"); if (r.is_ok) { outln(r.value); } return 0; }
+func main() -> int { return load(); }
+"#,
+            "fs",
+            "_wfopen",
+        ),
+        (
+            "deny_opens_file",
+            r#"module main;
+><salivo.std.core::{outln};
+><salivo.std.fs::{open};
+func main() -> int { let h = open("y.txt", "w"); outln("done"); return 0; }
+"#,
+            "fs",
+            "_wfopen",
+        ),
+        (
+            "deny_same_name",
+            r#"module main;
+><salivo.std.core::{outln};
+><salivo.std.io::{readStr};
+func shim_open_self() -> int { let r = readStr("x.txt"); if (r.is_ok) { return 1; } return 0; }
+func main() -> int { let r = shim_open_self(); outln("done"); return r; }
+"#,
+            "fs",
+            "_wfopen",
+        ),
+        (
+            "deny_starts_process",
+            r#"module main;
+><salivo.std.core::{outln};
+><salivo.std.process::{exec};
+><salivo.std.collections::{Vec, vecNew, push};
+func main() -> int {
+    let mut a = vecNew<string>();
+    a = push<string>(a, "cmd");
+    let r = exec(a);
+    outln("done");
+    return 0;
+}
+"#,
+            "process",
+            "CreateProcessW",
+        ),
+        (
+            "deny_ends_process",
+            r#"module main;
+><salivo.std.core::{outln};
+><salivo.std.process::{childKill};
+func main() -> int { let r = childKill(1); outln("done"); return 0; }
+"#,
+            "process",
+            "TerminateProcess",
+        ),
+        (
+            "deny_reads_env",
+            r#"module main;
+><salivo.std.core::{outln};
+func main() -> int { outln(env("PATH", "none")); return 0; }
+"#,
+            "env",
+            "_wgetenv",
+        ),
+        (
+            "deny_loads_code",
+            r#"module main;
+><salivo.std.core::{outln};
+><salivo.std.desktop::{windowCreate};
+func main() -> int { let w = windowCreate("t", 100, 100); outln("done"); return 0; }
+"#,
+            "dynload",
+            "GetProcAddress",
+        ),
+        (
+            "deny_makes_symlink",
+            r#"module main;
+><salivo.std.core::{outln};
+><salivo.std.fs::{symlink};
+func main() -> int { let r = symlink("a", "b"); outln("done"); return 0; }
+"#,
+            "fs",
+            "CreateSymbolicLinkW",
+        ),
+    ];
+    for (name, source, category, import) in cases {
+        for deny in [category, "net,fs,process,env,dynload"] {
+            let (built, text) = build_denying(name, source, deny);
+            assert!(!built, "{} built under --deny {}", name, deny);
+            let grant = format!("denied capability '{}': {} (", category, import);
+            // the chain is the program's, not the runtime's crash handling
+            let line = text
+                .lines()
+                .find(|l| l.contains(&grant))
+                .unwrap_or_else(|| {
+                    panic!(
+                        "{} under --deny {}: no \"{}\" in:\n{}",
+                        name, deny, grant, text
+                    )
+                });
+            assert!(line.contains("reached via main -> "), "{}", line);
+            assert!(!line.contains("salivo_panic_trace"), "{}", line);
+            assert!(!line.contains("salivo_fatal_init"), "{}", line);
+        }
+    }
+}

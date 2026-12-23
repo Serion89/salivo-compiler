@@ -288,6 +288,8 @@ void salivo_out_str(const char* s) { printf("%s", s); }
 #include <stdio.h>
 void salivo_flush_stdout(void) { fflush(stdout); }
 void salivo_out_str(const char* s) { fputs(s, stdout); fflush(stdout); }
+/* 0 while every write to stdout arrived, else -1: the stream keeps its error mark */
+long long salivo_stdout_check(void) { return fflush(stdout) == 0 && !ferror(stdout) ? 0 : -1; }
 #endif
 
 /* ---- Panic backtraces: with SALIVO_BACKTRACE set (and not "0"), a panic, failed assertion,
@@ -299,7 +301,11 @@ void salivo_out_str(const char* s) { fputs(s, stdout); fflush(stdout); }
 #if defined(__wasm__)
 void salivo_panic_trace(void) {}
 #else
-static int shim_bt_wanted(void) {
+/* Kiln's linkers know the functions below that read the environment, open a file, load a DLL or end the process by
+   name: under --deny those uses are the runtime's, not the program's (lkOwnUse, leOwnSecs, lmOwnSec). So each one stays
+   static, noinline and without parameters, and names what it touches itself. Never give one a parameter or a value
+   the program can set. */
+static __attribute__((noinline)) int shim_bt_wanted(void) {
     const char* e = getenv("SALIVO_BACKTRACE");
     return e && *e && strcmp(e, "0") != 0;
 }
@@ -321,11 +327,38 @@ typedef BOOL (WINAPI *ShimSymInitialize)(HANDLE, const char*, BOOL);
 typedef BOOL (WINAPI *ShimSymFromAddr)(HANDLE, DWORD64, DWORD64*, void*);
 typedef BOOL (WINAPI *ShimSymGetLine)(HANDLE, DWORD64, DWORD*, void*);
 
+/* Opens this executable, read-only (exempt under --deny fs, see shim_bt_wanted) */
+static __attribute__((noinline)) FILE* shim_open_self(void) {
+    WCHAR path[MAX_PATH];
+    DWORD n = GetModuleFileNameW(NULL, path, MAX_PATH);
+    if (n == 0 || n >= MAX_PATH) return NULL; /* a truncated path would name another file */
+    return _wfopen(path, L"rb");
+}
+
+typedef struct {
+    ShimSymSetOptions setOptions;
+    ShimSymInitialize initialize;
+    ShimSymFromAddr fromAddr;
+    ShimSymGetLine getLine;
+} ShimDbghelp;
+
+/* dbghelp.dll from System32 only, never one beside the program or in the current directory, and the four functions a
+   backtrace calls (exempt under --deny dynload, see shim_bt_wanted). All NULL when it does not load. */
+static __attribute__((noinline)) ShimDbghelp shim_dbghelp(void) {
+    ShimDbghelp d = {NULL, NULL, NULL, NULL};
+    HMODULE dh = LoadLibraryExA("dbghelp.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (dh) {
+        d.setOptions = (ShimSymSetOptions)(void*)GetProcAddress(dh, "SymSetOptions");
+        d.initialize = (ShimSymInitialize)(void*)GetProcAddress(dh, "SymInitialize");
+        d.fromAddr = (ShimSymFromAddr)(void*)GetProcAddress(dh, "SymFromAddr");
+        d.getLine = (ShimSymGetLine)(void*)GetProcAddress(dh, "SymGetLineFromAddr64");
+    }
+    return d;
+}
+
 /* The nearest function at or below rva in the executable's COFF symbol table (section 1, .text) */
 static int shim_coff_name(unsigned long long rva, char* out, size_t n, unsigned long long* disp) {
-    char path[MAX_PATH];
-    if (!GetModuleFileNameA(NULL, path, sizeof path)) return 0;
-    FILE* f = fopen(path, "rb");
+    FILE* f = shim_open_self();
     if (!f) return 0;
     unsigned char h[64];
     int found = 0;
@@ -390,17 +423,11 @@ void salivo_panic_trace(void) {
     void* pcs[64];
     USHORT n = RtlCaptureStackBackTrace(1, 64, pcs, NULL);
     HANDLE proc = GetCurrentProcess();
-    HMODULE dh = LoadLibraryA("dbghelp.dll");
-    ShimSymFromAddr fromAddr = NULL;
-    ShimSymGetLine getLine = NULL;
-    if (dh) {
-        ShimSymSetOptions setOpt = (ShimSymSetOptions)(void*)GetProcAddress(dh, "SymSetOptions");
-        ShimSymInitialize init = (ShimSymInitialize)(void*)GetProcAddress(dh, "SymInitialize");
-        fromAddr = (ShimSymFromAddr)(void*)GetProcAddress(dh, "SymFromAddr");
-        getLine = (ShimSymGetLine)(void*)GetProcAddress(dh, "SymGetLineFromAddr64");
-        if (setOpt) setOpt(0x2 | 0x10);                 /* SYMOPT_UNDNAME | SYMOPT_LOAD_LINES */
-        if (!init || !init(proc, NULL, TRUE)) { fromAddr = NULL; getLine = NULL; }
-    }
+    ShimDbghelp dbg = shim_dbghelp();
+    ShimSymFromAddr fromAddr = dbg.fromAddr;
+    ShimSymGetLine getLine = dbg.getLine;
+    if (dbg.setOptions) dbg.setOptions(0x2 | 0x10);     /* SYMOPT_UNDNAME | SYMOPT_LOAD_LINES */
+    if (!dbg.initialize || !dbg.initialize(proc, NULL, TRUE)) { fromAddr = NULL; getLine = NULL; }
     unsigned long long base = (unsigned long long)(size_t)GetModuleHandleA(NULL);
     fflush(stdout);
     fputs("stack backtrace:\n", stderr);
@@ -459,13 +486,18 @@ static unsigned char* shim_read_at(FILE* f, unsigned long long off, unsigned lon
     return b;
 }
 
+/* Opens this executable, read-only (exempt under --deny fs, see shim_bt_wanted) */
+static __attribute__((noinline)) FILE* shim_open_self(void) {
+    return fopen("/proc/self/exe", "rb");
+}
+
 void salivo_panic_trace(void) {
     if (!shim_bt_wanted()) return;
     ShimFn* fns = NULL;
     size_t nfn = 0;
     char* strs = NULL;
     long long bias = 0;
-    FILE* f = fopen("/proc/self/exe", "rb");
+    FILE* f = shim_open_self();
     if (f) {
         unsigned char eh[64];
         if (fread(eh, 1, 64, f) == 64 && eh[4] == 2) {
@@ -538,12 +570,16 @@ void salivo_panic_trace(void) {
 void salivo_fatal_init(void) {}
 #elif defined(_WIN32)
 #include <windows.h>
+/* Ends this process with code 134 (exempt under --deny process, see shim_bt_wanted) */
+static __attribute__((noinline)) void shim_overflow_exit(void) {
+    TerminateProcess(GetCurrentProcess(), 134);
+}
 static LONG WINAPI shim_overflow_handler(EXCEPTION_POINTERS* ep) {
     if (ep->ExceptionRecord->ExceptionCode == EXCEPTION_STACK_OVERFLOW) {
         static const char msg[] = "fatal runtime error: stack overflow\n";
         DWORD w;
         WriteFile(GetStdHandle(STD_ERROR_HANDLE), msg, (DWORD)(sizeof msg - 1), &w, NULL);
-        TerminateProcess(GetCurrentProcess(), 134);
+        shim_overflow_exit();
     }
     return EXCEPTION_CONTINUE_SEARCH;
 }

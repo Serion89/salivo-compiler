@@ -1,5 +1,6 @@
 import argparse
 import json
+import re
 import subprocess
 import sys
 import tempfile
@@ -7,7 +8,8 @@ from pathlib import Path
 
 
 def norm(data: bytes) -> bytes:
-    return data.replace(b"\r\n", b"\n")
+    # --version: the port prints the release version, the Rust tool its own 1.0
+    return re.sub(rb"\Asalivolint \d\S*\s*\Z", b"salivolint <version>\n", data.replace(b"\r\n", b"\n"))
 
 
 def run_exe(exe: Path, args: list[str], cwd: Path, stdin_bytes: bytes | None = None):

@@ -1081,7 +1081,8 @@ pub func resolveStructTypeForInstruction(
         if (i >= 0) {
             let cand = get<SsaInstruction>(instructions, i);
             if (cand.id == base_id) {
-                if (cand.callee != "" && findStructDef(struct_defs, cand.callee) >= 0) {
+                // the callee of a field read is the type of the object it reads, not of the field
+                if (cand.opcode != "get_field" && cand.callee != "" && findStructDef(struct_defs, cand.callee) >= 0) {
                     return cand.callee;
                 }
                 if (cand.type_name != "" && findStructDef(struct_defs, cand.type_name) >= 0) {
@@ -2198,6 +2199,11 @@ pub func emitInstruction(inst: SsaInstruction, ret_type: string, fn_base_id: int
             "  %gf_" + id_str + " = getelementptr inbounds i8, ptr %gf_p_" + id_str + ", i64 " + off_str + "\n";
         if (inst.op3 == 0 - 1) {
             // A nested struct read out of its holder is a copy (markNestedFieldOps)
+            let from = zeroPayloadIr(inst, inst.nest_ty, "%gf_h_" + id_str, struct_defs, drop_types);
+            if (from != "") {
+                return gf_ir + "  %gf_h_" + id_str + " = load i64, ptr %gf_" + id_str + "\n  %gf_n_" + id_str + from +
+                    "  %v_" + id_str + " = call i64 @" + nestedCloneName(inst.nest_ty) + "(i64 %gf_n_" + id_str + ")\n";
+            }
             return gf_ir + "  %gf_h_" + id_str + " = load i64, ptr %gf_" + id_str + "\n" +
                 "  %v_" + id_str + " = call i64 @" + nestedCloneName(inst.nest_ty) + "(i64 %gf_h_" + id_str + ")\n";
         }
@@ -2216,6 +2222,10 @@ pub func emitInstruction(inst: SsaInstruction, ret_type: string, fn_base_id: int
             // the reader takes the value over (a returned result built from a local's field): clear the slot so
             // the holder's destructor leaves it alone
             moved_out = "  store i64 0, ptr %gf_" + id_str + "\n";
+        }
+        let absent = zeroPayloadIr(inst, inst.type_name, "%gf_w_" + id_str, struct_defs, drop_types);
+        if (absent != "") {
+            return gf_ir + "  %gf_w_" + id_str + " = load i64, ptr %gf_" + id_str + "\n" + moved_out + "  %v_" + id_str + absent;
         }
         return gf_ir + "  %v_" + id_str + " = load " + f_llvm_ty + ", ptr %gf_" + id_str + "\n" + moved_out;
     }
@@ -2691,6 +2701,7 @@ pub func getRuntimeHeader(is_windows: bool, target_triple: string) -> string {
     if (wasm) {
         // no runtime modules on wasm32: the freestanding C runtime provides the float formatter and parser
         ir = ir + "declare i64 @salivo_fmt_f64_into(i64, i64, i64)\ndeclare i64 @salivo_fmt_parse_f64(i64)\ndeclare double @salivo_fmt_parse_f64d(i64)\n";
+        ir = ir + "declare i64 @salivo_wasm_std_block(i64)\ndeclare void @salivo_wasm_std_release(i64)\n";
     }
 
     // Fatal-error exits use _Exit: exit() would run CRT teardown while async worker threads still run
@@ -2712,8 +2723,11 @@ pub func getRuntimeHeader(is_windows: bool, target_triple: string) -> string {
     ir = ir + "declare i32 @remove(ptr)\n";
     ir = ir + "declare i32 @strcmp(ptr, ptr)\n";
 
+    // File names: UTF-8. The Windows C runtime reads a narrow name in the ANSI code page, so there the runtime modules
+    // (std/runtime/cfilewin.sal, envwin.sal, rooted in runtimeRoots) make the wide calls.
     if (is_windows) {
-        ir = ir + "declare i32 @_access(ptr, i32)\n\n";
+        ir = ir + "define ptr @salivo_fopen(ptr %p, ptr %m) {\nentry:\n  %pi = ptrtoint ptr %p to i64\n  %mi = ptrtoint ptr %m to i64\n  %f = call i64 @salivo_cfile_os_fopen(i64 %pi, i64 %mi)\n  %r = inttoptr i64 %f to ptr\n  ret ptr %r\n}\n\n";
+        ir = ir + "define i32 @salivo_fremove(ptr %p) {\nentry:\n  %pi = ptrtoint ptr %p to i64\n  %v = call i64 @salivo_cfile_os_remove(i64 %pi)\n  %r = trunc i64 %v to i32\n  ret i32 %r\n}\n\n";
     } else {
         ir = ir + "declare i32 @access(ptr, i32)\n\n";
     }
@@ -2993,7 +3007,11 @@ pub func getRuntimeHeader(is_windows: bool, target_triple: string) -> string {
     ir = ir + "  %usr = load ptr, ptr %p_usr\n";
     ir = ir + "  %usr_ok = icmp eq ptr %usr, %p\n";
     ir = ir + "  %both = and i1 %mg_ok, %usr_ok\n";
-    ir = ir + "  %res = zext i1 %both to i64\n";
+    if (wasm) {
+        ir = ir + "  br i1 %both, label %yes, label %std\nstd:\n  %res = call i64 @salivo_wasm_std_block(i64 %a)\n";
+    } else {
+        ir = ir + "  %res = zext i1 %both to i64\n";
+    }
     ir = ir + "  ret i64 %res\n";
     ir = ir + "no:\n";
     ir = ir + "  ret i64 0\n";
@@ -3050,7 +3068,21 @@ pub func getRuntimeHeader(is_windows: bool, target_triple: string) -> string {
     ir = ir + "  %usr = load ptr, ptr %p_usr\n";
     ir = ir + "  %usr_ok = icmp eq ptr %usr, %p\n";
     ir = ir + "  %valid = and i1 %mg_ok, %usr_ok\n";
-    ir = ir + "  br i1 %valid, label %do_free_hdr, label %done\n";
+    if (wasm) {
+        ir = ir + "  br i1 %valid, label %do_free_hdr, label %rt_chk\n";
+        ir = ir + "rt_chk:\n  call void @salivo_wasm_std_release(i64 %p_int)\n  ret void\n";
+    } else {
+        // a block of the runtime module allocator (std/runtime/alloc.sal), such as the bytes of a std String
+        ir = ir + "  br i1 %valid, label %do_free_hdr, label %rt_chk\n";
+        ir = ir + "rt_chk:\n";
+        ir = ir + "  %mg_rt = icmp eq i64 %mg, 5999160056498572613\n";
+        ir = ir + "  %rt_ok = and i1 %mg_rt, %usr_ok\n";
+        ir = ir + "  br i1 %rt_ok, label %rt_free, label %done\n";
+        ir = ir + "rt_free:\n";
+        if (heap_poison) { ir = ir + "  call void @llvm.memset.p0.i64(ptr %p, i8 -35, i64 %size, i1 false)\n  store i64 0, ptr %p_mg\n  ret void\nrt_free_off:\n"; }
+        ir = ir + "  call void @salivo_crt_salivo_deallocate(i64 %p_int, i64 %size, i64 %align)\n";
+        ir = ir + "  ret void\n";
+    }
     ir = ir + "do_free_hdr:\n";
     ir = ir + "  store i64 0, ptr %p_mg\n";
     ir = ir + "  %p_raw = getelementptr inbounds %SalivoMemHeader, ptr %hdr, i32 0, i32 0\n";
@@ -3330,7 +3362,12 @@ pub func getRuntimeHeader(is_windows: bool, target_triple: string) -> string {
     ir = ir + "  %key_null = icmp eq ptr %p_key, null\n";
     ir = ir + "  br i1 %key_null, label %ret_def, label %do_get\n";
     ir = ir + "do_get:\n";
-    ir = ir + "  %val = call ptr @getenv(ptr %p_key)\n";
+    if (is_windows) {
+        ir = ir + "  %val_int = call i64 @salivo_env_os_getenv(i64 %key_int)\n";
+        ir = ir + "  %val = inttoptr i64 %val_int to ptr\n";
+    } else {
+        ir = ir + "  %val = call ptr @getenv(ptr %p_key)\n";
+    }
     ir = ir + "  %is_null = icmp eq ptr %val, null\n";
     ir = ir + "  %res = select i1 %is_null, ptr %p_def, ptr %val\n";
     ir = ir + "  %res_int = ptrtoint ptr %res to i64\n";
@@ -4473,8 +4510,14 @@ pub func getCoreAndIoRuntime(is_windows: bool) -> string {
     ir = ir + "}\n\n";
 
     // Authentic Standard Library Primitives (fs, io, crypto, process)
+    let mut sym_fopen = "@fopen";
+    let mut sym_remove = "@remove";
     if (is_windows) {
-        ir = ir + "define i64 @pathExists(i64 %path_int) {\nentry:\n  %p = inttoptr i64 %path_int to ptr\n  %cmp = icmp eq ptr %p, null\n  br i1 %cmp, label %not_found, label %check\ncheck:\n  %res = call i32 @_access(ptr %p, i32 0)\n  %eq = icmp eq i32 %res, 0\n  %z = zext i1 %eq to i64\n  ret i64 %z\nnot_found:\n  ret i64 0\n}\n\n";
+        sym_fopen = "@salivo_fopen";
+        sym_remove = "@salivo_fremove";
+    }
+    if (is_windows) {
+        ir = ir + "define i64 @pathExists(i64 %path_int) {\nentry:\n  %p = inttoptr i64 %path_int to ptr\n  %cmp = icmp eq ptr %p, null\n  br i1 %cmp, label %not_found, label %check\ncheck:\n  %res = call i64 @salivo_cfile_os_access(i64 %path_int)\n  %eq = icmp eq i64 %res, 0\n  %z = zext i1 %eq to i64\n  ret i64 %z\nnot_found:\n  ret i64 0\n}\n\n";
     } else {
         ir = ir + "define i64 @pathExists(i64 %path_int) {\nentry:\n  %p = inttoptr i64 %path_int to ptr\n  %cmp = icmp eq ptr %p, null\n  br i1 %cmp, label %not_found, label %check\ncheck:\n  %res = call i32 @access(ptr %p, i32 0)\n  %eq = icmp eq i32 %res, 0\n  %z = zext i1 %eq to i64\n  ret i64 %z\nnot_found:\n  ret i64 0\n}\n\n";
     }
@@ -4489,16 +4532,16 @@ pub func getCoreAndIoRuntime(is_windows: bool) -> string {
     ir = ir + "  %p2_dest = getelementptr inbounds i8, ptr %sep_ptr, i64 1\n  call void @llvm.memcpy.p0.p0.i64(ptr %p2_dest, ptr %p2_safe, i64 %l2, i1 false)\n  %null_slot = getelementptr inbounds i8, ptr %p2_dest, i64 %l2\n  store i8 0, ptr %null_slot\n  %res = ptrtoint ptr %buf to i64\n  ret i64 %res\n}\n\n";
     ir = ir + "define i64 @pathjoin(i64 %p1_int, i64 %p2_int) {\nentry:\n  %r = call i64 @pathJoin(i64 %p1_int, i64 %p2_int)\n  ret i64 %r\n}\n\n";
 
-    ir = ir + "define i64 @removeFile(i64 %path_int) {\nentry:\n  %p = inttoptr i64 %path_int to ptr\n  %cmp = icmp eq ptr %p, null\n  br i1 %cmp, label %done, label %do_rm\ndo_rm:\n  call i32 @remove(ptr %p)\n  br label %done\ndone:\n  ret i64 0\n}\n\n";
+    ir = ir + "define i64 @removeFile(i64 %path_int) {\nentry:\n  %p = inttoptr i64 %path_int to ptr\n  %cmp = icmp eq ptr %p, null\n  br i1 %cmp, label %done, label %do_rm\ndo_rm:\n  %r = call i32 " + sym_remove + "(ptr %p)\n  %ok = icmp eq i32 %r, 0\n  %v = select i1 %ok, i64 0, i64 -1\n  ret i64 %v\ndone:\n  ret i64 -1\n}\n\n";
     ir = ir + "define i64 @removefile(i64 %path_int) {\nentry:\n  %r = call i64 @removeFile(i64 %path_int)\n  ret i64 %r\n}\n\n";
 
     // Files that report no size (/proc, /sys, pipes) are counted in a first pass, then read
-    ir = ir + "define i64 @readStr(i64 %path_int) {\nentry:\n  %tmp = alloca i8, i64 4096\n  %p = inttoptr i64 %path_int to ptr\n  %res_obj = call ptr @salivo_alloc(i64 24, i64 8)\n  %p_val = getelementptr inbounds i64, ptr %res_obj, i64 0\n  %p_err = getelementptr inbounds i64, ptr %res_obj, i64 1\n  %p_ok = getelementptr inbounds i64, ptr %res_obj, i64 2\n  %is_null = icmp eq ptr %p, null\n  br i1 %is_null, label %err_case, label %check_len\ncheck_len:\n  %slen = call i64 @strlen(ptr %p)\n  %is_empty = icmp eq i64 %slen, 0\n  br i1 %is_empty, label %err_case, label %do_open\ndo_open:\n  %f = call ptr @fopen(ptr %p, ptr @.str_mode_rb)\n  %f_null = icmp eq ptr %f, null\n  br i1 %f_null, label %err_case, label %read_file\nread_file:\n  call i32 @fseek(ptr %f, i64 0, i32 2)\n  %sz0 = call i64 @ftell(ptr %f)\n  call i32 @fseek(ptr %f, i64 0, i32 0)\n  %known = icmp sgt i64 %sz0, 0\n  br i1 %known, label %have_size, label %count_loop\ncount_loop:\n  %acc = phi i64 [ 0, %read_file ], [ %acc2, %count_loop ]\n  %got = call i64 @fread(ptr %tmp, i64 1, i64 4096, ptr %f)\n  %acc2 = add i64 %acc, %got\n  %more = icmp ne i64 %got, 0\n  br i1 %more, label %count_loop, label %count_done\ncount_done:\n  call i32 @fseek(ptr %f, i64 0, i32 0)\n  br label %have_size\nhave_size:\n  %sz = phi i64 [ %sz0, %read_file ], [ %acc2, %count_done ]\n  %buf_sz = add i64 %sz, 1\n  %buf = call ptr @salivo_alloc(i64 %buf_sz, i64 1)\n  %nread = call i64 @fread(ptr %buf, i64 1, i64 %sz, ptr %f)\n  call i32 @fclose(ptr %f)\n  %null_slot = getelementptr inbounds i8, ptr %buf, i64 %nread\n  store i8 0, ptr %null_slot\n  %buf_int = ptrtoint ptr %buf to i64\n  store i64 %buf_int, ptr %p_val\n  store i64 0, ptr %p_err\n  store i64 1, ptr %p_ok\n  %res_int = ptrtoint ptr %res_obj to i64\n  ret i64 %res_int\nerr_case:\n  %ioe = call i64 @salivo_ioerr_new(i64 0, ptr @.str_ioerr_open)\n  store i64 0, ptr %p_val\n  store i64 %ioe, ptr %p_err\n  store i64 0, ptr %p_ok\n  %res_err_int = ptrtoint ptr %res_obj to i64\n  ret i64 %res_err_int\n}\n\n";
+    ir = ir + "define i64 @readStr(i64 %path_int) {\nentry:\n  %tmp = alloca i8, i64 4096\n  %p = inttoptr i64 %path_int to ptr\n  %res_obj = call ptr @salivo_alloc(i64 24, i64 8)\n  %p_val = getelementptr inbounds i64, ptr %res_obj, i64 0\n  %p_err = getelementptr inbounds i64, ptr %res_obj, i64 1\n  %p_ok = getelementptr inbounds i64, ptr %res_obj, i64 2\n  %is_null = icmp eq ptr %p, null\n  br i1 %is_null, label %err_case, label %check_len\ncheck_len:\n  %slen = call i64 @strlen(ptr %p)\n  %is_empty = icmp eq i64 %slen, 0\n  br i1 %is_empty, label %err_case, label %do_open\ndo_open:\n  %f = call ptr " + sym_fopen + "(ptr %p, ptr @.str_mode_rb)\n  %f_null = icmp eq ptr %f, null\n  br i1 %f_null, label %err_case, label %read_file\nread_file:\n  call i32 @fseek(ptr %f, i64 0, i32 2)\n  %sz0 = call i64 @ftell(ptr %f)\n  call i32 @fseek(ptr %f, i64 0, i32 0)\n  %known = icmp sgt i64 %sz0, 0\n  br i1 %known, label %have_size, label %count_loop\ncount_loop:\n  %acc = phi i64 [ 0, %read_file ], [ %acc2, %count_loop ]\n  %got = call i64 @fread(ptr %tmp, i64 1, i64 4096, ptr %f)\n  %acc2 = add i64 %acc, %got\n  %more = icmp ne i64 %got, 0\n  br i1 %more, label %count_loop, label %count_done\ncount_done:\n  call i32 @fseek(ptr %f, i64 0, i32 0)\n  br label %have_size\nhave_size:\n  %sz = phi i64 [ %sz0, %read_file ], [ %acc2, %count_done ]\n  %buf_sz = add i64 %sz, 1\n  %buf = call ptr @salivo_alloc(i64 %buf_sz, i64 1)\n  %nread = call i64 @fread(ptr %buf, i64 1, i64 %sz, ptr %f)\n  call i32 @fclose(ptr %f)\n  %null_slot = getelementptr inbounds i8, ptr %buf, i64 %nread\n  store i8 0, ptr %null_slot\n  %buf_int = ptrtoint ptr %buf to i64\n  store i64 %buf_int, ptr %p_val\n  store i64 0, ptr %p_err\n  store i64 1, ptr %p_ok\n  %res_int = ptrtoint ptr %res_obj to i64\n  ret i64 %res_int\nerr_case:\n  %ioe = call i64 @salivo_ioerr_new(i64 0, ptr @.str_ioerr_open)\n  store i64 0, ptr %p_val\n  store i64 %ioe, ptr %p_err\n  store i64 0, ptr %p_ok\n  %res_err_int = ptrtoint ptr %res_obj to i64\n  ret i64 %res_err_int\n}\n\n";
     ir = ir + "define i64 @readstr(i64 %path_int) {\nentry:\n  %r = call i64 @readStr(i64 %path_int)\n  ret i64 %r\n}\n\n";
 
-    ir = ir + "define i64 @writeStr(i64 %path_int, i64 %content_int) {\nentry:\n  %p = inttoptr i64 %path_int to ptr\n  %c = inttoptr i64 %content_int to ptr\n  %res_obj = call ptr @salivo_alloc(i64 24, i64 8)\n  %p_val = getelementptr inbounds i64, ptr %res_obj, i64 0\n  %p_err = getelementptr inbounds i64, ptr %res_obj, i64 1\n  %p_ok = getelementptr inbounds i64, ptr %res_obj, i64 2\n  %is_p_null = icmp eq ptr %p, null\n  %is_c_null = icmp eq ptr %c, null\n  %any_null = or i1 %is_p_null, %is_c_null\n  br i1 %any_null, label %err_case, label %do_open\ndo_open:\n  %f = call ptr @fopen(ptr %p, ptr @.str_mode_wb)\n  %is_null = icmp eq ptr %f, null\n  br i1 %is_null, label %err_case, label %do_write\ndo_write:\n  %clen = call i64 @strlen(ptr %c)\n  call i64 @fwrite(ptr %c, i64 1, i64 %clen, ptr %f)\n  call i32 @fclose(ptr %f)\n  store i64 1, ptr %p_val\n  store i64 0, ptr %p_err\n  store i64 1, ptr %p_ok\n  %res_int = ptrtoint ptr %res_obj to i64\n  ret i64 %res_int\nerr_case:\n  %ioe = call i64 @salivo_ioerr_new(i64 1, ptr @.str_ioerr_create)\n  store i64 0, ptr %p_val\n  store i64 %ioe, ptr %p_err\n  store i64 0, ptr %p_ok\n  %res_err_int = ptrtoint ptr %res_obj to i64\n  ret i64 %res_err_int\n}\n\n";
+    ir = ir + "define i64 @writeStr(i64 %path_int, i64 %content_int) {\nentry:\n  %p = inttoptr i64 %path_int to ptr\n  %c = inttoptr i64 %content_int to ptr\n  %res_obj = call ptr @salivo_alloc(i64 24, i64 8)\n  %p_val = getelementptr inbounds i64, ptr %res_obj, i64 0\n  %p_err = getelementptr inbounds i64, ptr %res_obj, i64 1\n  %p_ok = getelementptr inbounds i64, ptr %res_obj, i64 2\n  %is_p_null = icmp eq ptr %p, null\n  %is_c_null = icmp eq ptr %c, null\n  %any_null = or i1 %is_p_null, %is_c_null\n  br i1 %any_null, label %err_case, label %do_open\ndo_open:\n  %f = call ptr " + sym_fopen + "(ptr %p, ptr @.str_mode_wb)\n  %is_null = icmp eq ptr %f, null\n  br i1 %is_null, label %err_case, label %do_write\ndo_write:\n  %clen = call i64 @strlen(ptr %c)\n  call i64 @fwrite(ptr %c, i64 1, i64 %clen, ptr %f)\n  call i32 @fclose(ptr %f)\n  store i64 1, ptr %p_val\n  store i64 0, ptr %p_err\n  store i64 1, ptr %p_ok\n  %res_int = ptrtoint ptr %res_obj to i64\n  ret i64 %res_int\nerr_case:\n  %ioe = call i64 @salivo_ioerr_new(i64 1, ptr @.str_ioerr_create)\n  store i64 0, ptr %p_val\n  store i64 %ioe, ptr %p_err\n  store i64 0, ptr %p_ok\n  %res_err_int = ptrtoint ptr %res_obj to i64\n  ret i64 %res_err_int\n}\n\n";
     ir = ir + "define i64 @writestr(i64 %path_int, i64 %content_int) {\nentry:\n  %r = call i64 @writeStr(i64 %path_int, i64 %content_int)\n  ret i64 %r\n}\n\n";
-    ir = ir + "define i64 @appendStr(i64 %path_int, i64 %content_int) {\nentry:\n  %p = inttoptr i64 %path_int to ptr\n  %c = inttoptr i64 %content_int to ptr\n  %res_obj = call ptr @salivo_alloc(i64 24, i64 8)\n  %p_val = getelementptr inbounds i64, ptr %res_obj, i64 0\n  %p_err = getelementptr inbounds i64, ptr %res_obj, i64 1\n  %p_ok = getelementptr inbounds i64, ptr %res_obj, i64 2\n  %is_p_null = icmp eq ptr %p, null\n  %is_c_null = icmp eq ptr %c, null\n  %any_null = or i1 %is_p_null, %is_c_null\n  br i1 %any_null, label %err_case, label %do_open\ndo_open:\n  %f = call ptr @fopen(ptr %p, ptr @.str_mode_ab)\n  %is_null = icmp eq ptr %f, null\n  br i1 %is_null, label %err_case, label %do_write\ndo_write:\n  %clen = call i64 @strlen(ptr %c)\n  call i64 @fwrite(ptr %c, i64 1, i64 %clen, ptr %f)\n  call i32 @fclose(ptr %f)\n  store i64 1, ptr %p_val\n  store i64 0, ptr %p_err\n  store i64 1, ptr %p_ok\n  %res_int = ptrtoint ptr %res_obj to i64\n  ret i64 %res_int\nerr_case:\n  %ioe = call i64 @salivo_ioerr_new(i64 0, ptr @.str_ioerr_append)\n  store i64 0, ptr %p_val\n  store i64 %ioe, ptr %p_err\n  store i64 0, ptr %p_ok\n  %res_err_int = ptrtoint ptr %res_obj to i64\n  ret i64 %res_err_int\n}\n\n";
+    ir = ir + "define i64 @appendStr(i64 %path_int, i64 %content_int) {\nentry:\n  %p = inttoptr i64 %path_int to ptr\n  %c = inttoptr i64 %content_int to ptr\n  %res_obj = call ptr @salivo_alloc(i64 24, i64 8)\n  %p_val = getelementptr inbounds i64, ptr %res_obj, i64 0\n  %p_err = getelementptr inbounds i64, ptr %res_obj, i64 1\n  %p_ok = getelementptr inbounds i64, ptr %res_obj, i64 2\n  %is_p_null = icmp eq ptr %p, null\n  %is_c_null = icmp eq ptr %c, null\n  %any_null = or i1 %is_p_null, %is_c_null\n  br i1 %any_null, label %err_case, label %do_open\ndo_open:\n  %f = call ptr " + sym_fopen + "(ptr %p, ptr @.str_mode_ab)\n  %is_null = icmp eq ptr %f, null\n  br i1 %is_null, label %err_case, label %do_write\ndo_write:\n  %clen = call i64 @strlen(ptr %c)\n  call i64 @fwrite(ptr %c, i64 1, i64 %clen, ptr %f)\n  call i32 @fclose(ptr %f)\n  store i64 1, ptr %p_val\n  store i64 0, ptr %p_err\n  store i64 1, ptr %p_ok\n  %res_int = ptrtoint ptr %res_obj to i64\n  ret i64 %res_int\nerr_case:\n  %ioe = call i64 @salivo_ioerr_new(i64 0, ptr @.str_ioerr_append)\n  store i64 0, ptr %p_val\n  store i64 %ioe, ptr %p_err\n  store i64 0, ptr %p_ok\n  %res_err_int = ptrtoint ptr %res_obj to i64\n  ret i64 %res_err_int\n}\n\n";
     ir = ir + "define i64 @appendstr(i64 %path_int, i64 %content_int) {\nentry:\n  %r = call i64 @appendStr(i64 %path_int, i64 %content_int)\n  ret i64 %r\n}\n\n";
 
     // salivo_crypto_sha256_str is declared by emitRuntimeIntrinsicDeclares unless a runtime module defines it (std/runtime/crypto.sal)
@@ -4512,7 +4555,7 @@ pub func getCoreAndIoRuntime(is_windows: bool) -> string {
     ir = ir + "define i64 @slice(i64 %s_int, i64 %start0, i64 %end0) {\nentry:\n  %p = inttoptr i64 %s_int to ptr\n  %is_null = icmp eq ptr %p, null\n  br i1 %is_null, label %ret_empty, label %do_slice\nret_empty:\n  %r_empty = ptrtoint ptr @.str_empty to i64\n  ret i64 %r_empty\ndo_slice:\n  %slen = call i64 @strlen(ptr %p)\n  %sneg = icmp slt i64 %start0, 0\n  %sa = select i1 %sneg, i64 0, i64 %start0\n  %sbig = icmp sgt i64 %sa, %slen\n  %start = select i1 %sbig, i64 %slen, i64 %sa\n  %eneg = icmp slt i64 %end0, 0\n  %ea = select i1 %eneg, i64 0, i64 %end0\n  %ebig = icmp sgt i64 %ea, %slen\n  %end = select i1 %ebig, i64 %slen, i64 %ea\n  %sub_len = sub i64 %end, %start\n  %cmp_neg = icmp sle i64 %sub_len, 0\n  br i1 %cmp_neg, label %ret_empty, label %alloc_sub\nalloc_sub:\n  %p_sub = getelementptr inbounds i8, ptr %p, i64 %start\n  %alloc_sz = add i64 %sub_len, 1\n  %buf = call ptr @salivo_str_alloc(i64 %alloc_sz)\n  call void @llvm.memcpy.p0.p0.i64(ptr %buf, ptr %p_sub, i64 %sub_len, i1 false)\n  %null_slot = getelementptr inbounds i8, ptr %buf, i64 %sub_len\n  store i8 0, ptr %null_slot\n  %res = ptrtoint ptr %buf to i64\n  ret i64 %res\n}\n\n";
 
     // Not @open and @close: on a static link those would capture the C runtime's libc calls
-    ir = ir + "define i64 @salivo_file_open(i64 %path_int, i64 %mode_int) {\nentry:\n  %p = inttoptr i64 %path_int to ptr\n  %m = inttoptr i64 %mode_int to ptr\n  %is_p_null = icmp eq ptr %p, null\n  %is_m_null = icmp eq ptr %m, null\n  %any_null = or i1 %is_p_null, %is_m_null\n  br i1 %any_null, label %ret_zero, label %do_open\ndo_open:\n  %f = call ptr @fopen(ptr %p, ptr %m)\n  %r = ptrtoint ptr %f to i64\n  ret i64 %r\nret_zero:\n  ret i64 0\n}\n\n";
+    ir = ir + "define i64 @salivo_file_open(i64 %path_int, i64 %mode_int) {\nentry:\n  %p = inttoptr i64 %path_int to ptr\n  %m = inttoptr i64 %mode_int to ptr\n  %is_p_null = icmp eq ptr %p, null\n  %is_m_null = icmp eq ptr %m, null\n  %any_null = or i1 %is_p_null, %is_m_null\n  br i1 %any_null, label %ret_zero, label %do_open\ndo_open:\n  %f = call ptr " + sym_fopen + "(ptr %p, ptr %m)\n  %r = ptrtoint ptr %f to i64\n  ret i64 %r\nret_zero:\n  ret i64 0\n}\n\n";
     ir = ir + "define void @salivo_file_close(i64 %handle_int) {\nentry:\n  %f = inttoptr i64 %handle_int to ptr\n  %cmp = icmp eq ptr %f, null\n  br i1 %cmp, label %done, label %do_close\ndo_close:\n  call i32 @fclose(ptr %f)\n  br label %done\ndone:\n  ret void\n}\n\n";
     ir = ir + "define i64 @meta(i64 %handle_int) {\nentry:\n  %f = inttoptr i64 %handle_int to ptr\n  %res = call ptr @salivo_alloc(i64 16, i64 8)\n  %is_null = icmp eq ptr %f, null\n  br i1 %is_null, label %ret_zero, label %calc_sz\ncalc_sz:\n  call i32 @fseek(ptr %f, i64 0, i32 2)\n  %sz = call i64 @ftell(ptr %f)\n  call i32 @fseek(ptr %f, i64 0, i32 0)\n  store i64 %sz, ptr %res\n  %r = ptrtoint ptr %res to i64\n  ret i64 %r\nret_zero:\n  store i64 0, ptr %res\n  %r_zero = ptrtoint ptr %res to i64\n  ret i64 %r_zero\n}\n\n";
 
@@ -5325,6 +5368,10 @@ pub func emitRuntimeIntrinsicDeclares(ssa: SsaProgram) -> string {
     if (!has<string, int>(declared, "salivo_map_index_remove")) {
         ir = ir + "declare void @salivo_map_index_remove(i64, i64)\n";
     }
+    // salivo_deallocate (getRuntimeHeader) gives the runtime allocator its blocks back; on macOS that allocator is C
+    if (!targetIsWasm32() && !has<string, int>(declared, "salivo_crt_salivo_deallocate")) {
+        ir = ir + "declare void @salivo_crt_salivo_deallocate(i64, i64, i64)\n";
+    }
     return ir;
 }
 
@@ -5488,6 +5535,9 @@ pub func emitLlvmIrToFile(ssa_in: SsaProgram, struct_defs: Vec<StructDef>, drop_
         phi_node_count: ssa_prog.phi_node_count,
         optimized_dce_count: ssa_prog.optimized_dce_count,
     };
+    // one slot per struct definition and one for strings, made here: the arenas below free what is allocated in them
+    let mut zero_need = vecNew<int>();
+    for (let mut zi = 0; zi <= veclen<StructDef>(struct_defs); zi = zi + 1) { zero_need = push<int>(zero_need, 0); }
     // Emit user-defined auxiliary functions with dynamic typed parameter ABI and expanded opcodes
     let dump_fn = env("SALIVO_DUMP_SSA", "");
     let trace = env("SALIVO_TRACE", "") != "";
@@ -5511,6 +5561,7 @@ pub func emitLlvmIrToFile(ssa_in: SsaProgram, struct_defs: Vec<StructDef>, drop_
         if (ssa_fn.name != "main" && ssa_fn.name != "init" && ssa_fn.name != "" && ssa_fn.name != "strConcat" && ssa_fn.name != "env") {
             if (trace) { outln("TRACE " + ssa_fn.name + " n=" + intToStr(veclen<SsaInstruction>(ssa_fn.instructions)) + " live=" + intToStr(activeAllocations())); }
             let fn_insts = normalizeFieldAccessTypes(ssa_fn.instructions, ssa_prog.functions, ssa_fn.param_names, ssa_fn.param_types, struct_defs, plain_facts.fn_index);
+            noteZeroPayloads(zero_need, fn_insts, struct_defs);
             backend_errors = backend_errors + validateFunctionTypes(ssa_fn.name, ssa_fn.return_type, fn_insts, ssa_prog.functions, ssa_fn.param_names, ssa_fn.param_types);
             let fn_header = buildFunctionHeader(ssa_fn.name, ssa_fn.return_type, ssa_fn.param_names, ssa_fn.param_types, fn_insts);
             if (fn_header == "") {
@@ -5650,6 +5701,7 @@ pub func emitLlvmIrToFile(ssa_in: SsaProgram, struct_defs: Vec<StructDef>, drop_
     let empty_main_params = vecNew<string>();
     let empty_main_param_types = vecNew<string>();
     main_insts = normalizeFieldAccessTypes(main_insts, ssa_prog.functions, empty_main_params, empty_main_param_types, struct_defs, plain_facts.fn_index);
+    noteZeroPayloads(zero_need, main_insts, struct_defs);
     backend_errors = backend_errors + validateFunctionTypes("main", "int", main_insts, ssa_prog.functions, empty_main_params, empty_main_param_types);
     let main_slots = emitFunctionSlots(main_insts, empty_main_params, empty_main_param_types);
     let main_use_counts = buildValueUseCounts(main_insts);
@@ -5746,6 +5798,7 @@ pub func emitLlvmIrToFile(ssa_in: SsaProgram, struct_defs: Vec<StructDef>, drop_
     if (dbg_on) {
         beIrOut(llf, dbgModuleMetadata(is_windows));
     }
+    beIrOut(llf, emitZeroPayloads(zero_need, struct_defs, drop_types));
     arenaReset(main_arena);
     rtcfileclose(llf);
 
@@ -6737,7 +6790,11 @@ pub func discardedElementTypes(inst: SsaInstruction, instructions: Vec<SsaInstru
             let mut i = 0;
             while (i < n) {
                 let src = get<SsaInstruction>(instructions, i);
-                if (src.id == val_id && src.type_name != "") {
+                if (src.id == val_id && src.type_name == "assign" && src.op1 > 0 && src.op1 < src.id) {
+                    // A read after `m = put(m, ..)`: its reaching definition has the type
+                    val_id = src.op1;
+                    i = 0 - 1;
+                } else if (src.id == val_id && src.type_name != "") {
                     res = push<string>(res, src.type_name);
                 } else if (src.id > val_id) {
                     i = n;
@@ -7267,6 +7324,101 @@ pub func emitNestedStructHelpers(struct_defs: Vec<StructDef>, drop_types: HashMa
         "grow_check:\n  %cur = call i64 @veclen(i64 %vec)\n  %need = icmp slt i64 %cur, %n\n  br i1 %need, label %grow, label %done\n" +
         "grow:\n  %c = call i64 @salivo_str_clone(i64 %fill)\n  %g = call i64 @push(i64 %vec, i64 %c)\n  br label %grow_check\n" +
         "done:\n  ret i64 %vec\n}\n\n";
+    return ir;
+}
+
+/// Index of the struct definition (Option and Result included) whose zero value stands in for the payload that a
+/// Result or Option does not have (`.error` of an ok, `.value` of an err or none); the count of definitions for a
+/// string; -1 for a type that needs none. Such a slot holds null: reading a field of it crashed, and a string was
+/// not equal to "".
+func zeroPayloadDef(inst: SsaInstruction, ty: string, struct_defs: Vec<StructDef>) -> int {
+    if (inst.opcode != "get_field" || (inst.str_val != "value" && inst.str_val != "error")) { return 0 - 1; }
+    let t = canonicalTypeName(ty);
+    if (isOwnedTextType(t)) { return veclen<StructDef>(struct_defs); }
+    if (isShellResultType(t)) { return findStructDef(struct_defs, slice(t, 0, 6)); }
+    return findStructDef(struct_defs, t);
+}
+
+/// " = call ...\n" giving the payload handle h, or the zero value when h is null; "" when the type needs none.
+/// A borrowed read gets a static object. A read that moves the payload out gets a new object, which the reader
+/// frees; a type with a user `impl Drop` stays null there, since its drop must not run on an object nobody made.
+func zeroPayloadIr(inst: SsaInstruction, ty: string, h: string, struct_defs: Vec<StructDef>, drop_types: HashMap<string, int>) -> string {
+    let d = zeroPayloadDef(inst, ty, struct_defs);
+    if (d < 0) { return ""; }
+    if (d == veclen<StructDef>(struct_defs)) { return " = call i64 @__salivo_zero_string(i64 " + h + ")\n"; }
+    let name = get<StructDef>(struct_defs, d).name;
+    if (inst.nest_ty != "move") { return " = call i64 @__salivo_zero_" + mangleTypeForSymbol(name) + "(i64 " + h + ")\n"; }
+    if (resolveDropPlan(name, drop_types, struct_defs).user_drop_fn != "") { return ""; }
+    return " = call i64 @__salivo_znew_" + mangleTypeForSymbol(name) + "(i64 " + h + ")\n";
+}
+
+/// Records in need (one slot per struct definition, one for strings) the zero values the reads of insts use
+func noteZeroPayloads(need: Vec<int>, insts: Vec<SsaInstruction>, struct_defs: Vec<StructDef>) {
+    for (let mut i = 0; i < veclen<SsaInstruction>(insts); i = i + 1) {
+        let it = get<SsaInstruction>(insts, i);
+        if (it.opcode != "get_field" || (it.str_val != "value" && it.str_val != "error")) { continue; }
+        let mut ty = it.type_name;
+        if (it.op3 == 0 - 1) { ty = it.nest_ty; }
+        let d = zeroPayloadDef(it, ty, struct_defs);
+        if (d >= 0) { set<int>(need, d, 1); }
+    }
+}
+
+/// The functions zeroPayloadIr calls, for the definitions in need and the structs nested in them
+func emitZeroPayloads(need: Vec<int>, struct_defs: Vec<StructDef>, drop_types: HashMap<string, int>) -> string {
+    let mut ir = "";
+    let mut todo = vecNew<int>();
+    let mut seen = mapNew<string, int>();
+    let empty = "ptrtoint (ptr @.str_empty to i64)";
+    if (get<int>(need, veclen<StructDef>(struct_defs)) != 0) {
+        ir = "define i64 @__salivo_zero_string(i64 %h) {\nentry:\n  %e = add i64 " + empty + ", 0\n  %z = icmp eq i64 %h, 0\n" +
+            "  %r = select i1 %z, i64 %e, i64 %h\n  ret i64 %r\n}\n\n";
+    }
+    for (let mut i = 0; i < veclen<StructDef>(struct_defs); i = i + 1) {
+        if (get<int>(need, i) != 0) { todo = push<int>(todo, i); }
+    }
+    for (let mut q = 0; q < veclen<int>(todo); q = q + 1) {
+        let sd = get<StructDef>(struct_defs, get<int>(todo, q));
+        let sym = mangleTypeForSymbol(sd.name);
+        if (has<string, int>(seen, sym)) { continue; }
+        seen = put<string, int>(seen, sym, 1);
+        let mut statics = "";
+        let mut news = "";
+        if (sd.name != "Option" && sd.name != "Result") {
+            for (let mut f = 0; f < veclen<FieldDef>(sd.fields); f = f + 1) {
+                let fd = get<FieldDef>(sd.fields, f);
+                let ft = canonicalTypeName(fd.type_name);
+                if (isOwnedTextType(ft)) {
+                    let k = intToStr(f);
+                    let text = "  %f" + k + " = getelementptr inbounds i8, ptr %p, i64 " + intToStr(fd.offset_bytes) + "\n  %n" + k + " = add i64 " + empty + ", 0\n  store i64 %n" + k + ", ptr %f" + k + "\n";
+                    statics = statics + text;
+                    news = news + text;
+                    continue;
+                }
+                let mut nd = findStructDef(struct_defs, ft);
+                if (isShellResultType(ft)) { nd = findStructDef(struct_defs, slice(ft, 0, 6)); }
+                if (nd < 0) { continue; }
+                todo = push<int>(todo, nd);
+                let nsym = mangleTypeForSymbol(get<StructDef>(struct_defs, nd).name);
+                let k = intToStr(f);
+                let at = "  %f" + k + " = getelementptr inbounds i8, ptr %p, i64 " + intToStr(fd.offset_bytes) + "\n";
+                statics = statics + at + "  %n" + k + " = call i64 @__salivo_zero_" + nsym + "(i64 0)\n  store i64 %n" + k + ", ptr %f" + k + "\n";
+                if (resolveDropPlan(ft, drop_types, struct_defs).user_drop_fn == "") {
+                    news = news + at + "  %n" + k + " = call i64 @__salivo_znew_" + nsym + "(i64 0)\n  store i64 %n" + k + ", ptr %f" + k + "\n";
+                }
+            }
+        }
+        let mut words = (sd.total_size + 7) / 8;
+        if (words < 1) { words = 1; }
+        let head = "(i64 %h) {\nentry:\n  %z = icmp eq i64 %h, 0\n  br i1 %z, label %none, label %has\nhas:\n  ret i64 %h\nnone:\n";
+        let tail = "  %r = ptrtoint ptr %p to i64\n  ret i64 %r\n}\n\n";
+        // word 1 is the tag of a shared object with a million owners (emitShareHelpers): sharing the static object
+        // changes the count, never frees it
+        ir = ir + "@__salivo_zval_" + sym + " = internal global { i64, i64, [" + intToStr(words) + " x i64] } { i64 0, i64 6491925573230974528, [" + intToStr(words) + " x i64] zeroinitializer }, align 16\n" +
+            "define i64 @__salivo_zero_" + sym + head + "  %p = getelementptr inbounds i8, ptr @__salivo_zval_" + sym + ", i64 16\n" + statics + tail +
+            "define i64 @__salivo_znew_" + sym + head + "  %p = call ptr @salivo_alloc(i64 " + intToStr(sd.total_size) + ", i64 " + intToStr(sd.total_align) + ")\n" +
+            "  call void @llvm.memset.p0.i64(ptr %p, i8 0, i64 " + intToStr(sd.total_size) + ", i1 false)\n" + news + tail;
+    }
     return ir;
 }
 
@@ -8884,10 +9036,22 @@ func paramWritten(insts: Vec<SsaInstruction>, name: string) -> bool {
     return false;
 }
 
+/// Number of stores into the binding `name`
+func storeCount(insts: Vec<SsaInstruction>, name: string) -> int {
+    let mut count = 0;
+    for (let mut i = 0; i < veclen<SsaInstruction>(insts); i = i + 1) {
+        let it = get<SsaInstruction>(insts, i);
+        if (it.opcode == "store" && it.str_val == name) { count = count + 1; }
+    }
+    return count;
+}
+
 /// True when the value of instruction `start` (a string's address) is only used as an address: it flows through bindings,
 /// add/sub and checkedAdd, and every other use is a comparison or a read/copy of the bytes it points at. Any use that
 /// could keep the address (a return, a field, a stored struct, an unnamed store, another call) gives false.
-func addressOnlyRead(insts: Vec<SsaInstruction>, start: int) -> bool {
+/// `once`: also false when a binding the address flows through is stored more than once, so no read of it can come from
+/// an earlier round of a loop or from outside the scope of the string.
+func addressOnlyRead(insts: Vec<SsaInstruction>, start: int, once: bool) -> bool {
     let n = veclen<SsaInstruction>(insts);
     if (n == 0) { return false; }
     let base = get<SsaInstruction>(insts, 0).id;
@@ -8902,6 +9066,7 @@ func addressOnlyRead(insts: Vec<SsaInstruction>, start: int) -> bool {
             let inst = get<SsaInstruction>(insts, k);
             let op = inst.opcode;
             if (op == "store" && inst.str_val != "" && has<int, int>(dset, inst.op1) && !has<string, int>(names, inst.str_val)) {
+                if (once && storeCount(insts, inst.str_val) != 1) { return false; }
                 names = put<string, int>(names, inst.str_val + "", 1);
                 changed = true;
             } else if ((op == "var" || op == "phi") && has<string, int>(names, inst.callee) && !has<int, int>(dset, inst.id)) {
@@ -8939,7 +9104,9 @@ func addressOnlyRead(insts: Vec<SsaInstruction>, start: int) -> bool {
         if (uses && !has<int, int>(dset, inst.id)) {
             let c = stripDropSuffix(inst.callee);
             let ok = op == "icmp_eq" || op == "icmp_ne" || op == "icmp_slt" || op == "icmp_sgt" || op == "icmp_sle" || op == "icmp_sge" ||
-                (op == "call" && (c == "readbyte" || c == "readi64" || c == "move" || c == "mem__move" || c == "rtmemcopy" || c == "rtdeflate"));
+                (op == "call" && (c == "readbyte" || c == "readi64" || c == "rtbufstr" || c == "rtmemreadbyte" || c == "rtmemreadi64" || c == "move" || c == "mem__move" || c == "rtmemcopy" || c == "rtdeflate" ||
+                    // std.fsync: the system call reads the path and keeps nothing
+                    c == "salivo_fsync_x_sync_dir" || c == "salivo_fsync_x_mtime_ns"));
             // a store into a binding was taken into names above; any other store, return or field write keeps the address
             if (!ok && !(op == "store" && inst.str_val != "")) { return false; }
         }
@@ -9176,10 +9343,14 @@ pub func analyzePlainStructs(f: SsaFunction, insts: Vec<SsaInstruction>, fn_inde
                     }
                     let copied = (it.nest > 0 && it.nest != 9 && k == it.nest - 1) || (it.nest == 9 && k == 2) ||
                         (it.nest == 0 - 1 && k == 2 && nestedCallBase(it.callee) == "salivo_map_lookup_or");
-                    // A parameter's text address that is only read through (fromCString, fromStr) keeps nothing
-                    let addr_read = (callee == "strtoptr" || callee == "rtstrtoptr") && lookupOr<int, string>(read_of, v, "") != "" &&
-                        isParamName(f.param_names, lookupOr<int, string>(read_of, v, "")) &&
-                        !paramWritten(insts, lookupOr<int, string>(read_of, v, "")) && addressOnlyRead(insts, it.id);
+                    // The text address of a parameter or of a binding stored once keeps nothing when it is only read through
+                    // (fromCString, fromStr). The value itself stands for the binding it was stored in when the read of the
+                    // binding was forwarded
+                    let addr_of = lookupOr<int, string>(read_of, v, lookupOr<int, string>(store_to, v, ""));
+                    let addr_param = isParamName(f.param_names, addr_of);
+                    let addr_read = (callee == "strtoptr" || callee == "rtstrtoptr") && addr_of != "" &&
+                        ((addr_param && !paramWritten(insts, addr_of)) || (!addr_param && storeCount(insts, addr_of) == 1)) &&
+                        addressOnlyRead(insts, it.id, !addr_param);
                     if (copied || addr_read || (known && k < len(flags) && rtcharat(flags, k) == 110) || (reads_only && (is_str || has<int, string>(read_of, v)))) {
                         last_use = put<int, int>(last_use, v, i);
                     } else {
@@ -9411,7 +9582,8 @@ pub func analyzePlainStructs(f: SsaFunction, insts: Vec<SsaInstruction>, fn_inde
     let mut ret_frees = "";
     // A string result counts too: every return must hand back a fresh, unshared string (never a
     // literal, a parameter or a borrowed value), so the caller may free it after its last use
-    let mut returns_fresh = has_ret && (isPlainStructType(f.return_type, struct_defs, drop_types) || f.return_type == "string");
+    // (slicegetview__ functions hand out the stored object itself, to be written through)
+    let mut returns_fresh = has_ret && !startsWithType(f.name, "slicegetview__") && (isPlainStructType(f.return_type, struct_defs, drop_types) || f.return_type == "string");
     let mut temp_after = mapNew<int, string>();
     let mut ret_clones = mapNew<int, int>();
     i = 0;

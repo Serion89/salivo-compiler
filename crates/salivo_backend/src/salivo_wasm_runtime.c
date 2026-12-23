@@ -160,6 +160,7 @@ void free(void* p) {
     p = unredirect(p);
     Header* h = (Header*)p - 1;
     if (h->cls < 4 || h->cls > 31 || h->is_free) fatal("panic: invalid free\n");
+    h->prev = 0; /* no std block any more (std_mark) */
     uptr cls = h->cls;
     while (cls < 30) {
         uptr size = (uptr)1 << cls;
@@ -245,13 +246,35 @@ void* calloc(long long a, long long b) {
 /* salivo.std.mem (allocate / alloczero / deallocate / reallocate), with the native runtime's
  * contract: size <= 0 yields 0, reallocate of 0 allocates, reallocate to size <= 0 frees. Blocks
  * are 16-byte aligned; a larger power-of-two alignment over-allocates (malloc_aligned). */
+
+/* A block of std's allocator carries a mark in the header words that only free blocks use. The compiler's free
+ * (salivo_deallocate, backend.sal) gets every kind of pointer, a string constant too, and releases a block that is not
+ * its own only if it has the mark: the bytes of a std String. */
+#define STD_MARK 0x51B10C4Bu
+static long long std_mark(void* p, long long a) {
+    if (a <= 16) {
+        Header* h = (Header*)p - 1;
+        h->next = (uptr)p ^ STD_MARK;
+        h->prev = STD_MARK;
+    }
+    return (long long)(uptr)p;
+}
+long long salivo_wasm_std_block(long long p) {
+    if (!heap_base || p < (long long)heap_base + (long long)sizeof(Header) || p >= (long long)heap_top || (p & 15)) return 0;
+    Header* h = (Header*)(uptr)p - 1;
+    return h->prev == STD_MARK && h->next == ((uptr)p ^ STD_MARK) && !h->is_free;
+}
+void salivo_wasm_std_release(long long p) {
+    if (salivo_wasm_std_block(p)) free((void*)(uptr)p);
+}
 long long salivo_crt_salivo_alloc(long long n, long long a) {
-    return n <= 0 ? 0 : (long long)(uptr)malloc_aligned(n, a);
+    return n <= 0 ? 0 : std_mark(malloc_aligned(n, a), a);
 }
 long long salivo_crt_salivo_alloc_zeroed(long long n, long long a) {
     if (n <= 0) return 0;
     void* p = malloc_aligned(n, a);
-    return (long long)(uptr)memset(p, 0, (uptr)n);
+    memset(p, 0, (uptr)n);
+    return std_mark(p, a);
 }
 void salivo_crt_salivo_deallocate(long long p, long long n, long long a) {
     (void)n; (void)a;
@@ -260,7 +283,7 @@ void salivo_crt_salivo_deallocate(long long p, long long n, long long a) {
 long long salivo_crt_salivo_reallocate(long long p, long long old, long long n, long long a) {
     (void)old;
     if (n <= 0) { free((void*)(uptr)p); return 0; }
-    return (long long)(uptr)realloc_aligned((void*)(uptr)p, n, a);
+    return std_mark(realloc_aligned((void*)(uptr)p, n, a), a);
 }
 
 /* Single linear heap: the per-request heap hooks of the native runtime are not used on wasm32. */
@@ -551,6 +574,52 @@ int putchar(int c) {
     char b = (char)c;
     write_str(&b, 1);
     return c & 0xff;
+}
+
+/* ---- text from bytes: what salivo.std.text (sliceUnchecked, joinParts), json, csv and encoding build strings with.
+ * A buffer has its capacity in a 16-byte header, as in std/runtime/aiolife.sal. */
+extern char* salivo_str_alloc(long long n);
+
+void rtmemcopy(long long src, long long dst, long long n) {
+    if (n > 0) memcpy((void*)(uptr)dst, (const void*)(uptr)src, (uptr)n);
+}
+void rtmemmove(long long src, long long dst, long long n) {
+    if (src && dst && n > 0) memmove((void*)(uptr)dst, (const void*)(uptr)src, (uptr)n);
+}
+void rtmemfill(long long dst, long long val, long long n) {
+    if (dst && n > 0) memset((void*)(uptr)dst, (int)(val & 0xFF), (uptr)n);
+}
+long long salivo_buf_str(long long addr, long long n) {
+    if (!addr || n < 0) n = 0;
+    char* s = salivo_str_alloc(n + 1);
+    memcpy(s, (const void*)(uptr)addr, (uptr)n);
+    s[n] = 0;
+    return (long long)(uptr)s;
+}
+long long salivo_aio_buf_new(long long cap) {
+    if (cap <= 0 || cap > 1073741824) return -7;
+    long long* h = calloc(1, cap + 16);
+    h[0] = cap;
+    return (long long)(uptr)h + 16;
+}
+long long salivo_aio_buf_free(long long buf) {
+    if (buf <= 16) return -7;
+    free((void*)(uptr)(buf - 16));
+    return 0;
+}
+static int buf_has(long long buf, long long i) { return buf > 16 && i >= 0 && i < *(long long*)(uptr)(buf - 16); }
+long long salivo_aio_buf_get(long long buf, long long i) {
+    return buf_has(buf, i) ? ((unsigned char*)(uptr)buf)[i] : -7;
+}
+long long salivo_aio_buf_set(long long buf, long long i, long long v) {
+    if (!buf_has(buf, i) || v < 0 || v > 255) return -7;
+    ((unsigned char*)(uptr)buf)[i] = (unsigned char)v;
+    return 0;
+}
+long long salivo_aio_buf_str(long long buf, long long n) {
+    if (buf <= 16) n = 0;
+    else if (n > *(long long*)(uptr)(buf - 16)) n = *(long long*)(uptr)(buf - 16);
+    return salivo_buf_str(buf, n);
 }
 
 /* Indirect calls of Salivo function values (func(int) -> int, func(int, int) -> int): std map, filter,

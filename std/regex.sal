@@ -13,7 +13,7 @@ module salivo.std.regex;
 // SPDX-License-Identifier: Apache-2.0
 
 ><salivo.std.collections::{Vec, vecNew, push, get, set, veclen, insert, truncate};
-><salivo.std.text::{joinParts};
+><salivo.std.text::{joinParts, sliceUnchecked};
 
 // Instructions are 3 ints: opcode, a, b. Jump targets are relative to the instruction index, so a
 // fragment can be moved or copied without fixing it up.
@@ -541,22 +541,28 @@ func noMatch(text: string) -> ReMatch {
 
 func reFound(text: string, caps: Vec<int>) -> ReMatch {
     let s = get<int>(caps, 0);
-    return ReMatch { found: true, text: slice(text, s, get<int>(caps, 1)), base: s, spans: caps };
+    return ReMatch { found: true, text: sliceUnchecked(text, s, get<int>(caps, 1)), base: s, spans: caps };
 }
 
 /// Leftmost match at or after `start`
 pub func reSearchFrom(re: Regex, text: string, start: int) -> ReMatch {
-    return reSearchIn(re, text, len(text), start);
+    let n = len(text);
+    if (re.error != "" || start < 0 || start > n) { return noMatch(text); }
+    let bytes = visitedBytes(re, n, start);
+    let visited = rtalloczeroed(bytes, 8);
+    let m = reSearchIn(re, text, n, start, visited, start);
+    rtdeallocate(visited, bytes, 8);
+    return m;
 }
 
-// reSearchFrom with n = len(text) known: loops that search one text repeatedly pass it once
-// (`len` walks the whole string)
-func reSearchIn(re: Regex, text: string, n: int, start: int) -> ReMatch {
+func visitedBytes(re: Regex, n: int, base: int) -> int { return ninstr(re.code) * (n - base + 1) / 8 + 1; }
+
+// reSearchFrom with n = len(text) known (`len` walks the whole string) and the table of visited states given: loops that
+// search one text repeatedly pass both, so that a match costs its own length and not the rest of the text. The table is
+// zeroed, visitedBytes(re, n, base) long, and serves searches from ascending starts >= base.
+func reSearchIn(re: Regex, text: string, n: int, start: int, visited: int, base: int) -> ReMatch {
     if (re.error != "" || start < 0 || start > n) { return noMatch(text); }
-    let ni = ninstr(re.code);
-    let width = n - start + 1;
-    let bytes = ni * width / 8 + 1;
-    let visited = rtalloczeroed(bytes, 8);
+    let width = n - base + 1;
     let mut caps = vecNew<int>();
     let mut g = 0;
     while (g < (re.groups + 1) * 2) {
@@ -566,11 +572,19 @@ func reSearchIn(re: Regex, text: string, n: int, start: int) -> ReMatch {
     let mut at = start;
     let mut hit = false;
     while (at <= n && !hit) {
-        hit = runAt(re.code, text, n, at, caps, visited, start, width, false);
+        hit = runAt(re.code, text, n, at, caps, visited, base, width, false);
         if (!hit) { at = at + 1; }
     }
-    rtdeallocate(visited, bytes, 8);
     if (!hit) { return noMatch(text); }
+    // The next search starts at the end of this match or later. The states visited beyond the end all failed and stay
+    // visited; those at the end may lie on the way to this match, so they are forgotten.
+    let ni = ninstr(re.code);
+    let mut pc = 0;
+    while (pc < ni) {
+        let bit = pc * width + get<int>(caps, 1) - base;
+        rtmemwritebyte(visited, bit / 8, rtmemreadbyte(visited, bit / 8) & (255 - (1 << (bit % 8))));
+        pc = pc + 1;
+    }
     return reFound(text, caps);
 }
 
@@ -630,14 +644,17 @@ pub func reEnd(m: ReMatch, g: int) -> int {
 pub func reFindAll(re: Regex, text: string) -> Vec<ReMatch> {
     let mut out = vecNew<ReMatch>();
     let n = len(text);
+    let bytes = visitedBytes(re, n, 0);
+    let visited = rtalloczeroed(bytes, 8);
     let mut pos = 0;
     while (pos <= n) {
-        let m = reSearchIn(re, text, n, pos);
-        if (!m.found) { return out; }
-        out = push<ReMatch>(out, m);
+        let m = reSearchIn(re, text, n, pos, visited, 0);
+        if (!m.found) { break; }
         let e = get<int>(m.spans, 1);
         if (e == get<int>(m.spans, 0)) { pos = e + 1; } else { pos = e; }
+        out = push<ReMatch>(out, m);
     }
+    rtdeallocate(visited, bytes, 8);
     return out;
 }
 
@@ -681,20 +698,22 @@ pub func reReplace(re: Regex, text: string, repl: string, count: int) -> string 
     // pieces joined once at the end: appending to one growing string would copy it per match
     let mut out = vecNew<string>();
     let n = len(text);
+    let bytes = visitedBytes(re, n, 0);
+    let visited = rtalloczeroed(bytes, 8);
     let mut pos = 0;
     let mut last = 0;
     let mut done = 0;
     while (pos <= n && (count <= 0 || done < count)) {
-        let m = reSearchIn(re, text, n, pos);
+        let m = reSearchIn(re, text, n, pos, visited, 0);
         if (!m.found) { pos = n + 1; } else {
             let s = get<int>(m.spans, 0);
             let e = get<int>(m.spans, 1);
-            out = push<string>(out, slice(text, last, s));
+            out = push<string>(out, sliceUnchecked(text, last, s));
             out = push<string>(out, expand(m, repl));
             last = e;
             done = done + 1;
             if (e == s) {
-                if (e < n) { out = push<string>(out, slice(text, e, e + 1)); }
+                if (e < n) { out = push<string>(out, sliceUnchecked(text, e, e + 1)); }
                 last = e + 1;
                 pos = e + 1;
             } else {
@@ -702,7 +721,8 @@ pub func reReplace(re: Regex, text: string, repl: string, count: int) -> string 
             }
         }
     }
-    if (last < n) { out = push<string>(out, slice(text, last, n)); }
+    rtdeallocate(visited, bytes, 8);
+    if (last < n) { out = push<string>(out, sliceUnchecked(text, last, n)); }
     return joinParts(out, "");
 }
 
@@ -710,10 +730,12 @@ pub func reReplace(re: Regex, text: string, repl: string, count: int) -> string 
 pub func reSplit(re: Regex, text: string) -> Vec<string> {
     let mut out = vecNew<string>();
     let n = len(text);
+    let bytes = visitedBytes(re, n, 0);
+    let visited = rtalloczeroed(bytes, 8);
     let mut pos = 0;
     let mut last = 0;
     while (pos <= n) {
-        let m = reSearchIn(re, text, n, pos);
+        let m = reSearchIn(re, text, n, pos, visited, 0);
         if (!m.found) {
             pos = n + 1;
         } else {
@@ -722,17 +744,18 @@ pub func reSplit(re: Regex, text: string) -> Vec<string> {
             if (e == s) {
                 pos = e + 1;
                 if (s > last && s < n) {
-                    out = push<string>(out, slice(text, last, s));
+                    out = push<string>(out, sliceUnchecked(text, last, s));
                     last = s;
                 }
             } else {
-                out = push<string>(out, slice(text, last, s));
+                out = push<string>(out, sliceUnchecked(text, last, s));
                 last = e;
                 pos = e;
             }
         }
     }
-    return push<string>(out, slice(text, last, n));
+    rtdeallocate(visited, bytes, 8);
+    return push<string>(out, sliceUnchecked(text, last, n));
 }
 
 /// text with every regex metacharacter escaped
@@ -742,7 +765,7 @@ pub func reEscape(text: string) -> string {
     let n = len(text);
     let mut i = 0;
     while (i < n) {
-        let ch = slice(text, i, i + 1);
+        let ch = sliceUnchecked(text, i, i + 1);
         if (find(meta, ch) >= 0) { out = push<string>(out, "\\"); }
         out = push<string>(out, ch);
         i = i + 1;

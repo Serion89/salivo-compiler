@@ -10,7 +10,7 @@ module runtime.fslinux;
 //   struct dirent (musl dirent.h, glibc bits/dirent.h): d_ino +0, d_off +8, d_reclen u16 +16, d_type +18, d_name +19
 //   struct pollfd (poll.h): fd i32 +0, events i16 +4, revents i16 +6
 //   struct statx (linux/stat.h, the same on every architecture): stx_mode u16 +28, stx_size u64 +40,
-//   stx_mtime.tv_sec i64 +112; used instead of struct stat, whose st_mode offset differs between x86-64 and arm64
+//   stx_mtime.tv_sec i64 +112, stx_mtime.tv_nsec u32 +120; used instead of struct stat, whose st_mode offset differs between x86-64 and arm64
 //   O_RDONLY 0, O_RDWR 2, O_NONBLOCK 0x800, O_CLOEXEC 0x80000, PROT_READ 1, PROT_WRITE 2, MAP_SHARED 1, MS_SYNC 4,
 //   POLLIN 1, EINTR 4, EAGAIN 11, AT_FDCWD -100, AT_SYMLINK_NOFOLLOW 0x100, AT_EMPTY_PATH 0x1000,
 //   STATX_BASIC_STATS 0x7ff, S_IFMT 0xF000, S_IFDIR 0x4000, S_IFLNK 0xA000, _SC_NPROCESSORS_ONLN 84
@@ -25,6 +25,7 @@ extern "c" func salivo_fs_x_mkstemp(tmpl: int) -> i32 = "mkstemp";
 extern "c" func salivo_fs_x_mkdtemp(tmpl: int) -> int = "mkdtemp";
 extern "c" func salivo_fs_x_close(fd: i32) -> i32 = "close";
 extern "c" func salivo_fs_x_open(path: int, flags: i32) -> i32 = "open";
+extern "c" func salivo_fs_x_fsync(fd: i32) -> i32 = "fsync";
 extern "c" func salivo_fs_x_read(fd: i32, buf: int, n: int) -> int = "read";
 extern "c" func salivo_fs_x_rename(from: int, to: int) -> i32 = "rename";
 extern "c" func salivo_fs_x_chmod(path: int, mode: i32) -> i32 = "chmod";
@@ -301,6 +302,29 @@ func salivo_fs_os_rename(from_ptr: int, to_ptr: int) -> int {
     let r: int = salivo_fs_x_rename(from_ptr, to_ptr);
     if (r == 0) { return 0; }
     return 0 - 1;
+}
+
+func salivo_fs_os_sync_dir(path_ptr: int) -> int {
+    if (path_ptr == 0 || salivo_fs_os_file_stat(path_ptr, 2) != 1) { return 0 - 1; }
+    // O_RDONLY | O_CLOEXEC
+    let fd: int = salivo_fs_x_open(path_ptr, 524288);
+    if (fd < 0) { return 0 - 1; }
+    let r: int = salivo_fs_x_fsync(fd);
+    salivo_fs_x_close(fd);
+    if (r == 0) { return 0; }
+    return 0 - 1;
+}
+
+func salivo_fs_os_mtime_ns(path_ptr: int) -> int {
+    if (path_ptr == 0) { return 0 - 1; }
+    let st = salivo_fs_x_malloc(256);
+    if (st == 0) { return 0 - 1; }
+    let mut r = 0 - 1;
+    if (salivo_fs_x_statx(0 - 100, path_ptr, 0, 2047, st) == 0) {
+        r = rtmemreadi64(st, 112) * 1000000000 + salivo_fs_read_u32(st, 120);
+    }
+    salivo_fs_x_free(st);
+    return r;
 }
 
 func salivo_fs_os_chmod(path_ptr: int, mode: int) -> int {
@@ -597,7 +621,7 @@ func salivo_fs_os_watch_close(h: int) -> int {
 // salivo_sys_file_stat
 // -----------------------------------------------------------------------------
 
-/// 0 size, 1 modified time (Unix seconds), 2 directory flag; -errno when the path is missing
+/// 0 size, 1 modified time (Unix seconds), 2 directory flag, 3 kind (see rtsysfilestat); -errno when the path is missing
 func salivo_fs_os_file_stat(path_ptr: int, which: int) -> int {
     if (path_ptr == 0 || rtmemreadbyte(path_ptr, 0) == 0) { return 0 - 7; } // SYS_INVALID_ARG
     let st = salivo_fs_x_malloc(256);
@@ -619,7 +643,39 @@ func salivo_fs_os_file_stat(path_ptr: int, which: int) -> int {
         if ((mode & 61440) == 16384) { return 1; }
         return 0;
     }
+    if (which == 3) {
+        let t = mode & 61440;
+        if (t == 32768) { return 1; }  // S_IFREG
+        if (t == 16384) { return 2; }  // S_IFDIR
+        if (t == 4096) { return 3; }   // S_IFIFO
+        if (t == 49152) { return 4; }  // S_IFSOCK
+        if (t == 8192) { return 5; }   // S_IFCHR
+        if (t == 24576) { return 6; }  // S_IFBLK
+        return 0;
+    }
     return 0 - 7;
+}
+
+/// The names in a directory as a listing block (fs.sal); -errno when it cannot be opened or read to the end
+func salivo_fs_os_dir_read(path_ptr: int) -> int {
+    let d = salivo_fs_x_opendir(path_ptr);
+    if (d == 0) { return 0 - salivo_fs_errno(); }
+    let mut b = salivo_fs_dir_new();
+    let mut e = 0;
+    while (b != 0) {
+        // readdir gives 0 at the end and on an error, which only errno tells apart
+        rtmemwritei32(salivo_fs_x_errno_location(), 0, 0);
+        let entry = salivo_fs_x_readdir(d);
+        if (entry == 0) { e = salivo_fs_errno(); break; }
+        b = salivo_fs_dir_add(b, entry + 19);
+    }
+    salivo_fs_x_closedir(d);
+    if (b == 0) { return 0 - 12; } // ENOMEM
+    if (e != 0) {
+        salivo_fs_x_free(b);
+        return 0 - e;
+    }
+    return b;
 }
 
 // -----------------------------------------------------------------------------

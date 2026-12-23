@@ -66,7 +66,8 @@ for b in llvm kiln; do
     # the repository's own programs that need only std: threads, tasks, async I/O, files, HTTP, SQLite, the web server
     for t in real_threads_test real_condvar_test fs_real_paths tcp_socket_real test_std_collections \
              aio_diff task_diff thread_diff http_diff db_diff web_core web_lifecycle test_stored_values test_total_func \
-             stdlib_exec_test; do
+             stdlib_exec_test ident process sysinfo fs_clean fs_copymode fs_dirread fs_durable fs_kind fs_unicode fs_long \
+             io_stdout global_types member_types string_free text_scale builtin_names modules nested_set; do
         src=$(find "$repo/tests" -name "$t.sal" | head -n 1)
         [ -n "$src" ] || { echo "FAIL  $t: no such test"; bad=$((bad + 1)); continue; }
         cp "$src" "$t.sal"

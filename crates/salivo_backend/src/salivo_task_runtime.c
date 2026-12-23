@@ -2480,6 +2480,14 @@ long long salivo_c_file_copy(const char* src_path, const char* dest_path) {
     if (salivo_c_same_file(src, dest_path)) { fclose(src); return 0; }
     FILE* dest = fopen(dest_path, "wb");
     if (!dest) { fclose(src); return -1; }
+#ifndef _WIN32
+    /* the permission bits, before the first byte: a private file is never readable by others while it is copied */
+    struct stat ss, ds;
+    if (fstat(fileno(src), &ss) == 0 && fstat(fileno(dest), &ds) == 0 && S_ISREG(ss.st_mode) && S_ISREG(ds.st_mode)) {
+        int kept = fchmod(fileno(dest), ss.st_mode & 0777); /* a file of another owner keeps its bits */
+        (void)kept;
+    }
+#endif
     char buf[4096];
     size_t n;
     long long r = 0;
@@ -2507,6 +2515,21 @@ long long salivo_system(const char* cmd) {
 #include <sys/wait.h>
 #include <unistd.h>
 #endif
+
+/* fopen for a UTF-8 path (Windows reads a narrow name in the ANSI code page) */
+static FILE* shim_fopen(const char* path, const char* mode) {
+#ifdef _WIN32
+    wchar_t m[8];
+    int n = MultiByteToWideChar(CP_UTF8, 0, path, -1, NULL, 0);
+    wchar_t* w = n > 0 ? (wchar_t*)malloc((size_t)n * sizeof(wchar_t)) : NULL;
+    FILE* f = NULL;
+    if (w && MultiByteToWideChar(CP_UTF8, 0, path, -1, w, n) && MultiByteToWideChar(CP_UTF8, 0, mode, -1, m, 8)) f = _wfopen(w, m);
+    free(w);
+    return f;
+#else
+    return fopen(path, mode);
+#endif
+}
 
 static long long shim_cpu_count(void) {
 #ifdef _WIN32
@@ -2584,7 +2607,7 @@ static void shim_write_extern(FILE* f, const char* g) {
 static int shim_internalize_ir(const char* path, const char* buf) {
     char name[4096];
     snprintf(name, sizeof name, "%s.p0.ll", path);
-    FILE* out = fopen(name, "wb");
+    FILE* out = shim_fopen(name, "wb");
     if (!out) return 0;
     static const char* linkages[] = {"internal ", "private ", "linkonce", "weak", "available_externally ", "external "};
     for (const char* s = buf; *s;) {
@@ -2704,7 +2727,7 @@ static char* shim_rename_functions(const char* buf, long size, long* out_size) {
 long long salivo_split_ir_module(const char* path, long long parts) {
     if (parts <= 0) parts = shim_cpu_count();
     if (parts > 64) parts = 64;
-    FILE* in = fopen(path, "rb");
+    FILE* in = shim_fopen(path, "rb");
     if (!in) return 0;
     fseek(in, 0, SEEK_END);
     long size = ftell(in);
@@ -2775,7 +2798,7 @@ long long salivo_split_ir_module(const char* path, long long parts) {
     long long ok = parts;
     for (long long p = 0; p < parts && ok; p++) {
         sprintf(name, "%s.p%lld.ll", path, p);
-        FILE* f = fopen(name, "wb");
+        FILE* f = shim_fopen(name, "wb");
         if (!f) { ok = 0; break; }
         long long fi = 0;
         for (long long i = 0; i < n; i++) {
@@ -2838,17 +2861,21 @@ long long salivo_run_parallel(const char* cmds) {
 #ifdef _WIN32
     HANDLE hs[256];
     for (long long i = 0; i < count; i++) {
-        STARTUPINFOA si;
+        STARTUPINFOW si;
         PROCESS_INFORMATION pi;
         memset(&si, 0, sizeof(si));
         si.cb = sizeof(si);
         hs[i] = NULL;
-        if (CreateProcessA(NULL, list[i], NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi)) {
+        int wn = MultiByteToWideChar(CP_UTF8, 0, list[i], -1, NULL, 0);
+        wchar_t* wcmd = wn > 0 ? (wchar_t*)malloc((size_t)wn * sizeof(wchar_t)) : NULL;
+        if (wcmd) MultiByteToWideChar(CP_UTF8, 0, list[i], -1, wcmd, wn);
+        if (wcmd && CreateProcessW(NULL, wcmd, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi)) {
             CloseHandle(pi.hThread);
             hs[i] = pi.hProcess;
         } else if (rc == 0) {
             rc = 1;
         }
+        free(wcmd);
     }
     for (long long i = 0; i < count; i++) {
         if (!hs[i]) continue;
@@ -3966,6 +3993,8 @@ double rtreadfloat(void) {
 
 #if !defined(SALIVO_RT_MODULES) || (!defined(_WIN32) && !defined(__linux__)) /* ported to std/runtime/cfile.sal */
 long long salivo_c_file_flush(long long handle) {
+    /* handle -3 is standard output: -1 as well when an earlier write to it failed */
+    if (handle == -3) return fflush(stdout) == 0 && !ferror(stdout) ? 0 : -1;
     salivo_file_settle(handle);
     if (handle < 1 || handle > MAX_FILES || !g_file_table[handle].is_active || !g_file_table[handle].fp) {
         return -1;

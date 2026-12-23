@@ -26,7 +26,7 @@ on its first line, and the module name follows the file:
 | `src/orders.sal` | `module app.orders;` | `><app.orders::{createOrder};` |
 
 `spm build` / `spm run` compile all of `src/` together. Tests in `tests/` are single files run by
-`spm test`.
+`spm test`. It runs the files directly in `tests/`; folders under it are for fixtures and helpers.
 
 ## The fullstack layout
 

@@ -116,7 +116,7 @@ under the same identity, and a validly signed native attestation.
 
 ## Tests
 
-The programs are in `tests/stage37_1/`. `features`, `ints` and `memory` must produce the same
+The programs are in `tests/stage37_1/`. `features`, `ints`, `memory` and `text` must produce the same
 output and exit status as the native Stage 3 build at wasm `-O0`, `-O1` and `-O2`. `panic` must
 fail at the same point as native. `oom` must exit with status 134. `unsupported` must be rejected
 at link time. Two builds of the same module must be byte-identical.

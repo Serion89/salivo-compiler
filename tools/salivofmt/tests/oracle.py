@@ -1,5 +1,6 @@
 import argparse
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -8,7 +9,8 @@ from pathlib import Path
 
 
 def norm_bytes(data: bytes, roots: list[Path]) -> bytes:
-    out = data.replace(b"\r\n", b"\n")
+    # --version: the port prints the release version, the Rust tool its own 1.0
+    out = re.sub(rb"\Asalivofmt \d\S*\s*\Z", b"salivofmt <version>\n", data.replace(b"\r\n", b"\n"))
     variants: set[str] = set()
     for root in roots:
         for base in (str(root), str(root.resolve()), root.as_posix(), root.resolve().as_posix()):

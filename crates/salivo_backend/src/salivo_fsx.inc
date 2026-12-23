@@ -343,6 +343,64 @@ long long salivo_fs_rename(const char* from, const char* to) {
 #endif
 }
 
+long long salivo_fs_sync_dir(long long path_addr) {
+    const char* path = (const char*)(uintptr_t)path_addr;
+    if (!path) return -1;
+#if defined(_WIN32)
+    wchar_t *wpath = fsx_utf8_to_w(path);
+    if (!wpath) return -1;
+    DWORD attrs = GetFileAttributesW(wpath);
+    HANDLE h = INVALID_HANDLE_VALUE;
+    if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY)) {
+        h = CreateFileW(wpath, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+                        OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    }
+    free(wpath);
+    if (h == INVALID_HANDLE_VALUE) return -1;
+    BOOL ok = FlushFileBuffers(h);
+    CloseHandle(h);
+    return ok ? 0 : -1;
+#else
+    int fd = open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (fd < 0) return -1;
+#if defined(__APPLE__)
+    /* fsync on macOS leaves the data in the drive's cache; F_FULLFSYNC is not supported by every file system */
+    int r = fcntl(fd, F_FULLFSYNC);
+    if (r != 0) r = fsync(fd);
+#else
+    int r = fsync(fd);
+#endif
+    close(fd);
+    return r == 0 ? 0 : -1;
+#endif
+}
+
+long long salivo_fs_mtime_ns(long long path_addr) {
+    const char* path = (const char*)(uintptr_t)path_addr;
+    if (!path) return -1;
+#if defined(_WIN32)
+    wchar_t *wpath = fsx_utf8_to_w(path);
+    if (!wpath) return -1;
+    HANDLE h = CreateFileW(wpath, FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+                           OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    free(wpath);
+    if (h == INVALID_HANDLE_VALUE) return -1;
+    FILETIME ft;
+    BOOL ok = GetFileTime(h, NULL, NULL, &ft);
+    CloseHandle(h);
+    if (!ok) return -1;
+    return ((((long long)ft.dwHighDateTime << 32) | (long long)ft.dwLowDateTime) - 116444736000000000LL) * 100;
+#else
+    struct stat st;
+    if (stat(path, &st) != 0) return -1;
+#if defined(__APPLE__)
+    return (long long)st.st_mtimespec.tv_sec * 1000000000LL + st.st_mtimespec.tv_nsec;
+#else
+    return (long long)st.st_mtim.tv_sec * 1000000000LL + st.st_mtim.tv_nsec;
+#endif
+#endif
+}
+
 long long salivo_fs_chmod(const char* path, long long mode) {
     if (!path) return -1;
 #if defined(_WIN32)
