@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: FSL-1.1-ALv2
 # Fetches the Stage 3 compiler a CI machine starts its bootstrap from, and prints its path on the last line.
 #
 #   bash scripts/ci_seed.sh OUT_DIR
