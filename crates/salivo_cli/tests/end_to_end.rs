@@ -3101,3 +3101,25 @@ func main() -> int { let r = symlink("a", "b"); outln("done"); return 0; }
         }
     }
 }
+
+#[test]
+fn test_83_kiln_builds_at_the_same_time() {
+    // On Linux and macOS all compilers wrote the machine's name to one file, and each deleted it after reading: of
+    // several builds at once, some reported the platform as unsupported
+    let builds: Vec<_> = (0..8)
+        .map(|i| {
+            std::thread::spawn(move || {
+                run_test_with(
+                    &format!("kiln_at_the_same_time_{}", i),
+                    "module main;\n><salivo.std.core::{outln};\nfunc main() -> int { outln(\"built\"); return 0; }\n",
+                    "built\n",
+                    0,
+                    false,
+                    Some("kiln"),
+                )
+            })
+        })
+        .collect();
+    let failed = builds.into_iter().filter_map(|b| b.join().err()).count();
+    assert_eq!(failed, 0, "builds that failed");
+}

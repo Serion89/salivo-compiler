@@ -5222,10 +5222,20 @@ fn test_27_stage_3_self_hosting_language_semantics_regression_suite() {
         Some(5),
         "coerced String argument must be freed after the call"
     );
+    // in work: the text becomes a String, the call gets it, and it is destroyed once, behind the call
+    let work = &ll[ll.find("define i64 @work(").expect("work present")..];
+    let work = &work[..work.find("\n}\n").unwrap()];
+    let made = work.find("call i64 @salivo_string_from_cstr(");
+    let called = work.find("call i64 @size(");
+    let dropped = work.find("call void @__salivo_drop_String(");
     assert!(
-        ll.contains("@salivo_string_from_cstr(")
-            && ll.contains("call void @__salivo_drop_String(ptr %cs_"),
-        "argument coercion IR"
+        made.is_some()
+            && made < called
+            && called < dropped
+            && work.matches("@salivo_string_from_cstr(").count() == 1
+            && work.matches("@__salivo_drop_String(").count() == 1,
+        "argument coercion IR:\n{}",
+        work
     );
 
     // Vec runtime uses the canonical object layout without pointer-range guessing
@@ -5246,9 +5256,16 @@ fn test_27_stage_3_self_hosting_language_semantics_regression_suite() {
             runtime_fn
         );
     }
+    // The only stack array of the runtime is the buffer in which readStr reads a file that reports no size (/proc)
+    let arrays: Vec<&str> = ll
+        .lines()
+        .map(str::trim)
+        .filter(|l| l.contains("alloca [") && *l != "%tmp = alloca [4096 x i8]")
+        .collect();
     assert!(
-        !ll.contains("alloca ["),
-        "no anonymous scratch cells may be emitted"
+        arrays.is_empty() && ll.matches("alloca [").count() <= 1,
+        "no anonymous scratch cells may be emitted: {:?}",
+        arrays
     );
 
     // Collections builtins lower to internal runtime symbols, so a user function named like a

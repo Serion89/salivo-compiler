@@ -1,1198 +1,474 @@
 module salivosyntax.formatter;
 
+// The formatter works on tokens, not on the syntax tree: every token and every comment is written as it stands in the
+// source, only the spaces and line breaks between them change. So no program can lose or change a part, whatever its
+// syntax. formatSource checks that before it returns.
+//
+// Line breaks: one statement, field, variant or match arm per line, and a block always opens a line of its own. Inside
+// parentheses, lists and long expressions the line breaks of the source stay.
+
 ><salivo.std.core::{Result, ok, err};
-><salivo.std.collections::{Vec, vecNew, push, get, set, veclen};
+><salivo.std.collections::{Vec, vecNew, push, get, set, truncate, veclen};
 ><salivo.std.text::{byteAtUnchecked, joinParts};
 ><salivosyntax.config::{FormatterConfig};
-><salivosyntax.comments::{Comment, extractComments};
-><salivosyntax.lexer::{lexSource};
-><salivosyntax.parser::{parseTokens};
-><salivosyntax.ast::{
-    AstProgram, SpanRec, ModuleBlockNode, ImportNode, TypeNode, TypeParamNode,
-    ParamNode, BlockNode, EnumVariantNode, MethodSigNode, AssocAssignNode,
-    MethodDeclNode, FieldInitNode, MatchArmNode, StructPatFieldNode,
-    FormatSegNode, StmtNode, ExprNode, PatNode, astStmtFullSpan,
-    STMT_FUNC, STMT_VAR, STMT_CONST, STMT_STRUCT, STMT_ENUM, STMT_TYPE_ALIAS,
-    STMT_TRAIT, STMT_IMPL, STMT_IF, STMT_WHILE, STMT_FOR, STMT_RETURN,
-    STMT_BREAK, STMT_CONTINUE, STMT_EXPR, STMT_BLOCK,
-    EXPR_BINARY, EXPR_UNARY, EXPR_LIT_INT, EXPR_LIT_FLOAT, EXPR_LIT_BOOL,
-    EXPR_LIT_CHAR, EXPR_LIT_STR, EXPR_IDENT, EXPR_CALL, EXPR_MEMBER,
-    EXPR_ASSIGN, EXPR_STRUCT_CTOR, EXPR_ENUM_CTOR, EXPR_INDEX, EXPR_RANGE,
-    EXPR_MATCH, EXPR_AWAIT, EXPR_FORMAT, EXPR_TRY, EXPR_BLOCK,
-    PAT_LIT_INT, PAT_LIT_FLOAT, PAT_LIT_BOOL, PAT_LIT_CHAR, PAT_LIT_STR,
-    PAT_IDENT, PAT_WILDCARD, PAT_STRUCT, PAT_TUPLE, PAT_ENUM, PAT_OR, PAT_RANGE,
-    BIN_ADD, BIN_SUB, BIN_MUL, BIN_DIV, BIN_MOD, BIN_EQ, BIN_NE, BIN_GT,
-    BIN_LT, BIN_GE, BIN_LE, BIN_AND, BIN_OR, BIN_BIT_OR, BIN_BIT_XOR,
-    BIN_BIT_AND, BIN_SHL, BIN_SHR,
-    UN_NEG, UN_NOT, UN_BIT_NOT, UN_PRE_INC, UN_PRE_DEC, UN_POST_INC, UN_POST_DEC,
-    ASGN_EQ, ASGN_ADD, ASGN_SUB, ASGN_MUL, ASGN_DIV, ASGN_MOD, ASGN_SHL,
-    ASGN_SHR, ASGN_AND, ASGN_OR, ASGN_XOR,
-    PAYLOAD_TUPLE, PAYLOAD_STRUCT,
-    FSEG_LIT, FSEG_EXPR, FSEG_DEBUG
+><salivosyntax.lexer::{
+    Token, lexSource,
+    TOK_FUNC, TOK_LET, TOK_CONST, TOK_INT, TOK_STRING_KW, TOK_STRUCT, TOK_ENUM, TOK_TRAIT, TOK_IMPL, TOK_TYPE_KW, TOK_MUT,
+    TOK_IF, TOK_ELSE, TOK_WHILE, TOK_FOR, TOK_TRUE, TOK_FALSE, TOK_MATCH, TOK_MODULE, TOK_IMPORT, TOK_PUB, TOK_GLOBAL,
+    TOK_HEADER_IMPORT, TOK_IDENT, TOK_INTEGER, TOK_FLOAT_LIT, TOK_CHAR, TOK_STRING, TOK_PLUS, TOK_MINUS, TOK_STAR,
+    TOK_EQUAL, TOK_GREATER, TOK_LESS, TOK_BANG, TOK_SHR, TOK_TILDE, TOK_PLUS_PLUS, TOK_MINUS_MINUS, TOK_ARROW, TOK_DOT, TOK_COLON,
+    TOK_COLON_COLON, TOK_FAT_ARROW, TOK_UNDERSCORE, TOK_QUESTION, TOK_AMP, TOK_DOT_DOT, TOK_DOT_DOT_EQUAL, TOK_DOLLAR,
+    TOK_LPAREN, TOK_RPAREN, TOK_LBRACE, TOK_RBRACE, TOK_LBRACKET, TOK_RBRACKET, TOK_COMMA, TOK_SEMICOLON, TOK_EOF
 };
 
-struct FmtState {
-    FormatterConfig config;
-    Vec<string> outParts;
-    int indentLevel;
-    string source;
-    int srcLen;
-    Vec<int> nlOffsets;
-    Vec<Comment> comments;
-    int nextComment;
-    int commentCount;
-    AstProgram ast;
-    string exprOut;
+// What an open bracket holds. From FR_BLOCK on, the content stands on lines of its own
+const FR_PAREN = 1;
+const FR_PARAMS = 2;
+const FR_LIST = 3;
+const FR_IMPORT = 4;
+const FR_BLOCK = 5;
+const FR_STRUCT = 6;
+const FR_ENUM = 7;
+const FR_MATCH = 8;
+const FR_IMPL = 9;
+
+func isSpaceByte(b: int) -> bool {
+    return b == 32 || b == 9 || b == 10 || b == 13;
 }
 
-func fmtBuildNlOffsets(src: string) -> Vec<int> {
-    let mut out = vecNew<int>();
-    let n = len(src);
-    let mut i = 0;
+func isTypeKeyword(k: int) -> bool {
+    return k >= TOK_INT && k <= TOK_STRING_KW;
+}
+
+/// True for a token that can end a value, so that a following `-`, `*` or `&` has two sides
+func endsValue(k: int) -> bool {
+    return k == TOK_IDENT || k == TOK_INTEGER || k == TOK_FLOAT_LIT || k == TOK_CHAR || k == TOK_STRING || k == TOK_TRUE || k == TOK_FALSE ||
+        k == TOK_RPAREN || k == TOK_RBRACKET || k == TOK_RBRACE || k == TOK_UNDERSCORE || k == TOK_QUESTION || isTypeKeyword(k);
+}
+
+/// For every token 1 when it opens the type arguments of a name, 2 when it closes them (`>>` closes two), else 0
+func markTypeArguments(source: string, toks: Vec<Token>) -> Vec<int> {
+    let n = veclen<Token>(toks);
+    let mut marks = vecNew<int>();
+    for (let mut i = 0; i < n; i = i + 1) { marks = push<int>(marks, 0); }
+    for (let mut i = 1; i + 1 < n; i = i + 1) {
+        let open = get<Token>(toks, i);
+        if (open.kind != TOK_LESS || get<int>(marks, i) != 0) { continue; }
+        let before = get<Token>(toks, i - 1).kind;
+        if (before != TOK_IDENT && before != TOK_COLON_COLON && before != TOK_IMPL && !isTypeKeyword(before)) { continue; }
+        // `a < b` with a space on both sides is a comparison
+        if (isSpaceByte(byteAtUnchecked(source, open.start - 1)) && isSpaceByte(byteAtUnchecked(source, open.end))) { continue; }
+        let mut depth = 1;
+        let mut parens = 0;
+        let mut j = i + 1;
+        while (j < n && depth > 0) {
+            let k = get<Token>(toks, j).kind;
+            if (k == TOK_LESS) { depth = depth + 1; }
+            else if (k == TOK_GREATER) { depth = depth - 1; }
+            else if (k == TOK_SHR) { depth = depth - 2; }
+            else if (k == TOK_LPAREN) { parens = parens + 1; }
+            else if (k == TOK_RPAREN && parens > 0) { parens = parens - 1; }
+            else if (k != TOK_IDENT && k != TOK_COMMA && k != TOK_COLON_COLON && k != TOK_DOT && k != TOK_LBRACKET && k != TOK_RBRACKET && k != TOK_COLON &&
+                k != TOK_PLUS && k != TOK_ARROW && k != TOK_FUNC && k != TOK_UNDERSCORE && !isTypeKeyword(k)) { break; }
+            j = j + 1;
+        }
+        if (depth != 0 || parens != 0 || j >= n) { continue; }
+        let after = get<Token>(toks, j).kind;
+        if (after != TOK_LPAREN && after != TOK_LBRACE && after != TOK_RPAREN && after != TOK_COMMA && after != TOK_SEMICOLON && after != TOK_EQUAL &&
+            after != TOK_IDENT && after != TOK_COLON_COLON && after != TOK_RBRACE && after != TOK_RBRACKET && after != TOK_FOR && after != TOK_EOF) { continue; }
+        for (let mut m = i; m < j; m = m + 1) {
+            let k = get<Token>(toks, m).kind;
+            if (k == TOK_LESS) { set<int>(marks, m, 1); }
+            if (k == TOK_GREATER || k == TOK_SHR) { set<int>(marks, m, 2); }
+        }
+    }
+    return marks;
+}
+
+/// The offset behind the string literal that starts at `at`
+func skipText(source: string, at: int, n: int) -> int {
+    let mut i = at + 1;
+    while (i < n && byteAtUnchecked(source, i) != 34) {
+        if (byteAtUnchecked(source, i) == 92) { i = i + 1; }
+        i = i + 1;
+    }
+    return i + 1;
+}
+
+/// The offset behind the `}` of the `{` at `at`
+func skipBraces(source: string, at: int, n: int) -> int {
+    let mut depth = 0;
+    let mut i = at;
     while (i < n) {
-        if (byteAtUnchecked(src, i) == 10) {
-            out = push<int>(out, i);
+        let b = byteAtUnchecked(source, i);
+        if (b == 34) { i = skipText(source, i, n); continue; }
+        if (b == 123) { depth = depth + 1; }
+        if (b == 125) {
+            depth = depth - 1;
+            if (depth == 0) { return i + 1; }
         }
         i = i + 1;
     }
-    return out;
+    return n + 1;
 }
 
-/// 1-based source line of byte offset `offset` (O(log n) binary search on newline offsets).
-func fmtLineOf(f: FmtState, offset: int) -> int {
-    let mut end = offset;
-    if (end > f.srcLen) { end = f.srcLen; }
-    if (end <= 0) { return 1; }
-    let n = veclen<int>(f.nlOffsets);
-    let mut lo = 0;
-    let mut hi = n;
-    while (lo < hi) {
-        let mid = lo + (hi - lo) / 2;
-        if (get<int>(f.nlOffsets, mid) < end) {
-            lo = mid + 1;
-        } else {
-            hi = mid;
+/// The offset behind the UI template whose first tag starts at `at`, or -1 when it has no end
+func templateEnd(source: string, at: int, n: int) -> int {
+    let mut depth = 0;
+    let mut i = at;
+    while (i < n) {
+        let b = byteAtUnchecked(source, i);
+        if (b == 34) { i = skipText(source, i, n); continue; }
+        if (b == 123) { i = skipBraces(source, i, n); continue; }
+        if (b != 60) { i = i + 1; continue; }
+        let closing = i + 1 < n && byteAtUnchecked(source, i + 1) == 47;
+        let mut j = i + 1;
+        while (j < n && byteAtUnchecked(source, j) != 62) {
+            if (byteAtUnchecked(source, j) == 34) { j = skipText(source, j, n); }
+            else if (byteAtUnchecked(source, j) == 123) { j = skipBraces(source, j, n); }
+            else { j = j + 1; }
         }
+        if (j >= n) { return 0 - 1; }
+        if (closing) { depth = depth - 1; }
+        else if (byteAtUnchecked(source, j - 1) != 47) { depth = depth + 1; }
+        i = j + 1;
+        if (depth <= 0) { return i; }
     }
-    return lo + 1;
+    return 0 - 1;
 }
 
-func fmtSatSub1(x: int) -> int {
-    if (x <= 0) { return 0; }
-    return x - 1;
+/// True when a space stands between two tokens on one line. `tight`: the first one is a sign in front of its value,
+/// `annotated`: a first `:` is followed by a type or the value of a field, not by a converter (`x:trim`)
+func spaceBetween(p: Token, c: Token, pMark: int, cMark: int, tight: bool, annotated: bool, frame: int) -> bool {
+    let a = p.kind;
+    let b = c.kind;
+    if (a == TOK_LPAREN || a == TOK_LBRACKET || b == TOK_RPAREN || b == TOK_RBRACKET || b == TOK_COMMA || b == TOK_SEMICOLON || b == TOK_QUESTION) { return false; }
+    if (a == TOK_COMMA || a == TOK_SEMICOLON) { return true; }
+    if (a == TOK_LBRACE && b == TOK_RBRACE) { return false; }
+    if (a == TOK_LBRACE || b == TOK_RBRACE) { return frame != FR_IMPORT; }
+    if (a == TOK_DOT || b == TOK_DOT || a == TOK_COLON_COLON || b == TOK_COLON_COLON || a == TOK_HEADER_IMPORT || a == TOK_DOLLAR) { return false; }
+    if (a == TOK_DOT_DOT || b == TOK_DOT_DOT || a == TOK_DOT_DOT_EQUAL || b == TOK_DOT_DOT_EQUAL) { return false; }
+    if (tight) { return (a == TOK_MINUS || a == TOK_MINUS_MINUS) && (b == TOK_MINUS || b == TOK_MINUS_MINUS); }
+    if (pMark == 1 || cMark == 1 || cMark == 2) { return false; }
+    if (b == TOK_COLON) { return false; }
+    if (a == TOK_COLON) { return annotated; }
+    if (b == TOK_PLUS_PLUS || b == TOK_MINUS_MINUS) { return !endsValue(a); }
+    if (b == TOK_BANG && a == TOK_IDENT) { return false; }
+    if (b == TOK_LPAREN) { return !(endsValue(a) || pMark == 2 || a == TOK_FUNC); }
+    if (b == TOK_LBRACKET) { return !(endsValue(a) || pMark == 2); }
+    return true;
 }
 
-func fmtRepeat(unit: string, count: int) -> string {
-    if (count <= 0) { return ""; }
-    let mut out = "";
-    let mut i = 0;
-    while (i < count) {
-        out = out + unit;
-        i = i + 1;
-    }
-    return out;
+/// True for a token behind the `}` of a block that goes on with the same statement
+func continuesBlock(k: int) -> bool {
+    return k == TOK_ELSE || k == TOK_SEMICOLON || k == TOK_COMMA || k == TOK_RPAREN || k == TOK_RBRACKET || k == TOK_DOT || k == TOK_QUESTION ||
+        k == TOK_COLON || k == TOK_PLUS || (k > TOK_STAR && k < TOK_LESS && k != TOK_BANG) || (k > TOK_LESS && k < TOK_BANG);
 }
 
-func fmtIndent(f: FmtState) -> string {
-    if (f.config.useTabs) {
-        return fmtRepeat("\t", f.indentLevel);
-    }
-    return fmtRepeat(" ", f.indentLevel * f.config.indentWidth);
-}
-
-func fmtWrite(f: FmtState, s: string) -> FmtState {
-    if (s != "") {
-        f.outParts = push<string>(f.outParts, s);
-    }
-    return f;
-}
-
-func fmtWriteln(f: FmtState, s: string) -> FmtState {
-    let ind = fmtIndent(f);
-    if (ind != "") {
-        f.outParts = push<string>(f.outParts, ind);
-    }
-    f.outParts = push<string>(f.outParts, s);
-    f.outParts = push<string>(f.outParts, "\n");
-    return f;
-}
-
-func fmtNewline(f: FmtState) -> FmtState {
-    f.outParts = push<string>(f.outParts, "\n");
-    return f;
-}
-
-func fmtPopTrailingNewline(f: FmtState) -> FmtState {
-    let n = veclen<string>(f.outParts);
-    if (n == 0) { return f; }
-    let last = get<string>(f.outParts, n - 1);
-    let ln = len(last);
-    if (ln > 0 && byteAtUnchecked(last, ln - 1) == 10) {
-        set<string>(f.outParts, n - 1, slice(last, 0, ln - 1));
-    }
-    return f;
-}
-
-func fmtLeadingComments(f: FmtState, line: int) -> FmtState {
-    while (f.nextComment < f.commentCount) {
-        let c = get<Comment>(f.comments, f.nextComment);
-        if (c.line > line || (c.line == line && c.trailing)) {
-            break;
-        }
-        f = fmtWriteln(f, c.text);
-        f.nextComment = f.nextComment + 1;
-    }
-    return f;
-}
-
-func fmtTrailingComments(f: FmtState, line: int) -> FmtState {
-    while (f.nextComment < f.commentCount) {
-        let c = get<Comment>(f.comments, f.nextComment);
-        if (c.line > line || !c.trailing) {
-            break;
-        }
-        f = fmtPopTrailingNewline(f);
-        f = fmtWrite(f, " ");
-        f = fmtWrite(f, c.text);
-        f = fmtNewline(f);
-        f.nextComment = f.nextComment + 1;
-    }
-    return f;
-}
-
-func fmtFormatType(f: FmtState, tyId: int) -> string {
-    let ast = f.ast;
-    let ty = get<TypeNode>(ast.types, tyId);
-    let mut s = ty.name;
-    if (ty.hasAssoc) {
-        s = s + "::" + ty.assocName;
-    }
-    if (ty.argsLen > 0) {
-        s = s + "<";
-        let mut i = 0;
-        while (i < ty.argsLen) {
-            if (i > 0) { s = s + ", "; }
-            let argTyId = get<int>(ast.intPool, ty.argsStart + i);
-            s = s + fmtFormatType(f, argTyId);
-            i = i + 1;
-        }
-        s = s + ">";
-    }
-    return s;
-}
-
-func fmtTemplateText(f: FmtState, e: ExprNode) -> string {
-    if (e.kind != EXPR_CALL) { return ""; }
-    let callee = get<ExprNode>(f.ast.exprs, e.leftId);
-    if (callee.kind != EXPR_IDENT) { return ""; }
-    let nm = callee.text;
-    if (nm != "uiEl" && nm != "uiAttr" && nm != "uiBind" && nm != "uiOn" &&
-        nm != "uiText" && nm != "uiAdd" && nm != "uiAddIf" && nm != "uiComp") {
-        return "";
-    }
-    let st = e.span.start;
-    let en = e.span.end;
-    if (st < 0 || en > f.srcLen || en <= st) { return ""; }
-    if (byteAtUnchecked(f.source, st) == 60 && byteAtUnchecked(f.source, en - 1) == 62) {
-        return slice(f.source, st, en);
-    }
-    return "";
-}
-
-func fmtReplaceAll(s: string, target: string, repl: string) -> string {
-    let tn = len(target);
-    let sn = len(s);
-    if (tn == 0 || tn > sn) { return s; }
-    let mut out = "";
-    let mut i = 0;
-    while (i < sn) {
-        if (i + tn <= sn && slice(s, i, i + tn) == target) {
-            out = out + repl;
-            i = i + tn;
-        } else {
-            out = out + slice(s, i, i + 1);
-            i = i + 1;
-        }
-    }
-    return out;
-}
-
-func fmtImportText(f: FmtState, imp: ImportNode) -> string {
-    let st = imp.span.start;
-    let en = imp.span.end;
-    if (st < 0 || en > f.srcLen || en <= st) { return ""; }
-    let raw = slice(f.source, st, en);
-    let rn = len(raw);
-    let mut parts = vecNew<string>();
-    let mut i = 0;
-    while (i < rn) {
-        while (i < rn) {
-            let b = byteAtUnchecked(raw, i);
-            if (b == 32 || b == 9 || b == 13 || b == 10) { i = i + 1; } else { break; }
-        }
-        let ws = i;
-        while (i < rn) {
-            let b = byteAtUnchecked(raw, i);
-            if (b == 32 || b == 9 || b == 13 || b == 10) { break; }
-            i = i + 1;
-        }
-        if (i > ws) {
-            parts = push<string>(parts, slice(raw, ws, i));
-        }
-    }
-    let joined = joinParts(parts, " ");
-    let s1 = fmtReplaceAll(joined, "{ ", "{");
-    return fmtReplaceAll(s1, " }", "}");
-}
-
-func fmtStrLt(a: string, b: string) -> bool {
+/// The bytes of a text that are not white space decide whether two sources are the same program
+func sameBytes(a: string, b: string) -> bool {
     let na = len(a);
     let nb = len(b);
-    let mut m = na;
-    if (nb < m) { m = nb; }
     let mut i = 0;
-    while (i < m) {
-        let ca = byteAtUnchecked(a, i);
-        let cb = byteAtUnchecked(b, i);
-        if (ca < cb) { return true; }
-        if (ca > cb) { return false; }
+    let mut j = 0;
+    while (true) {
+        while (i < na && isSpaceByte(byteAtUnchecked(a, i))) { i = i + 1; }
+        while (j < nb && isSpaceByte(byteAtUnchecked(b, j))) { j = j + 1; }
+        if (i >= na || j >= nb) { return i >= na && j >= nb; }
+        if (byteAtUnchecked(a, i) != byteAtUnchecked(b, j)) { return false; }
         i = i + 1;
+        j = j + 1;
+    }
+    return true;
+}
+
+/// True when both token lists are the same (`>>` counts as two `>`)
+func sameTokens(a: Vec<Token>, b: Vec<Token>) -> bool {
+    let mut i = 0;
+    let mut j = 0;
+    while (i < veclen<Token>(a) && j < veclen<Token>(b)) {
+        let x = get<Token>(a, i);
+        let y = get<Token>(b, j);
+        if (x.lexeme != y.lexeme) {
+            if (x.kind == TOK_GREATER && y.kind == TOK_SHR && i + 1 < veclen<Token>(a) && get<Token>(a, i + 1).kind == TOK_GREATER) { i = i + 1; }
+            else { return false; }
+        }
+        i = i + 1;
+        j = j + 1;
+    }
+    return i == veclen<Token>(a) && j == veclen<Token>(b);
+}
+
+func textBefore(a: string, b: string) -> bool {
+    let na = len(a);
+    let nb = len(b);
+    for (let mut i = 0; i < na && i < nb; i = i + 1) {
+        if (byteAtUnchecked(a, i) != byteAtUnchecked(b, i)) { return byteAtUnchecked(a, i) < byteAtUnchecked(b, i); }
     }
     return na < nb;
 }
 
-func fmtSortImports(lines: Vec<int>, texts: Vec<string>) {
-    let n = veclen<string>(texts);
-    let mut i = 1;
-    while (i < n) {
-        let keyLine = get<int>(lines, i);
-        let keyText = get<string>(texts, i);
-        let mut j = i - 1;
-        while (j >= 0 && fmtStrLt(keyText, get<string>(texts, j))) {
-            set<int>(lines, j + 1, get<int>(lines, j));
-            set<string>(texts, j + 1, get<string>(texts, j));
+/// Sorts every group of import lines that follow each other
+func sortImportLines(text: string) -> string {
+    let mut lines = vecNew<string>();
+    let mut start = 0;
+    let n = len(text);
+    for (let mut i = 0; i < n; i = i + 1) {
+        if (byteAtUnchecked(text, i) == 10) {
+            lines = push<string>(lines, slice(text, start, i));
+            start = i + 1;
+        }
+    }
+    let count = veclen<string>(lines);
+    for (let mut i = 1; i < count; i = i + 1) {
+        let line = get<string>(lines, i);
+        let mut j = i;
+        while (j > 0 && isImportLine(line) && isImportLine(get<string>(lines, j - 1)) && textBefore(line, get<string>(lines, j - 1))) {
+            set<string>(lines, j, get<string>(lines, j - 1));
             j = j - 1;
         }
-        set<int>(lines, j + 1, keyLine);
-        set<string>(texts, j + 1, keyText);
-        i = i + 1;
+        if (j < i) { set<string>(lines, j, line); }
     }
+    return joinParts(lines, "\n") + "\n";
 }
 
-func fmtBinPrec(op: int) -> int {
-    if (op == BIN_OR) { return 1; }
-    if (op == BIN_AND) { return 2; }
-    if (op == BIN_BIT_OR) { return 3; }
-    if (op == BIN_BIT_XOR) { return 4; }
-    if (op == BIN_BIT_AND) { return 5; }
-    if (op == BIN_EQ || op == BIN_NE) { return 6; }
-    if (op == BIN_GT || op == BIN_LT || op == BIN_GE || op == BIN_LE) { return 7; }
-    if (op == BIN_SHL || op == BIN_SHR) { return 8; }
-    if (op == BIN_ADD || op == BIN_SUB) { return 9; }
-    return 10;
+func isImportLine(line: string) -> bool {
+    return len(line) > 2 && slice(line, 0, 2) == "><" && slice(line, len(line) - 1, len(line)) == ";";
 }
 
-func fmtBinOpStr(op: int) -> string {
-    if (op == BIN_ADD) { return "+"; }
-    if (op == BIN_SUB) { return "-"; }
-    if (op == BIN_MUL) { return "*"; }
-    if (op == BIN_DIV) { return "/"; }
-    if (op == BIN_MOD) { return "%"; }
-    if (op == BIN_EQ) { return "=="; }
-    if (op == BIN_NE) { return "!="; }
-    if (op == BIN_GT) { return ">"; }
-    if (op == BIN_LT) { return "<"; }
-    if (op == BIN_GE) { return ">="; }
-    if (op == BIN_LE) { return "<="; }
-    if (op == BIN_AND) { return "&&"; }
-    if (op == BIN_OR) { return "||"; }
-    if (op == BIN_BIT_OR) { return "|"; }
-    if (op == BIN_BIT_XOR) { return "^"; }
-    if (op == BIN_BIT_AND) { return "&"; }
-    if (op == BIN_SHL) { return "<<"; }
-    return ">>";
+/// The text of the comment at `start` without white space at its end; `end` is behind it
+func commentText(source: string, start: int, end: int) -> string {
+    let mut e = end;
+    while (e > start && isSpaceByte(byteAtUnchecked(source, e - 1))) { e = e - 1; }
+    return slice(source, start, e);
 }
 
-func fmtFormatExprWithPrec(f: FmtState, exprId: int, parentPrec: int, isRight: bool) -> FmtState {
-    let e = get<ExprNode>(f.ast.exprs, exprId);
-    f = fmtFormatExpr(f, exprId);
-    let s = f.exprOut;
-    if (e.kind == EXPR_BINARY) {
-        let childPrec = fmtBinPrec(e.op);
-        if (childPrec < parentPrec || (isRight && childPrec == parentPrec)) {
-            f.exprOut = "(" + s + ")";
-            return f;
-        }
-    }
-    f.exprOut = s;
-    return f;
-}
+func layoutTokens(source: string, toks: Vec<Token>, config: FormatterConfig) -> Result<string, string> {
+    let mut unit = "\t";
+    if (!config.useTabs) { unit = repeat(" ", config.indentWidth); }
+    let n = len(source);
+    let count = veclen<Token>(toks);
+    let marks = markTypeArguments(source, toks);
+    let mut out = vecNew<string>();
 
-func fmtFormatExpr(f: FmtState, exprId: int) -> FmtState {
-    let e = get<ExprNode>(f.ast.exprs, exprId);
-    let st = e.span.start;
-    let en = e.span.end;
-    if (st >= 0 && en <= f.srcLen && en - st >= 3) {
-        if (byteAtUnchecked(f.source, st) == 36 && byteAtUnchecked(f.source, st + 1) == 34 && byteAtUnchecked(f.source, en - 1) == 34) {
-            f.exprOut = slice(f.source, st, en);
-            return f;
-        }
-    }
-    return fmtFormatExprInner(f, exprId);
-}
+    // the open brackets: kind, indentation of the lines inside, the kind of the next `{` that a keyword announced, and the
+    // indentation of the line with that keyword. Entry 0 is the file
+    let mut kinds = push<int>(vecNew<int>(), FR_BLOCK);
+    let mut inner = push<int>(vecNew<int>(), 0);
+    let mut next_brace = push<int>(vecNew<int>(), 0);
+    let mut next_indent = push<int>(vecNew<int>(), 0);
 
-func fmtFormatExprInner(f: FmtState, exprId: int) -> FmtState {
-    let ast = f.ast;
-    let e = get<ExprNode>(ast.exprs, exprId);
-    let k = e.kind;
-    if (k == EXPR_BINARY) {
-        let prec = fmtBinPrec(e.op);
-        f = fmtFormatExprWithPrec(f, e.leftId, prec, false);
-        let left = f.exprOut;
-        f = fmtFormatExprWithPrec(f, e.rightId, prec, true);
-        let right = f.exprOut;
-        f.exprOut = left + " " + fmtBinOpStr(e.op) + " " + right;
-        return f;
-    }
-    if (k == EXPR_UNARY) {
-        let rightNode = get<ExprNode>(ast.exprs, e.leftId);
-        f = fmtFormatExpr(f, e.leftId);
-        let mut operand = f.exprOut;
-        if (rightNode.kind == EXPR_BINARY || rightNode.kind == EXPR_UNARY) {
-            operand = "(" + operand + ")";
-        }
-        if (e.op == UN_NEG) { f.exprOut = "-" + operand; }
-        else if (e.op == UN_NOT) { f.exprOut = "!" + operand; }
-        else if (e.op == UN_BIT_NOT) { f.exprOut = "~" + operand; }
-        else if (e.op == UN_PRE_INC) { f.exprOut = "++" + operand; }
-        else if (e.op == UN_PRE_DEC) { f.exprOut = "--" + operand; }
-        else if (e.op == UN_POST_INC) { f.exprOut = operand + "++"; }
-        else { f.exprOut = operand + "--"; }
-        return f;
-    }
-    if (k == EXPR_LIT_INT) {
-        f.exprOut = e.text;
-        return f;
-    }
-    if (k == EXPR_LIT_FLOAT) {
-        f.exprOut = e.text;
-        return f;
-    }
-    if (k == EXPR_LIT_BOOL) {
-        if (e.flag) { f.exprOut = "true"; } else { f.exprOut = "false"; }
-        return f;
-    }
-    if (k == EXPR_LIT_CHAR) {
-        f.exprOut = "'" + e.text + "'";
-        return f;
-    }
-    if (k == EXPR_LIT_STR) {
-        f.exprOut = "\"" + e.text + "\"";
-        return f;
-    }
-    if (k == EXPR_IDENT) {
-        f.exprOut = e.text;
-        return f;
-    }
-    if (k == EXPR_CALL) {
-        let tmpl = fmtTemplateText(f, e);
-        if (tmpl != "") {
-            f.exprOut = tmpl;
-            return f;
-        }
-        f = fmtFormatExpr(f, e.leftId);
-        let mut s = f.exprOut;
-        if (e.list2Len > 0) {
-            s = s + "<";
-            let mut i = 0;
-            while (i < e.list2Len) {
-                if (i > 0) { s = s + ", "; }
-                s = s + fmtFormatType(f, get<int>(ast.intPool, e.list2Start + i));
-                i = i + 1;
-            }
-            s = s + ">";
-        }
-        s = s + "(";
-        let mut j = 0;
-        while (j < e.listLen) {
-            if (j > 0) { s = s + ", "; }
-            f = fmtFormatExpr(f, get<int>(ast.intPool, e.listStart + j));
-            s = s + f.exprOut;
-            j = j + 1;
-        }
-        s = s + ")";
-        f.exprOut = s;
-        return f;
-    }
-    if (k == EXPR_MEMBER) {
-        f = fmtFormatExpr(f, e.leftId);
-        f.exprOut = f.exprOut + "." + e.text;
-        return f;
-    }
-    if (k == EXPR_ASSIGN) {
-        f = fmtFormatExpr(f, e.leftId);
-        let target = f.exprOut;
-        f = fmtFormatExpr(f, e.rightId);
-        let val = f.exprOut;
-        let mut op = "=";
-        if (e.op == ASGN_ADD) { op = "+="; }
-        else if (e.op == ASGN_SUB) { op = "-="; }
-        else if (e.op == ASGN_MUL) { op = "*="; }
-        else if (e.op == ASGN_DIV) { op = "/="; }
-        else if (e.op == ASGN_MOD) { op = "%="; }
-        else if (e.op == ASGN_SHL) { op = "<<="; }
-        else if (e.op == ASGN_SHR) { op = ">>="; }
-        else if (e.op == ASGN_AND) { op = "&="; }
-        else if (e.op == ASGN_OR) { op = "|="; }
-        else if (e.op == ASGN_XOR) { op = "^="; }
-        f.exprOut = target + " " + op + " " + val;
-        return f;
-    }
-    if (k == EXPR_STRUCT_CTOR) {
-        let ty = fmtFormatType(f, e.typeId);
-        let mut fs = "";
-        let mut i = 0;
-        while (i < e.listLen) {
-            if (i > 0) { fs = fs + ", "; }
-            let fiIdx = get<int>(ast.intPool, e.listStart + i);
-            let fi = get<FieldInitNode>(ast.fieldInits, fiIdx);
-            f = fmtFormatExpr(f, fi.exprId);
-            fs = fs + fi.name + ": " + f.exprOut;
-            i = i + 1;
-        }
-        f.exprOut = ty + " { " + fs + " }";
-        return f;
-    }
-    if (k == EXPR_ENUM_CTOR) {
-        let ty = fmtFormatType(f, e.typeId);
-        let mut s = ty + "::" + e.text;
-        if (e.op == PAYLOAD_TUPLE) {
-            s = s + "(";
-            let mut i = 0;
-            while (i < e.listLen) {
-                if (i > 0) { s = s + ", "; }
-                f = fmtFormatExpr(f, get<int>(ast.intPool, e.listStart + i));
-                s = s + f.exprOut;
-                i = i + 1;
-            }
-            s = s + ")";
-        } else if (e.op == PAYLOAD_STRUCT) {
-            s = s + " { ";
-            let mut i = 0;
-            while (i < e.listLen) {
-                if (i > 0) { s = s + ", "; }
-                let fiIdx = get<int>(ast.intPool, e.listStart + i);
-                let fi = get<FieldInitNode>(ast.fieldInits, fiIdx);
-                f = fmtFormatExpr(f, fi.exprId);
-                s = s + fi.name + ": " + f.exprOut;
-                i = i + 1;
-            }
-            s = s + " }";
-        }
-        f.exprOut = s;
-        return f;
-    }
-    if (k == EXPR_INDEX) {
-        f = fmtFormatExpr(f, e.leftId);
-        let left = f.exprOut;
-        f = fmtFormatExpr(f, e.rightId);
-        f.exprOut = left + "[" + f.exprOut + "]";
-        return f;
-    }
-    if (k == EXPR_RANGE) {
-        let mut s = "";
-        if (e.leftId >= 0) {
-            f = fmtFormatExpr(f, e.leftId);
-            s = f.exprOut;
-        }
-        if (e.flag) { s = s + "..="; } else { s = s + ".."; }
-        if (e.rightId >= 0) {
-            f = fmtFormatExpr(f, e.rightId);
-            s = s + f.exprOut;
-        }
-        f.exprOut = s;
-        return f;
-    }
-    if (k == EXPR_MATCH) {
-        f = fmtFormatExpr(f, e.leftId);
-        let mut s = "match (" + f.exprOut + ") {\n";
-        f.indentLevel = f.indentLevel + 1;
-        let mut i = 0;
-        while (i < e.listLen) {
-            let armIdx = get<int>(ast.intPool, e.listStart + i);
-            let arm = get<MatchArmNode>(ast.matchArms, armIdx);
-            f = fmtFormatPattern(f, arm.patId);
-            let patStr = f.exprOut;
-            let mut guardStr = "";
-            if (arm.guardExprId >= 0) {
-                f = fmtFormatExpr(f, arm.guardExprId);
-                guardStr = " if " + f.exprOut;
-            }
-            f = fmtFormatExpr(f, arm.bodyExprId);
-            s = s + fmtIndent(f) + patStr + guardStr + " => " + f.exprOut + ",\n";
-            i = i + 1;
-        }
-        f.indentLevel = f.indentLevel - 1;
-        s = s + fmtIndent(f) + "}";
-        f.exprOut = s;
-        return f;
-    }
-    if (k == EXPR_AWAIT) {
-        let targetNode = get<ExprNode>(ast.exprs, e.leftId);
-        f = fmtFormatExpr(f, e.leftId);
-        if (targetNode.kind == EXPR_BINARY) {
-            f.exprOut = "await (" + f.exprOut + ")";
-        } else {
-            f.exprOut = "await " + f.exprOut;
-        }
-        return f;
-    }
-    if (k == EXPR_FORMAT) {
-        let mut fmtLit = "";
-        let mut argsStr = "";
-        let mut i = 0;
-        while (i < e.listLen) {
-            let seg = get<FormatSegNode>(ast.formatSegs, e.listStart + i);
-            if (seg.kind == FSEG_LIT) {
-                let s1 = fmtReplaceAll(seg.litText, "{", "{{");
-                fmtLit = fmtLit + fmtReplaceAll(s1, "}", "}}");
-            } else if (seg.kind == FSEG_EXPR) {
-                fmtLit = fmtLit + "{}";
-                f = fmtFormatExpr(f, seg.exprId);
-                argsStr = argsStr + ", " + f.exprOut;
-            } else {
-                fmtLit = fmtLit + "{:?}";
-                f = fmtFormatExpr(f, seg.exprId);
-                argsStr = argsStr + ", " + f.exprOut;
-            }
-            i = i + 1;
-        }
-        f.exprOut = "format!(\"" + fmtLit + "\"" + argsStr + ")";
-        return f;
-    }
-    if (k == EXPR_TRY) {
-        f = fmtFormatExpr(f, e.leftId);
-        f.exprOut = f.exprOut + "?";
-        return f;
-    }
-    if (k == EXPR_BLOCK) {
-        let blk = get<BlockNode>(ast.blocks, e.leftId);
-        if (blk.stmtsLen == 0) {
-            f.exprOut = "{}";
-            return f;
-        }
-        let mut s = "{ ";
-        let mut i = 0;
-        while (i < blk.stmtsLen) {
-            if (i > 0) { s = s + " "; }
-            f = fmtStmtInline(f, get<int>(ast.intPool, blk.stmtsStart + i));
-            s = s + f.exprOut + ";";
-            i = i + 1;
-        }
-        s = s + " }";
-        f.exprOut = s;
-        return f;
-    }
-    f.exprOut = "";
-    return f;
-}
-
-func fmtStructPatFields(f: FmtState, start: int, count: int, hasRest: bool) -> FmtState {
-    let ast = f.ast;
-    let mut s = " { ";
+    let mut prev = noToken();
+    let mut prev2 = TOK_EOF;
+    let mut prev_mark = 0;
+    let mut pos = 0;
+    let mut line_indent = 0;
+    let mut fresh = true;        // the next token starts a statement, field, variant or arm
+    let mut after_block = false; // prev is the `}` of a block
+    let mut opened = true;       // prev opened a bracket, or there is none
+    let mut tight = false;
+    let mut annotated = false;
+    let mut angle = 0;
+    let mut func_head = false;
+    let mut want_blank = false;
+    let mut first_kind = TOK_EOF; // the first token of the statement at file level, without `pub`
     let mut i = 0;
     while (i < count) {
-        if (i > 0) { s = s + ", "; }
-        let sfIdx = get<int>(ast.intPool, start + i);
-        let sf = get<StructPatFieldNode>(ast.structPatFields, sfIdx);
-        if (sf.patId >= 0) {
-            f = fmtFormatPattern(f, sf.patId);
-            s = s + sf.name + ": " + f.exprOut;
-        } else {
-            s = s + sf.name;
-        }
-        i = i + 1;
-    }
-    if (hasRest) {
-        if (count > 0) { s = s + ", "; }
-        s = s + "..";
-    }
-    s = s + " }";
-    f.exprOut = s;
-    return f;
-}
+        let c = get<Token>(toks, i);
+        let k = c.kind;
+        let top = veclen<int>(kinds) - 1;
+        let frame = get<int>(kinds, top);
+        let lines = frame >= FR_BLOCK;
+        if (after_block && continuesBlock(k)) { fresh = false; }
+        let mut level = get<int>(inner, top);
+        if (!fresh && k != TOK_ELSE && (lines || (frame == FR_LIST && prev.kind != TOK_COMMA && !opened && k != TOK_RBRACE))) { level = level + 1; }
 
-func fmtFormatPattern(f: FmtState, patId: int) -> FmtState {
-    let ast = f.ast;
-    let p = get<PatNode>(ast.pats, patId);
-    let k = p.kind;
-    if (k == PAT_LIT_INT || k == PAT_LIT_FLOAT) { f.exprOut = p.name; return f; }
-    if (k == PAT_LIT_BOOL) {
-        if (p.flag) { f.exprOut = "true"; } else { f.exprOut = "false"; }
-        return f;
-    }
-    if (k == PAT_LIT_CHAR) { f.exprOut = "'" + p.name + "'"; return f; }
-    if (k == PAT_LIT_STR) { f.exprOut = "\"" + p.name + "\""; return f; }
-    if (k == PAT_IDENT) { f.exprOut = p.name; return f; }
-    if (k == PAT_WILDCARD) { f.exprOut = "_"; return f; }
-    if (k == PAT_STRUCT) {
-        f = fmtStructPatFields(f, p.listStart, p.listLen, p.flag);
-        f.exprOut = p.name + f.exprOut;
-        return f;
-    }
-    if (k == PAT_TUPLE) {
-        let mut s = "(";
-        let mut i = 0;
-        while (i < p.listLen) {
-            if (i > 0) { s = s + ", "; }
-            f = fmtFormatPattern(f, get<int>(ast.intPool, p.listStart + i));
-            s = s + f.exprOut;
-            i = i + 1;
-        }
-        s = s + ")";
-        f.exprOut = s;
-        return f;
-    }
-    if (k == PAT_ENUM) {
-        let mut s = "";
-        if (p.enumName != "") { s = p.enumName + "::"; }
-        s = s + p.name;
-        if (p.subId >= 0) {
-            let sub = get<PatNode>(ast.pats, p.subId);
-            if (sub.kind == PAT_STRUCT) {
-                f = fmtStructPatFields(f, sub.listStart, sub.listLen, sub.flag);
-                s = s + f.exprOut;
+        // the comments and line breaks between the two tokens
+        let mut breaks = 0;
+        let mut commented = false;
+        let mut must_break = false;
+        let mut at = pos;
+        while (at < c.start) {
+            let b = byteAtUnchecked(source, at);
+            if (b == 10) { breaks = breaks + 1; }
+            if (b != 47) { at = at + 1; continue; }
+            let mut end = at + 2;
+            let block = byteAtUnchecked(source, at + 1) == 42;
+            if (block) {
+                while (end < c.start && !(byteAtUnchecked(source, end - 1) == 42 && byteAtUnchecked(source, end) == 47 && end > at + 2)) { end = end + 1; }
+                end = end + 1;
             } else {
-                f = fmtFormatPattern(f, p.subId);
-                s = s + "(" + f.exprOut + ")";
+                while (end < c.start && byteAtUnchecked(source, end) != 10) { end = end + 1; }
             }
-        }
-        f.exprOut = s;
-        return f;
-    }
-    if (k == PAT_OR) {
-        let mut s = "";
-        let mut i = 0;
-        while (i < p.listLen) {
-            if (i > 0) { s = s + " | "; }
-            f = fmtFormatPattern(f, get<int>(ast.intPool, p.listStart + i));
-            s = s + f.exprOut;
-            i = i + 1;
-        }
-        f.exprOut = s;
-        return f;
-    }
-    if (k == PAT_RANGE) {
-        f = fmtFormatPattern(f, p.subId);
-        let a = f.exprOut;
-        f = fmtFormatPattern(f, p.subId2);
-        if (p.flag) { f.exprOut = a + "..=" + f.exprOut; } else { f.exprOut = a + ".." + f.exprOut; }
-        return f;
-    }
-    f.exprOut = "";
-    return f;
-}
-
-func fmtStmtInline(f: FmtState, stmtId: int) -> FmtState {
-    let st = get<StmtNode>(f.ast.stmts, stmtId);
-    if (st.kind == STMT_VAR) {
-        let mut s = "let ";
-        if (st.isMut) { s = s + "mut "; }
-        s = s + st.name;
-        if (st.typeId >= 0) { s = s + ": " + fmtFormatType(f, st.typeId); }
-        if (st.exprId >= 0) {
-            f = fmtFormatExpr(f, st.exprId);
-            s = s + " = " + f.exprOut;
-        }
-        f.exprOut = s;
-        return f;
-    }
-    if (st.kind == STMT_EXPR) {
-        return fmtFormatExpr(f, st.exprId);
-    }
-    f.exprOut = "";
-    return f;
-}
-
-func fmtFormatBody(f: FmtState, blockId: int) -> FmtState {
-    let ast = f.ast;
-    let blk = get<BlockNode>(ast.blocks, blockId);
-    let mut i = 0;
-    while (i < blk.stmtsLen) {
-        f = fmtFormatStmt(f, get<int>(ast.intPool, blk.stmtsStart + i));
-        i = i + 1;
-    }
-    let close = fmtLineOf(f, fmtSatSub1(blk.span.end));
-    f = fmtLeadingComments(f, fmtSatSub1(close));
-    return f;
-}
-
-func fmtTypeParams(f: FmtState, start: int, count: int, withBounds: bool) -> string {
-    if (count == 0) { return ""; }
-    let ast = f.ast;
-    let mut s = "<";
-    let mut i = 0;
-    while (i < count) {
-        if (i > 0) { s = s + ", "; }
-        let tpIdx = get<int>(ast.intPool, start + i);
-        let tp = get<TypeParamNode>(ast.typeParams, tpIdx);
-        s = s + tp.name;
-        if (withBounds && tp.consLen > 0) {
-            s = s + ": ";
-            let mut j = 0;
-            while (j < tp.consLen) {
-                if (j > 0) { s = s + " + "; }
-                s = s + get<string>(ast.strPool, tp.consStart + j);
-                j = j + 1;
-            }
-        }
-        i = i + 1;
-    }
-    return s + ">";
-}
-
-func fmtFormatElseTail(f: FmtState, elseStmtId: int) -> FmtState {
-    let eb = get<StmtNode>(f.ast.stmts, elseStmtId);
-    if (eb.kind == STMT_BLOCK) {
-        f = fmtWriteln(f, "} else {");
-        f.indentLevel = f.indentLevel + 1;
-        f = fmtFormatBody(f, eb.blockId);
-        f.indentLevel = f.indentLevel - 1;
-        return fmtWriteln(f, "}");
-    }
-    f = fmtWriteln(f, "} else {");
-    f.indentLevel = f.indentLevel + 1;
-    f = fmtFormatStmt(f, elseStmtId);
-    f.indentLevel = f.indentLevel - 1;
-    return fmtWriteln(f, "}");
-}
-
-func fmtFormatStmt(f: FmtState, stmtId: int) -> FmtState {
-    let st = get<StmtNode>(f.ast.stmts, stmtId);
-    let sp = astStmtFullSpan(st);
-    f = fmtLeadingComments(f, sp.line);
-    let last = fmtLineOf(f, fmtSatSub1(sp.end));
-    if (st.kind == STMT_EXPR || st.kind == STMT_VAR || st.kind == STMT_CONST || st.kind == STMT_RETURN) {
-        while (f.nextComment < f.commentCount) {
-            let c = get<Comment>(f.comments, f.nextComment);
-            if (c.line >= last) { break; }
-            f = fmtWriteln(f, c.text);
-            f.nextComment = f.nextComment + 1;
-        }
-    }
-    f = fmtFormatStmtInner(f, stmtId);
-    return fmtTrailingComments(f, last);
-}
-
-func fmtFormatStmtInner(f: FmtState, stmtId: int) -> FmtState {
-    let ast = f.ast;
-    let st = get<StmtNode>(ast.stmts, stmtId);
-    let k = st.kind;
-    if (k == STMT_FUNC) {
-        let mut sig = "";
-        if (st.hasPub) { sig = sig + "pub "; }
-        if (st.isAsync) { sig = sig + "async "; }
-        if (st.isTotal) { sig = sig + "total "; }
-        sig = sig + "func " + st.name + fmtTypeParams(f, st.typeParamsStart, st.typeParamsLen, true) + "(";
-        let mut i = 0;
-        while (i < st.paramsLen) {
-            if (i > 0) { sig = sig + ", "; }
-            let pIdx = get<int>(ast.intPool, st.paramsStart + i);
-            let param = get<ParamNode>(ast.params, pIdx);
-            sig = sig + fmtFormatType(f, param.typeId) + " " + param.name;
-            i = i + 1;
-        }
-        sig = sig + ")";
-        if (st.typeId >= 0) { sig = sig + " -> " + fmtFormatType(f, st.typeId); }
-        sig = sig + " {";
-        f = fmtWriteln(f, sig);
-        f.indentLevel = f.indentLevel + 1;
-        f = fmtFormatBody(f, st.blockId);
-        f.indentLevel = f.indentLevel - 1;
-        return fmtWriteln(f, "}");
-    }
-    if (k == STMT_VAR) {
-        let mut s = "";
-        if (st.hasPub) { s = s + "pub "; }
-        if (st.isGlobal) { s = s + "global "; }
-        s = s + "let ";
-        if (st.isMut) { s = s + "mut "; }
-        s = s + st.name;
-        if (st.typeId >= 0) { s = s + ": " + fmtFormatType(f, st.typeId); }
-        if (st.exprId >= 0) {
-            f = fmtFormatExpr(f, st.exprId);
-            s = s + " = " + f.exprOut;
-        }
-        return fmtWriteln(f, s + ";");
-    }
-    if (k == STMT_CONST) {
-        let mut s = "";
-        if (st.hasPub) { s = s + "pub "; }
-        s = s + "const " + st.name;
-        if (st.typeId >= 0) { s = s + ": " + fmtFormatType(f, st.typeId); }
-        f = fmtFormatExpr(f, st.exprId);
-        return fmtWriteln(f, s + " = " + f.exprOut + ";");
-    }
-    if (k == STMT_STRUCT) {
-        let mut header = "";
-        if (st.hasPub) { header = header + "pub "; }
-        header = header + "struct " + st.name + fmtTypeParams(f, st.typeParamsStart, st.typeParamsLen, false) + " {";
-        f = fmtWriteln(f, header);
-        f.indentLevel = f.indentLevel + 1;
-        let mut i = 0;
-        while (i < st.paramsLen) {
-            let fIdx = get<int>(ast.intPool, st.paramsStart + i);
-            let fld = get<ParamNode>(ast.params, fIdx);
-            f = fmtWriteln(f, fmtFormatType(f, fld.typeId) + " " + fld.name + ";");
-            i = i + 1;
-        }
-        f.indentLevel = f.indentLevel - 1;
-        return fmtWriteln(f, "}");
-    }
-    if (k == STMT_ENUM) {
-        let mut header = "";
-        if (st.hasPub) { header = header + "pub "; }
-        header = header + "enum " + st.name + fmtTypeParams(f, st.typeParamsStart, st.typeParamsLen, false) + " {";
-        f = fmtWriteln(f, header);
-        f.indentLevel = f.indentLevel + 1;
-        let mut i = 0;
-        while (i < st.paramsLen) {
-            let evIdx = get<int>(ast.intPool, st.paramsStart + i);
-            let ev = get<EnumVariantNode>(ast.enumVariants, evIdx);
-            let mut line = ev.name;
-            if (ev.payloadKind == PAYLOAD_TUPLE) {
-                line = line + "(";
-                let mut j = 0;
-                while (j < ev.itemsLen) {
-                    if (j > 0) { line = line + ", "; }
-                    line = line + fmtFormatType(f, get<int>(ast.intPool, ev.itemsStart + j));
-                    j = j + 1;
+            if (prev.kind != TOK_EOF || commented) {
+                if (breaks == 0 && !must_break) {
+                    if (commented || (prev.kind != TOK_LPAREN && prev.kind != TOK_LBRACKET)) { out = push<string>(out, " "); }
+                } else {
+                    let blank = breaks > 1 || (want_blank && k != TOK_EOF);
+                    if (blank && (!opened || commented)) { out = push<string>(out, "\n"); }
+                    want_blank = false;
+                    line_indent = level;
+                    if (k == TOK_RBRACE && lines) { line_indent = get<int>(inner, top); }
+                    out = push<string>(out, "\n" + repeat(unit, line_indent));
                 }
-                line = line + ")";
-            } else if (ev.payloadKind == PAYLOAD_STRUCT) {
-                line = line + " { ";
-                let mut j = 0;
-                while (j < ev.itemsLen) {
-                    if (j > 0) { line = line + "; "; }
-                    let fIdx = get<int>(ast.intPool, ev.itemsStart + j);
-                    let fld = get<ParamNode>(ast.params, fIdx);
-                    line = line + fmtFormatType(f, fld.typeId) + " " + fld.name;
-                    j = j + 1;
-                }
-                line = line + " }";
             }
-            f = fmtWriteln(f, line + ",");
-            i = i + 1;
+            out = push<string>(out, commentText(source, at, end));
+            commented = true;
+            must_break = !block;
+            breaks = 0;
+            at = end;
         }
-        f.indentLevel = f.indentLevel - 1;
-        return fmtWriteln(f, "}");
-    }
-    if (k == STMT_TYPE_ALIAS) {
-        let mut s = "";
-        if (st.hasPub) { s = s + "pub "; }
-        s = s + "type " + st.name + fmtTypeParams(f, st.typeParamsStart, st.typeParamsLen, false) + " = " + fmtFormatType(f, st.typeId) + ";";
-        return fmtWriteln(f, s);
-    }
-    if (k == STMT_TRAIT) {
-        let mut header = "";
-        if (st.hasPub) { header = header + "pub "; }
-        header = header + "trait " + st.name + fmtTypeParams(f, st.typeParamsStart, st.typeParamsLen, false) + " {";
-        f = fmtWriteln(f, header);
-        f.indentLevel = f.indentLevel + 1;
-        let mut a = 0;
-        while (a < st.extraLen) {
-            f = fmtWriteln(f, "type " + get<string>(ast.strPool, st.extraStart + a) + ";");
-            a = a + 1;
+        if (k == TOK_EOF) { break; }
+
+        // a closing bracket ends its frame before it is placed
+        let closes = k == TOK_RPAREN || k == TOK_RBRACKET || k == TOK_RBRACE;
+        if (closes && top == 0) { return err<string, string>("'" + c.lexeme + "' closes nothing (line " + str(c.line) + ", column " + str(c.col) + ")"); }
+        if (closes) {
+            level = get<int>(inner, top) - 1;
+            if (lines) { fresh = false; }
         }
-        let mut i = 0;
-        while (i < st.paramsLen) {
-            let msIdx = get<int>(ast.intPool, st.paramsStart + i);
-            let m = get<MethodSigNode>(ast.methodSigs, msIdx);
-            let mut sig = "";
-            if (m.isAsync) { sig = sig + "async "; }
-            sig = sig + "func " + m.name + "(";
-            let mut pCnt = 0;
-            if (m.takesSelf) { sig = sig + "self"; pCnt = 1; }
-            let mut j = 0;
-            while (j < m.paramsLen) {
-                if (pCnt > 0) { sig = sig + ", "; }
-                let pIdx = get<int>(ast.intPool, m.paramsStart + j);
-                let param = get<ParamNode>(ast.params, pIdx);
-                sig = sig + fmtFormatType(f, param.typeId) + " " + param.name;
-                pCnt = pCnt + 1;
-                j = j + 1;
+        let empty = closes && opened && !commented;
+        let mut break_here = must_break;
+        if (closes && lines) { break_here = must_break || !(empty && prev2 == TOK_FAT_ARROW); }
+        else if (fresh && lines) { break_here = true; }
+        else if (breaks > 0 && angle == 0 && !empty) {
+            // a line break of the source stays, except where the language has only one way to write it
+            let one_way = k == TOK_SEMICOLON || k == TOK_COMMA || k == TOK_ELSE || prev.kind == TOK_ELSE || prev.kind == TOK_HEADER_IMPORT || (after_block && lines) ||
+                (k == TOK_LBRACE && !commented);
+            if (!one_way) { break_here = true; }
+        }
+        if (prev.kind == TOK_EOF && !commented) { break_here = false; }
+
+        // the text of a UI template stays as it is
+        let mut end = c.end;
+        if (k == TOK_LESS && get<int>(marks, i) == 0 && (!endsValue(prev.kind) || fresh) && c.end < n) {
+            let letter = byteAtUnchecked(source, c.end);
+            if ((letter >= 97 && letter <= 122) || (letter >= 65 && letter <= 90)) {
+                end = templateEnd(source, c.start, n);
+                if (end < 0) { return err<string, string>("a template has no end (line " + str(c.line) + ", column " + str(c.col) + ")"); }
             }
-            sig = sig + ")";
-            if (m.retTypeId >= 0) { sig = sig + " -> " + fmtFormatType(f, m.retTypeId); }
-            if (m.bodyBlockId >= 0) {
-                f = fmtWriteln(f, sig + " {");
-                f.indentLevel = f.indentLevel + 1;
-                f = fmtFormatBody(f, m.bodyBlockId);
-                f.indentLevel = f.indentLevel - 1;
-                f = fmtWriteln(f, "}");
-            } else {
-                f = fmtWriteln(f, sig + ";");
+        }
+
+        if (break_here) {
+            if ((breaks > 1 || want_blank) && !closes && (!opened || commented) && prev.kind != TOK_EOF) { out = push<string>(out, "\n"); }
+            want_blank = false;
+            line_indent = level;
+            out = push<string>(out, "\n" + repeat(unit, level));
+        } else if (commented) {
+            if (k != TOK_COMMA && k != TOK_SEMICOLON && k != TOK_RPAREN && k != TOK_RBRACKET) { out = push<string>(out, " "); }
+        } else if (prev.kind != TOK_EOF && spaceBetween(prev, c, prev_mark, get<int>(marks, i), tight, annotated, frame)) {
+            out = push<string>(out, " ");
+        }
+        out = push<string>(out, slice(source, c.start, end));
+
+        // the state for the next token
+        let mark = get<int>(marks, i);
+        if (mark == 1) { angle = angle + 1; }
+        if (mark == 2) { angle = angle - 1; if (k == TOK_SHR) { angle = angle - 1; } }
+        if (top == 0 && (fresh || first_kind == TOK_PUB)) { first_kind = k; }
+        let before_value = !endsValue(prev.kind) || (after_block && fresh);
+        tight = k == TOK_BANG || k == TOK_TILDE || (before_value && prev_mark != 2 && (k == TOK_MINUS || k == TOK_PLUS || k == TOK_STAR || k == TOK_AMP || k == TOK_PLUS_PLUS || k == TOK_MINUS_MINUS));
+        annotated = false;
+        if (k == TOK_COLON) {
+            let named = prev2 == TOK_LBRACE || prev2 == TOK_COMMA || prev2 == TOK_SEMICOLON || prev2 == TOK_LPAREN || prev2 == TOK_PUB || prev2 == TOK_MUT;
+            annotated = angle > 0 || prev2 == TOK_LET || prev2 == TOK_MUT || prev2 == TOK_CONST || (c.end < n && isSpaceByte(byteAtUnchecked(source, c.end))) ||
+                (named && (frame == FR_LIST || frame == FR_STRUCT || frame == FR_PARAMS));
+        }
+        fresh = false;
+        after_block = false;
+        opened = false;
+        let member = prev.kind == TOK_DOT;
+        if (closes) {
+            kinds = truncate<int>(kinds, top);
+            inner = truncate<int>(inner, top);
+            next_brace = truncate<int>(next_brace, top);
+            next_indent = truncate<int>(next_indent, top);
+            if (lines) {
+                after_block = true;
+                let outer = get<int>(kinds, top - 1);
+                fresh = outer >= FR_BLOCK;
+                want_blank = top == 1 || outer == FR_IMPL;
             }
-            i = i + 1;
-        }
-        f.indentLevel = f.indentLevel - 1;
-        return fmtWriteln(f, "}");
-    }
-    if (k == STMT_IMPL) {
-        let mut header = "";
-        if (st.traitName == "") {
-            header = "impl " + fmtFormatType(f, st.typeId) + " {";
-        } else {
-            header = "impl " + st.traitName;
-            if (st.traitArgsLen > 0) {
-                header = header + "<";
-                let mut t = 0;
-                while (t < st.traitArgsLen) {
-                    if (t > 0) { header = header + ", "; }
-                    header = header + fmtFormatType(f, get<int>(ast.intPool, st.traitArgsStart + t));
-                    t = t + 1;
-                }
-                header = header + ">";
+        } else if (k == TOK_LPAREN || k == TOK_LBRACKET) {
+            let mut kind = FR_PAREN;
+            if (func_head && k == TOK_LPAREN) { kind = FR_PARAMS; func_head = false; }
+            kinds = push<int>(kinds, kind);
+            inner = push<int>(inner, line_indent + 1);
+            next_brace = push<int>(next_brace, 0);
+            next_indent = push<int>(next_indent, 0);
+            opened = true;
+        } else if (k == TOK_LBRACE) {
+            let mut kind = get<int>(next_brace, top);
+            let mut base = line_indent;
+            if (prev.kind == TOK_COLON_COLON) { kind = FR_IMPORT; }
+            else if (kind != 0) { base = get<int>(next_indent, top); }
+            else if (prev.kind == TOK_IDENT || prev.kind == TOK_EQUAL || prev.kind == TOK_COMMA || prev.kind == TOK_LPAREN || prev.kind == TOK_UNDERSCORE || prev_mark == 2 || isTypeKeyword(prev.kind)) { kind = FR_LIST; }
+            else { kind = FR_BLOCK; }
+            set<int>(next_brace, top, 0);
+            kinds = push<int>(kinds, kind);
+            inner = push<int>(inner, base + 1);
+            next_brace = push<int>(next_brace, 0);
+            next_indent = push<int>(next_indent, 0);
+            opened = true;
+            fresh = kind >= FR_BLOCK;
+        } else if (k == TOK_SEMICOLON) {
+            set<int>(next_brace, top, 0);
+            func_head = false;
+            fresh = lines;
+            if (top == 0) {
+                let following = get<Token>(toks, i + 1).kind;
+                want_blank = first_kind == TOK_MODULE || first_kind == TOK_TYPE_KW || ((first_kind == TOK_HEADER_IMPORT || first_kind == TOK_IMPORT) && following != TOK_HEADER_IMPORT && following != TOK_IMPORT);
             }
-            header = header + " for " + fmtFormatType(f, st.typeId) + " {";
-        }
-        f = fmtWriteln(f, header);
-        f.indentLevel = f.indentLevel + 1;
-        let mut a = 0;
-        while (a < st.extraLen) {
-            let aaIdx = get<int>(ast.intPool, st.extraStart + a);
-            let aa = get<AssocAssignNode>(ast.assocAssigns, aaIdx);
-            f = fmtWriteln(f, "type " + aa.name + " = " + fmtFormatType(f, aa.targetTypeId) + ";");
-            a = a + 1;
-        }
-        let mut i = 0;
-        while (i < st.paramsLen) {
-            if (i > 0) { f = fmtNewline(f); }
-            let mdIdx = get<int>(ast.intPool, st.paramsStart + i);
-            let m = get<MethodDeclNode>(ast.methodDecls, mdIdx);
-            f = fmtLeadingComments(f, m.span.line);
-            let mut sig = "";
-            if (m.isPub) { sig = sig + "pub "; }
-            if (m.isAsync) { sig = sig + "async "; }
-            if (m.isTotal) { sig = sig + "total "; }
-            sig = sig + "func " + m.name + "(";
-            let mut pCnt = 0;
-            if (m.takesSelf) { sig = sig + "self"; pCnt = 1; }
-            let mut j = 0;
-            while (j < m.paramsLen) {
-                if (pCnt > 0) { sig = sig + ", "; }
-                let pIdx = get<int>(ast.intPool, m.paramsStart + j);
-                let param = get<ParamNode>(ast.params, pIdx);
-                sig = sig + fmtFormatType(f, param.typeId) + " " + param.name;
-                pCnt = pCnt + 1;
-                j = j + 1;
+        } else if (k == TOK_COMMA && angle == 0) {
+            set<int>(next_brace, top, 0);
+            fresh = frame == FR_STRUCT || frame == FR_ENUM || frame == FR_MATCH;
+        } else if (k == TOK_EQUAL || k == TOK_FAT_ARROW) {
+            set<int>(next_brace, top, 0);
+        } else if (!member && get<int>(next_brace, top) == 0) {
+            let mut kind = 0;
+            if (k == TOK_FUNC || k == TOK_IF || k == TOK_WHILE || k == TOK_FOR || k == TOK_TRAIT || k == TOK_MODULE) { kind = FR_BLOCK; }
+            else if (k == TOK_MATCH) { kind = FR_MATCH; }
+            else if (k == TOK_STRUCT) { kind = FR_STRUCT; }
+            else if (k == TOK_ENUM) { kind = FR_ENUM; }
+            else if (k == TOK_IMPL) { kind = FR_IMPL; }
+            if (kind != 0) {
+                set<int>(next_brace, top, kind);
+                set<int>(next_indent, top, line_indent);
             }
-            sig = sig + ")";
-            if (m.retTypeId >= 0) { sig = sig + " -> " + fmtFormatType(f, m.retTypeId); }
-            f = fmtWriteln(f, sig + " {");
-            f.indentLevel = f.indentLevel + 1;
-            f = fmtFormatBody(f, m.bodyBlockId);
-            f.indentLevel = f.indentLevel - 1;
-            f = fmtWriteln(f, "}");
-            i = i + 1;
         }
-        f.indentLevel = f.indentLevel - 1;
-        return fmtWriteln(f, "}");
-    }
-    if (k == STMT_IF) {
-        f = fmtFormatExpr(f, st.exprId);
-        f = fmtWriteln(f, "if (" + f.exprOut + ") {");
-        f.indentLevel = f.indentLevel + 1;
-        f = fmtFormatBody(f, st.blockId);
-        f.indentLevel = f.indentLevel - 1;
-        if (st.elseStmtId >= 0) {
-            let eb = get<StmtNode>(ast.stmts, st.elseStmtId);
-            if (eb.kind == STMT_IF) {
-                f = fmtWrite(f, fmtIndent(f));
-                f = fmtWrite(f, "} else ");
-                f = fmtFormatExpr(f, eb.exprId);
-                f = fmtWrite(f, "if (" + f.exprOut + ") {\n");
-                f.indentLevel = f.indentLevel + 1;
-                f = fmtFormatBody(f, eb.blockId);
-                f.indentLevel = f.indentLevel - 1;
-                if (eb.elseStmtId >= 0) {
-                    return fmtFormatElseTail(f, eb.elseStmtId);
-                }
-                return fmtWriteln(f, "}");
-            }
-            if (eb.kind == STMT_BLOCK) {
-                f = fmtWriteln(f, "} else {");
-                f.indentLevel = f.indentLevel + 1;
-                f = fmtFormatBody(f, eb.blockId);
-                f.indentLevel = f.indentLevel - 1;
-                return fmtWriteln(f, "}");
-            }
-            f = fmtWriteln(f, "} else {");
-            f.indentLevel = f.indentLevel + 1;
-            f = fmtFormatStmt(f, st.elseStmtId);
-            f.indentLevel = f.indentLevel - 1;
-            return fmtWriteln(f, "}");
+        if (k == TOK_FUNC && !member) { func_head = true; }
+
+        prev2 = prev.kind;
+        prev = c;
+        prev_mark = mark;
+        pos = end;
+        i = i + 1;
+        if (end != c.end) {
+            // the template is one value
+            prev = Token { kind: TOK_IDENT, start: c.start, end: end, line: c.line, col: c.col, lexeme: "" };
+            tight = false;
+            while (get<Token>(toks, i).start < end) { i = i + 1; }
         }
-        return fmtWriteln(f, "}");
     }
-    if (k == STMT_WHILE) {
-        f = fmtFormatExpr(f, st.exprId);
-        f = fmtWriteln(f, "while (" + f.exprOut + ") {");
-        f.indentLevel = f.indentLevel + 1;
-        f = fmtFormatBody(f, st.blockId);
-        f.indentLevel = f.indentLevel - 1;
-        return fmtWriteln(f, "}");
-    }
-    if (k == STMT_FOR) {
-        let mut p0 = "";
-        let mut p1 = "";
-        let mut p2 = "";
-        if (st.initStmtId >= 0) {
-            f = fmtStmtInline(f, st.initStmtId);
-            p0 = f.exprOut;
-        }
-        if (st.exprId >= 0) {
-            f = fmtFormatExpr(f, st.exprId);
-            p1 = f.exprOut;
-        }
-        if (st.exprId2 >= 0) {
-            f = fmtFormatExpr(f, st.exprId2);
-            p2 = f.exprOut;
-        }
-        f = fmtWriteln(f, "for (" + p0 + "; " + p1 + "; " + p2 + ") {");
-        f.indentLevel = f.indentLevel + 1;
-        f = fmtFormatBody(f, st.blockId);
-        f.indentLevel = f.indentLevel - 1;
-        return fmtWriteln(f, "}");
-    }
-    if (k == STMT_RETURN) {
-        if (st.exprId >= 0) {
-            f = fmtFormatExpr(f, st.exprId);
-            return fmtWriteln(f, "return " + f.exprOut + ";");
-        }
-        return fmtWriteln(f, "return;");
-    }
-    if (k == STMT_BREAK) { return fmtWriteln(f, "break;"); }
-    if (k == STMT_CONTINUE) { return fmtWriteln(f, "continue;"); }
-    if (k == STMT_EXPR) {
-        f = fmtFormatExpr(f, st.exprId);
-        return fmtWriteln(f, f.exprOut + ";");
-    }
-    if (k == STMT_BLOCK) {
-        f = fmtWriteln(f, "{");
-        f.indentLevel = f.indentLevel + 1;
-        f = fmtFormatBody(f, st.blockId);
-        f.indentLevel = f.indentLevel - 1;
-        return fmtWriteln(f, "}");
-    }
-    return f;
+    if (veclen<int>(kinds) > 1) { return err<string, string>("a bracket is not closed at the end of the file"); }
+    if (veclen<string>(out) > 0) { out = push<string>(out, "\n"); }
+    return ok<string, string>(joinParts(out, ""));
 }
 
-func fmtIsDecl(kind: int) -> bool {
-    return kind == STMT_FUNC || kind == STMT_STRUCT || kind == STMT_ENUM ||
-           kind == STMT_TRAIT || kind == STMT_IMPL || kind == STMT_TYPE_ALIAS;
-}
-
-func fmtFormatModule(f: FmtState, mod: ModuleBlockNode) -> FmtState {
-    let ast = f.ast;
-    if (mod.hasDecl) {
-        f = fmtLeadingComments(f, mod.declSpan.line);
-        let mut name = "";
-        let mut i = 0;
-        while (i < mod.declNameLen) {
-            if (i > 0) { name = name + "."; }
-            name = name + get<string>(ast.strPool, mod.declNameStart + i);
-            i = i + 1;
-        }
-        f = fmtWriteln(f, "module " + name + ";");
-        f = fmtNewline(f);
-    }
-
-    let mut impLines = vecNew<int>();
-    let mut impTexts = vecNew<string>();
-    let mut i = 0;
-    while (i < mod.importsLen) {
-        let impIdx = get<int>(ast.intPool, mod.importsStart + i);
-        let imp = get<ImportNode>(ast.imports, impIdx);
-        let txt = fmtImportText(f, imp);
-        let mut seen = false;
-        let mut j = 0;
-        while (j < veclen<string>(impTexts)) {
-            if (get<string>(impTexts, j) == txt) { seen = true; break; }
-            j = j + 1;
-        }
-        if (!seen) {
-            impLines = push<int>(impLines, imp.span.line);
-            impTexts = push<string>(impTexts, txt);
-        }
-        i = i + 1;
-    }
-    if (f.config.sortImports) {
-        fmtSortImports(impLines, impTexts);
-    }
-    let ni = veclen<string>(impTexts);
-    i = 0;
-    while (i < ni) {
-        f = fmtLeadingComments(f, get<int>(impLines, i));
-        f = fmtWriteln(f, get<string>(impTexts, i));
-        i = i + 1;
-    }
-    if (ni > 0) {
-        f = fmtNewline(f);
-    }
-
-    i = 0;
-    while (i < mod.stmtsLen) {
-        let sid = get<int>(ast.intPool, mod.stmtsStart + i);
-        f = fmtFormatStmt(f, sid);
-        if (i + 1 < mod.stmtsLen) {
-            let curSt = get<StmtNode>(ast.stmts, sid);
-            let nextId = get<int>(ast.intPool, mod.stmtsStart + i + 1);
-            let nextSt = get<StmtNode>(ast.stmts, nextId);
-            let endLine = fmtLineOf(f, fmtSatSub1(astStmtFullSpan(curSt).end));
-            let mut nextLine = astStmtFullSpan(nextSt).line;
-            if (f.nextComment < f.commentCount) {
-                let c = get<Comment>(f.comments, f.nextComment);
-                if (c.line < nextLine) { nextLine = c.line; }
-            }
-            if (fmtIsDecl(curSt.kind) || nextLine > endLine + 1) {
-                f = fmtNewline(f);
-            }
-        }
-        i = i + 1;
-    }
-    return f;
+/// The token in front of the first one
+func noToken() -> Token {
+    return Token { kind: TOK_EOF, start: 0, end: 0, line: 0, col: 0, lexeme: "" };
 }
 
 pub func formatSource(source: string, config: FormatterConfig) -> Result<string, string> {
     let lr = lexSource(source);
-    if (!lr.isOk) {
-        return err<string, string>(lr.errMsg);
+    if (!lr.isOk) { return err<string, string>(lr.errMsg); }
+    let laid = layoutTokens(source, lr.tokens, config);
+    if (!laid.is_ok) { return laid; }
+    let again = lexSource(laid.value);
+    if (!again.isOk || !sameBytes(source, laid.value) || !sameTokens(lr.tokens, again.tokens)) {
+        return err<string, string>("the formatted text would not be the same program, so nothing was changed. Please report this file as a bug of salivofmt");
     }
-    let pr = parseTokens(lr.tokens);
-    if (!pr.isOk) {
-        return err<string, string>(pr.errMsg);
-    }
-    let comments = extractComments(source);
-    let mut f = FmtState {
-        config: config,
-        outParts: vecNew<string>(),
-        indentLevel: 0,
-        source: source,
-        srcLen: len(source),
-        nlOffsets: fmtBuildNlOffsets(source),
-        comments: comments,
-        nextComment: 0,
-        commentCount: veclen<Comment>(comments),
-        ast: pr.program,
-        exprOut: "",
-    };
-    let nm = veclen<ModuleBlockNode>(f.ast.modules);
-    let mut i = 0;
-    while (i < nm) {
-        f = fmtFormatModule(f, get<ModuleBlockNode>(f.ast.modules, i));
-        i = i + 1;
-    }
-    f = fmtLeadingComments(f, 9223372036854775807);
-    return ok<string, string>(joinParts(f.outParts, ""));
+    if (config.sortImports) { return ok<string, string>(sortImportLines(laid.value)); }
+    return laid;
 }

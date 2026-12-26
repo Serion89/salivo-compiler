@@ -352,14 +352,43 @@ func lexIntTooBig(digs: string, from: int, m: int, radix: int, negated: bool) ->
     return count > 22 || (count == 22 && first != 49);
 }
 
+const LEX_FUNC: int = 1;
+const LEX_LET: int = 2;
+const LEX_WORD: int = 3;
+
+/// What the keyword `word`, which ends before `at`, is used as a name for ("" when it is not a name). before: see lexDiagnostics
+func lexKeywordAsName(source: string, n: int, at: int, word: string, before: int) -> string {
+    let kind = classifyKeyword(word);
+    if (kind == TokenKind::Identifier) { return ""; }
+    let mut i = at;
+    while (i < n && (lexByteAt(source, i, n) == 32 || lexByteAt(source, i, n) == 9)) { i = i + 1; }
+    let c = lexByteAt(source, i, n);
+    if (before == LEX_FUNC) {
+        // `func drop(self)` is the method of the Drop trait, `func drop<T>(..)` the library's own (std/mem.sal)
+        if (kind == TokenKind::KeywordDrop && (c == 60 || lexCut(source, n, i, i + 5) == "(self")) { return ""; }
+        if (c == 40 || c == 60) { return "a function"; }
+    }
+    // `let drop = ..` is allowed
+    if (before == LEX_LET && kind != TokenKind::KeywordMut && kind != TokenKind::KeywordDrop) { return "a variable"; }
+    // `{ type: string`, `(in: int`, `x: int, match: int`
+    // (`f(true:str)` converts a value; a parameter of that name is the parser's error)
+    if (c == 58 && lexByteAt(source, i + 1, n) != 58 && (before == 123 || ((before == 44 || before == 40) && kind != TokenKind::BoolLiteral))) { return "a field or a parameter"; }
+    // `int type;` in a struct
+    if (c == 59 && before == LEX_WORD && kind != TokenKind::KeywordReturn && kind != TokenKind::KeywordBreak && kind != TokenKind::KeywordContinue &&
+        kind != TokenKind::BoolLiteral) { return "a field or a variable"; }
+    return "";
+}
+
 /// Prints a `SYN` error for every lexical error in `source` and returns how many it found: an unterminated string, character,
 /// `$"` template or block comment, and a malformed number (identifier character right after it, radix prefix without digits,
-/// misplaced digit separator, value beyond 64 bits). One linear pass over the raw bytes.
+/// misplaced digit separator, value beyond 64 bits), a keyword used as a name. One linear pass over the raw bytes.
 // Limit: separate scan duplicates tokenize's string/comment rules; merge into tokenize if they drift.
 pub func lexDiagnostics(source: string) -> int {
     let n = len(source);
     let mut errors = 0;
     let mut i = 0;
+    // what stands before: the character, or LEX_FUNC after `func`, LEX_LET after `let` and `let mut`, LEX_WORD after another word or a literal
+    let mut last = 0;
     while (i < n) {
         let c = lexByteAt(source, i, n);
         let nx = lexByteAt(source, i + 1, n);
@@ -384,6 +413,7 @@ pub func lexDiagnostics(source: string) -> int {
                 reportSyntaxErrorAt("SYN004", "unterminated block comment", lexLineOf(source, start), lexColOf(source, start));
             }
         } else if (c == 34 || (c == 36 && nx == 34)) {
+            last = LEX_WORD;
             let tmpl = c == 36;
             let start = i;
             if (tmpl) { i = i + 2; } else { i = i + 1; }
@@ -417,6 +447,7 @@ pub func lexDiagnostics(source: string) -> int {
                 }
             }
         } else if (c == 39) {
+            last = LEX_WORD;
             let start = i;
             i = i + 1;
             let mut closed = false;
@@ -437,8 +468,22 @@ pub func lexDiagnostics(source: string) -> int {
                 reportSyntaxErrorAt("SYN002", "unterminated character literal: a character literal holds exactly one character", lexLineOf(source, start), lexColOf(source, start));
             }
         } else if ((c >= 97 && c <= 122) || (c >= 65 && c <= 90) || c == 95) {
+            let start = i;
             while (i < n && lexIsIdentByte(lexByteAt(source, i, n))) { i = i + 1; }
+            let before = last;
+            last = LEX_WORD;
+            // the longest keyword has 8 letters
+            if (i - start > 8) { continue; }
+            let word = lexCut(source, n, start, i);
+            if (word == "func") { last = LEX_FUNC; }
+            if (word == "let" || (word == "mut" && before == LEX_LET)) { last = LEX_LET; }
+            let what = lexKeywordAsName(source, n, i, word, before);
+            if (what != "") {
+                errors = errors + 1;
+                reportSyntaxErrorAt("SYN026", "'" + word + "' is a keyword and cannot be the name of " + what, lexLineOf(source, start), lexColOf(source, start));
+            }
         } else if (lexIsDigitByte(c)) {
+            last = LEX_WORD;
             let start = i;
             let mut radix = 10;
             if (c == 48 && (nx == 120 || nx == 88)) { radix = 16; }
@@ -511,7 +556,9 @@ pub func lexDiagnostics(source: string) -> int {
             } else {
                 i = i + 1;
             }
+            last = c;
         } else {
+            last = c;
             i = i + 1;
         }
     }
@@ -530,6 +577,305 @@ func lexSyntaxErrorToken(code: string, message: string, at: Token) -> Token {
     return createToken(TokenKind::SyntaxError, code + " " + message, at.span.line, at.span.column);
 }
 
+/// SYN027 for every bracket that is never closed, closes nothing or closes another kind: the passes that follow would read
+/// such a source as something else, or as if the bracket were there
+pub func bracketErrors(toks: Vec<Token>) -> Vec<Token> {
+    let n = veclen<Token>(toks);
+    let mut errs = vecNew<Token>();
+    let mut open = vecNew<int>();
+    let mut i = 0;
+    while (i < n) {
+        let t = get<Token>(toks, i);
+        if (t.kind == TokenKind::OpenBrace || t.kind == TokenKind::OpenParen || t.kind == TokenKind::OpenBracket) {
+            open = push<int>(open, i);
+        } else if (t.kind == TokenKind::CloseBrace || t.kind == TokenKind::CloseParen || t.kind == TokenKind::CloseBracket) {
+            let mut opener = TokenKind::OpenBrace;
+            if (t.kind == TokenKind::CloseParen) { opener = TokenKind::OpenParen; }
+            if (t.kind == TokenKind::CloseBracket) { opener = TokenKind::OpenBracket; }
+            // the innermost bracket of that kind: the ones opened after it were left open
+            let mut at = veclen<int>(open) - 1;
+            while (at >= 0 && get<Token>(toks, get<int>(open, at)).kind != opener) { at = at - 1; }
+            if (at < 0) {
+                errs = push<Token>(errs, lexSyntaxErrorToken("SYN027", "'" + t.text + "' closes nothing", t));
+            } else {
+                for (let mut k = at + 1; k < veclen<int>(open); k = k + 1) {
+                    let left = get<Token>(toks, get<int>(open, k));
+                    errs = push<Token>(errs, lexSyntaxErrorToken("SYN027", "'" + left.text + "' is never closed", left));
+                }
+                open = truncate<int>(open, at);
+            }
+        }
+        i = i + 1;
+    }
+    for (let mut k = 0; k < veclen<int>(open); k = k + 1) {
+        let left = get<Token>(toks, get<int>(open, k));
+        errs = push<Token>(errs, lexSyntaxErrorToken("SYN027", "'" + left.text + "' is never closed", left));
+    }
+    return errs;
+}
+
+/// True when t is a word: a name or a keyword
+func lexIsWord(t: Token) -> bool {
+    if (t.kind == TokenKind::StringLiteral || t.kind == TokenKind::CharLiteral || len(t.text) == 0) { return false; }
+    let c = rtcharat(t.text, 0);
+    return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95;
+}
+
+/// True when toks[i] starts a declaration of a file
+func lexStartsDeclaration(toks: Vec<Token>, i: int) -> bool {
+    let k = get<Token>(toks, i).kind;
+    return k == TokenKind::KeywordModule || k == TokenKind::StreamImportOp || k == TokenKind::KeywordPub || k == TokenKind::KeywordFunc ||
+        k == TokenKind::KeywordAsync || k == TokenKind::KeywordStruct || k == TokenKind::KeywordEnum || k == TokenKind::KeywordTrait ||
+        k == TokenKind::KeywordImpl || k == TokenKind::KeywordConst || k == TokenKind::KeywordGlobal || k == TokenKind::KeywordLet ||
+        k == TokenKind::KeywordType;
+}
+
+/// Index after the item that starts at i: after its `}` (when a block ends it) or its `;`, or at the next declaration
+func lexItemEnd(toks: Vec<Token>, i: int, block_ends: bool) -> int {
+    let n = veclen<Token>(toks);
+    let mut depth = 0;
+    let mut j = i;
+    while (j < n && get<Token>(toks, j).kind != TokenKind::Eof) {
+        let k = get<Token>(toks, j).kind;
+        if (k == TokenKind::OpenBrace || k == TokenKind::OpenParen || k == TokenKind::OpenBracket) {
+            depth = depth + 1;
+        } else if (k == TokenKind::CloseBrace || k == TokenKind::CloseParen || k == TokenKind::CloseBracket) {
+            depth = depth - 1;
+            if (depth == 0 && k == TokenKind::CloseBrace && block_ends) { return j + 1; }
+        } else if (depth == 0 && k == TokenKind::Semicolon) {
+            return j + 1;
+        } else if (depth == 0 && j > i && !block_ends && lexStartsDeclaration(toks, j) && j + 1 < n && get<Token>(toks, j + 1).kind != TokenKind::OpenParen) {
+            return j;
+        }
+        j = j + 1;
+    }
+    return j;
+}
+
+/// Index of the first token that does not belong to the import at i, or the index of its `;`
+func lexImportEnd(toks: Vec<Token>, i: int) -> int {
+    let mut j = i + 1;
+    // the path: `salivo.std.core`, `@salivo/web`
+    while (lexIsWord(get<Token>(toks, j)) && get<Token>(toks, j).kind != TokenKind::StreamImportOp) {
+        j = j + 1;
+        let k = get<Token>(toks, j).kind;
+        if (k != TokenKind::Dot) { break; }
+        j = j + 1;
+    }
+    // `salivo.std.::{x}`
+    if (get<Token>(toks, j - 1).kind == TokenKind::Dot) { return j; }
+    if (get<Token>(toks, j).kind != TokenKind::ColonColon) {
+        if (get<Token>(toks, j).text == "as" && lexIsWord(get<Token>(toks, j + 1))) { j = j + 2; }
+        return j;
+    }
+    j = j + 1;
+    let braces = get<Token>(toks, j).kind == TokenKind::OpenBrace;
+    if (braces) { j = j + 1; }
+    while (lexIsWord(get<Token>(toks, j))) {
+        j = j + 1;
+        if (get<Token>(toks, j).text == "as" && lexIsWord(get<Token>(toks, j + 1))) { j = j + 2; }
+        if (!braces || get<Token>(toks, j).kind != TokenKind::Comma) { break; }
+        j = j + 1;
+    }
+    if (braces && get<Token>(toks, j).kind == TokenKind::CloseBrace) { j = j + 1; }
+    return j;
+}
+
+/// Index after the `<...>` at i, or i when there is none
+func lexTypeArgsEnd(toks: Vec<Token>, i: int) -> int {
+    if (get<Token>(toks, i).kind != TokenKind::Less) { return i; }
+    let mut depth = 0;
+    let mut j = i;
+    while (get<Token>(toks, j).kind != TokenKind::Eof) {
+        let k = get<Token>(toks, j).kind;
+        if (k == TokenKind::Less) { depth = depth + 1; }
+        if (k == TokenKind::Greater) { depth = depth - 1; }
+        j = j + 1;
+        if (depth == 0) { return j; }
+    }
+    return j;
+}
+
+/// The errors of the head of the func, struct, enum, trait or impl at i, and of the items of a trait
+func lexHeadErrors(errs: Vec<Token>, toks: Vec<Token>, i: int, end: int) -> Vec<Token> {
+    let t = get<Token>(toks, i);
+    let name = get<Token>(toks, i + 1);
+    if (!lexIsWord(name)) {
+        return push<Token>(errs, lexSyntaxErrorToken("SYN028", "expected a name after '" + t.text + "', found " + lexDescribeToken(name), name));
+    }
+    if (t.kind == TokenKind::KeywordFunc) {
+        let after = get<Token>(toks, lexTypeArgsEnd(toks, i + 2));
+        if (after.kind != TokenKind::OpenParen) {
+            return push<Token>(errs, lexSyntaxErrorToken("SYN028", "expected '(' after the function name '" + name.text + "', found " + lexDescribeToken(after), after));
+        }
+        return errs;
+    }
+    if (t.kind == TokenKind::KeywordImpl) {
+        let mut j = lexTypeArgsEnd(toks, i + 2);
+        if (get<Token>(toks, j).kind == TokenKind::KeywordFor) { j = lexTypeArgsEnd(toks, j + 2); }
+        let after = get<Token>(toks, j);
+        if (after.kind != TokenKind::OpenBrace) {
+            return push<Token>(errs, lexSyntaxErrorToken("SYN028", "expected 'for' or '{' in the head of an impl, found " + lexDescribeToken(after), after));
+        }
+        return errs;
+    }
+    if (t.kind != TokenKind::KeywordTrait) { return errs; }
+    let mut out = errs;
+    let mut j = i + 2;
+    while (j < end && get<Token>(toks, j).kind != TokenKind::OpenBrace) { j = j + 1; }
+    j = j + 1;
+    while (j < end - 1) {
+        let item = get<Token>(toks, j);
+        if (item.kind == TokenKind::KeywordFunc) {
+            out = lexTraitParameterErrors(out, toks, j);
+            j = lexItemEnd(toks, j, true);
+        } else if (item.kind == TokenKind::KeywordType || item.kind == TokenKind::KeywordConst) {
+            j = findTopLevel(toks, j, end - 1, TokenKind::Semicolon) + 1;
+        } else if (item.kind == TokenKind::KeywordPub || item.kind == TokenKind::KeywordAsync || item.kind == TokenKind::Semicolon) {
+            j = j + 1;
+        } else {
+            return push<Token>(out, lexSyntaxErrorToken("SYN021", "expected 'func' or 'type' in trait '" + name.text + "', found " + lexDescribeToken(item), item));
+        }
+    }
+    return out;
+}
+
+/// The error of a parameter without a name in the method of a trait whose `func` stands at i
+func lexTraitParameterErrors(errs: Vec<Token>, toks: Vec<Token>, i: int) -> Vec<Token> {
+    let mut j = lexTypeArgsEnd(toks, i + 2);
+    if (get<Token>(toks, j).kind != TokenKind::OpenParen) { return errs; }
+    j = j + 1;
+    let mut starts = true;
+    while (get<Token>(toks, j).kind != TokenKind::CloseParen && get<Token>(toks, j).kind != TokenKind::Eof) {
+        let t = get<Token>(toks, j);
+        if (starts && !lexIsWord(t)) {
+            return push<Token>(errs, lexSyntaxErrorToken("SYN024", "expected a parameter name in '" + get<Token>(toks, i + 1).text + "', found " + lexDescribeToken(t), t));
+        }
+        starts = t.kind == TokenKind::Comma;
+        let after = lexTypeArgsEnd(toks, j);
+        if (after > j) { j = after; } else { j = j + 1; }
+    }
+    return errs;
+}
+
+/// toks with the `;` that an import may leave out at the end of its line
+pub func closeImports(toks: Vec<Token>) -> Vec<Token> {
+    let n = veclen<Token>(toks);
+    let mut out = vecNew<Token>();
+    let mut from = 0;
+    let mut depth = 0;
+    for (let mut i = 0; i + 1 < n; i = i + 1) {
+        let k = get<Token>(toks, i).kind;
+        if (k == TokenKind::OpenBrace) { depth = depth + 1; }
+        if (k == TokenKind::CloseBrace) { depth = depth - 1; }
+        if (depth == 0 && k == TokenKind::StreamImportOp) {
+            let end = lexImportEnd(toks, i);
+            if (end > i + 1 && end < n && get<Token>(toks, end).kind != TokenKind::Semicolon) {
+                let last = get<Token>(toks, end - 1);
+                out = pushTokenRange(out, toks, from, end);
+                out = push<Token>(out, createToken(TokenKind::Semicolon, ";", last.span.line, last.span.column + 1));
+                from = end;
+            }
+            if (end > i + 1) { i = end - 1; }
+        }
+    }
+    if (from == 0) { return toks; }
+    return pushTokenRange(out, toks, from, n);
+}
+
+/// The error of a const, let or type declaration toks[i, end) without a value
+func lexValueErrors(errs: Vec<Token>, toks: Vec<Token>, i: int, end: int) -> Vec<Token> {
+    let t = get<Token>(toks, i);
+    let eq = findTopLevel(toks, i, end, TokenKind::Equal);
+    if (eq >= end) {
+        if (t.kind != TokenKind::KeywordConst && t.kind != TokenKind::KeywordType) { return errs; }
+        return push<Token>(errs, lexSyntaxErrorToken("SYN025", "expected '=' and a value in the '" + t.text + "' declaration", get<Token>(toks, end - 1)));
+    }
+    let value = get<Token>(toks, eq + 1);
+    if (value.kind == TokenKind::Semicolon) {
+        return push<Token>(errs, lexSyntaxErrorToken("SYN025", "expected a value after '=', found ';'", value));
+    }
+    if (get<Token>(toks, eq - 1).kind == TokenKind::Colon) {
+        return push<Token>(errs, lexSyntaxErrorToken("SYN025", "expected a type after ':', found '='", get<Token>(toks, eq)));
+    }
+    return errs;
+}
+
+/// SYN028 for text between the declarations of a file, SYN010 for an import or a value that does not end where it should:
+/// the parser reads declarations only, so such text would be left out of the program without a word
+pub func fileLevelErrors(toks: Vec<Token>) -> Vec<Token> {
+    let n = veclen<Token>(toks);
+    let mut errs = vecNew<Token>();
+    let mut i = 0;
+    while (i < n && get<Token>(toks, i).kind != TokenKind::Eof) {
+        let t = get<Token>(toks, i);
+        let k = t.kind;
+        if (k == TokenKind::Semicolon || k == TokenKind::KeywordPub || k == TokenKind::KeywordAsync) {
+            i = i + 1;
+        } else if (k == TokenKind::StreamImportOp) {
+            let end = lexImportEnd(toks, i);
+            let found = get<Token>(toks, end);
+            if (found.kind == TokenKind::Semicolon) {
+                i = end + 1;
+            } else if (end > i + 1 && found.span.line > get<Token>(toks, end - 1).span.line) {
+                i = end;
+            } else {
+                errs = push<Token>(errs, lexSyntaxErrorToken("SYN010", "expected ';' after the import, found " + lexDescribeToken(found), found));
+                i = lexItemEnd(toks, i + 1, false);
+            }
+        } else if (k == TokenKind::KeywordFunc || k == TokenKind::KeywordStruct || k == TokenKind::KeywordEnum || k == TokenKind::KeywordTrait || k == TokenKind::KeywordImpl) {
+            let end = lexItemEnd(toks, i, true);
+            errs = lexHeadErrors(errs, toks, i, end);
+            i = end;
+        } else if (lexStartsDeclaration(toks, i)) {
+            // `global let`: the `let` belongs to it
+            let mut from = i;
+            if (k == TokenKind::KeywordGlobal && get<Token>(toks, i + 1).kind == TokenKind::KeywordLet) { from = i + 1; }
+            let end = lexItemEnd(toks, from, false);
+            let last = get<Token>(toks, end - 1);
+            if (last.kind != TokenKind::Semicolon) {
+                let found = get<Token>(toks, end);
+                errs = push<Token>(errs, lexSyntaxErrorToken("SYN010", "expected ';' after the '" + t.text + "' declaration, found " + lexDescribeToken(found), found));
+            } else if (k != TokenKind::KeywordModule) {
+                errs = lexValueErrors(errs, toks, i, end);
+            }
+            i = end;
+        } else if (k == TokenKind::Identifier && (t.text == "import" || t.text == "extern" || t.text == "threadlocal" || t.text == "shared") &&
+                   get<Token>(toks, i + 1).kind != TokenKind::Equal && get<Token>(toks, i + 1).kind != TokenKind::OpenParen) {
+            // `import` has its own error in the parser, the others theirs in lowerRuntimeSyntax
+            i = findTopLevel(toks, i, n, TokenKind::Semicolon) + 1;
+        } else {
+            // (after `pub` the parser has its own error)
+            if (i == 0 || get<Token>(toks, i - 1).kind != TokenKind::KeywordPub) {
+                errs = push<Token>(errs, lexSyntaxErrorToken("SYN028", "expected a declaration (func, struct, enum, trait, impl, const, let, type or an import), found " +
+                    lexDescribeToken(t) + ": statements belong inside a function", t));
+            }
+            let end = lexItemEnd(toks, i, true);
+            // the text ends at the next declaration, if one comes before its `;` or block
+            let mut j = i + 1;
+            while (j < end && !lexStartsDeclaration(toks, j)) { j = j + 1; }
+            i = j;
+        }
+    }
+    // `Vec<>`, `HashMap<string, >`, `get<Vec Vec<int>>(v, 0)`, `1 => { }, ,`
+    let mut args_end = 0;
+    for (let mut j = 0; j + 1 < n; j = j + 1) {
+        let k = get<Token>(toks, j).kind;
+        let next = get<Token>(toks, j + 1);
+        if (k == TokenKind::Less && j > args_end) { args_end = genericCallArgsEnd(toks, j, n); }
+        if (j < args_end && k == TokenKind::Identifier && next.kind == TokenKind::Identifier) {
+            errs = push<Token>(errs, lexSyntaxErrorToken("SYN025", "expected ',' or '>' after a type, found " + lexDescribeToken(next), next));
+        }
+        if (k == TokenKind::Comma && next.kind == TokenKind::Comma) {
+            errs = push<Token>(errs, lexSyntaxErrorToken("SYN025", "expected something between two commas", next));
+        }
+        if ((k == TokenKind::Less && (next.kind == TokenKind::Greater || next.kind == TokenKind::Comma)) || (k == TokenKind::Comma && next.kind == TokenKind::Greater)) {
+            errs = push<Token>(errs, lexSyntaxErrorToken("SYN025", "expected a type, found " + lexDescribeToken(next), next));
+        }
+    }
+    return errs;
+}
+
 /// 0 when toks[at] can start a match pattern (`_`, a name, a literal, `(`, or `-` and a number), 1 for "expected
 /// pattern", 2 for a `-` not followed by a number. `limit` ends the alternative; an empty one is an error.
 func lexPatternStartError(toks: Vec<Token>, at: int, limit: int) -> int {
@@ -546,6 +892,21 @@ func lexPatternStartError(toks: Vec<Token>, at: int, limit: int) -> int {
         return 2;
     }
     return 1;
+}
+
+/// slice of a text whose length is known: slice itself walks the whole text to find its end, which made the lexer
+/// quadratic in the size of a file
+func lexCut(source: string, s_len: int, start: int, end: int) -> string {
+    let mut stop = end;
+    if (stop > s_len) { stop = s_len; }
+    let n = stop - start;
+    if (n <= 0) { return ""; }
+    let buf = rtaiobufnew(n);
+    if (buf <= 0) { return slice(source, start, stop); }
+    rtmemcopy(rtstrtoptr(source) + start, buf, n);
+    let out = rtaiobufstr(buf, n);
+    let _ = rtaiobuffree(buf);
+    return out;
 }
 
 /// Tokenizes source string into dynamic Vec<Token> using Stage-35 standard collections
@@ -577,7 +938,7 @@ pub func tokenize(source: string) -> Vec<Token> {
             col = 1;
             continue;
         }
-        let ch = slice(source, cursor, cursor + 1);
+        let ch = lexCut(source, s_len, cursor, cursor + 1);
 
         // 1. Whitespace
         if (ch == " " || ch == "\t" || ch == "\r") {
@@ -587,7 +948,7 @@ pub func tokenize(source: string) -> Vec<Token> {
             cursor = cursor + 1;
             line = line + 1;
             col = 1;
-        } else if (ch == "/" && cursor + 1 < s_len && slice(source, cursor + 1, cursor + 2) == "/") {
+        } else if (ch == "/" && cursor + 1 < s_len && lexCut(source, s_len, cursor + 1, cursor + 2) == "/") {
             // Line comment
             cursor = cursor + 2;
             col = col + 2;
@@ -595,7 +956,7 @@ pub func tokenize(source: string) -> Vec<Token> {
                 cursor = cursor + 1;
                 col = col + 1;
             }
-        } else if (ch == "/" && cursor + 1 < s_len && slice(source, cursor + 1, cursor + 2) == "*") {
+        } else if (ch == "/" && cursor + 1 < s_len && lexCut(source, s_len, cursor + 1, cursor + 2) == "*") {
             // Block comment
             cursor = cursor + 2;
             col = col + 2;
@@ -612,7 +973,7 @@ pub func tokenize(source: string) -> Vec<Token> {
                 cursor = cursor + 2;
                 col = col + 2;
             }
-        } else if (ch == ">" && cursor + 1 < s_len && slice(source, cursor + 1, cursor + 2) == "<") {
+        } else if (ch == ">" && cursor + 1 < s_len && lexCut(source, s_len, cursor + 1, cursor + 2) == "<") {
             // Stream Import Operator ><
             let start_col = col;
             cursor = cursor + 2;
@@ -672,14 +1033,14 @@ pub func tokenize(source: string) -> Vec<Token> {
                     cursor = cursor + 1;
                 }
             }
-            let raw_str = slice(source, start_pos, cursor);
+            let raw_str = lexCut(source, s_len, start_pos, cursor);
             let str_val = unescapeString(raw_str);
             if (cursor < s_len) {
                 cursor = cursor + 1;
                 col = col + 1;
             }
             tokens = push<Token>(tokens, createToken(TokenKind::StringLiteral, str_val, line, start_col));
-        } else if (ch == "$" && cursor + 1 < s_len && slice(source, cursor + 1, cursor + 2) == "\"") {
+        } else if (ch == "$" && cursor + 1 < s_len && lexCut(source, s_len, cursor + 1, cursor + 2) == "\"") {
             // Template / interpolated string literal desugared to string concatenation
             let start_col = col;
             cursor = cursor + 2;
@@ -688,10 +1049,10 @@ pub func tokenize(source: string) -> Vec<Token> {
             let mut in_tstr = true;
             let mut emitted_any = false;
             while (cursor < s_len && in_tstr) {
-                let cur_ch = slice(source, cursor, cursor + 1);
+                let cur_ch = lexCut(source, s_len, cursor, cursor + 1);
                 if (cur_ch == "\"") {
                     in_tstr = false;
-                    let raw_piece = slice(source, seg_start, cursor);
+                    let raw_piece = lexCut(source, s_len, seg_start, cursor);
                     let str_piece = unescapeString(lexUnbrace(raw_piece));
                     if (emitted_any) {
                         tokens = push<Token>(tokens, createToken(TokenKind::Plus, "+", line, col));
@@ -711,7 +1072,7 @@ pub func tokenize(source: string) -> Vec<Token> {
                         col = col + 1;
                     }
                 } else if (cur_ch == "{") {
-                    let raw_piece = slice(source, seg_start, cursor);
+                    let raw_piece = lexCut(source, s_len, seg_start, cursor);
                     let str_piece = unescapeString(lexUnbrace(raw_piece));
                     if (emitted_any) {
                         tokens = push<Token>(tokens, createToken(TokenKind::Plus, "+", line, col));
@@ -745,7 +1106,7 @@ pub func tokenize(source: string) -> Vec<Token> {
                         cursor = cursor + 1;
                         col = col + 1;
                     }
-                    let expr_text = slice(source, expr_start, cursor);
+                    let expr_text = lexCut(source, s_len, expr_start, cursor);
                     if (cursor < s_len && rtcharat(source, cursor) == 125) {
                         cursor = cursor + 1;
                         col = col + 1;
@@ -798,6 +1159,8 @@ pub func tokenize(source: string) -> Vec<Token> {
                                 tokens = push<Token>(tokens, createToken(TokenKind::OpenParen, "(", line, col));
                                 wraps = wraps + 1;
                                 closers = ", " + slice(mod_text, 6, len(mod_text)) + closers;
+                            } else if (callee == "") {
+                                tokens = push<Token>(tokens, createToken(TokenKind::SyntaxError, "SYN030 unknown modifier '" + mod_text + "' in a template: use int, float, str, len, trim, upper, lower or slice(a, b)", line, expr_col));
                             }
                             mod_end = mi;
                         }
@@ -843,15 +1206,15 @@ pub func tokenize(source: string) -> Vec<Token> {
                 cursor = cursor + 1;
                 col = col + 1;
             }
-        } else if (ch == "0" && cursor + 2 < s_len && radixOf(slice(source, cursor + 1, cursor + 2)) > 0 && radixDigitValue(slice(source, cursor + 2, cursor + 3)) >= 0) {
+        } else if (ch == "0" && cursor + 2 < s_len && radixOf(lexCut(source, s_len, cursor + 1, cursor + 2)) > 0 && radixDigitValue(lexCut(source, s_len, cursor + 2, cursor + 3)) >= 0) {
             // 0x / 0b / 0o literal, normalized to decimal text
             let start_col = col;
-            let radix = radixOf(slice(source, cursor + 1, cursor + 2));
+            let radix = radixOf(lexCut(source, s_len, cursor + 1, cursor + 2));
             cursor = cursor + 2;
             col = col + 2;
             let mut val = 0;
             while (cursor < s_len) {
-                let dch = slice(source, cursor, cursor + 1);
+                let dch = lexCut(source, s_len, cursor, cursor + 1);
                 let dv = radixDigitValue(dch);
                 if (dch != "_" && (dv < 0 || dv >= radix)) {
                     break;
@@ -872,7 +1235,7 @@ pub func tokenize(source: string) -> Vec<Token> {
                 cursor = cursor + 1;
                 col = col + 1;
             }
-            if (cursor + 1 < s_len && rtcharat(source, cursor) == 46 && isDigit(slice(source, cursor + 1, cursor + 2))) {
+            if (cursor + 1 < s_len && rtcharat(source, cursor) == 46 && isDigit(lexCut(source, s_len, cursor + 1, cursor + 2))) {
                 is_float = true;
                 cursor = cursor + 2;
                 col = col + 2;
@@ -897,7 +1260,7 @@ pub func tokenize(source: string) -> Vec<Token> {
                     }
                 }
             }
-            let num_text = slice(source, start_pos, cursor);
+            let num_text = lexCut(source, s_len, start_pos, cursor);
             let mut k = TokenKind::IntLiteral;
             if (is_float) {
                 k = TokenKind::FloatLiteral;
@@ -911,7 +1274,7 @@ pub func tokenize(source: string) -> Vec<Token> {
                 cursor = cursor + 1;
                 col = col + 1;
             }
-            let ident = slice(source, start_pos, cursor);
+            let ident = lexCut(source, s_len, start_pos, cursor);
             let k = classifyKeyword(ident);
             tokens = push<Token>(tokens, createToken(k, ident, line, start_col));
         } else {
@@ -919,7 +1282,7 @@ pub func tokenize(source: string) -> Vec<Token> {
             let start_col = col;
             let mut c2 = "";
             if (cursor + 1 < s_len) {
-                c2 = slice(source, cursor, cursor + 2);
+                c2 = lexCut(source, s_len, cursor, cursor + 2);
             }
 
             if (c2 == "==") {
@@ -1348,7 +1711,24 @@ func lexIsAssignToken(k: TokenKind) -> bool {
     return k == TokenKind::Equal || k == TokenKind::PlusEqual || k == TokenKind::MinusEqual || k == TokenKind::StarEqual || k == TokenKind::SlashEqual;
 }
 
-/// Replaces identifiers bound by a match pattern: each binding is "name|member" and stands for scrut or scrut.member
+/// `.a.b` for the member path "a.b" ("" adds nothing)
+func pushMemberPath(out: Vec<Token>, path: string, at: Token) -> Vec<Token> {
+    let mut res = out;
+    let mut start = 0;
+    for (let mut i = 0; i <= len(path); i = i + 1) {
+        if (i == len(path) || rtcharat(path, i) == 46) {
+            if (i > start) {
+                res = push<Token>(res, retoken(at, TokenKind::Dot, "."));
+                res = push<Token>(res, retoken(at, TokenKind::Identifier, slice(path, start, i)));
+            }
+            start = i + 1;
+        }
+    }
+    return res;
+}
+
+/// Replaces identifiers bound by a match pattern: each binding is "name|member" and stands for scrut or scrut.member (a
+/// member of a payload inside a payload is a path, "Num_0.value")
 pub func substituteBindings(out: Vec<Token>, toks: Vec<Token>, start: int, end: int, bindings: Vec<string>, scrut: Vec<Token>) -> Vec<Token> {
     let mut res = out;
     // one character per open bracket: 'L' for the brace of a struct literal, whose field labels are not bindings
@@ -1385,10 +1765,7 @@ pub func substituteBindings(out: Vec<Token>, toks: Vec<Token>, start: int, end: 
         }
         if (found) {
             res = pushTokenRange(res, scrut, 0, veclen<Token>(scrut));
-            if (member != "") {
-                res = push<Token>(res, retoken(t, TokenKind::Dot, "."));
-                res = push<Token>(res, retoken(t, TokenKind::Identifier, member));
-            }
+            res = pushMemberPath(res, member, t);
         } else {
             res = push<Token>(res, t);
         }
@@ -1420,6 +1797,55 @@ pub func patternEnumVariant(toks: Vec<Token>, start: int, end: int, info: HashMa
     return "";
 }
 
+/// True for a pattern that takes every value: `_` or a name
+func patternTakesAll(toks: Vec<Token>, start: int, end: int) -> bool {
+    return end - start == 1 && get<Token>(toks, start).kind == TokenKind::Identifier && get<Token>(toks, start).text != "None";
+}
+
+/// `&& (test)` for the pattern [start, end) of a payload, which is the member `field` of scrut; nothing for a name or `_`
+func emitPayloadTest(out: Vec<Token>, toks: Vec<Token>, start: int, end: int, scrut: Vec<Token>, field: string, info: HashMap<string, string>) -> Vec<Token> {
+    if (start >= end || field == "" || patternTakesAll(toks, start, end)) { return out; }
+    let first = get<Token>(toks, start);
+    let inner = pushMemberPath(pushTokenRange(vecNew<Token>(), scrut, 0, veclen<Token>(scrut)), field, first);
+    let mut res = push<Token>(out, retoken(first, TokenKind::AmpAmp, "&&"));
+    res = push<Token>(res, retoken(first, TokenKind::OpenParen, "("));
+    let mut alt = start;
+    while (alt < end) {
+        let alt_end = findTopLevel(toks, alt, end, TokenKind::Pipe);
+        if (alt > start) { res = push<Token>(res, retoken(first, TokenKind::PipePipe, "||")); }
+        if (alt < alt_end) { res = emitPatternTest(res, toks, alt, alt_end, inner, info); }
+        alt = alt_end + 1;
+    }
+    return push<Token>(res, retoken(first, TokenKind::CloseParen, ")"));
+}
+
+/// The payload patterns of the enum pattern [start, end): start and end of each. A field named alone (`E::V { x }`) binds
+/// itself and is the pattern x
+func enumPayloadPatterns(toks: Vec<Token>, start: int, end: int) -> Vec<int> {
+    let mut out = vecNew<int>();
+    let open = start + 3;
+    if (open >= end || (get<Token>(toks, open).kind != TokenKind::OpenParen && get<Token>(toks, open).kind != TokenKind::OpenBrace)) { return out; }
+    let named = get<Token>(toks, open).kind == TokenKind::OpenBrace;
+    let close = skipBracketGroup(toks, open) - 1;
+    let mut j = open + 1;
+    while (j < close) {
+        let item_end = findTopLevel(toks, j, close, TokenKind::Comma);
+        let mut from = j;
+        if (named && item_end - j >= 3 && get<Token>(toks, j + 1).kind == TokenKind::Colon) { from = j + 2; }
+        out = push<int>(push<int>(out, from), item_end);
+        j = item_end + 1;
+    }
+    return out;
+}
+
+/// The struct field that holds the payload matched by the pattern at from, number `position` of variant enum_key; "" if unknown
+func enumPayloadField(toks: Vec<Token>, start: int, from: int, enum_key: string, position: int, info: HashMap<string, string>) -> string {
+    if (get<Token>(toks, start + 3).kind == TokenKind::OpenParen) { return lookupOr<string, string>(info, enum_key + "#" + intToStr(position), ""); }
+    let mut name_at = from;
+    if (get<Token>(toks, from - 1).kind == TokenKind::Colon) { name_at = from - 2; }
+    return lookupOr<string, string>(info, enum_key + "." + get<Token>(toks, name_at).text, "");
+}
+
 /// Condition tokens for one alternative of a match pattern (no `|`)
 pub func emitPatternTest(out: Vec<Token>, toks: Vec<Token>, start: int, end: int, scrut: Vec<Token>, info: HashMap<string, string>) -> Vec<Token> {
     let mut res = out;
@@ -1435,6 +1861,10 @@ pub func emitPatternTest(out: Vec<Token>, toks: Vec<Token>, start: int, end: int
         res = push<Token>(res, retoken(first, TokenKind::EqualEqual, "=="));
         let tag = lookup<string, string>(info, enum_key);
         res = push<Token>(res, retoken(first, TokenKind::IntLiteral, tag.value));
+        let payloads = enumPayloadPatterns(toks, start, end);
+        for (let mut p = 0; p * 2 < veclen<int>(payloads); p = p + 1) {
+            res = emitPayloadTest(res, toks, get<int>(payloads, p * 2), get<int>(payloads, p * 2 + 1), scrut, enumPayloadField(toks, start, get<int>(payloads, p * 2), enum_key, p, info), info);
+        }
     } else if (range_at < end) {
         let inclusive = range_at + 1 < end && get<Token>(toks, range_at + 1).kind == TokenKind::Equal;
         let mut hi_start = range_at + 1;
@@ -1463,6 +1893,7 @@ pub func emitPatternTest(out: Vec<Token>, toks: Vec<Token>, start: int, end: int
             res = pushTokenRange(res, scrut, 0, veclen<Token>(scrut));
             res = push<Token>(res, retoken(first, TokenKind::Dot, "."));
             res = push<Token>(res, retoken(first, TokenKind::Identifier, "is_some"));
+            if (variant == "Some") { res = emitPayloadTest(res, toks, variantPayloadStart(toks, start, end), end - 1, scrut, "value", info); }
         } else if (variant == "Ok" || variant == "Err") {
             if (variant == "Err") {
                 res = push<Token>(res, retoken(first, TokenKind::Exclamation, "!"));
@@ -1470,6 +1901,9 @@ pub func emitPatternTest(out: Vec<Token>, toks: Vec<Token>, start: int, end: int
             res = pushTokenRange(res, scrut, 0, veclen<Token>(scrut));
             res = push<Token>(res, retoken(first, TokenKind::Dot, "."));
             res = push<Token>(res, retoken(first, TokenKind::Identifier, "is_ok"));
+            let mut member = "value";
+            if (variant == "Err") { member = "error"; }
+            res = emitPayloadTest(res, toks, variantPayloadStart(toks, start, end), end - 1, scrut, member, info);
         } else {
             res = pushTokenRange(res, scrut, 0, veclen<Token>(scrut));
             res = push<Token>(res, retoken(first, TokenKind::EqualEqual, "=="));
@@ -1494,6 +1928,30 @@ pub func patternVariant(toks: Vec<Token>, start: int, end: int) -> string {
     return "";
 }
 
+/// Where the payload pattern of a Some, Ok or Err pattern starts (it ends at end - 1); end when it has none
+func variantPayloadStart(toks: Vec<Token>, start: int, end: int) -> int {
+    for (let mut i = start; i < end; i = i + 1) {
+        if (get<Token>(toks, i).kind == TokenKind::OpenParen) { return i + 1; }
+    }
+    return end;
+}
+
+/// The bindings of the payload pattern [start, end), which is the member `field` of the value matched
+func payloadBindings(out: Vec<string>, toks: Vec<Token>, start: int, end: int, field: string, info: HashMap<string, string>) -> Vec<string> {
+    if (start >= end || field == "") { return out; }
+    let mut res = out;
+    let inner = patternBindings(toks, start, end, info);
+    for (let mut b = 0; b < veclen<string>(inner); b = b + 1) {
+        let entry = get<string>(inner, b);
+        if (endsWithChar(entry, "|")) { res = push<string>(res, entry + field); }
+        else {
+            let bar = findChar(entry, "|");
+            res = push<string>(res, slice(entry, 0, bar + 1) + field + "." + slice(entry, bar + 1, len(entry)));
+        }
+    }
+    return res;
+}
+
 /// Bindings ("name|member") introduced by one pattern alternative
 pub func patternBindings(toks: Vec<Token>, start: int, end: int, info: HashMap<string, string>) -> Vec<string> {
     let mut res = vecNew<string>();
@@ -1506,47 +1964,16 @@ pub func patternBindings(toks: Vec<Token>, start: int, end: int, info: HashMap<s
     }
     let enum_key = patternEnumVariant(toks, start, end, info);
     if (enum_key != "") {
-        let open = start + 3;
-        if (open < end && (get<Token>(toks, open).kind == TokenKind::OpenParen || get<Token>(toks, open).kind == TokenKind::OpenBrace)) {
-            let named = get<Token>(toks, open).kind == TokenKind::OpenBrace;
-            let close = skipBracketGroup(toks, open) - 1;
-            let mut j = open + 1;
-            let mut position = 0;
-            while (j < close) {
-                let item_end = findTopLevel(toks, j, close, TokenKind::Comma);
-                let item = get<Token>(toks, j);
-                if (!named && item_end - j == 1 && item.kind == TokenKind::Identifier && item.text != "_") {
-                    let field = lookup<string, string>(info, enum_key + "#" + intToStr(position));
-                    if (field.is_some) {
-                        res = push<string>(res, item.text + "|" + field.value);
-                    }
-                } else if (named && item.kind == TokenKind::Identifier) {
-                    let field = lookup<string, string>(info, enum_key + "." + item.text);
-                    let mut bound_name = item.text;
-                    if (item_end - j == 3 && get<Token>(toks, j + 1).kind == TokenKind::Colon) {
-                        bound_name = get<Token>(toks, j + 2).text;
-                    }
-                    if (field.is_some && bound_name != "_") {
-                        res = push<string>(res, bound_name + "|" + field.value);
-                    }
-                }
-                position = position + 1;
-                j = item_end + 1;
-            }
+        let payloads = enumPayloadPatterns(toks, start, end);
+        for (let mut p = 0; p * 2 < veclen<int>(payloads); p = p + 1) {
+            let from = get<int>(payloads, p * 2);
+            res = payloadBindings(res, toks, from, get<int>(payloads, p * 2 + 1), enumPayloadField(toks, start, from, enum_key, p, info), info);
         }
         return res;
     }
     let variant = patternVariant(toks, start, end);
-    if (variant != "" && variant != "None" && end - start >= 3) {
-        let inner = get<Token>(toks, end - 2);
-        if (get<Token>(toks, end - 1).kind == TokenKind::CloseParen && inner.kind == TokenKind::Identifier && inner.text != "_") {
-            let mut member = "value";
-            if (variant == "Err") {
-                member = "error";
-            }
-            res = push<string>(res, inner.text + "|" + member);
-        }
-    }
+    if (variant == "Err") { return payloadBindings(res, toks, variantPayloadStart(toks, start, end), end - 1, "error", info); }
+    if (variant == "Some" || variant == "Ok") { return payloadBindings(res, toks, variantPayloadStart(toks, start, end), end - 1, "value", info); }
     return res;
 }
 
@@ -1749,10 +2176,7 @@ func desugarMatchTokens(toks: Vec<Token>, info: HashMap<string, string>) -> Vec<
                             out = push<Token>(out, retoken(arm_tok, TokenKind::Identifier, slice(entry, 0, bar)));
                             out = push<Token>(out, retoken(arm_tok, TokenKind::Equal, "="));
                             out = pushTokenRange(out, scrut, 0, veclen<Token>(scrut));
-                            if (bar + 1 < len(entry)) {
-                                out = push<Token>(out, retoken(arm_tok, TokenKind::Dot, "."));
-                                out = push<Token>(out, retoken(arm_tok, TokenKind::Identifier, slice(entry, bar + 1, len(entry))));
-                            }
+                            out = pushMemberPath(out, slice(entry, bar + 1, len(entry)), arm_tok);
                             out = push<Token>(out, retoken(arm_tok, TokenKind::Semicolon, ";"));
                             bi = bi + 1;
                         }
@@ -2440,6 +2864,8 @@ pub func desugarPostfixModifiers(toks: Vec<Token>) -> Vec<Token> {
                 (get<Token>(out, start - 2).kind == TokenKind::Identifier || get<Token>(out, start - 2).kind == TokenKind::CloseParen)) {
                 start = operandStart(out, start - 2);
             }
+            // `Color::Red:int`
+            if (start >= 2 && get<Token>(out, start - 1).kind == TokenKind::ColonColon && get<Token>(out, start - 2).kind == TokenKind::Identifier) { start = start - 2; }
             let mut before_kind = TokenKind::Semicolon;
             if (start > 0) {
                 before_kind = get<Token>(out, start - 1).kind;
@@ -2470,7 +2896,7 @@ pub func desugarPostfixModifiers(toks: Vec<Token>) -> Vec<Token> {
                 before_kind == TokenKind::KeywordConst || before_kind == TokenKind::KeywordGlobal ||
                 ((before_kind == TokenKind::OpenBrace || before_kind == TokenKind::Comma) && enclosing == TokenKind::OpenBrace && veclen<Token>(out) - start == 1);
             let operand_ok = last.kind == TokenKind::Identifier || last.kind == TokenKind::CloseParen || last.kind == TokenKind::StringLiteral ||
-                last.kind == TokenKind::IntLiteral || last.kind == TokenKind::FloatLiteral;
+                last.kind == TokenKind::IntLiteral || last.kind == TokenKind::FloatLiteral || last.kind == TokenKind::BoolLiteral || last.kind == TokenKind::CharLiteral;
             let next_is_call = i + 2 < n && get<Token>(toks, i + 2).kind == TokenKind::OpenParen;
             if (next_is_call && mod_tok.kind == TokenKind::Identifier && operand_ok && !is_annotation) {
                 // `x:slice(a, b)` -> `slice(x, a, b)`; the arguments and `)` are copied by the following iterations
@@ -2669,7 +3095,11 @@ pub func dcHas(hay: string, needle: string) -> bool {
     let first = rtcharat(needle, 0);
     let mut i = 0;
     while (i + nn <= hn) {
-        if (rtcharat(hay, i) == first && slice(hay, i, i + nn) == needle) { return true; }
+        if (rtcharat(hay, i) == first) {
+            let mut j = 1;
+            while (j < nn && rtcharat(hay, i + j) == rtcharat(needle, j)) { j = j + 1; }
+            if (j == nn) { return true; }
+        }
         i = i + 1;
     }
     return false;
@@ -3354,8 +3784,10 @@ func dcCheckImports(toks: Vec<Token>, n: int, std_dir: string, info: DcInfo, err
                         if (!pathExists(pathJoin(std_dir, mod_name + ".sal"))) {
                             errs = dcErr(errs, toks, i, "SEM047", "unresolved import '" + path + "': there is no standard library module '" + mod_name + "'");
                         }
+                    } else if (path != "salivo.std" && !has<string, int>(modules, path)) {
+                        errs = dcErr(errs, toks, i, "SEM047", "unresolved import '" + path + "': the modules of the standard library are 'salivo.std.<name>'");
                     }
-                } else if (first_seg != "runtime" && (len(first_seg) < 6 || slice(first_seg, 0, 6) != "salivo")) {
+                } else if (first_seg != "runtime" && (segs > 1 || len(first_seg) < 6 || slice(first_seg, 0, 6) != "salivo")) {
                     // (`runtime.*` is refused with its own message: the compiler links runtime modules into every program)
                     let mut it = 0;
                     while (it < veclen<string>(items)) {
@@ -3667,28 +4099,48 @@ func dcOperandType(toks: Vec<Token>, a: int, b: int) -> string {
     return "";
 }
 
+/// SEM052 for the constant or global toks[name_at], declared at `at` with the base type toks[type_at] and a literal of
+/// another one: its value is stored as it is, never converted
+func dcCheckDeclared(errs: Vec<Token>, toks: Vec<Token>, n: int, at: int, name_at: int, type_at: int) -> Vec<Token> {
+    let want = dcTextAt(toks, type_at, n);
+    let mut eq = name_at + 1;
+    while (dcKindAt(toks, eq, n) != TokenKind::Equal) { eq = eq + 1; }
+    let mut j = eq + 1;
+    while (j < n && get<Token>(toks, j).kind != TokenKind::Semicolon && get<Token>(toks, j).kind != TokenKind::Eof) { j = j + 1; }
+    let found = dcOperandType(toks, eq + 1, j);
+    if (!dcBaseType(want) || !dcBaseType(found) || want == found) { return errs; }
+    let mut what = "constant";
+    if (get<Token>(toks, at).kind == TokenKind::KeywordGlobal || dcKindAt(toks, at - 1, n) == TokenKind::KeywordGlobal || dcKindAt(toks, at + 1, n) == TokenKind::KeywordMut) { what = "global"; }
+    let mut hint = "";
+    if (want == "float" && found == "int") { hint = ": write it with a decimal point"; }
+    return dcErr(errs, toks, at, "SEM052", what + " '" + get<Token>(toks, name_at).text + "' is declared " + want + ", found " + found + hint);
+}
+
 /// SEM052 (`const C: int = "x";`) and SEM053 (assigning to a constant). A name that is also declared as a binding,
 /// a parameter or a field anywhere in the program is left alone: the scan does not follow scopes.
 func dcCheckConsts(toks: Vec<Token>, n: int, errs_in: Vec<Token>) -> Vec<Token> {
     let mut errs = errs_in;
     let mut consts = mapNew<string, int>();
     let mut shadow = mapNew<string, int>();
+    let mut depth = 0;
     let mut i = 0;
     while (i < n) {
         let t = get<Token>(toks, i);
+        if (t.kind == TokenKind::OpenBrace) { depth = depth + 1; }
+        if (t.kind == TokenKind::CloseBrace) { depth = depth - 1; }
+        if (depth == 0 && (t.kind == TokenKind::KeywordLet || t.kind == TokenKind::KeywordConst)) {
+            let mut at = i + 1;
+            if (dcKindAt(toks, at, n) == TokenKind::KeywordMut) { at = at + 1; }
+            if (dcKindAt(toks, at + 1, n) == TokenKind::Colon && dcKindAt(toks, at + 3, n) == TokenKind::Equal) {
+                errs = dcCheckDeclared(errs, toks, n, i, at, at + 2);
+            }
+        } else if (depth == 0 && t.kind == TokenKind::KeywordGlobal && dcKindAt(toks, i + 1, n) == TokenKind::Identifier && dcKindAt(toks, i + 3, n) == TokenKind::Equal) {
+            errs = dcCheckDeclared(errs, toks, n, i, i + 2, i + 1);
+        }
         if (t.kind == TokenKind::KeywordConst && dcKindAt(toks, i + 1, n) == TokenKind::Identifier) {
             let nm = get<Token>(toks, i + 1).text;
             if (has<string, int>(consts, nm)) { shadow = put<string, int>(shadow, nm, 1); }
             consts = put<string, int>(consts, nm, 1);
-            if (dcKindAt(toks, i + 2, n) == TokenKind::Colon && dcKindAt(toks, i + 4, n) == TokenKind::Equal) {
-                let want = dcTextAt(toks, i + 3, n);
-                let mut j = i + 5;
-                while (j < n && get<Token>(toks, j).kind != TokenKind::Semicolon && get<Token>(toks, j).kind != TokenKind::Eof) { j = j + 1; }
-                let found = dcOperandType(toks, i + 5, j);
-                if (dcBaseMismatch(want, found)) {
-                    errs = dcErr(errs, toks, i, "SEM052", "constant '" + nm + "' is declared " + want + ", found " + found);
-                }
-            }
         } else if (t.kind == TokenKind::Identifier) {
             let pk = dcKindAt(toks, i - 1, n);
             let nk = dcKindAt(toks, i + 1, n);
@@ -3903,6 +4355,11 @@ func dcCondOpen(toks: Vec<Token>, kw: int, lim: int, n: int) -> int {
 func dcStmtEnd(toks: Vec<Token>, i: int, lim: int, n: int) -> int {
     let k = get<Token>(toks, i).kind;
     if (k == TokenKind::OpenBrace) { return dcClose(toks, i, n) + 1; }
+    if (k == TokenKind::KeywordMatch) {
+        let open = findTopLevel(toks, i + 1, n, TokenKind::OpenBrace);
+        if (open >= lim) { return lim; }
+        return dcClose(toks, open, n) + 1;
+    }
     if (k == TokenKind::KeywordIf) {
         let ob = dcCondOpen(toks, i, lim, n);
         if (ob < 0) { return lim; }
@@ -3969,11 +4426,34 @@ func dcIfExits(toks: Vec<Token>, i: int, e: int, n: int) -> bool {
     return true;
 }
 
+/// True for a `return` whose statement before it has no `;`: the parser reports that
+func dcNoSemicolon(toks: Vec<Token>, i: int) -> bool {
+    if (get<Token>(toks, i).kind != TokenKind::KeywordReturn) { return false; }
+    let before = get<Token>(toks, i - 1).kind;
+    return before != TokenKind::Semicolon && before != TokenKind::OpenBrace && before != TokenKind::CloseBrace && before != TokenKind::FatArrow &&
+        before != TokenKind::KeywordElse && before != TokenKind::CloseParen;
+}
+
 /// True when the statement [i, e) never lets control reach the next one (the front end's `function_body_returns`).
 /// A `match` counts as exiting and so does any shape the scan does not understand: only a certain fall-through is reported.
 func dcStmtExits(toks: Vec<Token>, i: int, e: int, n: int) -> bool {
     let k = get<Token>(toks, i).kind;
-    if (k == TokenKind::KeywordReturn || k == TokenKind::KeywordMatch) { return true; }
+    if (k == TokenKind::KeywordReturn) { return true; }
+    if (k == TokenKind::KeywordMatch) {
+        // an arm whose block ends with a statement that does not exit goes on after the match
+        let open = findTopLevel(toks, i + 1, n, TokenKind::OpenBrace);
+        if (open >= n) { return true; }
+        let arms = dcArms(toks, open, n);
+        for (let mut q = 0; q + 3 < veclen<int>(arms); q = q + 4) {
+            let body = get<int>(arms, q + 1) + 1;
+            if (dcKindAt(toks, body, n) == TokenKind::OpenBrace) {
+                let close = dcClose(toks, body, n);
+                let last = dcKindAt(toks, close - 1, n);
+                if ((last == TokenKind::Semicolon || last == TokenKind::CloseBrace || close == body + 1) && !dcBlockExits(toks, body + 1, close, n)) { return false; }
+            }
+        }
+        return true;
+    }
     if (k == TokenKind::OpenBrace) { return dcBlockExits(toks, i + 1, dcClose(toks, i, n), n); }
     if (k == TokenKind::KeywordIf) { return dcIfExits(toks, i, e, n); }
     if (k == TokenKind::KeywordWhile) {
@@ -4007,11 +4487,15 @@ func dcStmtExits(toks: Vec<Token>, i: int, e: int, n: int) -> bool {
         return dcIsTrue(toks, s1 + 1, s2, n);
     }
     if (k == TokenKind::KeywordLet || k == TokenKind::KeywordConst || k == TokenKind::KeywordBreak || k == TokenKind::KeywordContinue || k == TokenKind::KeywordFunc) {
+        for (let mut q = i + 1; q < e; q = q + 1) {
+            if (dcNoSemicolon(toks, q)) { return true; }
+        }
         return false;
     }
     let mut j = i;
     while (j + 1 < e) {
         let t = get<Token>(toks, j);
+        if (dcNoSemicolon(toks, j + 1)) { return true; }
         if (t.kind == TokenKind::Identifier && get<Token>(toks, j + 1).kind == TokenKind::OpenParen) {
             let nm = t.text;
             if (nm == "panic" || nm == "unreachable" || nm == "abort" || nm == "exit" || nm == "todo" || nm == "unimplemented") { return true; }
@@ -4059,6 +4543,9 @@ func dcCheckReturns(toks: Vec<Token>, n: int, errs_in: Vec<Token>) -> Vec<Token>
                 if (dcKindAt(toks, rp + 1, n) == TokenKind::Arrow) {
                     let bo = dcBodyOrSemi(toks, rp + 2, n, n);
                     let is_void = bo == rp + 3 && get<Token>(toks, rp + 2).text == "void";
+                    if (get<Token>(toks, i + 1).text == "main" && rp == j + 1 && !is_void && !(bo == rp + 3 && get<Token>(toks, rp + 2).text == "int")) {
+                        errs = dcErr(errs, toks, rp + 2, "SEM090", "'main' returns the exit code of the program: declare it '-> int', or without a return type");
+                    }
                     if (dcKindAt(toks, bo, n) == TokenKind::OpenBrace && !is_void && dcKindAt(toks, i - 1, n) != TokenKind::KeywordAsync) {
                         let cb = dcClose(toks, bo, n);
                         if (!dcBlockExits(toks, bo + 1, cb, n)) {
@@ -4508,6 +4995,123 @@ func dcBindType(binds: string, name: string) -> string {
     return "?";
 }
 
+/// What the pattern [s, e) asks for first: "_" anything, "lit" a value or range, "bool:true", "Option::Some", "E::V", or "?"
+func dcPatHead(toks: Vec<Token>, s: int, e: int, n: int, en: HashMap<string, string>) -> string {
+    if (s < 0 || patternTakesAll(toks, s, e)) { return "_"; }
+    let kind = dcBoundKind(toks, s, e);
+    if (kind == "bool") { return "bool:" + get<Token>(toks, s).text; }
+    if (kind != "" || findTopLevel(toks, s, e, TokenKind::DotDot) < e) { return "lit"; }
+    let variant = patternVariant(toks, s, e);
+    if (variant == "Some" || variant == "None") { return "Option::" + variant; }
+    if (variant != "") { return "Result::" + variant; }
+    if (dcVariantShape(toks, s, n, en) != "") { return get<Token>(toks, s).text + "::" + get<Token>(toks, s + 2).text; }
+    return "?";
+}
+
+/// The payload patterns of [s, e), a pattern with that head, as start and end pairs in declaration order; -1, -1 where it
+/// says nothing about a payload
+func dcPatParts(toks: Vec<Token>, s: int, e: int, head: string, en: HashMap<string, string>) -> Vec<int> {
+    let mut out = vecNew<int>();
+    let fields = lookupOr<string, string>(en, head + "#f", "");
+    let mut count = dcItems(fields);
+    if (fields == "") { count = dcDigits(lookupOr<string, string>(en, head + "#n", "0")); }
+    if (head == "Option::Some" || head == "Result::Ok" || head == "Result::Err") { count = 1; }
+    let mut open = e;
+    if (s >= 0) {
+        open = s;
+        while (open < e && get<Token>(toks, open).kind != TokenKind::OpenParen && get<Token>(toks, open).kind != TokenKind::OpenBrace) { open = open + 1; }
+    }
+    let mut items = vecNew<int>();
+    if (open < e) { items = dcArgs(toks, open + 1, e - 1); }
+    for (let mut k = 0; k < count; k = k + 1) {
+        let mut from = 0 - 1;
+        let mut until = 0 - 1;
+        if (fields == "") {
+            if (k * 2 + 1 < veclen<int>(items)) { from = get<int>(items, k * 2); until = get<int>(items, k * 2 + 1); }
+        } else {
+            for (let mut q = 0; q * 2 + 1 < veclen<int>(items); q = q + 1) {
+                let a = get<int>(items, q * 2);
+                let b = get<int>(items, q * 2 + 1);
+                if (b - a >= 3 && get<Token>(toks, a).text == dcItemAt(fields, k) && get<Token>(toks, a + 1).kind == TokenKind::Colon) { from = a + 2; until = b; }
+            }
+        }
+        if (from >= until) { from = 0 - 1; until = 0 - 1; }
+        out = push<int>(push<int>(out, from), until);
+    }
+    return out;
+}
+
+/// A value that none of the patterns takes, in words, or "" when they take everything (or one has a shape the scan does not
+/// know). `rows` holds `count` rows of `width` patterns side by side, each a start and an end (-1, -1 for `_`)
+func dcUncovered(toks: Vec<Token>, rows: Vec<int>, width: int, count: int, en: HashMap<string, string>) -> string {
+    if (count == 0) { return "other values"; }
+    if (width == 0) { return ""; }
+    let n = veclen<Token>(toks);
+    // `a | b` in the first column is two rows
+    let mut split = vecNew<int>();
+    let mut heads = vecNew<string>();
+    let mut family = "";
+    for (let mut r = 0; r < count; r = r + 1) {
+        let s = get<int>(rows, r * width * 2);
+        let e = get<int>(rows, r * width * 2 + 1);
+        let mut alt = s;
+        let mut more = true;
+        while (more) {
+            let mut alt_end = e;
+            if (s >= 0) { alt_end = findTopLevel(toks, alt, e, TokenKind::Pipe); }
+            if (s >= 0 && alt >= alt_end) { return ""; }
+            let head = dcPatHead(toks, alt, alt_end, n, en);
+            if (head == "?") { return ""; }
+            let mut kin = head;
+            if (dcHas(head, "::")) { kin = slice(head, 0, findChar(head, ":")); }
+            if (dcHas(head, "bool:")) { kin = "bool"; }
+            if (head != "_" && family == "") { family = kin; }
+            if (head != "_" && family != kin) { return ""; }
+            heads = push<string>(heads, head);
+            split = push<int>(push<int>(split, alt), alt_end);
+            for (let mut c = 2; c < width * 2; c = c + 1) { split = push<int>(split, get<int>(rows, r * width * 2 + c)); }
+            alt = alt_end + 1;
+            more = s >= 0 && alt < e;
+        }
+    }
+    let total = veclen<string>(heads);
+    let mut cases = ";";
+    if (family == "bool") { cases = ";bool:true;bool:false;"; }
+    else if (family == "Option") { cases = ";Option::None;Option::Some;"; }
+    else if (family == "Result") { cases = ";Result::Ok;Result::Err;"; }
+    else if (family != "" && family != "lit") {
+        let list = lookupOr<string, string>(en, family, ";");
+        for (let mut v = 0; v < dcItems(list); v = v + 1) { cases = cases + family + "::" + dcItemAt(list, v) + ";"; }
+    } else { cases = ";_;"; }
+    for (let mut v = 0; v < dcItems(cases); v = v + 1) {
+        let one = dcItemAt(cases, v);
+        let parts_n = veclen<int>(dcPatParts(toks, 0 - 1, 0 - 1, one, en)) / 2;
+        let mut left = vecNew<int>();
+        let mut left_n = 0;
+        for (let mut r = 0; r < total; r = r + 1) {
+            let head = get<string>(heads, r);
+            if (head == one || head == "_") {
+                let mut at = 0 - 1;
+                if (head == one && one != "_") { at = get<int>(split, r * width * 2); }
+                let parts = dcPatParts(toks, at, get<int>(split, r * width * 2 + 1), one, en);
+                for (let mut p = 0; p < veclen<int>(parts); p = p + 1) { left = push<int>(left, get<int>(parts, p)); }
+                for (let mut c = 2; c < width * 2; c = c + 1) { left = push<int>(left, get<int>(split, r * width * 2 + c)); }
+                left_n = left_n + 1;
+            }
+        }
+        let missing = dcUncovered(toks, left, parts_n + width - 1, left_n, en);
+        if (missing != "") {
+            let mut name = one;
+            if (family == "Option" || family == "Result") { name = slice(one, 8, len(one)); }
+            if (family == "bool") { name = slice(one, 5, len(one)); }
+            if (one == "_") { return missing; }
+            if (left_n == 0) { return name; }
+            return name + " with " + missing;
+        }
+    }
+    return "";
+}
+
 /// SEM058..SEM065: exhaustiveness, unreachable alternatives, duplicate and unequal bindings, range patterns
 func dcCheckMatches(toks: Vec<Token>, n: int, en: HashMap<string, string>, errs_in: Vec<Token>) -> Vec<Token> {
     let mut errs = errs_in;
@@ -4528,6 +5132,8 @@ func dcCheckMatches(toks: Vec<Token>, n: int, en: HashMap<string, string>, errs_
             let mut seen = mapNew<string, int>();
             let mut ex_enum = "";
             let mut ex_ok = true;
+            // start and end of every alternative without a guard
+            let mut rows = vecNew<int>();
             let mut covered = ";";
             q = 0;
             while (q < arm_n && sane) {
@@ -4557,6 +5163,12 @@ func dcCheckMatches(toks: Vec<Token>, n: int, en: HashMap<string, string>, errs_
                         } else if (ak == "lit" || ak == "unit") {
                             seen = put<string, int>(seen, key, 1);
                         }
+                    }
+                    if (!guarded) { rows = push<int>(push<int>(rows, s), e); }
+                    if (ak == "" && e - s >= 3 && dcKindAt(toks, s, n) == TokenKind::Identifier && dcKindAt(toks, s + 1, n) == TokenKind::ColonColon &&
+                        dcKindAt(toks, s + 2, n) == TokenKind::Identifier && dcEnumUsable(en, get<Token>(toks, s).text) &&
+                        !dcHas(lookupOr<string, string>(en, get<Token>(toks, s).text, ";"), ";" + get<Token>(toks, s + 2).text + ";")) {
+                        errs = dcErr(errs, toks, s, "SEM022", "unknown enum variant '" + get<Token>(toks, s).text + "::" + get<Token>(toks, s + 2).text + "'");
                     }
                     // SEM058 bookkeeping: every alternative must be a variant of one enum
                     if (ak == "unit" || ak == "var") {
@@ -4654,7 +5266,13 @@ func dcCheckMatches(toks: Vec<Token>, n: int, en: HashMap<string, string>, errs_
                 }
                 if (absent != "") {
                     errs = dcErr(errs, toks, i, "SEM058", "non-exhaustive match on '" + ex_enum + "': missing " + absent);
+                    all_seen = true;
                 }
+            }
+            // SEM058: any other value that no arm takes (the last arm would have to)
+            if (sane && !all_seen) {
+                let left = dcUncovered(toks, rows, 1, veclen<int>(rows) / 2, en);
+                if (left != "") { errs = dcErr(errs, toks, i, "SEM058", "non-exhaustive match: no arm for " + left + ", add one or `_ => ...`"); }
             }
         }
         i = i + 1;

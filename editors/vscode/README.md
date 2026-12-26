@@ -1,6 +1,6 @@
 # Salivo Programming Language for Visual Studio Code
 
-Salivo is a compiled, general-purpose programming language for native programs. The current version is 1.2.32. Salivo runs on Windows x64, Linux x64, Linux arm64 and macOS arm64 (Apple Silicon). Intel Macs are not supported. The compiler is self-hosted: it is written in Salivo and compiles itself, and so are the command-line tools. Salivo has its own native backend, Kiln, which builds executables without LLVM. Kiln is opt-in; LLVM is the default backend. Salivo is released under the Functional Source License (FSL-1.1-ALv2). Install it from [salivo.pages.dev](https://salivo.pages.dev).
+Salivo is a compiled, general-purpose programming language for native programs. The current version is 1.2.33. Salivo runs on Windows x64, Linux x64, Linux arm64 and macOS arm64 (Apple Silicon). Intel Macs are not supported. The compiler is self-hosted: it is written in Salivo and compiles itself, and so are the command-line tools. Salivo has its own native backend, Kiln, which builds executables without LLVM. Kiln is opt-in; LLVM is the default backend. Salivo is released under the Functional Source License (FSL-1.1-ALv2). Install it from [salivo.pages.dev](https://salivo.pages.dev).
 
 This extension adds editor support for Salivo `.sal` files: language server diagnostics, one-key run, build, check, format, lint and test, syntax highlighting and snippets.
 
@@ -252,24 +252,15 @@ These work on every Kiln target.
 
 ---
 
-## What is new in 1.2.32
+## What is new in 1.2.33
 
-The extension version matches the SDK version. This version fixes bugs.
+The extension version matches the SDK version. This version fixes bugs and makes checking faster.
 
-- **Names:** a parameter or local variable may have the name of a `global let`, two modules may use the same function, constant or type name, and a program may declare its own type with the name of a standard one.
-- **Globals** can hold structs, strings, vectors, maps, `Option` and `Result`.
-- **Fixed crashes and wrong results:**
-  - Reading `.error` of an `ok`, or `.value` of an `err` or `none`.
-  - Writing into a vector that is inside another vector.
-  - A parameter that is assigned a field of another one.
-- **`--deny fs`, `process`, `env` and `dynload`** no longer refuse every program, and they catch more calls that belong to a denied category.
-- **Memory:** the bytes of a `String` are freed, also on `wasm32`.
-- **Speed:** the text, JSON, CSV, TOML and regex modules take time in proportion to the length of the text.
-- **Windows:** paths of more than 260 characters and file names in any script work.
-- **macOS:** `salivo.std.sys` gives processes, memory, CPU time and disk capacity.
-- **New functions:** `dirEntries`, `fileKind` and `pathClean` in `salivo.std.fs`, `stdoutOk` in `salivo.std.io`, `tomlFindSubTable` in `salivo.std.toml`.
-
-**Check when you update:** the result of a function that returns nothing can no longer be used as a value, and `assertEq` no longer accepts strings (use `assertStrEq`). Both compiled before but gave wrong results.
+- **Fixed: memory.** After `let mut b = a;`, giving `b` a new value destroyed the vector, map or struct that `a` still held. `put` with a text from `lookupOr` stored freed text. **Update if you use 1.2.32 or older.**
+- **Fixed: Windows.** `sf` works when it is started by its plain name from `cmd.exe` or another program.
+- **Fixed: building.** A function may have the name of one of the runtime's own functions, and a loop may be the first statement of a function whatever its condition.
+- **Faster:** the compiler loads only the parts of the runtime a program needs. `sf check` of a small program takes about a quarter of the time.
+- **New:** `sf run --trace-ownership` shows where values are made, handed over, shared, copied and destroyed. `--trace-ownership=NAME` shows one function or variable.
 
 The full list is in the [changelog](https://github.com/Serion89/Salivo/releases).
 

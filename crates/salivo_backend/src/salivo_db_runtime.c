@@ -472,10 +472,14 @@ static int conn_wait(Conn* c, int wr) {
         if (r < 0) { set_err(c, "connection lost%s", ""); return -1; }
     }
 }
+/* A send to a closed connection is an error, not the end of the program (SIGPIPE) */
+#ifndef MSG_NOSIGNAL
+#define MSG_NOSIGNAL 0
+#endif
 static int conn_send(Conn* c, const uint8_t* p, size_t n) {
     while (n) {
         if (conn_wait(c, 1)) return -1;
-        int r = send(c->sock, (const char*)p, (int)(n > 65536 ? 65536 : n), 0);
+        int r = send(c->sock, (const char*)p, (int)(n > 65536 ? 65536 : n), MSG_NOSIGNAL);
         if (r <= 0) { set_err(c, "connection lost%s", ""); return -1; }
         p += r; n -= (size_t)r;
     }
@@ -516,6 +520,9 @@ static int tcp_connect(Conn* c, const char* host, int port) {
         sock_blocking(s, 1);
         int one = 1;
         setsockopt(s, IPPROTO_TCP, TCP_NODELAY, (const char*)&one, sizeof one);
+#ifdef SO_NOSIGPIPE
+        setsockopt(s, SOL_SOCKET, SO_NOSIGPIPE, (const char*)&one, sizeof one);
+#endif
     }
     freeaddrinfo(res);
     if (c->sock == DB_BAD_SOCK) { if (!c->err[0]) set_err(c, "cannot connect to %s", host); return -1; }

@@ -194,6 +194,21 @@ char* salivo_env_list_str(void) {
 #endif
 }
 
+#if !defined(_WIN32)
+#include <pthread.h>
+/* Held while a value is read and copied and while a variable changes: setenv may free or overwrite the old value */
+static pthread_mutex_t fsx_env_lock = PTHREAD_MUTEX_INITIALIZER;
+
+/* The built-in `env`: the value of variable k, or def when it is not set, as a new string the program owns */
+long long salivo_env_text(const char* k, const char* def) {
+    pthread_mutex_lock(&fsx_env_lock);
+    const char* v = k ? getenv(k) : NULL;
+    char* r = rt_out_cstr(v ? v : def);
+    pthread_mutex_unlock(&fsx_env_lock);
+    return (long long)(intptr_t)r;
+}
+#endif
+
 long long salivo_env_set(const char* k, const char* v) {
     if (!k || !v) return -1;
 #if defined(_WIN32)
@@ -210,7 +225,10 @@ long long salivo_env_set(const char* k, const char* v) {
     free(wv);
     return rc == 0 ? 0 : -1;
 #else
-    return setenv(k, v, 1) == 0 ? 0 : -1;
+    pthread_mutex_lock(&fsx_env_lock);
+    int rc = setenv(k, v, 1);
+    pthread_mutex_unlock(&fsx_env_lock);
+    return rc == 0 ? 0 : -1;
 #endif
 }
 
@@ -223,7 +241,10 @@ long long salivo_env_unset(const char* k) {
     free(wk);
     return rc == 0 ? 0 : -1;
 #else
-    return unsetenv(k) == 0 ? 0 : -1;
+    pthread_mutex_lock(&fsx_env_lock);
+    int rc = unsetenv(k);
+    pthread_mutex_unlock(&fsx_env_lock);
+    return rc == 0 ? 0 : -1;
 #endif
 }
 #endif

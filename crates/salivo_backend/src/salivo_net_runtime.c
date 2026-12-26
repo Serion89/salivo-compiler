@@ -188,6 +188,9 @@ long long salivo_net_connect_addr(const char* target_ip, long long port) {
     }
     int nodelay = 1;
     setsockopt(s, IPPROTO_TCP, TCP_NODELAY, (const char*)&nodelay, sizeof(nodelay));
+#ifdef SO_NOSIGPIPE
+    setsockopt(s, SOL_SOCKET, SO_NOSIGPIPE, (const char*)&nodelay, sizeof nodelay);
+#endif
     int bufsize = 65536;
     setsockopt(s, SOL_SOCKET, SO_RCVBUF, (const char*)&bufsize, sizeof(bufsize));
     setsockopt(s, SOL_SOCKET, SO_SNDBUF, (const char*)&bufsize, sizeof(bufsize));
@@ -226,6 +229,9 @@ long long salivo_net_accept(long long listener_handle) {
     }
     int nodelay = 1;
     setsockopt(client_s, IPPROTO_TCP, TCP_NODELAY, (const char*)&nodelay, sizeof(nodelay));
+#ifdef SO_NOSIGPIPE
+    setsockopt(client_s, SOL_SOCKET, SO_NOSIGPIPE, (const char*)&nodelay, sizeof nodelay);
+#endif
     int bufsize = 65536;
     setsockopt(client_s, SOL_SOCKET, SO_RCVBUF, (const char*)&bufsize, sizeof(bufsize));
     setsockopt(client_s, SOL_SOCKET, SO_SNDBUF, (const char*)&bufsize, sizeof(bufsize));
@@ -245,6 +251,10 @@ long long salivo_net_accept(long long listener_handle) {
     return client_handle;
 }
 
+/* A send to a closed connection is an error, not the end of the program (SIGPIPE) */
+#ifndef MSG_NOSIGNAL
+#define MSG_NOSIGNAL 0
+#endif
 long long salivo_net_send(long long handle, const char* data) {
     SOCKET s = get_socket_by_handle(handle);
     if (s == INVALID_SOCKET) {
@@ -253,7 +263,7 @@ long long salivo_net_send(long long handle, const char* data) {
     }
     if (!data) return 0;
     size_t len = strlen(data);
-    int sent = (int)send(s, data, salivo_io_len((long long)len), 0);
+    int sent = (int)send(s, data, salivo_io_len((long long)len), MSG_NOSIGNAL);
     SALIVO_NET_LOG("[RT] salivo_net_send handle=%lld sent=%d bytes\n", handle, sent);
     return (long long)sent;
 }
@@ -347,7 +357,7 @@ long long salivo_net_send_buf(long long handle, const char* buf_ptr, long long l
     SOCKET s = get_socket_by_handle(handle);
     if (s == INVALID_SOCKET) return -1;
     if (!buf_ptr || len_bytes <= 0) return 0;
-    int sent = (int)send(s, buf_ptr, salivo_io_len(len_bytes), 0);
+    int sent = (int)send(s, buf_ptr, salivo_io_len(len_bytes), MSG_NOSIGNAL);
     return (long long)sent;
 }
 

@@ -78,6 +78,17 @@ done
 ln -s "$bin/sf" sf-link
 check sf-symlink "sum 499500" ./sf-link run prog.sal
 check sf-other-dir "sum 499500" sh -c 'mkdir -p other && cd other && sf run ../prog.sal'
+# compilers that run at the same time do not disturb each other, and a read-only install (/opt/salivo) is enough
+cat > parallel.sh <<'S'
+chmod -R a-w "$SDK_HOME/stage3"; bad=0; pids=
+for i in 1 2 3 4 5 6 7 8; do
+    mkdir -p par$i; cp prog.sal par$i/par$i.sal
+    (cd par$i && SALIVO_BACKEND=kiln sf build par$i.sal && ./build/par$i | grep "sum 499500") & pids="$pids $!"
+done
+for p in $pids; do wait $p || bad=1; done
+chmod -R u+w "$SDK_HOME/stage3"; exit $bad
+S
+check parallel-kiln-builds "sum 499500" env SDK_HOME="$HOME/.salivo" sh parallel.sh
 check fmt-lint "" sh -c 'salivofmt --check prog.sal; salivolint prog.sal'
 check new-project "" sh -c 'spm new demo && cd demo && spm build && spm run'
 # the compiler rebuilds itself: the largest program there is

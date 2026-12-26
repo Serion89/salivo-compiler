@@ -149,7 +149,7 @@ static void fake_main(void* x) {
     char buf[4096];
     for (int i = 0; i < f->nsteps; i++) {
         if (f->steps[i].wait && recv(s, buf, sizeof buf, 0) <= 0) break;
-        if (f->steps[i].n) send(s, (const char*)f->steps[i].data, (int)f->steps[i].n, 0);
+        if (f->steps[i].n) send(s, (const char*)f->steps[i].data, (int)f->steps[i].n, MSG_NOSIGNAL);
         if (f->steps[i].hangup) { db_closesock(s); return; }
     }
     while (recv(s, buf, sizeof buf, 0) > 0) {}
@@ -203,11 +203,12 @@ static void fake_servers(void) {
                                             'D', 0, 0, 0, 6, 0, 1 };
     const uint8_t* pg_bad[] = { pg_name_unterminated, pg_cell_too_long, pg_huge_len, pg_row_short };
     size_t pg_bad_n[] = { sizeof pg_name_unterminated, sizeof pg_cell_too_long, sizeof pg_huge_len, sizeof pg_row_short };
+    const char* pg_want[] = { "protocol error", "protocol error", "larger than 256 MiB", "protocol error" };
     for (int i = 0; i < 4; i++) {
         Step st[] = { { 1, pg_hello, sizeof pg_hello }, { 1, pg_bad[i], pg_bad_n[i] } };
         long long p = fake_run("postgres", st, 2, 2000, &q, err);
-        char what[96]; snprintf(what, sizeof what, "malformed PostgreSQL reply %d fails the query (-3 protocol error), got %lld %s", i, q, err);
-        CHECK(p > 0 && q == -3 && strstr(err, "protocol error"), what);
+        char what[256]; snprintf(what, sizeof what, "malformed PostgreSQL reply %d fails the query (-3 %s), got %lld %s", i, pg_want[i], q, err);
+        CHECK(p > 0 && q == -3 && strstr(err, pg_want[i]), what);
     }
     /* PostgreSQL that disconnects in the middle of a reply: connection lost, not a hang */
     {

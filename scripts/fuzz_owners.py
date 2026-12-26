@@ -4,11 +4,17 @@ returned, stored, replaced and dropped on random paths.
 
     python scripts/fuzz_owners.py --salivoc PATH --seeds 1-200 [--jobs N] [--keep DIR] [--backends llvm,kiln]
 
-Every program is compiled four ways and must print the same values each time:
-  keep   SALIVO_HEAP_CHECK=keep: freed blocks keep their contents and are never reused (the reference)
+Every program is compiled five ways and must print the same values each time:
+  keep   SALIVO_NO_DROPS=1 and SALIVO_HEAP_CHECK=keep: no value is ever destroyed, freed blocks keep their contents and
+         are never reused (the reference)
   check  SALIVO_HEAP_CHECK=1: freed blocks are filled with 0xDD, a second free stops the program
   llvm, kiln: normal builds, which also count what every function leaves allocated
 A difference is a use after free, a double free or wrong code; a nonzero count is a leak.
+Seeds from 20001 on make other programs (Twins): one vector under two names, an element read through the first while the
+second loses it, or a container in the element changed. They check themselves and print TWIN on a fault.
+Seeds from 30001 on are the first kind with many second names (`let b = a;`, also in branches) and swaps; a write through
+one name that does not show in the other prints TWIN.
+Seeds from 40001 on are the first kind with local variables and parameters that have the name of a field (`v = b.v;`).
 """
 import argparse
 import concurrent.futures as cf
@@ -104,6 +110,11 @@ class Gen:
         self.set_params = seed % 4 >= 2
         # seeds from 1001 on also read parts of an object after it let go of them, or pass them next to it
         self.alias = seed > 1000
+        # seeds from 30001 on give structs second names and swap values
+        self.names = seed > 30000
+        # seeds from 70001 on return values built from what match arms, fields and variables name
+        self.built = seed > 70000
+        self.direct = False
         self.own = OWN if self.wide else [t for t in OWN if t in BASE]
         self.r = random.Random(seed)
         self.funcs = []  # (name, param types, result)
@@ -172,6 +183,12 @@ class Gen:
     def expr(self, t, env, d):
         r = self.r
         v = self.pick(env, t)
+        if self.direct and r.random() < 0.8:
+            c = [q for x in env for q, qt in self.parts(env, x) if qt == t]
+            if v and (not c or r.random() < 0.6):
+                return v
+            if c:
+                return r.choice(c)
         if d <= 0:
             if v and r.random() < 0.8:
                 return v
@@ -214,6 +231,15 @@ class Gen:
         if k < 0.84 and t != "I":
             return "same<%s>(%s)" % (TY[t], self.expr(t, env, d - 1))
         return self.lit(t, env, d)
+
+    def result(self, ret, env):
+        """What a return hands back"""
+        if not self.built or self.r.random() < 0.3:
+            return self.expr(ret, env, 1)
+        self.direct = True
+        s = self.lit(ret, env, self.r.randint(1, 2))
+        self.direct = False
+        return s
 
     def cond(self, env):
         r = self.r
@@ -261,13 +287,47 @@ class Gen:
         return ["%sif (veclen<%s>(%s) > 0) {" % (p, et, x), "%s    let %s = get<%s>(%s, 0);" % (p, y, et, x), "%s    %s" % (p, gone),
                 "%s    acc = (acc * 7 + h%s(%s)) %% 1000003;" % (p, ELEM[t], y), p + "}"]
 
+    def second_name(self, env, p):
+        """A struct under two names, one written through the other; or two variables swapped"""
+        r = self.r
+        if r.random() < 0.3:
+            c = [(x, y, t) for x, (t, m) in env.items() for y, (u, k) in env.items() if m and k and x < y and t == u and t != "I" and x != "acc" and y != "acc"]
+            if c:
+                (x, y, t), z = r.choice(c), self.name("z")
+                env[z] = (t, True)
+                return ["%slet mut %s = %s;" % (p, z, x), "%s%s = %s;" % (p, x, y), "%s%s = %s;" % (p, y, z)]
+        # (a pattern variable y.. stands for the payload itself: a second name of it is a copy, as for any field)
+        c = [(x, t) for x, (t, m) in env.items() if t in ("A", "B") and x[0] != "y"]
+        if not c:
+            return []
+        x, t = r.choice(c)
+        y = r.choice([v for v, (u, m) in env.items() if m and u == t and v != x] or [""])
+        s = "%s%s = %s;" % (p, y, x)
+        if not y or r.random() < 0.6:
+            y = self.name("z")
+            s = "%slet mut %s = %s;" % (p, y, x)
+            env[y] = (t, True)
+        if env[x][1] and r.random() < 0.3:
+            x, y = y, x
+        if t == "B" or r.random() < 0.4:
+            f, v = {"A": "a", "B": "s"}[t], '"w%d" + intstr(i)' % r.randint(0, 9)
+        else:
+            f, v = "n", "i + %d" % r.randint(10, 99)
+        return [s, "%s%s.%s = %s;" % (p, y, f, v), "%sif (%s.%s != %s) { outln(\"TWIN name\"); }" % (p, x, f, v)]
+
     def stmt(self, env, depth, loop, ret, ind):
         r, p = self.r, "    " * ind
+        if self.names and r.random() < 0.25:
+            s = self.second_name(env, p)
+            if s:
+                return s
         if self.alias and r.random() < 0.3:
             s = self.shared(env, p)
             if s:
                 return s
         k = r.random()
+        if self.built and r.random() < 0.35:
+            k = 0.8 if depth > 1 and r.random() < 0.5 else 0.83
         if k < 0.24:
             t, m, x = r.choice(self.own), r.random() < 0.6, self.name("v")
             s = "%slet %s%s = %s;" % (p, "mut " if m else "", x, self.expr(t, env, 2))
@@ -341,7 +401,7 @@ class Gen:
                     p + "    },", p + "    Option::None => {"] + self.block(env, depth - 1, loop, ret, ind + 2, 1) + [p + "    },", p + "}"]
             return ["%smatch i %% 3 {" % p, p + "    0 => {"] + self.block(env, depth - 1, loop, ret, ind + 2, 1) + [p + "    },", p + "    _ => {"] + self.block(env, depth - 1, loop, ret, ind + 2, 2) + [p + "    },", p + "}"]
         if k < 0.86 and depth < 3:
-            return ["%sif (%s) { return %s; }" % (p, self.cond(env), self.expr(ret, env, 1))]
+            return ["%sif (%s) { return %s; }" % (p, self.cond(env), self.result(ret, env))]
         if k < 0.89 and loop:
             return ["%sif (%s) { %s; }" % (p, self.cond(env), r.choice(["break", "continue"]))]
         if k < 0.92 and self.funcs:
@@ -373,7 +433,7 @@ class Gen:
             for _ in range(r.randint(4, 9)):
                 b += self.stmt(env, 3, 0, ret, 1)
             out += ["func %s(%s) -> %s {" % (nm, ", ".join(sig), TY[ret]), "    let mut acc = i;"] + b
-            out += ["    if (acc == 999999999) { outln(\"never\"); }", "    return %s;" % ((r.random() < 0.6 and self.pick(env, ret)) or self.expr(ret, env, 1)), "}"]
+            out += ["    if (acc == 999999999) { outln(\"never\"); }", "    return %s;" % ((r.random() < 0.6 and self.pick(env, ret)) or self.result(ret, env)), "}"]
             self.funcs.append((nm, ps, ret))
         calls = []
         for nm, ps, ret in self.funcs:
@@ -397,13 +457,147 @@ class Gen:
         return HEAD + "\n".join(out) + "\n\nfunc main() -> int {\n    let mut t = 0;\n    let mut base = 0;\n    let mut left = 0;\n    CELL = alloc(16, 8);\n    writei64(CELL, 0, 0);\n    writei64(CELL, 8, 0);\n" + "\n".join(calls) + "\n    outln(\"#drops \" + intstr(readi64(CELL, 8) - readi64(CELL, 0)));\n    outln(\"end\");\n    return 0;\n}\n"
 
 
+FIELD_NAMES = ["a", "n", "v", "k", "s", "m", "b", "o", "name", "kids", "d", "e", "ma", "id", "value", "error"]
+
+
+def field_names(src, seed):
+    """The program with some locals of every function renamed to field names, first those that take a field of that name"""
+    r = random.Random(seed)
+
+    def one(m):
+        fn = m.group(0)
+        used, names = {}, set(re.findall(r"\b([a-z]+\d+)\b(?!\()", fn))
+        pairs = re.findall(r"\b([a-z]+\d+) = [^;\n]*\.(%s);" % "|".join(FIELD_NAMES), fn)
+        r.shuffle(pairs)
+        rest = [(v, f) for v, f in zip(r.sample(sorted(names), min(5, len(names))), r.sample(FIELD_NAMES, 5))]
+        for v, f in pairs + rest:
+            if v in names and v not in used and f not in used.values() and not re.match(r"f\d+$|run", v):
+                used[v] = f
+        if not used:
+            return fn
+        # texts stay as they are, except for the names in the braces of a template
+        return re.sub(r'"s\d"|"[^"]*"|\b[a-z]+\d+\b(?!\()', lambda t: used.get(t.group(0), t.group(0)) if t.group(0)[0] != '"' else
+                      re.sub(r"\{(\w+)\}", lambda q: "{" + used.get(q.group(1), q.group(1)) + "}", t.group(0)), fn)
+    return re.sub(r"(?ms)^func f\d+\(.*?^\}$", one, src)
+
+
+class Twins:
+    """Functions that read an element x of a vector and then destroy it through a second name for that vector (kind D: x
+    must keep its value), or change a container inside x (kind M: the vector must keep its value)"""
+    HELP = """
+func churn(i: int) -> int { let mut n = 0; for (let mut q = 0; q < 12; q = q + 1) { let s = "zzzz" + intstr(q + i); let b = mkB(q + 90); n = n + len(s) + b.k.n; } return n; }
+func mkA(i: int) -> A { return A { a: "a" + intstr(i), n: i }; }
+func mkVS(i: int) -> Vec<string> { let mut v = vecNew<string>(); for (let mut q = 0; q <= i % 3; q = q + 1) { v = push<string>(v, "t" + intstr(i + q)); } return v; }
+func mkB(i: int) -> B { return B { v: mkVS(i), k: mkA(i + 1), s: "b" + intstr(i) }; }
+func mkC(i: int) -> C { return C { m: put<string, string>(mapNew<string, string>(), "k" + intstr(i % 6), "m" + intstr(i)), b: mkB(i), o: some<string>("o" + intstr(i)) }; }
+func mkT(i: int) -> Tree { let mut t = vecNew<Tree>(); if (i % 2 == 0) { t = push<Tree>(t, Tree { name: "kid" + intstr(i), kids: vecNew<Tree>() }); } return Tree { name: "tree" + intstr(i), kids: t }; }
+func addText(v: Vec<string>) { let _ = push<string>(v, "more"); }
+func setText(v: Vec<string>) { if (veclen<string>(v) > 0) { set<string>(v, 0, "changed"); } }
+func dropText(v: Vec<string>) { let _ = pop<string>(v); }
+func addToB(x: B) { let _ = push<string>(x.v, "more"); }
+func addKid(x: Tree) { let _ = push<Tree>(x.kids, mkT(5)); }
+"""
+    # element type -> (hash, constructor)
+    T = {"A": ("hA", "mkA"), "B": ("hB", "mkB"), "C": ("hC", "mkC"), "Tree": ("hT", "mkT"), "Vec<string>": ("hVS", "mkVS")}
+    INNER = {"B": ["let _ = push<string>(x.v, \"more\");", "addText(x.v);", "setText(x.v);", "dropText(x.v);", "addToB(x);", "let t = x.v; let _ = push<string>(t, \"more\");",
+                   "let t = x.v; setText(t);", "if (veclen<string>(x.v) > 0) { set<string>(x.v, 0, \"changed\"); }", "let _ = pop<string>(x.v);"],
+             "Tree": ["let _ = push<Tree>(x.kids, mkT(4));", "addKid(x);", "let t = x.kids; let _ = push<Tree>(t, mkT(4));", "let _ = pop<Tree>(x.kids);"]}
+
+    def __init__(self, seed):
+        self.r = random.Random(seed)
+
+    def lose(self, t, nm, hold, deep):
+        """A statement that makes the vector `b` (or b.items) lose elements"""
+        r, v, mk = self.r, "b.items" if hold else "b", self.T[t][1]
+        c = ["if (veclen<%s>(%s) > 0) { set<%s>(%s, 0, %s(i + 7)); }" % (t, v, t, v, mk), "let _ = pop<%s>(%s);" % (t, v), "while (veclen<%s>(%s) > 0) { let _ = pop<%s>(%s); }" % (t, v, t, v),
+             "if (veclen<%s>(%s) > 0) { let _ = remove<%s>(%s, 0); }" % (t, v, t, v), "let _ = truncate<%s>(%s, 0);" % (t, v),
+             "for (let mut q = 0; q < veclen<%s>(%s); q = q + 1) { set<%s>(%s, q, %s(q + 8)); }" % (t, v, t, v, mk)]
+        if hold:
+            c += ["b.items = vecNew<%s>();" % t, "b.items = push<%s>(vecNew<%s>(), %s(i));" % (t, t, mk)] * 2
+        if deep:
+            c = c + ["%s(b, i);" % n for n, h in deep if h == hold] * 4
+        return r.choice(c)
+
+    def wrap(self, s):
+        k = self.r.random()
+        if k < 0.6:
+            return ["    " + s]
+        if k < 0.8:
+            return ["    if (i % 2 == 0) {", "        " + s, "    }"]
+        return ["    for (let mut z = 0; z < 2; z = z + 1) {", "        " + s, "    }"]
+
+    def program(self, nf=10):
+        r, out, calls = self.r, [self.HELP], []
+        for k, t in enumerate(self.T):
+            out.append("struct Hold%d { items: Vec<%s>, n: int }" % (k, t))
+        ts = list(self.T)
+        for n in range(nf):
+            t, hold = r.choice(ts), r.random() < 0.5
+            k, (h, mk) = ts.index(t), self.T[t]
+            bt = "Hold%d" % k if hold else "Vec<%s>" % t
+            nm = "f%d" % n
+            deep = []
+            for j in range(r.randint(1, 3)):
+                out += ["func %sd%d(b: %s, i: int) {" % (nm, j, bt)] + self.wrap(self.lose(t, nm, hold, deep)) + ["}"]
+                deep.append(("%sd%d" % (nm, j), hold))
+            inner = t in self.INNER and r.random() < 0.4
+            read = "let x = get<%s>(a, i %% veclen<%s>(a));" % (t, t)
+            if hold and r.random() < 0.4:
+                read = "let v = b.items; let x = get<%s>(v, i %% veclen<%s>(v));" % (t, t)
+            bad = 'outln("TWIN %s");' % nm
+            if inner:
+                b = ["    " + read] + self.wrap(r.choice(self.INNER[t])) + ["    return churn(i) + %s(x);" % h]
+            else:
+                see = "%s(x)" % h
+                part = {"B": ["hVS(x.v)", "hA(x.k)", "hS(x.s)"], "C": ["hMS(x.m)", "hB(x.b)", "hVS(x.b.v)"], "A": ["hS(x.a)"], "Tree": ["hS(x.name)"]}.get(t, [])
+                if part and r.random() < 0.4:
+                    see = r.choice(part)
+                b = ["    " + read, "    let first = %s;" % see]
+                for _ in range(r.randint(1, 3)):
+                    b += self.wrap(self.lose(t, nm, hold, deep))
+                    b += ["    let _ = churn(i);", "    if (%s != first) { %s }" % (see, bad)]
+                if r.random() < 0.4:
+                    # the view and the vector go to one function
+                    out += ["func %su(x: %s, b: %s, i: int) {" % (nm, t, bt), "    let first = %s;" % see] + self.wrap(self.lose(t, nm, hold, deep)) + [
+                        "    let _ = churn(i);", "    if (%s != first) { %s }" % (see, bad), "}"]
+                    b.insert(r.choice([1, len(b)]), "    %su(x, b, i);" % nm)
+                b.append("    return %s;" % see)
+            out += ["func %s(i: int, a: Vec<%s>, b: %s) -> int {" % (nm, t, bt)] + b + ["}"]
+            s = ["func run_%s(i: int) -> int {" % nm, "    let mut v = vecNew<%s>();" % t, "    for (let mut q = 0; q <= i %% 3; q = q + 1) { v = push<%s>(v, %s(i * 3 + q)); }" % (t, mk)]
+            one, two = "v", "v"
+            if hold:
+                s.append("    let o = Hold%d { items: v, n: i };" % k)
+                one, two = "o.items", "o"
+                if r.random() < 0.5:
+                    s.append("    let w = o.items;")
+                    one = "w"
+            s.append("    let mut before = 0;")
+            s.append("    for (let mut q = 0; q < veclen<%s>(%s); q = q + 1) { before = (before * 31 + %s(get<%s>(%s, q))) %% 1000003; }" % (t, one, h, t, one))
+            s.append("    let x = %s(i, %s, %s);" % (nm, one, two))
+            if inner:
+                s += ["    let mut after = 0;", "    for (let mut q = 0; q < veclen<%s>(%s); q = q + 1) { after = (after * 31 + %s(get<%s>(%s, q))) %% 1000003; }" % (t, one, h, t, one),
+                      "    if (after != before) { %s }" % bad]
+            out += s + ["    return (x + before) % 1000003;", "}"]
+            calls.append("""    t = 0;
+    for (let mut i = 0; i < 6; i = i + 1) { t = (t * 31 + run_%s(i)) %% 1000003; }
+    base = activeAllocations();
+    for (let mut i = 0; i < 6; i = i + 1) { t = (t * 31 + run_%s(i)) %% 1000003; }
+    left = activeAllocations() - base;
+    outln("%s " + intstr(t));
+    outln("#%s " + intstr(left));""" % (nm, nm, nm, nm))
+        return HEAD + "\n".join(out) + "\n\nfunc main() -> int {\n    let mut t = 0;\n    let mut base = 0;\n    let mut left = 0;\n    CELL = alloc(16, 8);\n" + "\n".join(calls) + "\n    outln(\"end\");\n    return 0;\n}\n"
+
+
 def build_run(a, d, sal, tag, backend, check):
     exe = os.path.join(d, tag + ".exe")
     env = dict(os.environ, SALIVO_BACKEND=backend, SALIVO_SOURCE_FILE=sal, SALIVO_BOOTSTRAP_OUTPUT=exe.replace("\\", "/"), SALIVO_OPT="1",
                SALIVO_STAGE3_DIR=ROOT + "/compiler/stage3", SALIVO_STD_DIR=ROOT + "/std")
     env.pop("SALIVO_HEAP_CHECK", None)
+    env.pop("SALIVO_NO_DROPS", None)
     if check:
         env["SALIVO_HEAP_CHECK"] = check
+    if check == "keep":
+        env["SALIVO_NO_DROPS"] = "1"
     if os.path.exists(exe):
         os.remove(exe)
     try:
@@ -439,7 +633,7 @@ def judge(a, d, sal, only=""):
         return ["NOCOMPILE %s %s" % (m.group(0) if m else "?", ref.replace("\n", " | "))]
     if rc != 0 or not ref.endswith("end"):
         return ["REFERENCE rc=%s after %s" % (rc, ref.splitlines()[-1:] or "")]
-    bad = []
+    bad = ["TWIN %s" % " ".join(sorted({l.split()[1] for l in ref.splitlines() if l.startswith("TWIN")}))] if "TWIN" in ref else []
     for tag in a.backends.split(","):
         for ck in ("1", ""):
             nm = tag + ("+check" if ck else "")
@@ -458,7 +652,8 @@ def one(a, seed, work):
     os.makedirs(d, exist_ok=True)
     sal = os.path.join(d, "p.sal").replace("\\", "/")
     with open(sal, "w", encoding="utf-8", newline="\n") as fh:
-        fh.write(Gen(seed).program(a.funcs))
+        text = (Twins if 20000 < seed <= 30000 else Gen)(seed).program(a.funcs)
+        fh.write(field_names(text, seed) if seed > 40000 else text)
     return seed, judge(a, d, sal)
 
 
@@ -544,8 +739,7 @@ def main():
         for seed, bad in ex.map(lambda s: one(a, s, work), range(int(lo), int(hi) + 1, a.step)):
             for b in bad:
                 print("seed %d: %s" % (seed, b), flush=True)
-            # OWN001 is the language's move rule (`let b = a;` moves a), which a generated program can break: listed, not a fault
-            n += 1 if [b for b in bad if not b.startswith("NOCOMPILE OWN001")] else 0
+            n += 1 if bad else 0
     print("%d of %d programs bad (%s)" % (n, int(hi) - int(lo) + 1, work))
     return 1 if n else 0
 

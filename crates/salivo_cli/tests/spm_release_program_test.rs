@@ -29,8 +29,9 @@ fn release_build_writes_the_program() {
         fs::write(&cmd, "@exit /b 0\r\n").unwrap();
         cmd
     } else {
-        PathBuf::from("/bin/true")
+        PathBuf::from("/usr/bin/true") // macOS has no /bin/true, and spm runs the real sf when this one is missing
     };
+    assert!(sf.exists(), "no stand-in for sf at {}", sf.display());
 
     for (mode, args) in [
         ("debug", vec!["build"]),

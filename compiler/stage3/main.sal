@@ -10,11 +10,11 @@ module compiler.stage3.main;
 ><salivo.std.mem::{activeAllocations, arenaMark, arenaReset, scratchCacheGet, scratchCachePut};
 ><compiler.stage3.tokens::{Token, TokenKind, Span, intToStr, strConcat, createToken};
 ><compiler.stage3.ast::{AstNode, AstNodeKind, createAstNodeFull};
-><compiler.stage3.lexer::{tokenize, lexDiagnostics, declDiagnostics, hasSyntaxErrorToken, injectTraitDefaults, desugarMatches, pushTokenRange, skipBracketGroup, findTopLevel, findChar, genericCallArgsEnd, truncateTokens, dcErr, dcHas, dcArms};
+><compiler.stage3.lexer::{tokenize, lexDiagnostics, declDiagnostics, bracketErrors, fileLevelErrors, closeImports, hasSyntaxErrorToken, injectTraitDefaults, desugarMatches, pushTokenRange, skipBracketGroup, findTopLevel, findChar, lexIsIdentByte, genericCallArgsEnd, truncateTokens, dcErr, dcHas, dcArms};
 ><compiler.stage3.parser::{parseProgram, collectEnumDeclTokens, appendTokens, parserGlobalFormOk, parserGlobalError};
 ><compiler.stage3.semantic::{SemanticModel, isPrimitiveTypeName, StructDef, analyzeSemantics, reportSemanticErrorAt, makeFunctionSymbolKey, isKnownBuiltin, getPrimitiveTypeSize, resolveCollectionCallee, isStringsShadowedName, splitGenericArgs, extractBaseType, canonicalTypeName, runtimeIntrinsicPart, rtmWrapKey, rtmExtKey};
 ><compiler.stage3.hir::{HirProgram, HirItem, HirItemKind, lowerToHir, renameRedeclaredBindings};
-><compiler.stage3.mir::{MirProgram, MirFunction, MirBlock, MirInstruction, MirTerminator, MirTerminatorKind, lowerToMir, validateMir};
+><compiler.stage3.mir::{MirProgram, MirFunction, MirBlock, MirInstruction, MirTerminator, MirTerminatorKind, lowerToMir, validateMir, checkShownTexts, checkFunctionArgs, collectAddressFacts, collectShowing};
 ><compiler.stage3.ssa::{SsaProgram, SsaFunction, SsaInstruction, SsaPhi, SsaPhiIncoming, countPredecessors, getPredecessors, transformToSsa, validateSsa};
 ><compiler.stage3.backend::{BackendArtifact, emitLlvmIr, emitLlvmIrToFile, emitTargetExecutable, compileClangExecutable, isInstructionValid, getRuntimeHeader, getCollectionsAndStringRuntime, getCoreAndIoRuntime, getExtendedCollectionsRuntime, targetIsWasm32, targetIsMacos, targetIsWindowsOs, textContains, stripDropSuffix};
 ><compiler.stage3.optimizer.optimizer_pipeline::{runOptimizerPipeline};
@@ -2372,6 +2372,8 @@ pub func bootstrapCompiler(stage3_dir: string, output_bin: string, self_bin: str
         total_items: hir_items_count,
         desugared_patterns: 0,
         drop_glue_count: 0,
+        text_errors: 0,
+        shows: vecNew<string>(),
     };
     let mir_check = arenaMark();
     let mir_ok = validateMir(mir);
@@ -2995,20 +2997,41 @@ pub func cLibraryNames() -> HashMap<string, int> {
         "strchr strcmp strcpy strcspn strdup strlen strncmp strncpy strpbrk strrchr strspn strstr strtod " +
         "strtok strtol strtoll swapcontext symlink sync sysconf system tan time tmpfile ungetc unlink " +
         "unlockpt unsetenv usleep utimes waitpid wcscat wcscmp wcscpy wcslen write ";
-    let mut names = mapNew<string, int>();
+    return addNames(mapNew<string, int>(), text, "");
+}
+
+/// Names LLVM takes for the C library's by name and signature alone, folding a call to what C defines: a function of
+/// the program (`fabs`, `exp2`) or of std (`atan2`) with such a name must not be emitted under it.
+/// Only the ones whose parameters can be int, float, string or a pointer.
+func llvmLibraryNames(names: HashMap<string, int>) -> HashMap<string, int> {
+    let math = "acos acosh asin asinh atan atan2 atanh cbrt ceil copysign cos cosh erf erfc exp exp10 exp2 expm1 fabs " +
+        "fdim floor fma fmax fmaximum fmaximum_num fmin fminimum fminimum_num fmod frexp hypot ilogb ldexp lgamma log " +
+        "log10 log1p log2 logb modf nearbyint nextafter pow remainder remquo rint round roundeven scalbln scalbn sin " +
+        "sincos sincospi sinh sinpi cospi sqrt tan tanh tgamma trunc ";
+    let mut out = addNames(names, math, "");
+    out = addNames(out, math, "l");
+    return addNames(out, "abs labs llabs ffs ffsl ffsll isascii isdigit toascii bcopy bzero memccpy mempcpy memrchr memalign " +
+        "aligned_alloc valloc vec_malloc vec_calloc vec_realloc vec_free reallocf reallocarray stpcpy stpncpy strcoll strlcat " +
+        "strlcpy strncasecmp strncat strndup strnlen strtoul strtoull strtold strtok_r strxfrm getchar putchar putc getc gets " +
+        "perror popen pclose vprintf vsnprintf vsprintf fiprintf iprintf siprintf uname ntohs htons ctermid getlogin_r getpwnam getitimer ", "");
+}
+
+/// `names` with every name of `text` (each ends with a space) added, `ending` after each
+func addNames(names: HashMap<string, int>, text: string, ending: string) -> HashMap<string, int> {
+    let mut out = names;
     let n = len(text);
     let mut start = 0;
     let mut i = 0;
     while (i < n) {
         if (rtcharat(text, i) == 32) {
             if (i > start) {
-                names = put<string, int>(names, slice(text, start, i), 1);
+                out = put<string, int>(out, slice(text, start, i) + ending, 1);
             }
             start = i + 1;
         }
         i = i + 1;
     }
-    return names;
+    return out;
 }
 
 /// Names the emitted runtime IR provides as functions (`@name(`)
@@ -4273,11 +4296,7 @@ pub func collectPayloadEnums(toks: Vec<Token>) -> HashMap<string, string> {
                             let mut e = open + 1;
                             let mut position = 0;
                             while (e < inner_close) {
-                                let mut e_end = findTopLevel(toks, e, inner_close, TokenKind::Comma);
-                                let semi = findTopLevel(toks, e, inner_close, TokenKind::Semicolon);
-                                if (semi < e_end) {
-                                    e_end = semi;
-                                }
+                                let e_end = payloadEnd(toks, e, inner_close);
                                 if (e_end > e) {
                                     let mut type_text = "";
                                     let mut elem_name = "";
@@ -4315,6 +4334,35 @@ pub func collectPayloadEnums(toks: Vec<Token>) -> HashMap<string, string> {
         i = i + 1;
     }
     return info;
+}
+
+/// After errors: match arms do not know the payload types of an enum with type parameters (only of Option and Result),
+/// which the errors show as 'Any'
+func noteGenericEnums(toks: Vec<Token>) {
+    for (let mut i = 0; i + 2 < veclen<Token>(toks); i = i + 1) {
+        if (get<Token>(toks, i).kind == TokenKind::KeywordEnum && get<Token>(toks, i + 2).kind == TokenKind::Less) {
+            let name = get<Token>(toks, i + 1);
+            if (name.text != "Option" && name.text != "Result") {
+                outln("[Stage 3 Semantic Note] enum '" + name.text + "' has type parameters: the types of its payloads are not known in match arms ('Any'). Write the payload types in the enum instead, for example Left(int) (line " + intToStr(name.span.line) + ")");
+            }
+        }
+    }
+}
+
+/// Where the payload declared at start ends: the next `,` or `;` that stands outside brackets and type arguments
+/// (`Dir(string, HashMap<string, int>)` has two payloads), else end
+func payloadEnd(toks: Vec<Token>, start: int, end: int) -> int {
+    let mut depth = 0;
+    let mut i = start;
+    while (i < end) {
+        let t = get<Token>(toks, i).text;
+        if (t == "<" || t == "(" || t == "[" || t == "{") { depth = depth + 1; }
+        else if (t == ">" || t == ")" || t == "]" || t == "}") { depth = depth - 1; }
+        else if (t == ">>") { depth = depth - 2; }
+        else if (depth <= 0 && (t == "," || t == ";")) { return i; }
+        i = i + 1;
+    }
+    return end;
 }
 
 pub func tokenText(toks: Vec<Token>, start: int, end: int) -> string {
@@ -4366,7 +4414,8 @@ pub func pushDefaultValue(out: Vec<Token>, type_text: string, at: Token) -> Vec<
     if (type_text == "string" || type_text == "str") {
         return push<Token>(out, createToken(TokenKind::StringLiteral, "", at.span.line, at.span.column));
     }
-    return push<Token>(out, createToken(TokenKind::IntLiteral, "0", at.span.line, at.span.column));
+    // "00" tells it from a 0 of the program, which cannot stand for a struct or a container (hirNeverFits)
+    return push<Token>(out, createToken(TokenKind::IntLiteral, "00", at.span.line, at.span.column));
 }
 
 /// Appends `E { tag: k, <field>: <value or zero>, ... }`; values maps field name -> [start, end) in toks as "start,end"
@@ -4395,7 +4444,9 @@ pub func pushEnumLiteral(out: Vec<Token>, toks: Vec<Token>, enum_name: string, t
             } else if (has<string, string>(values, field)) {
                 let range = lookupOr<string, string>(values, field, "");
                 let comma = findChar(range, ",");
-                res = pushTokenRange(res, toks, digitsValue(slice(range, 0, comma)), digitsValue(slice(range, comma + 1, len(range))));
+                // the payload may construct variants itself: `E::Both(1, f(E::Leaf("x")))`
+                let payload = lowerPayloadEnums(pushTokenRange(vecNew<Token>(), toks, digitsValue(slice(range, 0, comma)), digitsValue(slice(range, comma + 1, len(range)))), info);
+                res = pushTokenRange(res, payload, 0, veclen<Token>(payload));
             } else {
                 res = pushDefaultValue(res, type_text, at);
             }
@@ -4507,14 +4558,19 @@ pub func functionValues(toks: Vec<Token>) -> Vec<Token> {
     // function (say a runtime module's `let client`) must not hide a function used as a value elsewhere.
     let scopes = functionValueScopes(toks);
     let mut bound = mapNew<string, int>();
+    // the brackets open here, by the index of each: `add: 3` in braces is a field, in parentheses a parameter
+    let mut open = vecNew<int>();
     i = 1;
     while (i + 1 < n) {
         let t = get<Token>(toks, i);
         let prev = get<Token>(toks, i - 1).kind;
+        if (prev == TokenKind::OpenParen || prev == TokenKind::OpenBrace) { open = push<int>(open, i - 1); }
+        if ((prev == TokenKind::CloseParen || prev == TokenKind::CloseBrace) && veclen<int>(open) > 0) { open = truncate<int>(open, veclen<int>(open) - 1); }
         let next = get<Token>(toks, i + 1).kind;
         if (t.kind == TokenKind::Identifier) {
             let after_let = prev == TokenKind::KeywordLet || prev == TokenKind::KeywordMut;
-            let param_colon = next == TokenKind::Colon && (prev == TokenKind::OpenParen || prev == TokenKind::Comma);
+            let param_colon = next == TokenKind::Colon && (prev == TokenKind::OpenParen || prev == TokenKind::Comma) &&
+                veclen<int>(open) > 0 && get<Token>(toks, get<int>(open, veclen<int>(open) - 1)).kind == TokenKind::OpenParen;
             let c_param = (prev == TokenKind::Identifier || prev == TokenKind::Greater) && (next == TokenKind::Comma || next == TokenKind::CloseParen);
             if (after_let || param_colon || c_param) {
                 bound = put<string, int>(bound, t.text + "#" + functionValueScopeName(toks, scopes, i), 1);
@@ -4553,8 +4609,12 @@ pub func functionValues(toks: Vec<Token>) -> Vec<Token> {
         if (!in_import && t.kind == TokenKind::Identifier && i > 0 && i + 1 < n && has<string, int>(funcs, t.text) && !is_bound) {
             let prev = get<Token>(toks, i - 1).kind;
             let next = get<Token>(toks, i + 1).kind;
-            as_value = (prev == TokenKind::OpenParen || prev == TokenKind::Comma || prev == TokenKind::Equal || prev == TokenKind::Colon) &&
-                (next == TokenKind::CloseParen || next == TokenKind::Comma || next == TokenKind::Semicolon || next == TokenKind::CloseBrace);
+            let compared = next == TokenKind::EqualEqual || next == TokenKind::NotEqual;
+            as_value = (prev == TokenKind::OpenParen || prev == TokenKind::Comma || prev == TokenKind::Equal || prev == TokenKind::Colon ||
+                prev == TokenKind::KeywordReturn || prev == TokenKind::FatArrow || prev == TokenKind::EqualEqual || prev == TokenKind::NotEqual ||
+                (compared && (prev == TokenKind::AmpAmp || prev == TokenKind::PipePipe))) &&
+                (next == TokenKind::CloseParen || next == TokenKind::Comma || next == TokenKind::Semicolon || next == TokenKind::CloseBrace ||
+                next == TokenKind::AmpAmp || next == TokenKind::PipePipe || compared);
             // Stage 37.3 template handler or child: `on:click={handler}`, `{name}`
             as_value = as_value || (prev == TokenKind::OpenBrace && next == TokenKind::CloseBrace);
         }
@@ -4712,6 +4772,31 @@ pub func globalAccessorKind(toks: Vec<Token>, name_at: int, end: int) -> string 
         if (k == TokenKind::FloatLiteral) { return "float"; }
     }
     return "";
+}
+
+/// True when the global toks[name_at] is declared with a type: `global int x`, `global let x: int`
+func globalNamesType(toks: Vec<Token>, name_at: int) -> bool {
+    if (get<Token>(toks, name_at + 1).kind == TokenKind::Colon) { return true; }
+    return name_at > 1 && get<Token>(toks, name_at - 2).kind == TokenKind::KeywordGlobal && get<Token>(toks, name_at - 1).kind == TokenKind::Identifier;
+}
+
+/// The type of the constant expression toks[from, end) of literals and operators: "bool", or the accessor kind "str" or
+/// "float", "" for an int and for an expression with a name in it
+func globalConstantType(toks: Vec<Token>, from: int, end: int) -> string {
+    let mut found = "";
+    for (let mut i = from; i < end; i = i + 1) {
+        let k = get<Token>(toks, i).kind;
+        if (k == TokenKind::Identifier) { return ""; }
+        if (k == TokenKind::BoolLiteral || k == TokenKind::EqualEqual || k == TokenKind::NotEqual || k == TokenKind::Less || k == TokenKind::LessEqual ||
+            k == TokenKind::Greater || k == TokenKind::GreaterEqual || k == TokenKind::AmpAmp || k == TokenKind::PipePipe || k == TokenKind::Exclamation) {
+            found = "bool";
+        } else if (k == TokenKind::StringLiteral && found != "bool") {
+            found = "str";
+        } else if (k == TokenKind::FloatLiteral && found == "") {
+            found = "float";
+        }
+    }
+    return found;
 }
 
 /// The type tokens toks[from, end) joined by spaces, up to the `=` or the end of the type
@@ -5117,12 +5202,19 @@ pub func lowerGlobals(toks: Vec<Token>) -> Vec<Token> {
                 } else {
                     names = put<string, int>(names, name, 0 - 1);
                 }
-                kinds = push<string>(kinds, globalAccessorKind(toks, name_at, end));
-                types = push<string>(types, globalValueType(toks, name_at, end));
                 let mut eq = name_at;
                 while (eq < end && get<Token>(toks, eq).kind != TokenKind::Equal) {
                     eq = eq + 1;
                 }
+                let mut accessor = globalAccessorKind(toks, name_at, end);
+                let mut value_type = globalValueType(toks, name_at, end);
+                if (value_type == "" && !globalNamesType(toks, name_at)) {
+                    let found = globalConstantType(toks, eq + 1, end);
+                    if (found == "bool") { value_type = "bool"; accessor = ""; }
+                    else if (found != "") { accessor = found; }
+                }
+                kinds = push<string>(kinds, accessor);
+                types = push<string>(types, value_type);
                 init_starts = push<int>(init_starts, eq + 1);
                 init_ends = push<int>(init_ends, end);
                 i = end;
@@ -6745,11 +6837,16 @@ pub func asyncFuncCode(toks: Vec<Token>, n: int, at: int) -> string {
     return code + entry;
 }
 
-/// Modules whose types the compiler knows by name (Option, Result, Vec, String, ...): a program that declares a type of
-/// that name replaces it there too
-func sharesTypeNames(module_name: string) -> bool {
-    return isRuntimeModuleName(module_name) || module_name == "prelude" || module_name == "core" || module_name == "collections" ||
-        module_name == "strings" || module_name == "mem";
+/// Types the compiler knows by name, in the modules that declare them: a program that declares a type of that name
+/// replaces it there too. Every other std type is kept apart from a type of the program with the same name.
+func sharesTypeName(module_name: string, name: string) -> bool {
+    if (isRuntimeModuleName(module_name) || module_name == "prelude" || module_name == "core") { return true; }
+    if (module_name == "collections") {
+        return name == "Vec" || name == "VecIterator" || name == "Deque" || name == "DequeIterator" || name == "HashMap" || name == "MapIterator" ||
+            name == "HashSet" || name == "SetIterator";
+    }
+    if (module_name == "strings") { return name == "String" || name == "StrSlice" || name == "ByteSlice"; }
+    return module_name == "mem" && (name == "Slice" || name == "Span" || name == "Arc");
 }
 
 /// Std modules (and the program) share one namespace: a bare name binds to its first top-level
@@ -6882,10 +6979,18 @@ pub func renameStdRefs(toks: Vec<Token>, renames: HashMap<string, string>) -> Ve
 /// backend reads them back for DIFile records) and returns toks with lines k << 20 | line. The
 /// program's own file is id 0, so its lines (and diagnostics) are unchanged.
 pub func debugTagTokens(toks: Vec<Token>, path: string) -> Vec<Token> {
+    return debugShiftLines(toks, debugFileBase(path));
+}
+
+/// Registers path as the next debug file and returns the number its lines are shifted by
+func debugFileBase(path: string) -> int {
     let fid = debugFileCount();
     rtenvset("SALIVO_DBGF_" + intToStr(fid), path);
     rtenvset("SALIVO_DBGN", intToStr(fid + 1));
-    let base = fid * 1048576;
+    return fid * 1048576;
+}
+
+func debugShiftLines(toks: Vec<Token>, base: int) -> Vec<Token> {
     let mut out = vecNew<Token>();
     let n = veclen<Token>(toks);
     let mut i = 0;
@@ -6991,12 +7096,13 @@ pub func runtimeRoots() -> Vec<string> {
     roots = push<string>(roots, "salivo_heap_hooks");
     // The IR's salivo_deallocate hands the runtime allocator its blocks back
     roots = push<string>(roots, "salivo_crt_salivo_deallocate");
-    // The file and environment built-ins of the IR text take UTF-8 names (getRuntimeHeader)
+    // The IR's env (getRuntimeHeader)
+    roots = push<string>(roots, "salivo_env_text");
+    // The file built-ins of the IR text take UTF-8 names (getRuntimeHeader)
     if (targetIsWindowsOs()) {
         roots = push<string>(roots, "salivo_cfile_os_fopen");
         roots = push<string>(roots, "salivo_cfile_os_remove");
         roots = push<string>(roots, "salivo_cfile_os_access");
-        roots = push<string>(roots, "salivo_env_os_getenv");
     }
     return roots;
 }
@@ -7061,6 +7167,27 @@ func rtmRegister(key: string, entry: string) {
         rtenvset(key, ";" + entry + ";");
     } else {
         rtenvset(key, cur + entry + ";");
+    }
+}
+
+/// rtmRegister of every name as a wrapping function, writing each of the sixteen variables once: one environment
+/// write per name took 0.16 s for the runtime modules
+func rtmRegisterWraps(names: Vec<string>) {
+    let count = veclen<string>(names);
+    for (let mut shard = 0; shard < 16 && count > 0; shard = shard + 1) {
+        let key = "SALIVO_RT_WRAP" + intToStr(shard);
+        let cur = env(key, "");
+        let mut added = "";
+        for (let mut i = 0; i < count; i = i + 1) {
+            let name = get<string>(names, i);
+            if (rtmWrapKey(name) == key && !textContains(cur, ";" + name + ";")) { added = added + name + ";"; }
+        }
+        if (added == "") { continue; }
+        if (cur == "") {
+            rtenvset(key, ";" + added);
+        } else {
+            rtenvset(key, cur + added);
+        }
     }
 }
 
@@ -7281,6 +7408,222 @@ pub func lowerRuntimeSyntax(toks: Vec<Token>, wrap_mode: int, allowed: bool) -> 
     return res;
 }
 
+/// One top-level declaration of a runtime module, found by bytes: category "func", "extern" or "tls" (threadlocal or
+/// shared), or one "whole" entry alone: the module has something else and is lexed whole. start is the first byte of
+/// the declaration's line, end the byte after it, line its 1-based line.
+pub struct RtItem {
+    string name;
+    string category;
+    int start;
+    int end;
+    int line;
+    int modno;
+}
+
+/// Byte after the comment, string, template or character literal that starts at i, or i when none starts there.
+/// The rules are those of tokenize.
+func rtixSkip(s: string, i: int, n: int) -> int {
+    let c = rtcharat(s, i);
+    let mut nx = 0;
+    if (i + 1 < n) { nx = rtcharat(s, i + 1); }
+    let mut j = i;
+    if (c == 47 && nx == 47) {
+        while (j < n && rtcharat(s, j) != 10) { j = j + 1; }
+    } else if (c == 47 && nx == 42) {
+        j = i + 2;
+        while (j + 1 < n && !(rtcharat(s, j) == 42 && rtcharat(s, j + 1) == 47)) { j = j + 1; }
+        j = j + 2;
+    } else if (c == 34) {
+        j = i + 1;
+        while (j < n && rtcharat(s, j) != 34) {
+            if (rtcharat(s, j) == 92) { j = j + 1; }
+            j = j + 1;
+        }
+        j = j + 1;
+    } else if (c == 39) {
+        let mut width = 1;
+        if (nx == 92) { width = 2; } else if ((nx & 255) >= 240) { width = 4; } else if ((nx & 255) >= 224) { width = 3; } else if ((nx & 255) >= 192) { width = 2; }
+        j = i + 1 + width;
+        if (j < n && rtcharat(s, j) == 39) { j = j + 1; }
+    } else if (c == 36 && nx == 34) {
+        j = i + 2;
+        while (j < n && rtcharat(s, j) != 34) {
+            let d = rtcharat(s, j);
+            let mut e = 0;
+            if (j + 1 < n) { e = rtcharat(s, j + 1); }
+            if (d == 92 || (d == 123 && e == 123)) {
+                j = j + 2;
+            } else if (d == 123 && e != 92) {
+                // a hole ends at the `}` that closes it: braces nest and a string literal is skipped whole
+                j = j + 1;
+                let mut depth = 0;
+                let mut in_str = false;
+                while (j < n) {
+                    let h = rtcharat(s, j);
+                    if (in_str) {
+                        if (h == 92) { j = j + 1; } else if (h == 34) { in_str = false; }
+                    } else if (h == 34) {
+                        in_str = true;
+                    } else if (h == 123) {
+                        depth = depth + 1;
+                    } else if (h == 125) {
+                        if (depth == 0) { break; }
+                        depth = depth - 1;
+                    }
+                    j = j + 1;
+                }
+                j = j + 1;
+            } else {
+                j = j + 1;
+            }
+        }
+        j = j + 1;
+    }
+    if (j > n) { return n; }
+    return j;
+}
+
+/// The top-level declarations of runtime module number `modno`, by one pass over its bytes: nothing is lexed
+func rtixScan(src: string, modno: int) -> Vec<RtItem> {
+    let n = len(src);
+    let mut items = vecNew<RtItem>();
+    let mut cat = "";
+    let mut name = "";
+    let mut want_name = false;
+    let mut start = 0;
+    let mut start_line = 0;
+    let mut line = 1;
+    let mut line_start = 0;
+    let mut blank = true;
+    let mut braces = 0;
+    let mut parens = 0;
+    let mut bad = false;
+    let mut i = 0;
+    while (i < n && !bad) {
+        let c = rtcharat(src, i);
+        if (c == 10) {
+            line = line + 1;
+            i = i + 1;
+            line_start = i;
+            blank = true;
+            continue;
+        }
+        if (c == 32 || c == 9 || c == 13) {
+            i = i + 1;
+            continue;
+        }
+        let skip = rtixSkip(src, i, n);
+        if (skip > i) {
+            if (c != 47 && cat == "") { bad = true; }
+            if (c != 47) { blank = false; }
+            while (i < skip) {
+                if (rtcharat(src, i) == 10) {
+                    line = line + 1;
+                    line_start = i + 1;
+                    blank = true;
+                }
+                i = i + 1;
+            }
+            continue;
+        }
+        if (lexIsIdentByte(c)) {
+            let from = i;
+            while (i < n && lexIsIdentByte(rtcharat(src, i))) { i = i + 1; }
+            if (cat == "") {
+                let word = slice(src, from, i);
+                start = line_start;
+                start_line = line;
+                name = "";
+                if (word == "module") {
+                    cat = "module";
+                } else if (word == "pub") {
+                    cat = "pub";
+                } else if (word == "func") {
+                    cat = "func";
+                    want_name = true;
+                } else if (word == "extern") {
+                    cat = "extern";
+                } else if (word == "threadlocal" || word == "shared") {
+                    cat = "tls";
+                } else {
+                    bad = true;
+                }
+                // the item is lexed from the start of its line, so nothing else may precede it there
+                if (!blank) { bad = true; }
+            } else if (cat == "pub") {
+                if (slice(src, from, i) == "func") {
+                    cat = "func";
+                    want_name = true;
+                } else {
+                    bad = true;
+                }
+            } else if (want_name) {
+                name = slice(src, from, i);
+                want_name = false;
+                // `vecdrop` calls are lexed by whether their module declares it
+                if (name == "vecdrop") { bad = true; }
+            } else if (cat == "extern" && name == "" && i - from == 4) {
+                if (slice(src, from, i) == "func") { want_name = true; }
+            }
+            blank = false;
+            continue;
+        }
+        let mut nx = 0;
+        if (i + 1 < n) { nx = rtcharat(src, i + 1); }
+        let mut done = false;
+        if ((c & 255) == 239 && i + 2 < n && (nx & 255) == 187 && (rtcharat(src, i + 2) & 255) == 191) {
+            i = i + 3;
+            continue;
+        }
+        if (cat == "" || cat == "pub" || (c == 62 && nx == 60)) {
+            bad = true;
+        } else if (c == 123) {
+            braces = braces + 1;
+        } else if (c == 125) {
+            braces = braces - 1;
+            done = braces == 0 && cat == "func";
+        } else if (c == 40 || c == 91) {
+            parens = parens + 1;
+        } else if (c == 41 || c == 93) {
+            parens = parens - 1;
+        } else if (c == 59 && braces == 0) {
+            if (cat == "func") { bad = true; }
+            done = parens == 0;
+        }
+        blank = false;
+        i = i + 1;
+        if (done) {
+            if (cat != "module") {
+                items = push<RtItem>(items, RtItem { name: name, category: cat, start: start, end: i, line: start_line, modno: modno });
+            }
+            cat = "";
+        }
+    }
+    if (bad || cat != "") {
+        let mut whole = vecNew<RtItem>();
+        return push<RtItem>(whole, RtItem { name: "", category: "whole", start: 0, end: 0, line: 0, modno: modno });
+    }
+    return items;
+}
+
+/// The tokens of one indexed declaration, as the whole module's tokens have them: `tls` holds the module's
+/// threadlocal declarations (lowerRuntimeSyntax rewrites their uses), dbg_base the module's debug line shift
+func rtixLex(src: string, it: RtItem, tls: string, dbg_base: int) -> Vec<Token> {
+    let mut toks = vecNew<Token>();
+    if (tls != "") {
+        let decls = tokenize(tls);
+        for (let mut i = 0; i + 1 < veclen<Token>(decls); i = i + 1) { toks = push<Token>(toks, get<Token>(decls, i)); }
+    }
+    let body = tokenize(slice(src, it.start, it.end));
+    let shift = it.line - 1 + dbg_base;
+    for (let mut i = 0; i + 1 < veclen<Token>(body); i = i + 1) {
+        let t = get<Token>(body, i);
+        toks = push<Token>(toks, createToken(t.kind, t.text, t.span.line + shift, t.span.column));
+    }
+    if (tls != "") { return lowerRuntimeSyntax(toks, 0, true); }
+    return toks;
+}
+
 /// Parses the runtime modules into AST nodes appended to `nodes` (the bootstrap, which compiles module files rather
 /// than a token stream, links them like every program); each module's ids are shifted past the nodes before it
 pub func appendRuntimeModuleNodes(nodes: Vec<AstNode>) -> Vec<AstNode> {
@@ -7417,11 +7760,25 @@ func stdImportSymbolErrors(toks: Vec<Token>, std_dir: string, errs: Vec<Token>) 
     return out;
 }
 
-pub func withStdImports(raw_tokens: Vec<Token>) -> Vec<Token> {
+/// SALIVO_PASS_TIME=1: the clock in microseconds at the end of a pass, one line each
+func passTime(label: string) {
+    if (env("SALIVO_PASS_TIME", "") == "1") { outln("PASS " + intToStr(rtclocknanos() / 1000) + " " + label); }
+}
+
+pub func withStdImports(program_tokens: Vec<Token>) -> Vec<Token> {
+    let mut raw_tokens = program_tokens;
+    if (!hasSyntaxErrorToken(raw_tokens)) {
+        let bracket_errors = bracketErrors(raw_tokens);
+        if (veclen<Token>(bracket_errors) > 0) { return push<Token>(bracket_errors, get<Token>(raw_tokens, veclen<Token>(raw_tokens) - 1)); }
+        let stray = fileLevelErrors(raw_tokens);
+        if (veclen<Token>(stray) > 0) { return push<Token>(stray, get<Token>(raw_tokens, veclen<Token>(raw_tokens) - 1)); }
+        raw_tokens = closeImports(raw_tokens);
+    }
     let test_hook = env("SALIVO_RUNTIME_TEST", "") == "1";
     let mut wrap_mode = 0;
     if (test_hook) { wrap_mode = 2; }
     let source_tokens = namespaceInlinePackages(lowerRuntimeSyntax(desugarAsync(renameBuiltinTypes(separateModuleNames(raw_tokens))), wrap_mode, test_hook));
+    passTime("source-lowering");
     let src_n = veclen<Token>(source_tokens) - 1;
     let eof = get<Token>(source_tokens, src_n);
     let std_dir = stdDirectory();
@@ -7431,8 +7788,9 @@ pub func withStdImports(raw_tokens: Vec<Token>) -> Vec<Token> {
     if (veclen<Token>(decl_errors) > 0 && !hasSyntaxErrorToken(source_tokens)) {
         return push<Token>(decl_errors, eof);
     }
+    passTime("decl-errors");
     let runtime_names = runtimeFunctionNames();
-    let c_library_names = cLibraryNames();
+    let c_library_names = llvmLibraryNames(cLibraryNames());
     let mut mods = vecNew<string>();
     let mut mod_seen = mapNew<string, int>();
     mods = push<string>(mods, "prelude");
@@ -7538,6 +7896,7 @@ pub func withStdImports(raw_tokens: Vec<Token>) -> Vec<Token> {
     let user_n = veclen<Token>(user_raw);
     user_raw = push<Token>(user_raw, eof);
 
+    passTime("user-rename");
     // Pass 1: load every module the program reaches (imports found while loading extend the list)
     // and record which modules declare each top-level function
     let mut raw = vecNew<Token>();
@@ -7558,21 +7917,68 @@ pub func withStdImports(raw_tokens: Vec<Token>) -> Vec<Token> {
         }
         sdi = sdi + 1;
     }
+    // A runtime module is only indexed here (rtixScan) and its chosen functions are lexed later: its mod_start and
+    // mod_end are a range of lz_items, not of raw. mod_src, mod_tls and mod_dbg hold what that lexing needs.
+    // runtime module of every function name the program declares too
+    let mut runtime_def = mapNew<string, string>();
+    let mut lz_items = vecNew<RtItem>();
+    let mut mod_lazy = vecNew<int>();
+    let mut mod_src = vecNew<string>();
+    let mut mod_tls = vecNew<string>();
+    let mut mod_dbg = vecNew<int>();
+    let mut lz_wraps = vecNew<string>();
+    let debug_lines = env("SALIVO_DEBUG", "") == "1" || env("SALIVO_TRACE_OWNERSHIP", "") != "";
     let mut mi = 0;
     while (mi < veclen<string>(mods)) {
         let module_name = get<string>(mods, mi);
         let is_pkg = len(module_name) > 4 && slice(module_name, 0, 4) == "pkg:";
-        mod_start = push<int>(mod_start, veclen<Token>(raw));
         let src = readStr(moduleSourcePath(std_dir, module_name));
         if (!src.is_ok && isRuntimeModuleName(module_name)) {
             rtmError("runtime module " + module_name + " not found in " + std_dir + " (copy std/runtime)");
         }
-        if (src.is_ok) {
+        let mut index = vecNew<RtItem>();
+        let mut lazy = false;
+        if (src.is_ok && isRuntimeModuleName(module_name)) {
+            index = rtixScan(src.value, mi);
+            lazy = veclen<RtItem>(index) == 0 || get<RtItem>(index, 0).category != "whole";
+        }
+        let mut src_text = "";
+        let mut tls = "";
+        let mut dbg_base = 0;
+        if (lazy) {
+            mod_start = push<int>(mod_start, veclen<RtItem>(lz_items));
+            src_text = src.value;
+            // what lowerRuntimeSyntax registers for the whole module: every function (and extern) as wrapping
+            // (in one batch after the loop), and each extern and threadlocal declaration
+            for (let mut q = 0; q < veclen<RtItem>(index); q = q + 1) {
+                let it = get<RtItem>(index, q);
+                if (it.category != "tls") { lz_wraps = push<string>(lz_wraps, it.name); }
+                if (it.category == "func") {
+                    let key = module_name + "|" + it.name;
+                    if (!has<string, int>(defined_in, key)) {
+                        defined_in = put<string, int>(defined_in, key, 1);
+                        def_count = put<string, int>(def_count, it.name, lookupOr<string, int>(def_count, it.name, 0) + 1);
+                        if (!has<string, string>(first_def, it.name)) {
+                            first_def = put<string, string>(first_def, it.name, module_name);
+                        } else if (lookupOr<string, string>(first_def, it.name, "") == "@program") {
+                            runtime_def = put<string, string>(runtime_def, it.name, module_name);
+                        }
+                    }
+                    lz_items = push<RtItem>(lz_items, it);
+                } else {
+                    let decl = slice(src_text, it.start, it.end);
+                    lowerRuntimeSyntax(tokenize(decl), 0, true);
+                    if (it.category == "tls") { tls = tls + decl + "\n"; }
+                }
+            }
+            if (debug_lines) { dbg_base = debugFileBase(moduleSourcePath(std_dir, module_name)); }
+        } else if (src.is_ok) {
+            mod_start = push<int>(mod_start, veclen<Token>(raw));
             let mut toks = tokenize(src.value);
             let mut rt_wrap = 0;
             if (isRuntimeModuleName(module_name)) { rt_wrap = 1; }
             toks = lowerRuntimeSyntax(toks, rt_wrap, !is_pkg);
-            if (env("SALIVO_DEBUG", "") == "1") {
+            if (debug_lines) {
                 toks = debugTagTokens(toks, moduleSourcePath(std_dir, module_name));
             }
             if (is_pkg) {
@@ -7609,7 +8015,7 @@ pub func withStdImports(raw_tokens: Vec<Token>) -> Vec<Token> {
                             first_def = put<string, string>(first_def, it.name, module_name);
                         }
                     }
-                    if (it.category == "type" && !sharesTypeNames(module_name)) {
+                    if (it.category == "type" && !sharesTypeName(module_name, it.name)) {
                         defined_in = put<string, int>(defined_in, module_name + "|type " + it.name, 1);
                         if (!has<string, string>(first_def, "type " + it.name)) {
                             first_def = put<string, string>(first_def, "type " + it.name, module_name);
@@ -7618,12 +8024,36 @@ pub func withStdImports(raw_tokens: Vec<Token>) -> Vec<Token> {
                     ii = ii + 1;
                 }
             }
+        } else {
+            mod_start = push<int>(mod_start, veclen<Token>(raw));
         }
-        mod_end = push<int>(mod_end, veclen<Token>(raw));
+        if (lazy) {
+            mod_end = push<int>(mod_end, veclen<RtItem>(lz_items));
+            mod_lazy = push<int>(mod_lazy, 1);
+        } else {
+            mod_end = push<int>(mod_end, veclen<Token>(raw));
+            mod_lazy = push<int>(mod_lazy, 0);
+        }
+        mod_src = push<string>(mod_src, src_text);
+        mod_tls = push<string>(mod_tls, tls);
+        mod_dbg = push<int>(mod_dbg, dbg_base);
         mi = mi + 1;
     }
-    user_raw = renameStdRefs(user_raw, stdRenames(user_raw, "@program", first_def, def_count, defined_in, runtime_names));
+    passTime("std-load");
+    // a program function named like one of a runtime module is the one that is renamed: the compiler itself emits calls
+    // to the runtime's. An `extern` declaration keeps its name, which is the symbol it links to.
+    let mut user_renames = stdRenames(user_raw, "@program", first_def, def_count, defined_in, runtime_names);
+    for (let mut i = 0; i < veclen<TopItem>(source_items); i = i + 1) {
+        let it = get<TopItem>(source_items, i);
+        let is_extern = it.start > 0 && (get<Token>(source_tokens, it.start - 1).text == "extern" || get<Token>(source_tokens, it.start - 1).kind == TokenKind::StringLiteral);
+        if (it.category == "func" && has<string, string>(runtime_def, it.name) && !is_extern) {
+            first_def = put<string, string>(first_def, it.name, lookupOr<string, string>(runtime_def, it.name, ""));
+            user_renames = put<string, string>(user_renames, it.name, "user_" + it.name);
+        }
+    }
+    user_raw = renameStdRefs(user_raw, user_renames);
 
+    rtmRegisterWraps(lz_wraps);
     // Pass 2: each module with its shadowed names isolated, into one pool of top-level items
     let mut pool = vecNew<Token>();
     let mut std_items = vecNew<TopItem>();
@@ -7634,16 +8064,36 @@ pub func withStdImports(raw_tokens: Vec<Token>) -> Vec<Token> {
     // module of every std item, and every (module|name) a module declares (of any kind)
     let mut item_mods = vecNew<string>();
     let mut declared_in = mapNew<string, int>();
+    // the pool range of each lazy item, once it is chosen and lexed
+    let mut lz_lo = vecNew<int>();
+    let mut lz_hi = vecNew<int>();
+    for (let mut i = 0; i < veclen<RtItem>(lz_items); i = i + 1) {
+        lz_lo = push<int>(lz_lo, 0);
+        lz_hi = push<int>(lz_hi, 0);
+    }
     mi = 0;
     while (mi < veclen<string>(mods)) {
         let module_name = get<string>(mods, mi);
         let s0 = get<int>(mod_start, mi);
         let s1 = get<int>(mod_end, mi);
-        let mut toks = veccap<Token>(s1 - s0 + 1);
-        let mut k = s0;
-        while (k < s1) {
-            toks = push<Token>(toks, get<Token>(raw, k));
-            k = k + 1;
+        let mut lazy = get<int>(mod_lazy, mi) == 1;
+        // a function that must be renamed (another module or the program declares the name too) changes the
+        // module's references as a whole, so that module is lexed whole after all
+        let mut renames_own = false;
+        if (lazy) {
+            for (let mut i = s0; i < s1; i = i + 1) {
+                let name = get<RtItem>(lz_items, i).name;
+                if (sharedStdName(name, def_count, runtime_names) && lookupOr<string, string>(first_def, name, "") != module_name) { renames_own = true; }
+            }
+        }
+        let mut toks = vecNew<Token>();
+        if (renames_own) {
+            lazy = false;
+            let whole = lowerRuntimeSyntax(tokenize(get<string>(mod_src, mi)), 1, true);
+            for (let mut i = 0; i + 1 < veclen<Token>(whole); i = i + 1) { toks = push<Token>(toks, get<Token>(whole, i)); }
+            if (debug_lines) { toks = debugShiftLines(toks, get<int>(mod_dbg, mi)); }
+        } else if (!lazy) {
+            for (let mut k = s0; k < s1; k = k + 1) { toks = push<Token>(toks, get<Token>(raw, k)); }
         }
         toks = renameStdRefs(toks, stdRenames(toks, module_name, first_def, def_count, defined_in, runtime_names));
         let tn = veclen<Token>(toks);
@@ -7653,7 +8103,7 @@ pub func withStdImports(raw_tokens: Vec<Token>) -> Vec<Token> {
             fs_start = base;
             fs_end = base + tn;
         }
-        k = 0;
+        let mut k = 0;
         while (k < tn) {
             pool = push<Token>(pool, get<Token>(toks, k));
             k = k + 1;
@@ -7662,7 +8112,14 @@ pub func withStdImports(raw_tokens: Vec<Token>) -> Vec<Token> {
         if (isRuntimeModuleName(module_name) && rt_item_start < 0) {
             rt_item_start = veclen<TopItem>(std_items);
         }
-        std_items = appendTopItems(std_items, splitTopItems(toks, base));
+        if (lazy) {
+            // start < 0 stands for lz_items[-1 - start]
+            for (let mut i = s0; i < s1; i = i + 1) {
+                std_items = push<TopItem>(std_items, TopItem { name: get<RtItem>(lz_items, i).name, category: "func", start: 0 - 1 - i, end: 0 });
+            }
+        } else {
+            std_items = appendTopItems(std_items, splitTopItems(toks, base));
+        }
         while (veclen<string>(item_mods) < veclen<TopItem>(std_items)) {
             let added = get<TopItem>(std_items, veclen<string>(item_mods));
             item_mods = push<string>(item_mods, module_name);
@@ -7673,6 +8130,7 @@ pub func withStdImports(raw_tokens: Vec<Token>) -> Vec<Token> {
         }
         mi = mi + 1;
     }
+    passTime("std-rename-pool");
     let user_items = splitTopItems(user_raw, 0);
     let mut defined = mapNew<string, int>();
     let mut di = 0;
@@ -7721,6 +8179,7 @@ pub func withStdImports(raw_tokens: Vec<Token>) -> Vec<Token> {
         chosen = push<int>(chosen, 0);
         ci = ci + 1;
     }
+    passTime("seed-marks");
     let mut changed = true;
     while (changed) {
         changed = false;
@@ -7752,10 +8211,22 @@ pub func withStdImports(raw_tokens: Vec<Token>) -> Vec<Token> {
                 if (!is_impl) {
                     chosen_names = put<string, int>(chosen_names, it.name, 1);
                 }
-                seen = markIntrinsicSymbols(seen, pool, it.start, it.end);
-                seen = markIdentifiers(seen, pool, it.start, it.end);
-                let mut sf_k = it.start;
-                while (sf_k < it.end) {
+                let mut lo = it.start;
+                let mut hi = it.end;
+                if (lo < 0) {
+                    let lz = 0 - 1 - it.start;
+                    let entry = get<RtItem>(lz_items, lz);
+                    let lexed = rtixLex(get<string>(mod_src, entry.modno), entry, get<string>(mod_tls, entry.modno), get<int>(mod_dbg, entry.modno));
+                    lo = veclen<Token>(pool);
+                    for (let mut i = 0; i < veclen<Token>(lexed); i = i + 1) { pool = push<Token>(pool, get<Token>(lexed, i)); }
+                    hi = veclen<Token>(pool);
+                    set<int>(lz_lo, lz, lo);
+                    set<int>(lz_hi, lz, hi);
+                }
+                seen = markIntrinsicSymbols(seen, pool, lo, hi);
+                seen = markIdentifiers(seen, pool, lo, hi);
+                let mut sf_k = lo;
+                while (sf_k < hi) {
                     let sf_t = get<Token>(pool, sf_k);
                     if (sf_t.kind == TokenKind::Identifier && !has<string, string>(seen_from, sf_t.text)) {
                         seen_from = put<string, string>(seen_from, sf_t.text, get<string>(item_mods, si));
@@ -7770,6 +8241,7 @@ pub func withStdImports(raw_tokens: Vec<Token>) -> Vec<Token> {
         }
     }
 
+    passTime("choose");
     // Runtime-module functions left out: compileSingleFile compiles again with any the program turns out to call
     let mut ui2 = rt_item_start;
     while (ui2 >= 0 && ui2 < rt_item_end) {
@@ -7811,7 +8283,13 @@ pub func withStdImports(raw_tokens: Vec<Token>) -> Vec<Token> {
         let it = get<TopItem>(std_items, oi);
         if (get<int>(chosen, oi) == 1 && it.category != "const") {
             // std code never means a constant of the program: its locals may carry the same name
-            out = emitWithConsts(out, pool, it.start, it.end, user_raw, no_items, pool, std_items, 0);
+            let mut lo = it.start;
+            let mut hi = it.end;
+            if (lo < 0) {
+                lo = get<int>(lz_lo, 0 - 1 - it.start);
+                hi = get<int>(lz_hi, 0 - 1 - it.start);
+            }
+            out = emitWithConsts(out, pool, lo, hi, user_raw, no_items, pool, std_items, 0);
             if (oi < rt_item_start) {
                 rt_out_start = veclen<Token>(out);
             }
@@ -7821,6 +8299,7 @@ pub func withStdImports(raw_tokens: Vec<Token>) -> Vec<Token> {
         }
         oi = oi + 1;
     }
+    passTime("emit-std");
     // `module userCodeBegins;` is a no-op declaration that tells the type rules of the semantic analysis (F4) where the
     // program's own code starts: the std items before it are held to the rules of std, not of a user program
     out = push<Token>(out, createToken(TokenKind::KeywordModule, "module", 0, 0));
@@ -7877,9 +8356,12 @@ pub func withStdImports(raw_tokens: Vec<Token>) -> Vec<Token> {
         }
         fi = fi + 1;
     }
+    passTime("emit-user-final");
     let erased = functionValues(typedIntrinsics(desugarAssocTypes(eraseGenerics(renameReservedTypes(lowerGlobals(lowerRuntimeStructLiterals(injectTraitDefaults(final_toks)))), userGenericStructs(user_raw, user_items)))));
+    passTime("generics-globals");
     let enum_info = collectPayloadEnums(erased);
     let lowered = lowerPayloadEnums(desugarMatches(erased, enum_info), enum_info);
+    passTime("match-enums");
     return push<Token>(appendTokens(decl_errors, orderTypes(lowered)), eof);
 }
 
@@ -8107,7 +8589,7 @@ pub func compileSingleFile(src_file: string, output_bin: string) -> bool {
     }
 
     let source = read_res.value;
-    if (env("SALIVO_DEBUG", "") == "1") {
+    if (env("SALIVO_DEBUG", "") == "1" || env("SALIVO_TRACE_OWNERSHIP", "") != "") {
         rtenvset("SALIVO_DBGF_0", src_file);
         rtenvset("SALIVO_DBGN", "1");
     }
@@ -8119,6 +8601,7 @@ pub func compileSingleFile(src_file: string, output_bin: string) -> bool {
         dmpTokens(own_tokens);
         return true;
     }
+    passTime("lex");
     let tokens = withStdImports(own_tokens);
     if (env("SALIVO_RT_ERROR", "") != "") {
         outln("[Stage 3 Self-Hosted Compiler] Fatal Error: " + env("SALIVO_RT_ERROR", ""));
@@ -8149,6 +8632,7 @@ pub func compileSingleFile(src_file: string, output_bin: string) -> bool {
         return false;
     }
 
+    passTime("order-types");
     let mut ast_nodes = parseProgram(tokens);
     let ast_len = veclen<AstNode>(ast_nodes);
     if (ast_len == 0) {
@@ -8156,13 +8640,17 @@ pub func compileSingleFile(src_file: string, output_bin: string) -> bool {
         return false;
     }
 
+    passTime("parse");
     ast_nodes = renameRedeclaredBindings(ast_nodes);
+    passTime("redeclared");
     let mut model = analyzeSemantics(ast_nodes);
     if (!model.is_valid) {
+        noteGenericEnums(own_tokens);
         outln("[Stage 3 Self-Hosted Compiler] Fatal Error: Semantic analysis failed");
         return false;
     }
 
+    passTime("semantic");
     let mut dump_fns = mapNew<string, int>();
     if (dump_form != "") {
         dump_fns = dmpAst(ast_nodes, dump_form == "ast");
@@ -8170,18 +8658,31 @@ pub func compileSingleFile(src_file: string, output_bin: string) -> bool {
     }
 
     let mut hir = lowerToHir(model, ast_nodes);
+    if (hir.text_errors > 0) {
+        outln("[Stage 3 Self-Hosted Compiler] Fatal Error: Semantic analysis failed");
+        return false;
+    }
     if (dump_form == "hir") {
         dmpHir(hir, dump_fns);
         return true;
     }
+    let addresses = collectAddressFacts(hir.items, ast_nodes);
+    hir.shows = collectShowing(addresses, hir.items);
+    if (checkShownTexts(hir.items, ast_nodes, addresses) + checkFunctionArgs(hir.items, ast_nodes) > 0) {
+        outln("[Stage 3 Self-Hosted Compiler] Fatal Error: Semantic analysis failed");
+        return false;
+    }
     ast_nodes = vecNew<AstNode>();
     let hir_items_count = hir.total_items;
+    passTime("hir");
     let mut mir = lowerToMir(hir);
     hir = HirProgram {
         items: vecNew<HirItem>(),
         total_items: hir_items_count,
         desugared_patterns: 0,
         drop_glue_count: 0,
+        text_errors: 0,
+        shows: vecNew<string>(),
     };
     let mir_check = arenaMark();
     let mir_ok = validateMir(mir);
@@ -8191,6 +8692,7 @@ pub func compileSingleFile(src_file: string, output_bin: string) -> bool {
         return false;
     }
     let mir_blocks_count = mir.basic_block_count;
+    passTime("mir");
     let mut raw_ssa = transformToSsa(mir);
     mir = MirProgram {
         functions: vecNew<MirFunction>(),
@@ -8205,6 +8707,7 @@ pub func compileSingleFile(src_file: string, output_bin: string) -> bool {
         outln("[Stage 3 Self-Hosted Compiler] Fatal Error: SSA control-flow validation failed");
         return false;
     }
+    passTime("ssa");
     if (check_only) { return true; }
     if (dump_form == "ssa") {
         dmpSsa(raw_ssa, dump_fns);

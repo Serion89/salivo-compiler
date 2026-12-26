@@ -1,11 +1,12 @@
 module compiler.stage3.mir;
 // SPDX-License-Identifier: FSL-1.1-ALv2
 
-><salivo.std.core::{outln};
+><salivo.std.core::{out, outln};
 ><salivo.std.collections::{Vec, vecNew, veccap, push, get, veclen, HashMap, mapNew, put, has, lookupOr, maplen};
 ><compiler.stage3.tokens::{intToStr};
-><compiler.stage3.hir::{HirProgram, HirItem, HirItemKind};
-><compiler.stage3.semantic::{getDropFunctionName, getPartialDropFunctionName, runtimeIntrinsicPart, canonicalTypeName, extractBaseType, mangleTypeForSymbol};
+><compiler.stage3.hir::{HirProgram, HirItem, HirItemKind, hirBarIndexChar, hirSplitChar};
+><compiler.stage3.ast::{AstNode};
+><compiler.stage3.semantic::{reportSemanticErrorAt, strToIntSimple, semUserNames, getDropFunctionName, getPartialDropFunctionName, runtimeIntrinsicPart, canonicalTypeName, extractBaseType, mangleTypeForSymbol, splitGenericArgs, isScalarCloneType};
 
 /// MIR Instruction Classification Enum
 pub enum MirInstructionKind {
@@ -396,6 +397,7 @@ pub func isFreshResultBuiltin(raw_name: string) -> bool {
     // Runtime intrinsics documented to return a new string owned by the caller, and functions that
     // only return such results (collectFreshReturningFunctions)
     if (name == "rtdbtext" || name == "rtdbcolname" || name == "rtdberror") { return true; }
+    if (name == "salivo_string_from_cstr" || name == "salivo_string_copy_cstr" || name == "salivo_string_from_view") { return true; }
     // the deep copy of an element read out of a Vec (hirSlotCloneElem): a new object the reader owns
     if (len(name) > 10 && slice(name, 0, 10) == "rtnclone__") { return true; }
     // the owned form of an operand a container or slot struct stores (hirOwnedOperandWraps)
@@ -418,7 +420,7 @@ pub func isBorrowingBuiltin(raw_name: string) -> bool {
     if (isSliceViewGet(name)) { return true; }
     if (name == "salivo_map_lookup" || name == "salivo_map_lookup_or" || name == "salivo_deque_get") { return true; }
     if (name == "front" || name == "back" || name == "first" || name == "last") { return true; }
-    if (name == "asStr" || name == "asstr" || name == "salivo_strslice_from_cstr") { return true; }
+    if (name == "asStr" || name == "asstr" || name == "salivo_strslice_from_cstr" || name == "salivo_strslice_of_text") { return true; }
     return false;
 }
 
@@ -709,6 +711,20 @@ func makeSharedOwner(id: int, ty: string) -> MirInstruction {
     return makeHelperCall(id, "rtnshare__" + mangleTypeForSymbol(ty), 1, ty);
 }
 
+/// True when a second name of the binding `item` has to be the same object: a write through one name shows in the other.
+/// An Option or Result cannot be written, and may only view its payload: its second name gets a copy
+func sharesObject(item: HirItem, owned: Vec<OwnedLocal>, ty: string) -> bool {
+    let base = extractBaseType(ty);
+    if (!isHirBareIdentifier(item) || base == "Option" || base == "Result" || base == "String") { return false; }
+    let at = findOwnedLocal(owned, item.name);
+    return at < 0 || !isViewOptionLocal(get<OwnedLocal>(owned, at));
+}
+
+/// Container writes that destroy the value they replace: `set(v, i, x)`, `put(m, k, x)`
+func replacesElement(name: string) -> bool {
+    return collectionBaseName(name) == "set" || startsWithText(name, "salivo_map_put");
+}
+
 /// The value of X on top of the evaluation stack becomes the consumer's own: the value own.X holds moves out, a
 /// value X only borrows gets a second owner. 7 instructions
 pub func makeOwnTake(first_id: int, name: string, ty: string) -> Vec<MirInstruction> {
@@ -978,8 +994,113 @@ pub func viewersInUse(items: Vec<HirItem>, locals: Vec<OwnedLocal>, view_of: Vec
     return res;
 }
 
+/// Bindings that gave their value away (`let b = a;`), whom they gave it to, and the item where they did
+pub struct GivenValues { from: Vec<int>, to: Vec<int>, at: Vec<int>, }
+
+/// Notes that the binding at index `from` gave its value to the one at `to`, and so did every binding `from` got it from
+func giveValue(given: GivenValues, from: int, to: int, at: int) -> GivenValues {
+    let mut res = given;
+    let n = veclen<int>(res.to);
+    let mut i = 0;
+    while (i < n) {
+        if (get<int>(res.to, i) == from && get<int>(res.from, i) != to) {
+            res.from = push<int>(res.from, get<int>(res.from, i));
+            res.to = push<int>(res.to, to);
+            res.at = push<int>(res.at, get<int>(res.at, i));
+        }
+        i = i + 1;
+    }
+    res.from = push<int>(res.from, from);
+    res.to = push<int>(res.to, to);
+    res.at = push<int>(res.at, at);
+    return res;
+}
+
+/// True when a binding whose value the owner at owner_idx took over (`let mut b = a;`) may be read after item `at`,
+/// where that value is destroyed or stored elsewhere. In a loop the reads before `at` count too: they come again
+func giverInUse(items: Vec<HirItem>, locals: Vec<OwnedLocal>, given: GivenValues, owner_idx: int, self_name: string, at: int, lower_bound: int, hi: int, loop_frames: Vec<OwnershipLoopFrame>) -> bool {
+    let mut i = 0;
+    while (i < veclen<int>(given.to)) {
+        if (get<int>(given.to, i) == owner_idx) {
+            let giver = get<OwnedLocal>(locals, get<int>(given.from, i));
+            if (giver.in_scope && giver.name != self_name && !isHiddenBinding(giver.name)) {
+                let mut loops = 0;
+                let mut f = 0;
+                while (f < veclen<OwnershipLoopFrame>(loop_frames)) {
+                    if (giver.depth < get<OwnershipLoopFrame>(loop_frames, f).body_depth) { loops = loops + 1; }
+                    f = f + 1;
+                }
+                let mut from = at + 1;
+                if (loops > 0) {
+                    // loops entered since the value was given away; in any other one it is given away again
+                    let mut entered = 0;
+                    from = get<int>(given.at, i) + 1;
+                    let mut m = from;
+                    while (m < at) {
+                        let mark = hirMarker(get<HirItem>(items, m));
+                        if (mark == "while_start") { entered = entered + 1; }
+                        if (mark == "while_end") { entered = entered - 1; }
+                        m = m + 1;
+                    }
+                    if (entered < loops) { from = lower_bound; }
+                }
+                while (from < hi) {
+                    let it = get<HirItem>(items, from);
+                    if (isHirBareIdentifier(it) && it.name == giver.name) { return true; }
+                    from = from + 1;
+                }
+            }
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+/// Names in `want` plus every binding of the scope that ends at item `at` whose value a binding outside gave it and is still
+/// read there: `if (c) { let z = v; } return v;`. The end of the scope destroys z's value, so v must stay an owner too
+func addKeptGivers(want: Vec<string>, items: Vec<HirItem>, locals: Vec<OwnedLocal>, given: GivenValues, scope_depth: int, at: int, hi: int, loop_frames: Vec<OwnershipLoopFrame>, parents: HashMap<int, int>) -> Vec<string> {
+    let mut res = want;
+    let mut body_depth = 0;
+    if (veclen<OwnershipLoopFrame>(loop_frames) > 0) { body_depth = get<OwnershipLoopFrame>(loop_frames, veclen<OwnershipLoopFrame>(loop_frames) - 1).body_depth; }
+    let mut i = 0;
+    while (i < veclen<int>(given.to)) {
+        let owner = get<OwnedLocal>(locals, get<int>(given.to, i));
+        let giver = get<OwnedLocal>(locals, get<int>(given.from, i));
+        if (owner.in_scope && owner.owning && owner.live && owner.depth >= scope_depth && giver.in_scope && giver.depth < scope_depth && !isHiddenBinding(giver.name) &&
+            usedAfterStore(items, at - 1, hi, giver, body_depth, parents)) {
+            res = push<string>(res, ownedDisplayName(owner.name));
+        }
+        i = i + 1;
+    }
+    return res;
+}
+
+/// Names in `want` plus every binding the one at index src gave its value to: `let b = a; let c = a;`. When b only shares
+/// the value, a is still an owner and can give it to c as well
+func addHolders(want: Vec<string>, locals: Vec<OwnedLocal>, given: GivenValues, src: int) -> Vec<string> {
+    let mut res = want;
+    let loc = get<OwnedLocal>(locals, src);
+    if (loc.live || loc.dropped_explicitly || loc.dropped_fields != "") { return res; }
+    let mut i = 0;
+    while (i < veclen<int>(given.from)) {
+        if (get<int>(given.from, i) == src) { res = push<string>(res, ownedDisplayName(get<OwnedLocal>(locals, get<int>(given.to, i)).name)); }
+        i = i + 1;
+    }
+    return res;
+}
+
+/// True when the value of the expression at idx is that of a binding which owns it at this point
+func isLiveOwner(item: HirItem, locals: Vec<OwnedLocal>) -> bool {
+    if (!isHirBareIdentifier(item)) { return false; }
+    let src = findOwnedLocal(locals, item.name);
+    if (src < 0) { return false; }
+    let loc = get<OwnedLocal>(locals, src);
+    return loc.owning && loc.live && !isViewOptionLocal(loc);
+}
+
 /// Key of a per-function lowering decision kept with the return summaries. "own": the binding needs an own.X slot,
-/// "copy": the binding takes copies because its owner is replaced while it is still read
+/// "copy": the binding takes copies because its owner is replaced while it is still read, "keep": a binding it takes
+/// its value from stays an owner too, because that one is read after this binding lost the value
 pub func bindingFlag(kind: string, fn_name: string, name: string) -> string {
     return "#" + kind + ":" + fn_name + ":" + name;
 }
@@ -1151,6 +1272,12 @@ pub func classifyProducer(items: Vec<HirItem>, root_idx: int, lower_bound: int, 
     }
     if (mixOwnedCall(root, fresh)) {
         // a new value, or an argument that got a second owner right after the call
+        return producerOwned();
+    }
+    // A function that hands back its argument k (`id(make())`): the value is owned when that argument is and no binding names it
+    let pass_sum = lookupOr<string, int>(fresh, root.name, 0);
+    if (isPassSummary(pass_sum) && pass_sum - 100 < r_len && passThroughRootName(items, root_idx, lower_bound, fresh) == "" &&
+        operandIsOwned(items, get<int>(roots, pass_sum - 100), lower_bound, locals, fresh)) {
         return producerOwned();
     }
     // A call that receives resource handles may return storage aliasing them
@@ -1380,12 +1507,12 @@ pub func collectViewReturningFunctions(items: Vec<HirItem>, f_indices: Vec<int>)
 /// Live owning bindings a value refers to: owners reached directly, and owners of the views it names
 /// Owners of the storage an Option/iterator object views: those of its first operand (the collection or
 /// iterator); a lookup key is only read
-pub func collectShellOwners(items: Vec<HirItem>, root_idx: int, lower_bound: int, locals: Vec<OwnedLocal>, view_of: Vec<int>, view_owner: Vec<int>) -> Vec<int> {
+pub func collectShellOwners(items: Vec<HirItem>, root_idx: int, lower_bound: int, locals: Vec<OwnedLocal>, view_of: Vec<int>, view_owner: Vec<int>, given: GivenValues, owned_exprs: HashMap<int, int>) -> Vec<int> {
     let roots = hirOperandRoots(items, root_idx, lower_bound);
     if (veclen<int>(roots) == 0) {
         return vecNew<int>();
     }
-    return collectAliasedOwners(items, get<int>(roots, 0), lower_bound, locals, view_of, view_owner);
+    return collectAliasedOwners(items, get<int>(roots, 0), lower_bound, locals, view_of, view_owner, given, owned_exprs);
 }
 
 /// Root identifier of a field chain (`r.value.xs` -> `r`), or -1
@@ -1497,7 +1624,7 @@ pub func fieldReadMovable(items: Vec<HirItem>, idx: int, lower_bound: int, local
     return true;
 }
 
-pub func collectAliasedOwners(items: Vec<HirItem>, root_idx: int, lower_bound: int, locals: Vec<OwnedLocal>, view_of: Vec<int>, view_owner: Vec<int>) -> Vec<int> {
+pub func collectAliasedOwners(items: Vec<HirItem>, root_idx: int, lower_bound: int, locals: Vec<OwnedLocal>, view_of: Vec<int>, view_owner: Vec<int>, given: GivenValues, owned_exprs: HashMap<int, int>) -> Vec<int> {
     let mut sources = vecNew<int>();
     if (root_idx < lower_bound) {
         return sources;
@@ -1516,6 +1643,14 @@ pub func collectAliasedOwners(items: Vec<HirItem>, root_idx: int, lower_bound: i
             if (loc.owning) {
                 if (loc.live) {
                     sources = push<int>(sources, src);
+                } else {
+                    // it gave its value away (`let b = a;`) and still names it: whoever holds it now
+                    let mut gi = 0;
+                    while (gi < veclen<int>(given.from)) {
+                        let holder = get<OwnedLocal>(locals, get<int>(given.to, gi));
+                        if (get<int>(given.from, gi) == src && holder.owning && holder.live) { sources = push<int>(sources, get<int>(given.to, gi)); }
+                        gi = gi + 1;
+                    }
                 }
             } else {
                 let owners = ownersViewedBy(locals, view_of, view_owner, src);
@@ -1537,7 +1672,9 @@ pub func collectAliasedOwners(items: Vec<HirItem>, root_idx: int, lower_bound: i
             // a string, scalar or plain struct field handed to a call is copied by whatever keeps it
             let fr = get<HirItem>(items, get<int>(roots, ri));
             if (isHirCallLike(item) && fr.op == "get_field" && !fr.requires_drop && fr.target_type != "" && fr.target_type != "Any") { ri = ri + 1; continue; }
-            let nested = collectAliasedOwners(items, get<int>(roots, ri), lower_bound, locals, view_of, view_owner);
+            // a part of a literal or wrapper that is an owner of its own (a copy, a new value) refers to no binding
+            if ((item.op == "struct" || item.item_type == "struct" || isWrapperBuiltin(item.name)) && has<int, int>(owned_exprs, get<int>(roots, ri))) { ri = ri + 1; continue; }
+            let nested = collectAliasedOwners(items, get<int>(roots, ri), lower_bound, locals, view_of, view_owner, given, owned_exprs);
             let n_len = veclen<int>(nested);
             let mut ni = 0;
             while (ni < n_len) {
@@ -1552,16 +1689,16 @@ pub func collectAliasedOwners(items: Vec<HirItem>, root_idx: int, lower_bound: i
 
 /// The owners a returned expression refers to: the result of a PASS function is its argument k, so the function's
 /// other arguments stay behind (`return f(p, args)` hands back p, never args)
-pub func returnAliasedOwners(items: Vec<HirItem>, idx: int, lower_bound: int, locals: Vec<OwnedLocal>, view_of: Vec<int>, view_owner: Vec<int>, fresh: HashMap<string, int>) -> Vec<int> {
+pub func returnAliasedOwners(items: Vec<HirItem>, idx: int, lower_bound: int, locals: Vec<OwnedLocal>, view_of: Vec<int>, view_owner: Vec<int>, given: GivenValues, fresh: HashMap<string, int>, owned_exprs: HashMap<int, int>) -> Vec<int> {
     if (idx >= lower_bound) {
         let item = get<HirItem>(items, idx);
         if (item.kind == HirItemKind::Expression && isHirCallLike(item) && !isPassThroughBuiltin(item.name) && isPassSummary(lookupOr<string, int>(fresh, item.name, 0))) {
             let roots = hirOperandRoots(items, idx, lower_bound);
             let k = lookupOr<string, int>(fresh, item.name, 0) - 100;
-            if (k < veclen<int>(roots)) { return returnAliasedOwners(items, get<int>(roots, k), lower_bound, locals, view_of, view_owner, fresh); }
+            if (k < veclen<int>(roots)) { return returnAliasedOwners(items, get<int>(roots, k), lower_bound, locals, view_of, view_owner, given, fresh, owned_exprs); }
         }
     }
-    return collectAliasedOwners(items, idx, lower_bound, locals, view_of, view_owner);
+    return collectAliasedOwners(items, idx, lower_bound, locals, view_of, view_owner, given, owned_exprs);
 }
 
 /// Live owning bindings that the view binding at view_idx refers to
@@ -1846,22 +1983,42 @@ pub func nextFunctionItem(f_indices: Vec<int>, i: int, h_len: int) -> int {
     return h_len;
 }
 
-/// Index of the first parameter of the function at item fn_idx whose type is ty, -1 when there is none
+/// Index of the parameter of type ty the function at item fn_idx most likely hands back, -1 when it has none of that type:
+/// the one a return names (`return errs;`, `let mut errs = errs_in; ... return errs;`), else the first one
 pub func sameTypeParamIndex(items: Vec<HirItem>, fn_idx: int, end: int, ty: string) -> int {
     let fn_item = get<HirItem>(items, fn_idx);
+    let none_known = mapNew<string, int>();
+    let mut names = mapNew<string, int>();
+    let mut first = 0 - 1;
+    let mut found = 0;
     let mut k = 0;
     let mut i = fn_idx + 1;
     while (i < end) {
         let sub = get<HirItem>(items, i);
-        if ((sub.parent_fn_id == fn_item.id || sub.parent_fn_id == 0) && sub.op == "param") {
-            let mut pty = sub.target_type;
-            if (pty == "") { pty = sub.item_type; }
-            if (canonicalTypeName(pty) == ty) { return k; }
-            k = k + 1;
+        if (sub.parent_fn_id == fn_item.id || sub.parent_fn_id == 0) {
+            if (sub.op == "param") {
+                let mut pty = sub.target_type;
+                if (pty == "") { pty = sub.item_type; }
+                if (canonicalTypeName(pty) == ty) {
+                    if (first < 0) { first = k; }
+                    names = put<string, int>(names, sub.name, k);
+                    found = found + 1;
+                }
+                k = k + 1;
+            } else if (sub.kind == HirItemKind::Statement && found > 1 && i - 1 > fn_idx) {
+                let is_let = isHirLetBinding(sub) && sub.op == "=";
+                if (is_let || ((sub.op == "return" || sub.name == "return") && sub.right_id > 0)) {
+                    let root = passThroughRootName(items, i - 1, fn_idx + 1, none_known);
+                    if (has<string, int>(names, root)) {
+                        if (!is_let) { return lookupOr<string, int>(names, root, first); }
+                        names = put<string, int>(names, sub.name, lookupOr<string, int>(names, root, first));
+                    }
+                }
+            }
         }
         i = i + 1;
     }
-    return 0 - 1;
+    return first;
 }
 
 /// True when following the pass-through aliases from name reaches target (`let b = g(a)` makes b an alias of a)
@@ -2000,12 +2157,619 @@ pub func collectCloneFacts(items: Vec<HirItem>, facts_in: HashMap<string, int>) 
     return facts;
 }
 
+/// The numbers that are the address of a text, wherever they travel: `s.ptr`, `s.ptr + start`, a variable, a parameter and a
+/// field of a struct that got one. Keys: "#at:I" the item I is one, "#ptr:f|x" the local x of function f, "#ptr:S.f" the
+/// field f of struct S, "#shows:S" the struct S is built from one or holds a view
+pub func collectAddressFacts(items: Vec<HirItem>, nodes: Vec<AstNode>) -> HashMap<string, int> {
+    let mut facts = mapNew<string, int>();
+    let n = veclen<HirItem>(items);
+    // the numbers that may be an address: item, operands and the fact that makes a name or field one; then the places that
+    // get a number (item of the number, fact of the place, struct that is built)
+    let mut cand = vecNew<int>();
+    let mut left = vecNew<int>();
+    let mut right = vecNew<int>();
+    let mut keys = vecNew<string>();
+    let mut from = vecNew<int>();
+    let mut goal = vecNew<string>();
+    let mut built = vecNew<string>();
+    let mut literals = mapNew<int, string>();
+    for (let mut i = 0; i < veclen<AstNode>(nodes); i = i + 1) {
+        let node = get<AstNode>(nodes, i);
+        if (node.op == "struct") { literals = put<int, string>(literals, node.id, node.str_val); }
+    }
+    let mut params = mapNew<string, string>();
+    let mut fname = "";
+    let mut seed = false;
+    for (let mut i = 0; i < n; i = i + 1) {
+        let it = get<HirItem>(items, i);
+        if (it.kind == HirItemKind::Function) { fname = it.name; }
+        if (it.kind == HirItemKind::Statement && it.op == "param") { params = put<string, string>(params, fname, lookupOr<string, string>(params, fname, "") + it.name + ","); }
+        if (it.name == "ptr" || it.name == "salivo_string_ptr") { seed = true; }
+    }
+    if (!seed) { return facts; }
+    for (let mut i = 0; i < n; i = i + 1) {
+        let it = get<HirItem>(items, i);
+        if (it.kind == HirItemKind::Function) { fname = it.name; }
+        if (it.kind == HirItemKind::Statement && it.op == "=" && i > 0) {
+            if (afNumber(get<HirItem>(items, i - 1))) {
+                from = push<int>(from, i - 1);
+                goal = push<string>(goal, "#ptr:" + fname + "|" + it.name);
+                built = push<string>(built, "");
+            }
+            continue;
+        }
+        if (it.kind != HirItemKind::Expression) { continue; }
+        if (isHirBareIdentifier(it)) {
+            if (it.target_type == "int") {
+                cand = push<int>(cand, i); left = push<int>(left, 0 - 1); right = push<int>(right, 0 - 1);
+                keys = push<string>(keys, "#ptr:" + fname + "|" + it.name);
+            }
+            continue;
+        }
+        if (it.name == "salivo_string_ptr" || it.op == "get_field" || ((it.op == "+" || it.op == "-") && it.target_type != "string")) {
+            let ops = hirOperandRoots(items, i, 0);
+            if (veclen<int>(ops) == 0) { continue; }
+            let mut key = "";
+            let mut l = 0 - 1;
+            let mut r = 0 - 1;
+            if (it.op == "+" || it.op == "-") {
+                l = get<int>(ops, 0);
+                if (veclen<int>(ops) > 1) { r = get<int>(ops, 1); }
+            } else {
+                let base = extractBaseType(canonicalTypeName(get<HirItem>(items, get<int>(ops, 0)).target_type));
+                key = "#ptr:" + base + "." + it.name;
+                if (it.name == "salivo_string_ptr" || (it.name == "ptr" && (base == "String" || base == "StrSlice" || base == "ByteSlice"))) {
+                    facts = put<string, int>(facts, key, 1);
+                }
+            }
+            cand = push<int>(cand, i); left = push<int>(left, l); right = push<int>(right, r); keys = push<string>(keys, key);
+            continue;
+        }
+        if (!isHirCallLike(it)) { continue; }
+        let literal = it.op == "struct" || it.item_type == "struct";
+        let ps = lookupOr<string, string>(params, it.name, "");
+        if (!literal && ps == "") { continue; }
+        let mut names = vecNew<string>();
+        if (literal) {
+            let fields = lookupOr<int, string>(literals, it.id, "");
+            names = hirSplitChar(slice(fields, hirBarIndexChar(fields, ":") + 1, len(fields)), ",");
+        } else {
+            names = hirSplitChar(ps, ",");
+        }
+        let owner = extractBaseType(canonicalTypeName(it.name));
+        if (literal && owner == "String") { continue; }
+        let ops = hirOperandRoots(items, i, 0);
+        for (let mut k = 0; k < veclen<int>(ops); k = k + 1) {
+            let v = get<HirItem>(items, get<int>(ops, k));
+            if (!afNumber(v) && (!literal || v.target_type == "int" || v.target_type == "string")) { continue; }
+            let mut key = "";
+            if (k < veclen<string>(names) && literal) { key = "#ptr:" + owner + "." + get<string>(names, k); }
+            if (k < veclen<string>(names) && !literal) { key = "#ptr:" + it.name + "|" + get<string>(names, k); }
+            from = push<int>(from, get<int>(ops, k));
+            goal = push<string>(goal, key);
+            if (literal) { built = push<string>(built, "#shows:" + owner); } else { built = push<string>(built, ""); }
+        }
+    }
+    let mut at = mapNew<int, int>();
+    let mut more = true;
+    while (more) {
+        more = false;
+        for (let mut c = 0; c < veclen<int>(cand); c = c + 1) {
+            let i = get<int>(cand, c);
+            if (has<int, int>(at, i)) { continue; }
+            let l = get<int>(left, c);
+            let r = get<int>(right, c);
+            let mut is = false;
+            if (l < 0) {
+                is = has<string, int>(facts, get<string>(keys, c));
+            } else if (get<HirItem>(items, i).op == "+") {
+                is = has<int, int>(at, l) || has<int, int>(at, r);
+            } else {
+                // the distance of two addresses is none
+                is = has<int, int>(at, l) && !has<int, int>(at, r);
+            }
+            if (is) { at = put<int, int>(at, i, 1); }
+        }
+        for (let mut c = 0; c < veclen<int>(from); c = c + 1) {
+            let i = get<int>(from, c);
+            let key = get<string>(goal, c);
+            let shows = get<string>(built, c);
+            let is = has<int, int>(at, i);
+            if (is && key != "" && !has<string, int>(facts, key)) {
+                facts = put<string, int>(facts, key, 1);
+                more = true;
+            }
+            if (shows != "" && !has<string, int>(facts, shows) && (is || showsBytes(get<HirItem>(items, i).target_type, facts))) {
+                facts = put<string, int>(facts, shows, 1);
+                more = true;
+            }
+        }
+    }
+    for (let mut c = 0; c < veclen<int>(cand); c = c + 1) {
+        let i = get<int>(cand, c);
+        if (has<int, int>(at, i)) { facts = put<string, int>(facts, "#at:" + intToStr(i), 1); }
+    }
+    return facts;
+}
+
+// a number that is computed or read: only such a one can be an address
+func afNumber(it: HirItem) -> bool {
+    return it.kind == HirItemKind::Expression && (it.name == "salivo_string_ptr" ||
+        (it.target_type == "int" && (isHirBareIdentifier(it) || it.op == "get_field" || it.op == "+" || it.op == "-")));
+}
+
+/// The structs of collectAddressFacts that show a text
+pub func collectShowing(facts: HashMap<string, int>, items: Vec<HirItem>) -> Vec<string> {
+    let mut res = vecNew<string>();
+    let mut seen = mapNew<string, int>();
+    for (let mut i = 0; i < veclen<HirItem>(items); i = i + 1) {
+        let it = get<HirItem>(items, i);
+        if (it.kind != HirItemKind::Expression || (it.op != "struct" && it.item_type != "struct")) { continue; }
+        let base = extractBaseType(canonicalTypeName(it.name));
+        if (has<string, int>(facts, "#shows:" + base) && !has<string, int>(seen, base)) {
+            seen = put<string, int>(seen, base, 1);
+            res = push<string>(res, base);
+        }
+    }
+    return res;
+}
+
+// (collectAddressFacts)
+func readsTextAddress(facts: HashMap<string, int>, idx: int) -> bool { return has<string, int>(facts, "#at:" + intToStr(idx)); }
+
 /// True for an owning type the backend can give a second owner: a copy, or the same object with one more owner
 pub func mixSharable(ty: string, facts: HashMap<string, int>) -> bool {
     let t = canonicalTypeName(ty);
     let base = extractBaseType(t);
     if (base == "Vec" || base == "HashMap" || base == "HashSet" || base == "Deque" || base == "Option" || base == "Result") { return base != t; }
     return t == "String" || (base == t && has<string, int>(facts, "#struct:" + t));
+}
+
+/// True for a type whose values show text or bytes that something else owns: a StrSlice or ByteSlice, and what holds one
+pub func showsBytes(ty: string, facts: HashMap<string, int>) -> bool {
+    let t = canonicalTypeName(ty);
+    let base = extractBaseType(t);
+    if (base == "StrSlice" || base == "ByteSlice" || has<string, int>(facts, "#shows:" + base)) { return true; }
+    if (base == t) { return false; }
+    let args = splitGenericArgs(t);
+    for (let mut i = 0; i < veclen<string>(args); i = i + 1) {
+        if (showsBytes(get<string>(args, i), facts)) { return true; }
+    }
+    return false;
+}
+
+/// True when the result of the call may show bytes of its new argument number k of type ty: `stringslice(makeText(), 1, 4)`.
+/// The argument then lives as long as the scope does. sum: the summary of the called function; an argument that the result
+/// is or keeps is not meant
+pub func callShowsArg(call: HirItem, k: int, ty: string, sum: int, facts: HashMap<string, int>) -> bool {
+    if (!isHirCallLike(call) || call.op == "struct" || call.item_type == "struct" || !showsBytes(call.target_type, facts)) { return false; }
+    if (isPassSummary(sum) && k == sum - 100 || sum >= 200 && maskHasBit(sum - 200, k)) { return false; }
+    let base = extractBaseType(canonicalTypeName(ty));
+    return base != "StrSlice" && base != "ByteSlice";
+}
+
+// ---- Views that outlive the text they show (SEM080). A StrSlice, a ByteSlice and a struct built from the address of a text
+// hold no owner: the text must live as long as they are read. The program is refused where a function returns a view of a
+// text that ends with it, and where a view that was declared outside a block still shows a text of that block afterwards.
+// (dcCheckEscapes in lexer.sal finds the plain cases earlier, from the program text alone.)
+// Sets of texts are strings: "s|" the local s, "#2|" parameter 2, "*|" a new text without a name.
+
+func stJoin(a: string, b: string) -> string {
+    if (a == "" || a == b) { return b; }
+    let mut res = a;
+    let mut from = 0;
+    for (let mut i = 0; i < len(b); i = i + 1) {
+        if (rtcharat(b, i) == 124) {
+            let one = slice(b, from, i + 1);
+            if (!stHas(res, one)) { res = res + one; }
+            from = i + 1;
+        }
+    }
+    return res;
+}
+
+func stHas(set: string, one: string) -> bool {
+    let mut from = 0;
+    for (let mut i = 0; i < len(set); i = i + 1) {
+        if (rtcharat(set, i) == 124) {
+            if (slice(set, from, i + 1) == one) { return true; }
+            from = i + 1;
+        }
+    }
+    return false;
+}
+
+/// The storage that the expression at idx reads or makes
+func stRoots(items: Vec<HirItem>, idx: int, lo: int, roots: HashMap<string, string>) -> string {
+    let it = get<HirItem>(items, idx);
+    if (it.kind != HirItemKind::Expression) { return ""; }
+    if (isHirBareIdentifier(it)) { return lookupOr<string, string>(roots, it.name, ""); }
+    let ops = hirOperandRoots(items, idx, lo);
+    if (veclen<int>(ops) > 0 && (it.op == "get_field" || it.op == "?" || (isHirCallLike(it) && (isBorrowingBuiltin(it.name) || isPassThroughBuiltin(it.name))))) {
+        return stRoots(items, get<int>(ops, 0), lo, roots);
+    }
+    if (it.op == "+" && it.target_type == "string") { return "*|"; }
+    if (isHirCallLike(it) && (it.target_type == "string" || ownedTypeOf(it) != "")) { return "*|"; }
+    return "";
+}
+
+/// The texts whose address the number at idx is computed from. A parameter counts even when no caller passes an address
+func stAddress(items: Vec<HirItem>, idx: int, lo: int, shown: HashMap<string, string>, roots: HashMap<string, string>, masks: HashMap<string, int>, facts: HashMap<string, int>) -> string {
+    let it = get<HirItem>(items, idx);
+    if (it.kind != HirItemKind::Expression) { return ""; }
+    if (isHirBareIdentifier(it)) { return lookupOr<string, string>(shown, it.name, ""); }
+    let ops = hirOperandRoots(items, idx, lo);
+    if (veclen<int>(ops) == 0) { return ""; }
+    let at = get<int>(ops, 0);
+    if (it.op == "+" || it.op == "-") {
+        if (it.op == "-" && veclen<int>(ops) > 1 && readsTextAddress(facts, get<int>(ops, 1))) { return ""; }
+        let mut res = stAddress(items, at, lo, shown, roots, masks, facts);
+        if (it.op == "+" && veclen<int>(ops) > 1) { res = stJoin(res, stAddress(items, get<int>(ops, 1), lo, shown, roots, masks, facts)); }
+        return res;
+    }
+    if (!readsTextAddress(facts, idx)) { return ""; }
+    if (showsBytes(get<HirItem>(items, at).target_type, facts)) { return stShown(items, at, lo, shown, roots, masks, facts); }
+    return stRoots(items, at, lo, roots);
+}
+
+/// The texts that the view at idx may show. masks: for each function that returns a view, the parameters it may show
+func stShown(items: Vec<HirItem>, idx: int, lo: int, shown: HashMap<string, string>, roots: HashMap<string, string>, masks: HashMap<string, int>, facts: HashMap<string, int>) -> string {
+    let it = get<HirItem>(items, idx);
+    if (it.kind != HirItemKind::Expression) { return ""; }
+    if (isHirBareIdentifier(it)) { return lookupOr<string, string>(shown, it.name, ""); }
+    let ops = hirOperandRoots(items, idx, lo);
+    if (it.op == "get_field" || it.op == "?") {
+        if (veclen<int>(ops) == 0 || !showsBytes(get<HirItem>(items, get<int>(ops, 0)).target_type, facts)) { return ""; }
+        return stShown(items, get<int>(ops, 0), lo, shown, roots, masks, facts);
+    }
+    if (!isHirCallLike(it)) { return ""; }
+    let literal = it.op == "struct" || it.item_type == "struct" || it.name == "salivo_strslice_make";
+    let known = !literal && has<string, int>(masks, it.name);
+    let mask = lookupOr<string, int>(masks, it.name, 0);
+    let maker = it.name == "asStr" || it.name == "asstr" || it.name == "salivo_strslice_from_cstr" || it.name == "salivo_strslice_of_text";
+    let mut res = "";
+    for (let mut k = 0; k < veclen<int>(ops); k = k + 1) {
+        let at = get<int>(ops, k);
+        if (known && !maskHasBit(mask, k)) { continue; }
+        if (showsBytes(get<HirItem>(items, at).target_type, facts)) {
+            res = stJoin(res, stShown(items, at, lo, shown, roots, masks, facts));
+        } else if (literal || (known && canonicalTypeName(get<HirItem>(items, at).target_type) == "int")) {
+            res = stJoin(res, stAddress(items, at, lo, shown, roots, masks, facts));
+        } else if (known || (maker && k == 0)) {
+            res = stJoin(res, stRoots(items, at, lo, roots));
+        }
+    }
+    return res;
+}
+
+/// Index of the first item in [from, to) that reads or assigns the local, -1 when there is none
+func stFirstUse(items: Vec<HirItem>, from: int, to: int, name: string) -> int {
+    for (let mut i = from; i < to; i = i + 1) {
+        let it = get<HirItem>(items, i);
+        if (it.name == name && (isHirBareIdentifier(it) || (it.kind == HirItemKind::Statement && it.op == "="))) { return i; }
+    }
+    return 0 - 1;
+}
+
+/// One function, items [start, end). report false: only the mask of the parameters its result may show; true: the number of
+/// errors, which are printed
+func stFunction(items: Vec<HirItem>, start: int, end: int, masks: HashMap<string, int>, facts: HashMap<string, int>, nodes: Vec<AstNode>, report: bool) -> int {
+    let mut shown = mapNew<string, string>();
+    let mut roots = mapNew<string, string>();
+    // the block each local is declared in and each block's parent, end and kind, by the item that opens it
+    let mut home = mapNew<string, int>();
+    let mut parent = mapNew<int, int>();
+    let mut ends = mapNew<int, int>();
+    let mut kept = "";
+    let mut block = start;
+    let mut params = 0;
+    ends = put<int, int>(ends, start, end);
+    let mut blocks = vecNew<int>();
+    let mut i = start + 1;
+    while (i < end) {
+        let it = get<HirItem>(items, i);
+        if (it.kind == HirItemKind::Statement && it.op == "param") {
+            let one = "#" + intToStr(params) + "|";
+            shown = put<string, string>(shown, it.name, one);
+            roots = put<string, string>(roots, it.name, one);
+            home = put<string, int>(home, it.name, start);
+            params = params + 1;
+        } else if (it.kind == HirItemKind::Statement) {
+            let m = it.name;
+            let closes = m == "if_end" || m == "while_end" || m == "for_end" || m == "block_end" || m == "else";
+            if (it.op == "" && closes && block != start) {
+                ends = put<int, int>(ends, block, i);
+                block = lookupOr<int, int>(parent, block, start);
+            }
+            if (it.op == "" && (m == "if" || m == "else" || m == "while_start" || m == "for" || m == "block_start")) {
+                parent = put<int, int>(parent, i, block);
+                block = i;
+            }
+            if (isHirLetBinding(it)) { home = put<string, int>(home, it.name, block); }
+        } else if (isHirCallLike(it)) {
+            // a text that is stored somewhere lives on there
+            let ops = hirOperandRoots(items, i, start + 1);
+            for (let mut k = 0; k < veclen<int>(ops); k = k + 1) {
+                let o = get<HirItem>(items, get<int>(ops, k));
+                if (isHirBareIdentifier(o) && operandIsKept(it, k, 0)) { kept = stJoin(kept, o.name + "|"); }
+            }
+        }
+        blocks = push<int>(blocks, block);
+        i = i + 1;
+    }
+    let mut more = true;
+    while (more) {
+        more = false;
+        i = start + 1;
+        while (i < end) {
+            let it = get<HirItem>(items, i);
+            let mut name = "";
+            let mut at = i - 1;
+            if (it.kind == HirItemKind::Statement && it.op == "=") {
+                name = it.name;
+            } else if (isHirCallLike(it) && isPassThroughBuiltin(it.name)) {
+                // `push(v, x);` changes v in place
+                let ops = hirOperandRoots(items, i, start + 1);
+                if (veclen<int>(ops) > 0 && isHirBareIdentifier(get<HirItem>(items, get<int>(ops, 0)))) {
+                    name = get<HirItem>(items, get<int>(ops, 0)).name;
+                    at = i;
+                }
+            }
+            if (name != "" && at > start) {
+                let v = get<HirItem>(items, at);
+                let address = at < i && readsTextAddress(facts, at);
+                if (address || showsBytes(v.target_type, facts)) {
+                    let old = lookupOr<string, string>(shown, name, "");
+                    let mut all = "";
+                    if (address) { all = stJoin(old, stAddress(items, at, start + 1, shown, roots, masks, facts)); } else { all = stJoin(old, stShown(items, at, start + 1, shown, roots, masks, facts)); }
+                    if (len(all) != len(old)) {
+                        shown = put<string, string>(shown, name, all);
+                        more = true;
+                    }
+                } else if (at < i) {
+                    let old = lookupOr<string, string>(roots, name, "");
+                    let mut got = stRoots(items, at, start + 1, roots);
+                    if (got == "*|") { got = name + "|"; }
+                    let all = stJoin(old, got);
+                    if (len(all) != len(old)) {
+                        roots = put<string, string>(roots, name, all);
+                        more = true;
+                    }
+                }
+            }
+            i = i + 1;
+        }
+    }
+    let mut mask = 0;
+    let mut errors = 0;
+    i = start + 2;
+    while (i < end) {
+        let it = get<HirItem>(items, i);
+        let returns = it.kind == HirItemKind::Statement && it.name == "return" && it.right_id > 0;
+        let assigns = report && it.kind == HirItemKind::Statement && it.op == "=" && !isHirLetBinding(it) && has<string, int>(home, it.name);
+        if ((returns || assigns) && showsBytes(get<HirItem>(items, i - 1).target_type, facts)) {
+            let mut set = stShown(items, i - 1, start + 1, shown, roots, masks, facts);
+            let back = get<HirItem>(items, i - 1);
+            if (returns && isHirBareIdentifier(back)) {
+                // only the assignments that reach the return: none before the last one that always runs
+                let mut last = "";
+                let mut j = i - 2;
+                let mut open = true;
+                while (open && j > start) {
+                    let a = get<HirItem>(items, j);
+                    if (a.kind == HirItemKind::Statement && a.op == "=" && a.name == back.name) {
+                        last = stJoin(last, stShown(items, j - 1, start + 1, shown, roots, masks, facts));
+                        let from_block = get<int>(blocks, j - start - 1);
+                        let mut b = get<int>(blocks, i - start - 1);
+                        while (b != from_block && b != start) { b = lookupOr<int, int>(parent, b, start); }
+                        if (b == from_block) { open = false; }
+                    } else if (isHirCallLike(a) && isPassThroughBuiltin(a.name)) {
+                        // `push(v, x);` adds to v
+                        open = false;
+                        last = set;
+                    }
+                    j = j - 1;
+                }
+                if (!open) { set = last; }
+            }
+            let mut from = 0;
+            for (let mut c = 0; c < len(set); c = c + 1) {
+                if (rtcharat(set, c) != 124) { continue; }
+                let one = slice(set, from, c);
+                from = c + 1;
+                let is_param = rtcharat(one, 0) == 35;
+                if (returns && is_param) {
+                    let bit = strToIntSimple(slice(one, 1, len(one)));
+                    if (!maskHasBit(mask, bit) && bit < 62) { mask = mask + (1 << bit); }
+                }
+                if (!report || is_param || stHas(kept, one + "|")) { continue; }
+                let mut problem = "";
+                if (returns) {
+                    problem = "cannot return a slice of local '" + one + "': it would outlive the allocation";
+                    if (one == "*") { problem = "cannot return a slice of a temporary allocation: it would outlive the allocation"; }
+                } else {
+                    let mut region = get<int>(blocks, i - start - 1);
+                    if (one != "*") { region = lookupOr<string, int>(home, one, start); }
+                    if (stLeaves(items, start, i, it.name, region, lookupOr<string, int>(home, it.name, start), parent, ends)) {
+                        problem = "'" + it.name + "' is read after the block in which the text it shows ('" + one + "') is destroyed";
+                        if (one == "*") { problem = "'" + it.name + "' is read after the block in which the new text it shows is destroyed"; }
+                    }
+                }
+                if (problem != "") {
+                    let mut column = 1;
+                    for (let mut q = 0; q < veclen<AstNode>(nodes); q = q + 1) {
+                        if (get<AstNode>(nodes, q).id == it.id) { column = get<AstNode>(nodes, q).column; }
+                    }
+                    reportSemanticErrorAt("SEM080", problem, it.line, column);
+                    errors = errors + 1;
+                }
+            }
+        }
+        i = i + 1;
+    }
+    if (report) { return errors; }
+    return mask;
+}
+
+/// True when a text of the block `region` is assigned at item `at` to the view `name`, which was declared in the block
+/// `outer`, and the view is read after the region ends or in the next round of a loop around it
+func stLeaves(items: Vec<HirItem>, start: int, at: int, name: string, region: int, outer: int, parent: HashMap<int, int>, ends: HashMap<int, int>) -> bool {
+    // the blocks from the region outwards, up to the view's own
+    let mut b = region;
+    let mut inside = false;
+    let mut hops = 0;
+    while (hops < 4096) {
+        if (b == outer) { inside = region != outer; break; }
+        if (b == start) { break; }
+        b = lookupOr<int, int>(parent, b, start);
+        hops = hops + 1;
+    }
+    if (!inside) { return false; }
+    let last = lookupOr<int, int>(ends, region, at);
+    let next = stFirstUse(items, last, lookupOr<int, int>(ends, outer, last), name);
+    if (next >= 0 && get<HirItem>(items, next).kind == HirItemKind::Expression) { return true; }
+    b = region;
+    while (b != outer) {
+        let kind = get<HirItem>(items, b).name;
+        if (kind == "while_start" || kind == "for") {
+            let first = stFirstUse(items, b, at, name);
+            if (first >= 0 && get<HirItem>(items, first).kind == HirItemKind::Expression) { return true; }
+        }
+        b = lookupOr<int, int>(parent, b, start);
+    }
+    return false;
+}
+
+/// The operand of the call that must be a function, as a mask: rtcallptr calls it, the others start a thread or task with it
+func fpOperand(it: HirItem, calls: HashMap<string, int>) -> int {
+    if (!isHirCallLike(it)) { return 0; }
+    if (startsWithText(it.name, "rtcallptr") || it.name == "rtthreadspawn" || it.name == "rtaiospawn" || it.name == "rtaiospawnowning") { return 1; }
+    if (it.name == "rtaiospawnon") { return 2; }
+    return lookupOr<string, int>(calls, it.name, 0);
+}
+
+/// Reports numbers and texts that are given where a function is needed (`spawnwith(1000, work)`): the program would jump to
+/// that address. A variable cannot be told from a function, and 0 may stand for "no function". The number of errors
+pub func checkFunctionArgs(items: Vec<HirItem>, nodes: Vec<AstNode>) -> int {
+    let n = veclen<HirItem>(items);
+    // the parameters that each function calls or hands on to such a place
+    let mut calls = mapNew<string, int>();
+    let mut more = true;
+    while (more) {
+        more = false;
+        let mut fn_name = "";
+        let mut params = "|";
+        for (let mut i = 0; i < n; i = i + 1) {
+            let it = get<HirItem>(items, i);
+            if (it.kind == HirItemKind::Function) {
+                fn_name = it.name;
+                params = "|";
+            } else if (it.kind == HirItemKind::Statement && it.op == "param") {
+                params = params + it.name + "|";
+            } else {
+                let mask = fpOperand(it, calls);
+                if (mask == 0) { continue; }
+                let ops = hirOperandRoots(items, i, 0);
+                for (let mut k = 0; k < veclen<int>(ops); k = k + 1) {
+                    let o = get<HirItem>(items, get<int>(ops, k));
+                    if (!maskHasBit(mask, k) || !isHirBareIdentifier(o)) { continue; }
+                    let at = fpPosition(params, o.name);
+                    let old = lookupOr<string, int>(calls, fn_name, 0);
+                    if (at >= 0 && at < 62 && !maskHasBit(old, at)) {
+                        calls = put<string, int>(calls, fn_name, old + (1 << at));
+                        more = true;
+                    }
+                }
+            }
+        }
+    }
+    let mut errors = 0;
+    for (let mut i = 0; i < n; i = i + 1) {
+        let it = get<HirItem>(items, i);
+        let mask = fpOperand(it, calls);
+        if (mask == 0) { continue; }
+        let ops = hirOperandRoots(items, i, 0);
+        for (let mut k = 0; k < veclen<int>(ops); k = k + 1) {
+            let o = get<HirItem>(items, get<int>(ops, k));
+            if (!maskHasBit(mask, k)) { continue; }
+            let number = o.op == "" && !isHirBareIdentifier(o) && !isHirCallLike(o) && o.name == "int" && o.str_val != "0" && o.str_val != "";
+            if (number || o.target_type == "string" || o.target_type == "float" || o.target_type == "String") {
+                let mut column = 1;
+                for (let mut q = 0; q < veclen<AstNode>(nodes); q = q + 1) {
+                    if (get<AstNode>(nodes, q).id == o.id) { column = get<AstNode>(nodes, q).column; }
+                }
+                reportSemanticErrorAt("SEM088", "expected a function as argument " + intToStr(k + 1) + " of '" + it.name + "', found " + o.target_type, o.line, column);
+                errors = errors + 1;
+            }
+        }
+    }
+    return errors;
+}
+
+/// Position of name in the list "|a|b|", -1 when it is not there
+func fpPosition(params: string, name: string) -> int {
+    let mut k = 0;
+    let mut from = 1;
+    for (let mut i = 1; i < len(params); i = i + 1) {
+        if (rtcharat(params, i) == 124) {
+            if (slice(params, from, i) == name) { return k; }
+            k = k + 1;
+            from = i + 1;
+        }
+    }
+    return 0 - 1;
+}
+
+/// Reports every view that outlives its text; the number of errors. facts: collectAddressFacts
+pub func checkShownTexts(items: Vec<HirItem>, nodes: Vec<AstNode>, facts: HashMap<string, int>) -> int {
+    let n = veclen<HirItem>(items);
+    // the functions that handle a view at all, as pairs of start and end
+    let mut spans = vecNew<int>();
+    let mut views = mapNew<string, int>();
+    let mut start = 0 - 1;
+    let mut found = false;
+    for (let mut i = 0; i <= n; i = i + 1) {
+        if (i == n || get<HirItem>(items, i).kind == HirItemKind::Function) {
+            if (start >= 0 && found) { spans = push<int>(push<int>(spans, start), i); }
+            start = i;
+            found = false;
+        }
+        if (i < n && !found) {
+            let ty = get<HirItem>(items, i).target_type;
+            if (ty != "" && ty != "int" && ty != "string" && ty != "bool") {
+                if (!has<string, int>(views, ty)) {
+                    let mut v = 0;
+                    if (showsBytes(ty, facts)) { v = 1; }
+                    views = put<string, int>(views, ty, v);
+                }
+                found = lookupOr<string, int>(views, ty, 0) == 1;
+            }
+        }
+    }
+    let mut masks = mapNew<string, int>();
+    let m = veclen<int>(spans);
+    for (let mut k = 0; k < m; k = k + 2) {
+        let f = get<HirItem>(items, get<int>(spans, k));
+        if (showsBytes(f.target_type, facts)) { masks = put<string, int>(masks, f.name, 0); }
+    }
+    let mut more = true;
+    while (more) {
+        more = false;
+        for (let mut k = 0; k < m; k = k + 2) {
+            let f = get<HirItem>(items, get<int>(spans, k));
+            if (!has<string, int>(masks, f.name)) { continue; }
+            let mask = stFunction(items, get<int>(spans, k), get<int>(spans, k + 1), masks, facts, nodes, false);
+            if (mask != lookupOr<string, int>(masks, f.name, 0)) {
+                masks = put<string, int>(masks, f.name, mask);
+                more = true;
+            }
+        }
+    }
+    let mut errors = 0;
+    for (let mut k = 0; k < m; k = k + 2) {
+        errors = errors + stFunction(items, get<int>(spans, k), get<int>(spans, k + 1), masks, facts, nodes, true);
+    }
+    return errors;
 }
 
 /// A call to a MIX function whose result the caller owns: the backend gives the result
@@ -2105,6 +2869,53 @@ pub func mixReturnBindings(items: Vec<HirItem>, lo: int, hi: int, fn_id: int, p_
         ki = ki + 1;
     }
     return out;
+}
+
+/// Bindings that receive another binding's storage, or a value with no known root, after their declaration
+/// (`p = q;`, `if (c) { p = push(q, x); }`): what they hold depends on the path, so a return of one cannot be described
+/// as handing back a particular parameter. `a = push(a, x)` and `let b = push(a, x); a = b;` only update a in place
+pub func foreignAssigned(items: Vec<HirItem>, lo: int, hi: int, fn_id: int, fresh: HashMap<string, int>) -> HashMap<string, int> {
+    let mut let_root = mapNew<string, string>();
+    let mut foreign = mapNew<string, int>();
+    let mut targets = vecNew<int>();
+    let mut i = lo;
+    while (i < hi) {
+        let it = get<HirItem>(items, i);
+        if ((it.parent_fn_id == fn_id || it.parent_fn_id == 0) && it.kind == HirItemKind::Statement && it.op != "param") {
+            if (isHirLetBinding(it)) {
+                let mut root = "";
+                if (it.op == "=") { root = passThroughRootName(items, i - 1, lo, fresh); }
+                if (has<string, string>(let_root, it.name) && lookupOr<string, string>(let_root, it.name, "") != root) { root = ""; }
+                let_root = put<string, string>(let_root, it.name, root + "");
+            } else if (it.is_lvalue) {
+                targets = push<int>(targets, i);
+            }
+        }
+        i = i + 1;
+    }
+    let mut more = veclen<int>(targets) > 0;
+    while (more) {
+        more = false;
+        let mut t = 0;
+        while (t < veclen<int>(targets)) {
+            let at = get<int>(targets, t);
+            let it = get<HirItem>(items, at);
+            if (!has<string, int>(foreign, it.name)) {
+                let mut root = passThroughRootName(items, at - 1, lo, fresh);
+                let mut hops = 0;
+                while (root != "" && root != it.name && hops < 32) {
+                    if (has<string, int>(foreign, root)) { root = ""; } else { root = lookupOr<string, string>(let_root, root, ""); }
+                    hops = hops + 1;
+                }
+                if (root != it.name) {
+                    foreign = put<string, int>(foreign, it.name, 1);
+                    more = true;
+                }
+            }
+            t = t + 1;
+        }
+    }
+    return foreign;
 }
 
 /// Mask of the current function's parameters when the call at idx is a MIX call returned as it is
@@ -2212,8 +3023,9 @@ pub func isScalarValueType(ty: string) -> bool {
 
 /// Mask of the parameters a returned new value keeps (a struct literal or some/ok/err whose
 /// handle-carrying parts are owned or are parameters / pass-throughs of parameters), 0 when it keeps
-/// none, -1 when it is not such a value
-pub func buildsMask(items: Vec<HirItem>, idx: int, lower_bound: int, locals: Vec<OwnedLocal>, fresh: HashMap<string, int>, p_names: Vec<string>) -> int {
+/// none, -1 when it is not such a value. given: the operands that already handed their value over (`some(l)` ended the
+/// binding l), which the bindings' own state no longer shows
+pub func buildsMask(items: Vec<HirItem>, idx: int, lower_bound: int, locals: Vec<OwnedLocal>, fresh: HashMap<string, int>, p_names: Vec<string>, given: HashMap<int, int>) -> int {
     if (idx < lower_bound) { return 0 - 1; }
     let item = get<HirItem>(items, idx);
     if (!isHirCallLike(item) || !(item.op == "struct" || item.item_type == "struct" || isWrapperBuiltin(item.name))) { return 0 - 1; }
@@ -2226,6 +3038,9 @@ pub func buildsMask(items: Vec<HirItem>, idx: int, lower_bound: int, locals: Vec
         if (isScalarValueType(get<HirItem>(items, r).target_type)) { i = i + 1; continue; }
         // a string stored in a struct literal field is copied: the literal keeps nothing of the parameter it came from
         if ((item.op == "struct" || item.item_type == "struct") && get<HirItem>(items, r).target_type == "string") { i = i + 1; continue; }
+        // so is a plain struct a binding or a field names (`Some(x) => { return Item { inner: x }; }`)
+        if ((item.op == "struct" || item.item_type == "struct") && (isHirBareIdentifier(get<HirItem>(items, r)) || get<HirItem>(items, r).op == "get_field") && !get<HirItem>(items, r).requires_drop &&
+            get<HirItem>(items, r).target_type != "" && get<HirItem>(items, r).target_type != "Any") { i = i + 1; continue; }
         // a plain struct read out of its holder is copied into the wrapper (the backend's nested field copy)
         if (isWrapperBuiltin(item.name) && get<HirItem>(items, r).op == "get_field" && !get<HirItem>(items, r).requires_drop && get<HirItem>(items, r).target_type != "" && get<HirItem>(items, r).target_type != "Any") { i = i + 1; continue; }
         // a field read of an owning local of this function is copied into the wrapper (some/ok/err): it keeps nothing
@@ -2238,7 +3053,7 @@ pub func buildsMask(items: Vec<HirItem>, idx: int, lower_bound: int, locals: Vec
                 if (((fbi >= 0 && get<OwnedLocal>(locals, fbi).owning) || (fbo >= 0 && get<OwnedLocal>(locals, fbo).owning)) && paramIndexOf(p_names, fbn) < 0) { i = i + 1; continue; }
             }
         }
-        if (!returnsOwnedValue(items, r, lower_bound, locals, fresh)) {
+        if (!has<int, int>(given, r) && !returnsOwnedValue(items, r, lower_bound, locals, fresh)) {
             let rn = passThroughRootName(items, r, lower_bound, fresh);
             let pi = paramIndexOf(p_names, rn);
             if (rn != "" && pi >= 0 && pi <= 30) {
@@ -2247,7 +3062,7 @@ pub func buildsMask(items: Vec<HirItem>, idx: int, lower_bound: int, locals: Vec
                 while (j < pi) { bit = bit * 2; j = j + 1; }
                 mask = maskUnion(mask, bit);
             } else {
-                let sub_mask = buildsMask(items, r, lower_bound, locals, fresh, p_names);
+                let sub_mask = buildsMask(items, r, lower_bound, locals, fresh, p_names, given);
                 if (sub_mask < 0) { return 0 - 1; }
                 mask = maskUnion(mask, sub_mask);
             }
@@ -2353,7 +3168,7 @@ pub func isSelfUpdateSet(items: Vec<HirItem>, idx: int, lower_bound: int, summar
 }
 
 /// True when the set_field at idx stores an owned value (the value operand got an owner of its own) and destroys the
-/// value it replaces. The holder must be live and whole, and the field must hold an owning type.
+/// value it replaces. The holder must not be destroyed and must be whole, and the field must hold an owning type.
 pub func setFieldDropsOld(items: Vec<HirItem>, idx: int, lower_bound: int, locals: Vec<OwnedLocal>, summaries: HashMap<string, int>) -> bool {
     let roots = hirOperandRoots(items, idx, lower_bound);
     if (veclen<int>(roots) < 2) { return false; }
@@ -2366,7 +3181,8 @@ pub func setFieldDropsOld(items: Vec<HirItem>, idx: int, lower_bound: int, local
         let src = findOwnedLocal(locals, get<HirItem>(items, base).name);
         if (src >= 0) {
             let loc = get<OwnedLocal>(locals, src);
-            if (loc.owning && (!loc.live || loc.dropped_fields != "")) { return false; }
+            // a holder that gave its object away (`let z = value;`) still names it, and the object owns its field
+            if (loc.owning && ((!loc.live && loc.dropped_explicitly) || loc.dropped_fields != "")) { return false; }
         }
     }
     return true;
@@ -2428,10 +3244,15 @@ pub func collectFieldSetFacts(items: Vec<HirItem>, f_indices: Vec<int>, facts_in
                         facts = put<string, int>(facts, "#setany:" + it.name, 1);
                         fields = push<string>(fields, it.name + "");
                     }
+                    if (replacesHolder(items, j, start + 1)) {
+                        direct_fn = push<int>(direct_fn, fi);
+                        direct_field = push<string>(direct_field, "[]");
+                        facts = put<string, int>(facts, "#setany:[]", 1);
+                    }
                 }
             } else if (it.kind == HirItemKind::Expression && isHirCallLike(it) && it.op != "struct" && it.item_type != "struct") {
                 let callee = lookupOr<string, int>(fn_pos, it.name, 0 - 1);
-                if (destroysElements(it.name) && !isSelfUpdateSet(items, j, start + 1, facts)) {
+                if (removesElements(it) && !isSelfUpdateSet(items, j, start + 1, facts)) {
                     direct_fn = push<int>(push<int>(direct_fn, fi), fi);
                     direct_field = push<string>(push<string>(direct_field, "[]"), "*");
                     facts = put<string, int>(put<string, int>(facts, "#setany:[]", 1), "#setany:*", 1);
@@ -2501,6 +3322,39 @@ func destroysElements(name: string) -> bool {
     return (n > 7 && slice(name, n - 7, n) == "__dropV") || (n > 8 && slice(name, n - 8, n) == "__dropKV");
 }
 
+/// True for a call after which a container no longer holds an element that a binding may view: one that destroys it
+/// (destroysElements), or one that hands it to the caller (`pop`, `take`), who destroys it. Elements that own nothing
+/// have no views
+func removesElements(it: HirItem) -> bool {
+    if (destroysElements(it.name)) { return true; }
+    let base = collectionBaseName(it.name);
+    if (base != "salivo_vec_pop" && base != "salivo_vec_take" && base != "salivo_deque_pop_front" && base != "salivo_deque_pop_back" && base != "salivo_map_take") { return false; }
+    return holdsOwners(it.target_type);
+}
+
+/// True when a value of type ty can hold another value that owns memory: a struct, or a container, Option or Result of
+/// structs or containers. A type that is not known counts, too
+func holdsOwners(ty: string) -> bool {
+    let t = canonicalTypeName(ty);
+    let args = splitGenericArgs(t);
+    if (veclen<string>(args) == 0) { return t != "String" && t != "string"; }
+    let mut i = 0;
+    while (i < veclen<string>(args)) {
+        let a = canonicalTypeName(get<string>(args, i));
+        if (a != "string" && a != "str" && a != "StrSlice" && !isScalarCloneType(a)) { return true; }
+        i = i + 1;
+    }
+    return false;
+}
+
+/// True when the set_field at idx replaces a value that can hold elements a binding views: `box.items = vecNew()`
+func replacesHolder(items: Vec<HirItem>, idx: int, lower_bound: int) -> bool {
+    let roots = hirOperandRoots(items, idx, lower_bound);
+    if (veclen<int>(roots) < 2) { return false; }
+    let ty = ownedTypeOf(get<HirItem>(items, get<int>(roots, 0)));
+    return ty != "" && holdsOwners(ty);
+}
+
 /// What an expression that views part of another object depends on: the field it reads, "[]" for an element of a
 /// container, "*" for a user function that hands back some part of an argument, or "" when it views nothing
 func viewKey(it: HirItem, facts: HashMap<string, int>) -> string {
@@ -2517,9 +3371,11 @@ func viewKey(it: HirItem, facts: HashMap<string, int>) -> string {
 func destroysViewed(items: Vec<HirItem>, j: int, key: string, lower_bound: int, facts: HashMap<string, int>) -> bool {
     let it = get<HirItem>(items, j);
     if (it.kind != HirItemKind::Expression) { return false; }
-    if (it.op == "set_field") { return (it.name == key || key == "*") && !isSelfUpdateSet(items, j, lower_bound, facts); }
+    if (it.op == "set_field") {
+        return (it.name == key || key == "*" || (key == "[]" && replacesHolder(items, j, lower_bound))) && !isSelfUpdateSet(items, j, lower_bound, facts);
+    }
     if (!isHirCallLike(it)) { return false; }
-    if ((key == "[]" || key == "*") && destroysElements(it.name) && !isSelfUpdateSet(items, j, lower_bound, facts)) { return true; }
+    if ((key == "[]" || key == "*") && removesElements(it) && !isSelfUpdateSet(items, j, lower_bound, facts)) { return true; }
     return callMayWriteField(facts, it.name, key);
 }
 
@@ -2555,11 +3411,70 @@ pub func callMayWriteField(facts: HashMap<string, int>, callee: string, field: s
     return has<string, int>(facts, "#setany:" + field) && (startsWithText(callee, "rtcallptr") || startsWithText(callee, "rtaiocall"));
 }
 
+/// True when the item at idx reads the binding `name` (a function of its own, so that the item is not copied)
+func readsBinding(items: Vec<HirItem>, idx: int, name: string) -> bool {
+    let it = get<HirItem>(items, idx);
+    return it.name == name && isHirBareIdentifier(it);
+}
+
+/// True when the user function called at idx gets the value of binding `name`, or a part of it, as an argument: it may use
+/// that after it destroyed the value (`f(w, box)` with an f that assigns box.items, which w views)
+func callGetsView(items: Vec<HirItem>, idx: int, name: string, lower_bound: int, facts: HashMap<string, int>) -> bool {
+    let call = get<HirItem>(items, idx);
+    if (!isHirCallLike(call) || !(has<string, int>(facts, "#user:" + call.name) || startsWithText(call.name, "rtcallptr"))) { return false; }
+    let roots = hirOperandRoots(items, idx, lower_bound);
+    let mut k = 0;
+    while (k < veclen<int>(roots)) {
+        let r = get<int>(roots, k);
+        if (readsBinding(items, r, name)) { return true; }
+        if (ownedTypeOf(get<HirItem>(items, r)) != "" && viewKey(get<HirItem>(items, r), facts) != "") {
+            let mut j = hirSubtreeStart(items, r, lower_bound);
+            while (j >= 0 && j < r) {
+                if (readsBinding(items, j, name)) { return true; }
+                j = j + 1;
+            }
+        }
+        k = k + 1;
+    }
+    return false;
+}
+
 /// True when the let at let_idx binds `name` to a read of a field F (or of a container's element) that the function (or
 /// a function it calls) assigns (or removes) later, and `name` is read after that write: the write destroys the value the binding views, so the
 /// binding must take a copy. In a loop the whole function counts (the write may come before the let on the next round),
 /// and for a write in a loop after the let every read in that loop comes after it.
 pub func viewKeepsOldField(items: Vec<HirItem>, init_idx: int, let_idx: int, lower_bound: int, hi: int, name: string, facts: HashMap<string, int>, in_loop: bool) -> bool {
+    // what the value reads through a binding counts too: after `let found = lookup(m, k); let x = found.value;`
+    // x views an element of m
+    let mut inits = push<int>(vecNew<int>(), init_idx);
+    let mut seen = put<string, int>(mapNew<string, int>(), name, 1);
+    let mut at = 0;
+    while (at < veclen<int>(inits)) {
+        let init = get<int>(inits, at);
+        if (viewOutlived(items, init, let_idx, lower_bound, hi, name, facts, in_loop)) { return true; }
+        let mut g = init_idx;
+        if (init >= lower_bound) { g = hirSubtreeStart(items, init, lower_bound); }
+        while (g >= 0 && g <= init) {
+            let read = get<HirItem>(items, g);
+            if (isHirBareIdentifier(read) && !has<string, int>(seen, read.name)) {
+                seen = put<string, int>(seen, read.name, 1);
+                let mut t = lower_bound + 1;
+                let mut t_end = let_idx;
+                if (in_loop) { t_end = hi; }
+                while (t < t_end) {
+                    if (t != let_idx && bindsName(items, t, read.name) && ownedTypeOf(get<HirItem>(items, t - 1)) != "") { inits = push<int>(inits, t - 1); }
+                    t = t + 1;
+                }
+            }
+            g = g + 1;
+        }
+        at = at + 1;
+    }
+    return false;
+}
+
+/// viewKeepsOldField for the reads that stand in the value at init_idx itself
+func viewOutlived(items: Vec<HirItem>, init_idx: int, let_idx: int, lower_bound: int, hi: int, name: string, facts: HashMap<string, int>, in_loop: bool) -> bool {
     if (init_idx < lower_bound) { return false; }
     let start = hirSubtreeStart(items, init_idx, lower_bound);
     if (start < 0) { return false; }
@@ -2582,11 +3497,12 @@ pub func viewKeepsOldField(items: Vec<HirItem>, init_idx: int, let_idx: int, low
                     loops = loops - 1;
                 }
                 if (writes) {
+                    if (callGetsView(items, j, name, lower_bound, facts)) { return true; }
                     let mut r = j + 1;
                     if (loops > 0) { r = loop_from; }
                     if (in_loop) { r = lower_bound; }
                     while (r < hi) {
-                        if (r != let_idx && isHirBareIdentifier(get<HirItem>(items, r)) && get<HirItem>(items, r).name == name) { return true; }
+                        if (r != let_idx && readsBinding(items, r, name)) { return true; }
                         r = r + 1;
                     }
                 }
@@ -2596,6 +3512,12 @@ pub func viewKeepsOldField(items: Vec<HirItem>, init_idx: int, let_idx: int, low
         g = g + 1;
     }
     return false;
+}
+
+/// True when the item at idx gives the binding `name` a value: `let name = v` or `name = v`
+func bindsName(items: Vec<HirItem>, idx: int, name: string) -> bool {
+    let it = get<HirItem>(items, idx);
+    return it.name == name && it.kind == HirItemKind::Statement && it.op != "param" && (isHirLetBinding(it) || it.is_lvalue);
 }
 
 /// True when every assignment to `name` in items[from, hi) stores a pass-through update of `name` itself (`name = push(name, x)`),
@@ -2633,6 +3555,30 @@ pub func passThroughRootName(items: Vec<HirItem>, idx: int, lower_bound: int, su
     let roots = hirOperandRoots(items, idx, lower_bound);
     if (k >= veclen<int>(roots)) { return ""; }
     return passThroughRootName(items, get<int>(roots, k), lower_bound, summaries);
+}
+
+/// True for `push(p.items, x)`, also inside calls that hand their argument back, with p a parameter: the result is the
+/// parameter's own storage, updated in place
+func updatesParamField(items: Vec<HirItem>, idx: int, lower_bound: int, summaries: HashMap<string, int>, p_names: Vec<string>) -> bool {
+    let mut at = idx;
+    let mut steps = 0;
+    while (at >= lower_bound && steps < 64) {
+        let item = get<HirItem>(items, at);
+        if (item.kind != HirItemKind::Expression) { return false; }
+        if (item.op == "get_field") {
+            let root = fieldChainRoot(items, at, lower_bound);
+            return root >= 0 && paramIndexOf(p_names, get<HirItem>(items, root).name) >= 0;
+        }
+        if (!isHirCallLike(item)) { return false; }
+        let sum = lookupOr<string, int>(summaries, item.name, 0);
+        let mut k = 0 - 1;
+        if (isPassThroughBuiltin(item.name)) { k = 0; } else if (isPassSummary(sum)) { k = sum - 100; }
+        let roots = hirOperandRoots(items, at, lower_bound);
+        if (k < 0 || k >= veclen<int>(roots)) { return false; }
+        at = get<int>(roots, k);
+        steps = steps + 1;
+    }
+    return false;
 }
 
 /// True when a returned expression is a value the function owns outright, checked strictly (a generic
@@ -2701,6 +3647,140 @@ pub func reportOwnershipErrorQ(quiet: bool, code: string, fn_name: string, messa
     }
 }
 
+// ---- sf --trace-ownership (SALIVO_TRACE_OWNERSHIP=* or the name of a function or binding): prints what the final
+// lowering decided for the program's own functions. It only reads the result; nothing here changes when a value is
+// destroyed. The backend adds the texts and plain structs, which it frees itself (explainPlainFrees).
+
+/// One line of the trace: it belongs before the instruction with a higher id
+struct OwnEvent { id: int, line: int, name: string, text: string, }
+
+/// A line of the trace, or "" when it concerns another function and binding than the ones asked for
+pub func ownershipLine(fn_name: string, name: string, line: int, text: string) -> string {
+    let want = env("SALIVO_TRACE_OWNERSHIP", "");
+    if (want == "*" || want == fn_name || want == semUserNames(name)) {
+        return "own: (line " + intToStr(line) + ") " + fn_name + ": " + semUserNames(text) + "\n";
+    }
+    return "";
+}
+
+/// The binding a hidden own.X slot belongs to; any other name as it is
+func ownedDisplayName(name: string) -> string {
+    if (startsWithText(name, "own.")) { return slice(name, 4, len(name)); }
+    return name;
+}
+
+/// 2 for every binding that owns its value, plus 1 when it holds one at this point
+func ownershipStates(locals: Vec<OwnedLocal>) -> Vec<int> {
+    let mut res = vecNew<int>();
+    let mut i = 0;
+    while (i < veclen<OwnedLocal>(locals)) {
+        let loc = get<OwnedLocal>(locals, i);
+        let mut state = 0;
+        if (loc.in_scope && loc.owning) { state = 2; if (loc.live) { state = 3; } }
+        if (!loc.in_scope) { state = 0 - 1; }
+        res = push<int>(res, state);
+        i = i + 1;
+    }
+    return res;
+}
+
+/// What an expression is called in the trace
+func ownershipSource(it: HirItem) -> string {
+    if (it.kind != HirItemKind::Expression) { return ""; }
+    if (isHirBareIdentifier(it)) { return " from " + it.name; }
+    if (it.op == "struct" || it.item_type == "struct") { return " from the literal " + it.name; }
+    if (it.item_type == "tmpcall") { return ""; }
+    if (isHirCallLike(it) && it.name != "" && !startsWithText(it.name, "rtn")) { return " from " + it.name + "()"; }
+    return "";
+}
+
+/// The trace lines for the change item `it` (whose value is `src`) made to the bindings
+func noteOwnershipChanges(ev: Vec<OwnEvent>, was: Vec<int>, now: Vec<int>, locals: Vec<OwnedLocal>, it: HirItem, src: HirItem, id: int) -> Vec<OwnEvent> {
+    let mut res = ev;
+    let mark = hirMarker(it);
+    let binds = it.kind == HirItemKind::Statement && (it.is_lvalue || isHirLetBinding(it));
+    let mut i = 0;
+    while (i < veclen<int>(now)) {
+        let loc = get<OwnedLocal>(locals, i);
+        let mut before = 0 - 2;
+        if (i < veclen<int>(was)) { before = get<int>(was, i); }
+        let after = get<int>(now, i);
+        let mut text = "";
+        if (startsWithText(loc.name, "tmp.")) {
+            if (before == 0 - 2) { text = "a temporary owns the value" + ownershipSource(it); }
+        } else if (before == 3 && after == 2 && it.kind != HirItemKind::DropGlue && mark == "") {
+            if (binds) { text = loc.name + " gives its value to " + it.name; }
+            else if (it.op == "set_field") { text = loc.name + " gives its value to a field"; }
+            else if (startsWithText(it.name, "rtn")) { text = loc.name + " gives its value to the value being built"; }
+            else { text = loc.name + " gives its value to " + it.name + "()"; }
+        } else if (before >= 2 && after == 0 && before == 3) {
+            text = ownedDisplayName(loc.name) + " is never destroyed: something else may hold its value";
+        } else if (mark == "return" && after == 3 && it.right_id > 0 && isHirBareIdentifier(src) && src.name == ownedDisplayName(loc.name)) {
+            text = src.name + "'s value goes to the caller";
+        } else if (binds && loc.name == it.name && after == 3) {
+            text = loc.name + " owns a value" + ownershipSource(src);
+        }
+        if (text != "") { res = push<OwnEvent>(res, OwnEvent { id: id, line: it.line, name: ownedDisplayName(loc.name), text: text, }); }
+        i = i + 1;
+    }
+    return res;
+}
+
+/// Lines of the trace of one lowered function in program order: `ev` merged with the copies and drops in `blocks`.
+/// `at_ids` and `at_lines`: the first instruction id and the source line of each item
+func ownershipTrace(ev: Vec<OwnEvent>, blocks: Vec<MirBlock>, at_ids: Vec<int>, at_lines: Vec<int>, items: Vec<HirItem>) -> Vec<OwnEvent> {
+    let mut res = vecNew<OwnEvent>();
+    let mut e = 0;
+    let mut a = 0;
+    let mut line = 0;
+    let mut b = 0;
+    while (b < veclen<MirBlock>(blocks)) {
+        let insts = get<MirBlock>(blocks, b).instructions;
+        let mut last = "";
+        let mut i = 0;
+        while (i < veclen<MirInstruction>(insts)) {
+            let x = get<MirInstruction>(insts, i);
+            while (e < veclen<OwnEvent>(ev) && get<OwnEvent>(ev, e).id <= x.id) { res = push<OwnEvent>(res, get<OwnEvent>(ev, e)); e = e + 1; }
+            while (a < veclen<int>(at_ids) && get<int>(at_ids, a) <= x.id) {
+                if (get<int>(at_lines, a) > 0) { line = get<int>(at_lines, a); }
+                a = a + 1;
+            }
+            let name = ownedDisplayName(x.target_name);
+            let mut text = "";
+            let mut about = name;
+            if (x.kind == MirInstructionKind::Drop) {
+                if (startsWithText(name, "tmp.")) {
+                    text = "the temporary" + ownershipSource(get<HirItem>(items, strToIntSimple(slice(name, 4, len(name))))) + " is destroyed";
+                } else if (name != x.target_name) {
+                    text = name + "'s value is destroyed if " + name + " owns it";
+                } else {
+                    text = name + "'s value is destroyed";
+                }
+            } else if (startsWithText(x.callee, "rtnclone__")) {
+                text = last + " is copied";
+                about = last;
+            } else if (startsWithText(x.callee, "rtnshare__")) {
+                text = last + "'s value gets one more owner";
+                about = last;
+            } else if (startsWithText(x.callee, "rtntake__")) {
+                text = last + " hands over its value, or a copy if it does not own it";
+                about = last;
+            } else if (startsWithText(x.op, "tmp:")) {
+                text = "a temporary value passed to " + x.callee + "() is destroyed after the call";
+                about = "";
+            } else if (name != x.target_name && x.kind == MirInstructionKind::Assign && x.op == "=") {
+                text = name + " owns a value";
+            }
+            if (text != "") { res = push<OwnEvent>(res, OwnEvent { id: x.id, line: line, name: about, text: text, }); }
+            if (x.target_name != "") { last = ownedDisplayName(x.target_name); } else if (x.callee != "") { last = "the result of " + x.callee + "()"; }
+            i = i + 1;
+        }
+        b = b + 1;
+    }
+    while (e < veclen<OwnEvent>(ev)) { res = push<OwnEvent>(res, get<OwnEvent>(ev, e)); e = e + 1; }
+    return res;
+}
+
 pub func lowerToMirPass(hir: HirProgram, summaries_in: HashMap<string, int>, quiet: bool) -> MirPassResult {
     let mut summaries = summaries_in;
     let mut total_blocks = 0;
@@ -2746,6 +3826,7 @@ pub func lowerToMirPass(hir: HirProgram, summaries_in: HashMap<string, int>, qui
         ufi = ufi + 1;
     }
     let mut fresh_fns = collectFieldSetFacts(hir.items, f_indices, collectCloneFacts(hir.items, collectFreshReturningFunctions(hir.items, f_indices)));
+    for (let mut si = 0; si < veclen<string>(hir.shows); si = si + 1) { fresh_fns = put<string, int>(fresh_fns, "#shows:" + get<string>(hir.shows, si), 1); }
     // Known return summaries: FRESH results are owned, PASS results view their argument's owners
     let mut ski = 0;
     while (ski < veclen<int>(f_indices)) {
@@ -2838,6 +3919,8 @@ pub func lowerToMirPass(hir: HirProgram, summaries_in: HashMap<string, int>, qui
         }
         // Owned values this function hands back or keeps although it only borrows them get a second owner
         let ret_ty = canonicalTypeName(fn_item.item_type);
+        // the parameters this function may hand back besides values of its own (set when it was lowered before)
+        let settle_mask = lookupOr<string, int>(summaries, "#settle:" + fn_item.name, 0);
         // (a plain struct result is copied by the backend's own return plan: a second owner made here would leak)
         let can_own_ret = !uses_arena && fn_item.requires_drop && ret_ty != "" && ret_ty != "string" && isConcreteOwningType(ret_ty) && mixSharable(ret_ty, fresh_fns);
         let forced = can_own_ret && has<string, int>(summaries, force_key);
@@ -2848,6 +3931,7 @@ pub func lowerToMirPass(hir: HirProgram, summaries_in: HashMap<string, int>, qui
         let mut saw_unknown = false;
         let mut want_own = vecNew<string>();
         let mut want_copy = vecNew<string>();
+        let mut want_keep = vecNew<string>();
         let mut hidden_names = vecNew<string>();
         let mut hidden_types = vecNew<string>();
         let mut undo_at = vecNew<int>();
@@ -2936,6 +4020,9 @@ pub func lowerToMirPass(hir: HirProgram, summaries_in: HashMap<string, int>, qui
         }
 
         let mix_ret_bind = mixReturnBindings(hir.items, cur_item_idx + 1, next_item_idx, fn_item.id, p_names, assigned_params, fresh_fns);
+        // foreignAssigned of this function, filled at the first return that needs it
+        let mut foreign_names = mapNew<string, int>();
+        let mut foreign_known = false;
         let mut p_count = fn_item.int_val;
         if (veclen<string>(p_names) > p_count) {
             p_count = veclen<string>(p_names);
@@ -2991,6 +4078,7 @@ pub func lowerToMirPass(hir: HirProgram, summaries_in: HashMap<string, int>, qui
         // View bindings (element/field borrows) paired with the owning bindings whose storage they refer to
         let mut view_of = vecNew<int>();
         let mut view_owner = vecNew<int>();
+        let mut given = GivenValues { from: vecNew<int>(), to: vecNew<int>(), at: vecNew<int>(), };
         let mut owned_decl_count = 0;
         let mut scope_depth = 0;
         let mut flow_dead = false;
@@ -3020,6 +4108,12 @@ pub func lowerToMirPass(hir: HirProgram, summaries_in: HashMap<string, int>, qui
             pi = pi + 1;
         }
         let trace_own = !quiet && env("SALIVO_TRACE_OWN", "") != "";
+        // the program's own file has debug file id 0 (debugTagTokens)
+        let explain = !quiet && fn_item.line > 0 && fn_item.line < 1048576 && env("SALIVO_TRACE_OWNERSHIP", "") != "";
+        let mut own_events = vecNew<OwnEvent>();
+        let mut own_was = vecNew<int>();
+        let mut own_ids = vecNew<int>();
+        let mut own_lines = vecNew<int>();
         if (trace_own) { outln("OWN-FN " + fn_item.name); }
 
         // Short-circuit logic: `a && b` / `a || b` evaluate b only when needed (see collectLogicalRhsStarts)
@@ -3035,6 +4129,15 @@ pub func lowerToMirPass(hir: HirProgram, summaries_in: HashMap<string, int>, qui
         let mut scan2 = cur_item_idx + 1;
         while (scan2 < next_item_idx) {
             let sub = get<HirItem>(hir.items, scan2);
+            if (explain) {
+                let own_now = ownershipStates(owned);
+                if (scan2 - 1 >= fn_lower_bound) {
+                    own_events = noteOwnershipChanges(own_events, own_was, own_now, owned, get<HirItem>(hir.items, scan2 - 1), get<HirItem>(hir.items, scan2 - 2), mir_inst_id);
+                }
+                own_was = own_now;
+                own_ids = push<int>(own_ids, mir_inst_id);
+                own_lines = push<int>(own_lines, sub.line);
+            }
             // Right operand of a logical operator begins here: branch on the left operand first
             let mut logic_k = 0;
             if (!has<int, int>(logic_positions, scan2)) {
@@ -3146,6 +4249,7 @@ pub func lowerToMirPass(hir: HirProgram, summaries_in: HashMap<string, int>, qui
                         if (else_frames_len > 0) {
                             let then_frame = get<OwnershipIfFrame>(if_frames, else_frames_len - 1);
                             if (!flow_dead) {
+                                want_keep = addKeptGivers(want_keep, hir.items, owned, given, scope_depth, scan2, next_item_idx, loop_frames, parents);
                                 let then_drops = collectOwnedDrops(owned, scope_depth, 0 - 1, mir_inst_id);
                                 cur_insts = appendMirInstructions(cur_insts, then_drops);
                                 mir_inst_id = mir_inst_id + veclen<MirInstruction>(then_drops);
@@ -3197,6 +4301,7 @@ pub func lowerToMirPass(hir: HirProgram, summaries_in: HashMap<string, int>, qui
                             let merge_frame = get<OwnershipIfFrame>(if_frames, end_frames_len - 1);
                             if_frames = popIfFrame(if_frames);
                             if (!flow_dead) {
+                                want_keep = addKeptGivers(want_keep, hir.items, owned, given, scope_depth, scan2, next_item_idx, loop_frames, parents);
                                 let branch_drops = collectOwnedDrops(owned, scope_depth, 0 - 1, mir_inst_id);
                                 cur_insts = appendMirInstructions(cur_insts, branch_drops);
                                 mir_inst_id = mir_inst_id + veclen<MirInstruction>(branch_drops);
@@ -3429,6 +4534,7 @@ pub func lowerToMirPass(hir: HirProgram, summaries_in: HashMap<string, int>, qui
                                             owned = releaseOwningSources(owned, escapeReleaseSet(owned, view_of, view_owner, ret_src, true));
                                         } else if (ret_loc.owning) {
                                             if (!ret_loc.live || ret_loc.dropped_fields != "") {
+                                                want_keep = addHolders(want_keep, owned, given, ret_src);
                                                 reportOwnershipErrorQ(quiet, "OWN001", fn_item.name, "'" + ret_root.name + "' is returned after it was moved or dropped");
                                                 ownership_errors = ownership_errors + 1;
                                             } else {
@@ -3450,10 +4556,11 @@ pub func lowerToMirPass(hir: HirProgram, summaries_in: HashMap<string, int>, qui
                                             owned = releaseOwningSources(owned, ownersViewedBy(owned, view_of, view_owner, ret_src));
                                         }
                                     }
-                                } else if (ret_kind == producerBorrowed() && hirMayCarryHandle(ret_root) && !(isHirCallLike(ret_root) && has<int, int>(temp_owned, ret_root_idx))) {
+                                } else if (ret_kind == producerBorrowed() && hirMayCarryHandle(ret_root) &&
+                                    !(isHirCallLike(ret_root) && (has<int, int>(temp_owned, ret_root_idx) || buildsOwnedCall(hir.items, ret_root_idx, fn_lower_bound, fresh_fns, temp_owned)))) {
                                     // The returned value may refer to owning locals: they must outlive the call
-                                    let ret_owners = returnAliasedOwners(hir.items, ret_root_idx, fn_lower_bound, owned, view_of, view_owner, fresh_fns);
-                                    if (can_own_ret && veclen<int>(ret_owners) > 0 && buildsMask(hir.items, ret_root_idx, fn_lower_bound, owned, fresh_fns, p_names) < 0) {
+                                    let ret_owners = returnAliasedOwners(hir.items, ret_root_idx, fn_lower_bound, owned, view_of, view_owner, given, fresh_fns, temp_owned);
+                                    if (can_own_ret && veclen<int>(ret_owners) > 0 && buildsMask(hir.items, ret_root_idx, fn_lower_bound, owned, fresh_fns, p_names, temp_owned) < 0) {
                                         ret_clone = true;
                                     } else {
                                         owned = releaseOwningSources(owned, ret_owners);
@@ -3474,7 +4581,8 @@ pub func lowerToMirPass(hir: HirProgram, summaries_in: HashMap<string, int>, qui
                                 this_ret = mixSummary(mixRawReturnMask(hir.items, scan2 - 1, fn_lower_bound, p_names, owned, fresh_fns, assigned_params));
                             } else if (scan2 - 1 >= fn_lower_bound) {
                                 let rb_item = get<HirItem>(hir.items, scan2 - 1);
-                                if (returnsOwnedValue(hir.items, scan2 - 1, fn_lower_bound, owned, fresh_fns) || has<int, int>(pass_owned, scan2 - 1) || (moved_out_idx >= 0 && moved_out_idx != ret_own)) {
+                                if (returnsOwnedValue(hir.items, scan2 - 1, fn_lower_bound, owned, fresh_fns) || has<int, int>(pass_owned, scan2 - 1) ||
+                                    (isHirCallLike(rb_item) && buildsOwnedCall(hir.items, scan2 - 1, fn_lower_bound, fresh_fns, temp_owned)) || (moved_out_idx >= 0 && moved_out_idx != ret_own)) {
                                     this_ret = 1;
                                 } else if (isHirBareIdentifier(rb_item) && has<string, int>(mix_ret_bind, rb_item.name)) {
                                     // `return o;` where o holds the parameter or a new value (mixReturnBindings)
@@ -3482,24 +4590,45 @@ pub func lowerToMirPass(hir: HirProgram, summaries_in: HashMap<string, int>, qui
                                 } else {
                                     let mut rn = passThroughRootName(hir.items, scan2 - 1, fn_lower_bound, fresh_fns);
                                     let mut hops = 0;
+                                    let mut chain = push<string>(vecNew<string>(), rn + "");
                                     while (lookupOr<string, string>(pass_alias, rn, "") != "" && hops < 32) {
                                         rn = lookupOr<string, string>(pass_alias, rn, "");
+                                        chain = push<string>(chain, rn + "");
                                         hops = hops + 1;
                                     }
                                     let rpi = paramIndexOf(p_names, rn);
+                                    let mut any_value = false;
                                     if (rn != "" && rpi >= 0) {
+                                        if (!foreign_known) {
+                                            foreign_names = foreignAssigned(hir.items, cur_item_idx + 1, next_item_idx, fn_item.id, fresh_fns);
+                                            foreign_known = true;
+                                        }
+                                        let mut chi = 0;
+                                        while (chi < veclen<string>(chain)) {
+                                            if (has<string, int>(foreign_names, get<string>(chain, chi))) { any_value = true; }
+                                            chi = chi + 1;
+                                        }
+                                    }
+                                    if (rn != "" && rpi >= 0 && any_value && can_own_ret) {
+                                        // the binding may hold any of several values here: the caller gets one of its own
+                                        ret_clone = true;
+                                        this_ret = 1;
+                                    } else if (rn != "" && rpi >= 0 && any_value && ret_ty != "string" && fn_item.requires_drop && isConcreteOwningType(ret_ty)) {
+                                        this_ret = viewSummary();
+                                    } else if (rn != "" && rpi >= 0) {
                                         this_ret = 100 + rpi;
                                         if (has<string, int>(assigned_params, rn) || findOwnedLocal(owned, rn) >= 0) {
                                             // the slot may hold another value: a caller must never own it
                                             mix_unsafe = true;
                                         }
                                     } else {
-                                        let bm = buildsMask(hir.items, scan2 - 1, fn_lower_bound, owned, fresh_fns, p_names);
+                                        let bm = buildsMask(hir.items, scan2 - 1, fn_lower_bound, owned, fresh_fns, p_names, temp_owned);
                                         if (bm > 0) {
                                             this_ret = 200 + bm;
                                         } else if (bm == 0) {
                                             this_ret = 1;
                                         } else if (isHirBareIdentifier(rb_item) || isViewProducer(hir.items, scan2 - 1, fn_lower_bound) || rn != "" ||
+                                            updatesParamField(hir.items, scan2 - 1, fn_lower_bound, fresh_fns, p_names) ||
                                             isViewFunctionCall(hir.items, scan2 - 1, fn_lower_bound, view_fns)) {
                                             this_ret = viewSummary();
                                         }
@@ -3517,6 +4646,19 @@ pub func lowerToMirPass(hir: HirProgram, summaries_in: HashMap<string, int>, qui
                             } else if (ret_clone) {
                                 cur_insts = push<MirInstruction>(cur_insts, makeSecondOwner(mir_inst_id, ret_ty));
                                 mir_inst_id = mir_inst_id + 1;
+                            }
+                            if (this_ret == 1 && settle_mask > 0 && get<HirItem>(hir.items, scan2 - 1).op != "struct" && get<HirItem>(hir.items, scan2 - 1).item_type != "struct") {
+                                // this return hands over a value of its own, other returns a parameter: callers see which by comparing the
+                                // objects, so a second owner of the parameter's own object ends here
+                                let mut sk = 0;
+                                while (sk < p_count) {
+                                    if (maskHasBit(settle_mask, sk) && canonicalTypeName(get<string>(p_types, sk)) == ret_ty) {
+                                        cur_insts = push<MirInstruction>(cur_insts, makeHiddenLoad(mir_inst_id, get<string>(p_names, sk) + "", ret_ty));
+                                        cur_insts = push<MirInstruction>(cur_insts, makeHelperCall(mir_inst_id + 1, "rtnsettle__" + mangleTypeForSymbol(ret_ty), 2, ret_ty));
+                                        mir_inst_id = mir_inst_id + 2;
+                                    }
+                                    sk = sk + 1;
+                                }
                             }
                             if (this_ret == 1 || this_ret >= 200 || isMixSummary(this_ret)) { saw_fresh = true; }
                             else if (this_ret == 0 - 1) { saw_unknown = true; }
@@ -3628,6 +4770,7 @@ pub func lowerToMirPass(hir: HirProgram, summaries_in: HashMap<string, int>, qui
                         scope_depth = scope_depth + 1;
                     } else if (sub.name == "block_end") {
                         if (!flow_dead) {
+                            want_keep = addKeptGivers(want_keep, hir.items, owned, given, scope_depth, scan2, next_item_idx, loop_frames, parents);
                             let block_drops = collectOwnedDrops(owned, scope_depth, 0 - 1, mir_inst_id);
                             cur_insts = appendMirInstructions(cur_insts, block_drops);
                             mir_inst_id = mir_inst_id + veclen<MirInstruction>(block_drops);
@@ -3697,6 +4840,7 @@ pub func lowerToMirPass(hir: HirProgram, summaries_in: HashMap<string, int>, qui
                     } else {
                         if (sub.name == "for_end") {
                             if (!flow_dead) {
+                                want_keep = addKeptGivers(want_keep, hir.items, owned, given, scope_depth, scan2, next_item_idx, loop_frames, parents);
                                 let for_drops = collectOwnedDrops(owned, scope_depth, 0 - 1, mir_inst_id);
                                 cur_insts = appendMirInstructions(cur_insts, for_drops);
                                 mir_inst_id = mir_inst_id + veclen<MirInstruction>(for_drops);
@@ -3740,8 +4884,22 @@ pub func lowerToMirPass(hir: HirProgram, summaries_in: HashMap<string, int>, qui
                                     }
                                     if (in_copy) {
                                         // the initializer's owner does not last as long as this binding needs its value
-                                        cur_insts = push<MirInstruction>(cur_insts, makeSecondOwner(mir_inst_id, canonicalTypeName(resolved_type)));
+                                        if (sharesObject(in_item, owned, canonicalTypeName(resolved_type))) {
+                                            cur_insts = push<MirInstruction>(cur_insts, makeSharedOwner(mir_inst_id, canonicalTypeName(resolved_type)));
+                                            shared_locals = put<string, int>(shared_locals, in_item.name, 1);
+                                            shared_locals = put<string, int>(shared_locals, sub.name, 1);
+                                        } else {
+                                            cur_insts = push<MirInstruction>(cur_insts, makeSecondOwner(mir_inst_id, canonicalTypeName(resolved_type)));
+                                        }
                                         mir_inst_id = mir_inst_id + 1;
+                                        undo_at = push<int>(undo_at, scan2 - 1);
+                                        undo_items = push<HirItem>(undo_items, in_item);
+                                        set<HirItem>(hir.items, scan2 - 1, ownedMarkItem(in_item, canonicalTypeName(resolved_type)));
+                                    } else if (has<string, int>(summaries, bindingFlag("keep", fn_item.name, sub.name)) && isLiveOwner(in_item, owned)) {
+                                        cur_insts = push<MirInstruction>(cur_insts, makeSharedOwner(mir_inst_id, canonicalTypeName(resolved_type)));
+                                        mir_inst_id = mir_inst_id + 1;
+                                        shared_locals = put<string, int>(shared_locals, in_item.name, 1);
+                                        shared_locals = put<string, int>(shared_locals, sub.name, 1);
                                         undo_at = push<int>(undo_at, scan2 - 1);
                                         undo_items = push<HirItem>(undo_items, in_item);
                                         set<HirItem>(hir.items, scan2 - 1, ownedMarkItem(in_item, canonicalTypeName(resolved_type)));
@@ -3769,7 +4927,7 @@ pub func lowerToMirPass(hir: HirProgram, summaries_in: HashMap<string, int>, qui
                                         }
                                     }
                                     if (!flow_dead) {
-                                        let shell_owners = collectShellOwners(hir.items, scan2 - 1, fn_lower_bound, owned, view_of, view_owner);
+                                        let shell_owners = collectShellOwners(hir.items, scan2 - 1, fn_lower_bound, owned, view_of, view_owner, given, temp_owned);
                                         let so_len = veclen<int>(shell_owners);
                                         let mut soi = 0;
                                         while (soi < so_len) {
@@ -3805,6 +4963,7 @@ pub func lowerToMirPass(hir: HirProgram, summaries_in: HashMap<string, int>, qui
                                         if (init_src >= 0 && get<OwnedLocal>(owned, init_src).owning) {
                                             if (!flow_dead) {
                                                 if (!get<OwnedLocal>(owned, init_src).live) {
+                                                    want_keep = addHolders(want_keep, owned, given, init_src);
                                                     reportOwnershipErrorQ(quiet, "OWN001", fn_item.name, "'" + init_item.name + "' is used after it was moved or dropped");
                                                     ownership_errors = ownership_errors + 1;
                                                 } else if (isViewOptionLocal(get<OwnedLocal>(owned, init_src))) {
@@ -3822,6 +4981,8 @@ pub func lowerToMirPass(hir: HirProgram, summaries_in: HashMap<string, int>, qui
                                                 } else {
                                                     owned = setOwnedLive(owned, init_src, false);
                                                     binding_live = true;
+                                                    given = giveValue(given, init_src, veclen<OwnedLocal>(owned), scan2);
+                                                    if (own_flag) { given = giveValue(given, init_src, veclen<OwnedLocal>(owned) + 1, scan2); }
                                                     let moved_owners = ownersViewedBy(owned, view_of, view_owner, init_src);
                                                     let mo_len = veclen<int>(moved_owners);
                                                     let mut moi = 0;
@@ -3850,7 +5011,7 @@ pub func lowerToMirPass(hir: HirProgram, summaries_in: HashMap<string, int>, qui
                                         // Borrowed or static value: nothing for this binding to destroy
                                         binding_owning = false;
                                         if (!flow_dead) {
-                                            let init_owners = collectAliasedOwners(hir.items, scan2 - 1, fn_lower_bound, owned, view_of, view_owner);
+                                            let init_owners = collectAliasedOwners(hir.items, scan2 - 1, fn_lower_bound, owned, view_of, view_owner, given, temp_owned);
                                             if (isViewProducer(hir.items, scan2 - 1, fn_lower_bound) || isViewFunctionCall(hir.items, scan2 - 1, fn_lower_bound, view_fns)) {
                                                 // An element/field view: its owners stay responsible for destruction
                                                 let io_len = veclen<int>(init_owners);
@@ -3915,8 +5076,9 @@ pub func lowerToMirPass(hir: HirProgram, summaries_in: HashMap<string, int>, qui
                                 // `p = g(p)` with a new value: the caller owns p's old value and never sees this one. A value read
                                 // out of a local of this function (`p = r.value`) must not end with that local either
                                 let pa_item = get<HirItem>(hir.items, scan2 - 1);
-                                if (veclen<int>(returnAliasedOwners(hir.items, scan2 - 1, fn_lower_bound, owned, view_of, view_owner, fresh_fns)) > 0 || operandIsOwned(hir.items, scan2 - 1, fn_lower_bound, owned, fresh_fns) || has<int, int>(temp_owned, scan2 - 1) ||
-                                    (isHirCallLike(pa_item) && buildsOwnedCall(hir.items, scan2 - 1, fn_lower_bound, fresh_fns, temp_owned))) {
+                                if (veclen<int>(returnAliasedOwners(hir.items, scan2 - 1, fn_lower_bound, owned, view_of, view_owner, given, fresh_fns, temp_owned)) > 0 || operandIsOwned(hir.items, scan2 - 1, fn_lower_bound, owned, fresh_fns) || has<int, int>(temp_owned, scan2 - 1) ||
+                                    (isHirCallLike(pa_item) && buildsOwnedCall(hir.items, scan2 - 1, fn_lower_bound, fresh_fns, temp_owned)) ||
+                                    isShellResultCall(hir.items, scan2 - 1, fn_lower_bound)) {
                                     want_own = push<string>(want_own, sub.name);
                                 }
                                 // `p2 = p1.b; p1.b = new;`: the write destroys the value p2 views, so p2 takes a copy, which it owns
@@ -3936,20 +5098,41 @@ pub func lowerToMirPass(hir: HirProgram, summaries_in: HashMap<string, int>, qui
                                 if (mixSharable(as_ty, fresh_fns) && !isShellResultCall(hir.items, scan2 - 1, fn_lower_bound) && !isHirCStringValued(as_item)) {
                                     if (isHirBareIdentifier(as_item) && findOwnedLocal(owned, as_item.name) >= 0 && isViewOptionLocal(get<OwnedLocal>(owned, findOwnedLocal(owned, as_item.name)))) {
                                         as_copy = true;
-                                    } else if (as_item.name != sub.name && passThroughRootName(hir.items, scan2 - 1, fn_lower_bound, fresh_fns) != sub.name &&
+                                    } else if (passThroughRootName(hir.items, scan2 - 1, fn_lower_bound, fresh_fns) != sub.name &&
                                         !operandIsOwned(hir.items, scan2 - 1, fn_lower_bound, owned, fresh_fns) && !has<int, int>(temp_owned, scan2 - 1)) {
                                         let mut as_self = assign_idx;
                                         if (own_idx >= 0) { as_self = own_idx; }
                                         as_copy = has<string, int>(summaries, bindingFlag("copy", fn_item.name, sub.name)) ||
-                                            ownersEndBefore(owned, collectAliasedOwners(hir.items, scan2 - 1, fn_lower_bound, owned, view_of, view_owner), as_self, as_loc.depth);
+                                            ownersEndBefore(owned, collectAliasedOwners(hir.items, scan2 - 1, fn_lower_bound, owned, view_of, view_owner, given, temp_owned), as_self, as_loc.depth);
                                     }
                                 }
                                 if (as_copy) {
-                                    cur_insts = push<MirInstruction>(cur_insts, makeSecondOwner(mir_inst_id, as_ty));
+                                    if (sharesObject(as_item, owned, as_ty)) {
+                                        cur_insts = push<MirInstruction>(cur_insts, makeSharedOwner(mir_inst_id, as_ty));
+                                        shared_locals = put<string, int>(shared_locals, as_item.name, 1);
+                                        shared_locals = put<string, int>(shared_locals, sub.name, 1);
+                                    } else {
+                                        cur_insts = push<MirInstruction>(cur_insts, makeSecondOwner(mir_inst_id, as_ty));
+                                    }
                                     mir_inst_id = mir_inst_id + 1;
                                     undo_at = push<int>(undo_at, scan2 - 1);
                                     undo_items = push<HirItem>(undo_items, as_item);
                                     set<HirItem>(hir.items, scan2 - 1, ownedMarkItem(as_item, as_ty));
+                                } else if (as_item.name != sub.name && has<string, int>(summaries, bindingFlag("keep", fn_item.name, sub.name)) && isLiveOwner(as_item, owned)) {
+                                    cur_insts = push<MirInstruction>(cur_insts, makeSharedOwner(mir_inst_id, as_ty));
+                                    mir_inst_id = mir_inst_id + 1;
+                                    shared_locals = put<string, int>(shared_locals, as_item.name, 1);
+                                    shared_locals = put<string, int>(shared_locals, sub.name, 1);
+                                    undo_at = push<int>(undo_at, scan2 - 1);
+                                    undo_items = push<HirItem>(undo_items, as_item);
+                                    set<HirItem>(hir.items, scan2 - 1, ownedMarkItem(as_item, as_ty));
+                                }
+                                // The old value is destroyed here unless it is only updated in place
+                                let mut as_owner = assign_idx;
+                                if (own_idx >= 0) { as_owner = own_idx; }
+                                if (get<OwnedLocal>(owned, as_owner).live && passThroughRootName(hir.items, scan2 - 1, fn_lower_bound, fresh_fns) != sub.name &&
+                                    giverInUse(hir.items, owned, given, as_owner, sub.name, scan2, fn_lower_bound, next_item_idx, loop_frames)) {
+                                    want_keep = push<string>(want_keep, sub.name);
                                 }
                             }
                             if (assign_idx >= 0 && own_idx >= 0 && scan2 - 1 >= fn_lower_bound) {
@@ -3979,10 +5162,12 @@ pub func lowerToMirPass(hir: HirProgram, summaries_in: HashMap<string, int>, qui
                                         let ow_src = findOwnedLocal(owned, ow_item.name);
                                         if (ow_src >= 0 && get<OwnedLocal>(owned, ow_src).owning) {
                                             if (!get<OwnedLocal>(owned, ow_src).live) {
+                                                want_keep = addHolders(want_keep, owned, given, ow_src);
                                                 reportOwnershipErrorQ(quiet, "OWN001", fn_item.name, "'" + ow_item.name + "' is used after it was moved or dropped");
                                                 ownership_errors = ownership_errors + 1;
                                             }
                                             owned = setOwnedLive(owned, ow_src, false);
+                                            given = giveValue(given, ow_src, own_idx, scan2);
                                             ow_owned = true;
                                         }
                                     }
@@ -4005,7 +5190,7 @@ pub func lowerToMirPass(hir: HirProgram, summaries_in: HashMap<string, int>, qui
                                     } else {
                                         cur_insts = push<MirInstruction>(cur_insts, makeHiddenZero(mir_inst_id, ow_loc.name, ow_ty));
                                         mir_inst_id = mir_inst_id + 1;
-                                        let ow_owners = collectAliasedOwners(hir.items, scan2 - 1, fn_lower_bound, owned, view_of, view_owner);
+                                        let ow_owners = collectAliasedOwners(hir.items, scan2 - 1, fn_lower_bound, owned, view_of, view_owner, given, temp_owned);
                                         owi = 0;
                                         while (owi < veclen<int>(ow_owners)) {
                                             view_of = push<int>(view_of, assign_idx);
@@ -4051,7 +5236,7 @@ pub func lowerToMirPass(hir: HirProgram, summaries_in: HashMap<string, int>, qui
                                     // A fresh Option/iterator object, as in `let`: the binding owns the object (the
                                     // previous one is destroyed), the storage it views stays with its owners
                                     rhs_owned = true;
-                                    let re_owners = collectShellOwners(hir.items, scan2 - 1, fn_lower_bound, owned, view_of, view_owner);
+                                    let re_owners = collectShellOwners(hir.items, scan2 - 1, fn_lower_bound, owned, view_of, view_owner, given, temp_owned);
                                     let mut roi2 = 0;
                                     while (roi2 < veclen<int>(re_owners)) {
                                         view_of = push<int>(view_of, assign_idx);
@@ -4075,10 +5260,12 @@ pub func lowerToMirPass(hir: HirProgram, summaries_in: HashMap<string, int>, qui
                                         self_assign = true;
                                     } else if (rhs_src >= 0 && get<OwnedLocal>(owned, rhs_src).owning) {
                                         if (!get<OwnedLocal>(owned, rhs_src).live) {
+                                            want_keep = addHolders(want_keep, owned, given, rhs_src);
                                             reportOwnershipErrorQ(quiet, "OWN001", fn_item.name, "'" + rhs_item.name + "' is used after it was moved or dropped");
                                             ownership_errors = ownership_errors + 1;
                                         } else {
                                             owned = setOwnedLive(owned, rhs_src, false);
+                                            given = giveValue(given, rhs_src, assign_idx, scan2);
                                             rhs_owned = true;
                                         }
                                     }
@@ -4108,7 +5295,19 @@ pub func lowerToMirPass(hir: HirProgram, summaries_in: HashMap<string, int>, qui
                                         // Issue 20 pattern 2, straight line: `let mut o = <borrowed>; ... o = <owned>;` in the block
                                         // that declares o. Every path from here to the end of that block sees the new value
                                         // (an earlier return or break left with o borrowed, nothing to destroy), and the
-                                        // borrowed value is not destroyed now: o owns only what it receives from here on
+                                        // borrowed value is not destroyed now: o owns only what it receives from here on, and views nothing
+                                        let mut kept_of = vecNew<int>();
+                                        let mut kept_owner = vecNew<int>();
+                                        let mut vi = 0;
+                                        while (vi < veclen<int>(view_of)) {
+                                            if (get<int>(view_of, vi) != assign_idx) {
+                                                kept_of = push<int>(kept_of, get<int>(view_of, vi));
+                                                kept_owner = push<int>(kept_owner, get<int>(view_owner, vi));
+                                            }
+                                            vi = vi + 1;
+                                        }
+                                        view_of = kept_of;
+                                        view_owner = kept_owner;
                                         owned = setOwnedState(owned, assign_idx, true, true, assign_target.escapable);
                                     } else if (rhs_owned) {
                                         // An owned value stored in a borrowed binding is never destroyed (it may be returned)
@@ -4120,7 +5319,7 @@ pub func lowerToMirPass(hir: HirProgram, summaries_in: HashMap<string, int>, qui
                                             want_copy = push<string>(want_copy, sub.name + "");
                                         }
                                         if (assign_target.owning && (assign_target.live || assign_target.depth != scope_depth)) { want_own = push<string>(want_own, sub.name); }
-                                        let rhs_owners = collectAliasedOwners(hir.items, scan2 - 1, fn_lower_bound, owned, view_of, view_owner);
+                                        let rhs_owners = collectAliasedOwners(hir.items, scan2 - 1, fn_lower_bound, owned, view_of, view_owner, given, temp_owned);
                                         let rhs_is_view = isViewProducer(hir.items, scan2 - 1, fn_lower_bound) || rhs_kind == producerIdentifier() || isViewFunctionCall(hir.items, scan2 - 1, fn_lower_bound, view_fns);
                                         let target_depth = get<OwnedLocal>(owned, assign_idx).depth;
                                         let mut ro_len = veclen<int>(rhs_owners);
@@ -4173,7 +5372,7 @@ pub func lowerToMirPass(hir: HirProgram, summaries_in: HashMap<string, int>, qui
                     let mut e_kind = MirInstructionKind::BinaryOp;
                     if (sub.op == "struct" || sub.op == "aggregate" || sub.item_type == "struct") {
                         e_kind = MirInstructionKind::Aggregate;
-                    } else if (sub.op == "call" || sub.item_type == "call" || sub.name == "call") {
+                    } else if (sub.op == "call" || sub.item_type == "call") {
                         e_kind = MirInstructionKind::Call;
                     } else if (sub.is_move || sub.op == "move") {
                         e_kind = MirInstructionKind::Move;
@@ -4220,7 +5419,7 @@ pub func lowerToMirPass(hir: HirProgram, summaries_in: HashMap<string, int>, qui
                         }
                     }
                     let mut call_str = sub.name;
-                    if (sub.item_type == "string" || sub.name == "string" || sub.op == "string") {
+                    if (sub.item_type == "string" || sub.op == "string") {
                         call_str = sub.str_val;
                     } else if (sub.str_val != "") {
                         call_str = sub.str_val;
@@ -4295,7 +5494,7 @@ pub func lowerToMirPass(hir: HirProgram, summaries_in: HashMap<string, int>, qui
                             let mut toi = 0;
                             while (toi < veclen<int>(t_roots)) {
                                 let tr = get<int>(t_roots, toi);
-                                if (has<int, int>(temp_owned, tr) && toi != pass_k && !(isSliceMoveSet(sub.name) && toi == 2) && !(callee_sum >= 200 && maskHasBit(callee_sum - 200, toi))) {
+                                if (has<int, int>(temp_owned, tr) && toi != pass_k && !callShowsArg(sub, toi, ownedTypeOf(get<HirItem>(hir.items, tr)), callee_sum, fresh_fns) && !(isSliceMoveSet(sub.name) && toi == 2) && !(callee_sum >= 200 && maskHasBit(callee_sum - 200, toi))) {
                                     let t_item = get<HirItem>(hir.items, tr);
                                     let mut t_ty = t_item.target_type;
                                     if (t_item.op == "struct" || t_item.item_type == "struct") { t_ty = t_item.name; }
@@ -4338,6 +5537,7 @@ pub func lowerToMirPass(hir: HirProgram, summaries_in: HashMap<string, int>, qui
                                 if (own_src >= 0 && get<OwnedLocal>(owned, own_src).owning) {
                                     let own_loc = get<OwnedLocal>(owned, own_src);
                                     if (!own_loc.live || own_loc.dropped_fields != "") {
+                                        want_keep = addHolders(want_keep, owned, given, own_src);
                                         reportOwnershipErrorQ(quiet, "OWN001", fn_item.name, "'" + own_item.name + "' is used after it was moved or dropped");
                                         ownership_errors = ownership_errors + 1;
                                     } else if (isViewOptionLocal(own_loc)) {
@@ -4366,6 +5566,8 @@ pub func lowerToMirPass(hir: HirProgram, summaries_in: HashMap<string, int>, qui
                                 if (!(returnsOwnedValue(hir.items, pr, fn_lower_bound, owned, fresh_fns) || has<int, int>(temp_owned, pr))) { pre_owned = false; }
                                 pri = pri + 1;
                             }
+                            // beside owned values it may hold numbers and copies made for it (`Node { v: n.v, left: o }`)
+                            if (!pre_owned && buildsMask(hir.items, scan2, fn_lower_bound, owned, fresh_fns, p_names, temp_owned) == 0) { pre_owned = true; }
                         }
                         if (pre_owned) { pass_owned = put<int, int>(pass_owned, scan2, 1); }
                         // `f(push(v, x))`, `some(id(make()))`: the call takes its operands over, so its result belongs to this expression
@@ -4385,6 +5587,7 @@ pub func lowerToMirPass(hir: HirProgram, summaries_in: HashMap<string, int>, qui
                                         owned = releaseOwningSources(owned, escapeReleaseSet(owned, view_of, view_owner, operand_src, true));
                                     } else if (operand_loc.owning) {
                                         if (!operand_loc.live || operand_loc.dropped_fields != "") {
+                                            want_keep = addHolders(want_keep, owned, given, operand_src);
                                             reportOwnershipErrorQ(quiet, "OWN001", fn_item.name, "'" + operand_item.name + "' is used after it was moved or dropped");
                                             ownership_errors = ownership_errors + 1;
                                         } else {
@@ -4403,7 +5606,7 @@ pub func lowerToMirPass(hir: HirProgram, summaries_in: HashMap<string, int>, qui
                             oi = oi + 1;
                         }
                     }
-                    if (!quiet && !flow_dead && env("SALIVO_TRACE_OWN", "") != "" && hirExprArity(sub) > 0) {
+                    if (trace_own && !flow_dead && hirExprArity(sub) > 0) {
                         let tr_roots = hirOperandRoots(hir.items, scan2, fn_lower_bound);
                         let mut tri = 0;
                         while (tri < veclen<int>(tr_roots)) {
@@ -4472,7 +5675,7 @@ pub func lowerToMirPass(hir: HirProgram, summaries_in: HashMap<string, int>, qui
                         if (is_shell || (!is_bare && has<int, int>(temp_owned, scan2))) {
                             let mut taken = false;
                             if (is_operand) {
-                                taken = !is_shell && operandTakesTemp(par_item, par_k, par_kind, par_sum, fresh_fns);
+                                taken = !is_shell && operandTakesTemp(par_item, par_k, par_kind, par_sum, fresh_fns) && !(par_kind > 0 && callShowsArg(par_item, par_k, o_ty, par_sum, fresh_fns));
                             } else {
                                 taken = statementTakesValue(hir.items, scan2, next_item_idx);
                                 if (taken && is_shell) {
@@ -4491,7 +5694,7 @@ pub func lowerToMirPass(hir: HirProgram, summaries_in: HashMap<string, int>, qui
                                     in_scope: true, escapable: true, dropped_explicitly: false, dropped_fields: tmp_fields,
                                 };
                                 if (is_shell) {
-                                    let ts_owners = collectShellOwners(hir.items, scan2, fn_lower_bound, owned, view_of, view_owner);
+                                    let ts_owners = collectShellOwners(hir.items, scan2, fn_lower_bound, owned, view_of, view_owner, given, temp_owned);
                                     let mut tsi = 0;
                                     while (tsi < veclen<int>(ts_owners)) {
                                         view_of = push<int>(view_of, veclen<OwnedLocal>(owned));
@@ -4524,6 +5727,13 @@ pub func lowerToMirPass(hir: HirProgram, summaries_in: HashMap<string, int>, qui
                         if (kept_bare) { kept_own = findOwnedLocal(owned, "own." + kept.name); }
                         let keeps = is_operand && (operandIsKept(par_item, par_k, par_sum) || (par_item.op == "set_field" && par_k == 0)) &&
                             !isSelfUpdateSet(hir.items, par_enc / 64, fn_lower_bound, fresh_fns);
+                        if (trace_own && is_operand) {
+                            let mut tr_line = "OWN-ARG " + par_item.name + "#" + intToStr(par_k) + " " + sub.name + ":" + o_ty;
+                            if (keeps) { tr_line = tr_line + " keeps"; }
+                            if (has<int, int>(temp_owned, scan2)) { tr_line = tr_line + " temp"; }
+                            if (operandIsOwned(hir.items, scan2, fn_lower_bound, owned, fresh_fns)) { tr_line = tr_line + " owned"; }
+                            outln(tr_line);
+                        }
                         // A local stored in an object while later code still reads it stays an owner: the object may die first
                         let mut stays = 0;
                         if (kept_bare && is_operand && !par_item.is_move && par_sum < 200 && mixSharable(o_ty, fresh_fns) && (keeps || startsWithText(par_item.name, "rtnown__"))) {
@@ -4541,6 +5751,7 @@ pub func lowerToMirPass(hir: HirProgram, summaries_in: HashMap<string, int>, qui
                                         in_scope: true, escapable: true, dropped_explicitly: false, dropped_fields: "",
                                     };
                                     if (usedAfterStore(hir.items, scan2, next_item_idx, st_named, st_depth, parents) ||
+                                        giverInUse(hir.items, owned, given, st_src, kept.name, scan2, fn_lower_bound, next_item_idx, loop_frames) ||
                                         veclen<string>(viewersInUse(hir.items, owned, view_of, view_owner, st_src, kept.name, scan2, next_item_idx, st_depth)) > 0) {
                                         // the same object for both; a loop stores a copy per pass
                                         stays = 1;
@@ -4587,6 +5798,12 @@ pub func lowerToMirPass(hir: HirProgram, summaries_in: HashMap<string, int>, qui
                             } else if (has<int, int>(temp_owned, scan2) || operandIsOwned(hir.items, scan2, fn_lower_bound, owned, fresh_fns)) {
                                 second = false;
                                 temp_owned = put<int, int>(temp_owned, scan2, 1);
+                                if (has<string, int>(user_fns, sub.name) && isHirCallLike(sub) && replacesElement(par_item.name) && isInsertionArgument(par_item.name, par_k)) {
+                                    // the result may be one more owner of the very element it replaces: the backend then ends that
+                                    // element's owner although both are the same object
+                                    cur_insts = push<MirInstruction>(cur_insts, makeHelperCall(mir_inst_id, "rtnown", 1, o_ty));
+                                    mir_inst_id = mir_inst_id + 1;
+                                }
                             }
                             if (second && keeps && !is_builds && can_own_ret && !forced) {
                                 // a parameter in a returned literal stays the caller's (BUILDS)
@@ -4896,6 +6113,11 @@ pub func lowerToMirPass(hir: HirProgram, summaries_in: HashMap<string, int>, qui
         }
         blocks = resolved_blocks;
 
+        if (explain && next_item_idx - 2 >= fn_lower_bound) {
+            own_events = noteOwnershipChanges(own_events, own_was, ownershipStates(owned), owned, get<HirItem>(hir.items, next_item_idx - 1), get<HirItem>(hir.items, next_item_idx - 2), mir_inst_id);
+        }
+        if (explain) { own_events = ownershipTrace(own_events, blocks, own_ids, own_lines, hir.items); }
+
         // Hidden bindings start at 0 in the entry block
         if (veclen<string>(hidden_names) > 0 && veclen<MirBlock>(blocks) > 0) {
             let entry_blk = get<MirBlock>(blocks, 0);
@@ -4934,14 +6156,22 @@ pub func lowerToMirPass(hir: HirProgram, summaries_in: HashMap<string, int>, qui
             ui = ui - 1;
         }
         // Bindings found to need an own.X slot or copies: lower the function again with them
-        if (!uses_arena && attempts < 16) {
+        let mut settle_now = 0;
+        if (isMixSummary(fn_summary) && !mix_unsafe && !forced && !uses_arena && mixSharable(ret_ty, fresh_fns)) { settle_now = mixMaskOf(fn_summary); }
+        let settle_changed = settle_now != settle_mask;
+        if (settle_changed) { summaries = put<string, int>(summaries, "#settle:" + fn_item.name, settle_now); }
+        if (settle_changed && attempts >= 16 || !uses_arena && attempts < 16) {
             let mut added = 0;
+            if (settle_changed) { added = 1; }
             let mut wi = 0;
             let wn = veclen<string>(want_own);
-            while (wi < wn + veclen<string>(want_copy)) {
+            let wc = wn + veclen<string>(want_copy);
+            while (attempts < 16 && wi < wc + veclen<string>(want_keep)) {
                 let mut w_kind = "own";
                 let mut w_name = "";
-                if (wi < wn) { w_name = get<string>(want_own, wi); } else { w_name = get<string>(want_copy, wi - wn); w_kind = "copy"; }
+                if (wi < wn) { w_name = get<string>(want_own, wi); }
+                else if (wi < wc) { w_name = get<string>(want_copy, wi - wn); w_kind = "copy"; }
+                else { w_name = get<string>(want_keep, wi - wc); w_kind = "keep"; }
                 let w_key = bindingFlag(w_kind, fn_item.name, w_name);
                 if (!isHiddenBinding(w_name) && !has<string, int>(summaries, w_key)) {
                     let mut w_ty = "";
@@ -4975,6 +6205,12 @@ pub func lowerToMirPass(hir: HirProgram, summaries_in: HashMap<string, int>, qui
             }
         }
         attempts = 0;
+        let mut oei = 0;
+        while (explain && oei < veclen<OwnEvent>(own_events)) {
+            let oe = get<OwnEvent>(own_events, oei);
+            out(ownershipLine(fn_item.name, oe.name, oe.line, oe.text));
+            oei = oei + 1;
+        }
 
         let mut final_local_vars = local_vars_in_fn;
         if (final_local_vars == 0) {
@@ -5001,6 +6237,8 @@ pub func lowerToMirPass(hir: HirProgram, summaries_in: HashMap<string, int>, qui
         }
         if (isMixSummary(fn_summary) && mix_unsafe) { fn_summary = 0 - 1; }
         if (isPassAnySummary(fn_summary) || (fn_summary == 0 - 1 && saw_view && !saw_fresh && !saw_unknown)) { fn_summary = viewSummary(); }
+        // a text or a struct of texts and numbers is always returned as a new one (returnsNewObject), so it keeps no argument
+        if (fn_item.is_move && !uses_arena && (fn_summary == 0 - 1 || fn_summary == viewSummary())) { fn_summary = 1; }
         let mut conflict = 0;
         if (fn_summary == 0 - 1 && saw_fresh && can_own_ret && !forced) { conflict = 1; }
         if (keep_exc > 0 && can_own_ret && !forced && !(fn_summary >= 200 && maskUnion(fn_summary - 200, keep_exc) == fn_summary - 200)) { conflict = 1; }
@@ -5088,7 +6326,13 @@ pub func validateMir(mir: MirProgram) -> bool {
     while (fi < f_len) {
         let f = get<MirFunction>(mir.functions, fi);
         let b_len = veclen<MirBlock>(f.blocks);
+        let mut block_ids = mapNew<int, int>();
         let mut bi = 0;
+        while (bi < b_len) {
+            block_ids = put<int, int>(block_ids, get<MirBlock>(f.blocks, bi).id, 1);
+            bi = bi + 1;
+        }
+        bi = 0;
         while (bi < b_len) {
             let blk = get<MirBlock>(f.blocks, bi);
             let blk_inst_len = veclen<MirInstruction>(blk.instructions);
@@ -5119,18 +6363,7 @@ pub func validateMir(mir: MirProgram) -> bool {
                 if (tid <= 0) {
                     return false;
                 }
-                let mut found = false;
-                let mut si = 0;
-                while (si < b_len) {
-                    let cand_blk = get<MirBlock>(f.blocks, si);
-                    if (cand_blk.id == tid) {
-                        found = true;
-                        si = b_len + 1;
-                    } else {
-                        si = si + 1;
-                    }
-                }
-                if (!found) {
+                if (!has<int, int>(block_ids, tid)) {
                     return false;
                 }
             } else if (term.kind == MirTerminatorKind::BranchCond) {
@@ -5139,20 +6372,7 @@ pub func validateMir(mir: MirProgram) -> bool {
                 if (tid1 <= 0 || tid2 <= 0) {
                     return false;
                 }
-                let mut found1 = false;
-                let mut found2 = false;
-                let mut si = 0;
-                while (si < b_len) {
-                    let cand_blk = get<MirBlock>(f.blocks, si);
-                    if (cand_blk.id == tid1) {
-                        found1 = true;
-                    }
-                    if (cand_blk.id == tid2) {
-                        found2 = true;
-                    }
-                    si = si + 1;
-                }
-                if (!found1 || !found2) {
+                if (!has<int, int>(block_ids, tid1) || !has<int, int>(block_ids, tid2)) {
                     return false;
                 }
             }

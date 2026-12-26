@@ -13,7 +13,6 @@ extern "kernel32" func salivo_env_x_WideCharToMultiByte(CodePage: int, dwFlags: 
 
 extern "kernel32" func salivo_env_x_GetEnvironmentStringsW() -> int = "GetEnvironmentStringsW";
 extern "kernel32" func salivo_env_x_FreeEnvironmentStringsW(penv: int) -> i32 = "FreeEnvironmentStringsW";
-extern "lib" func salivo_env_x_getenv(name: int) -> int = "getenv";
 extern "lib" func salivo_env_x__wgetenv(name: int) -> int = "_wgetenv";
 extern "lib" func salivo_env_x__wputenv_s(name: int, value: int) -> i32 = "_wputenv_s";
 
@@ -68,66 +67,51 @@ func salivo_env_w_len(p_w: int) -> int {
 // Environment variables: list, set, unset
 // -----------------------------------------------------------------------------
 
+// Held while a value is read and copied and while a variable changes: _wputenv_s frees the old value
 shared let mut salivo_env_vals_lock: [int; 1];
-shared let mut salivo_env_vals: [int; 1];
 
-/// True when the UTF-8 strings a and b are equal
-func salivo_env_cstr_eq(a: int, b: int) -> bool {
-    let mut i = 0;
-    while (true) {
-        let c = rtmemreadbyte(a, i);
-        if (c != rtmemreadbyte(b, i)) { return false; }
-        if (c == 0) { return true; }
-        i = i + 1;
-    }
-    return false;
-}
-
-/// The value of a variable as UTF-8, or 0. The caller does not own it. An ASCII value is the C runtime's own string; any
-/// other value is converted once and kept in a list (blocks of next +0, text +8), so the same value is always the same
-/// pointer and reading a variable again allocates nothing that stays.
+/// The value of a variable as a new program string (UTF-8), or 0 when it is not set
 pub func salivo_env_os_getenv(key: int) -> int {
     let wk = salivo_env_utf8_to_w(key);
     if (wk == 0) { return 0; }
-    let w = salivo_env_x__wgetenv(wk);
-    salivo_env_x_free(wk);
-    if (w == 0) { return 0; }
-    let mut n = 0;
-    let mut ascii = true;
-    while (true) {
-        let u = rtmemreadu16(w, n * 2);
-        if (u == 0) { break; }
-        if (u > 127) { ascii = false; }
-        n = n + 1;
-    }
-    if (ascii) {
-        let v = salivo_env_x_getenv(key);
-        if (v != 0) { return v; }
-    }
-    let text = salivo_env_w_to_utf8(w, 0 - 1, 0);
-    if (text == 0) { return 0; }
     let l = salivo_env_vals_lock;
     salivo_env_x_AcquireSRWLockExclusive(l);
-    let head = rtmemreadi64(salivo_env_vals, 0);
-    let mut e = head;
-    while (e != 0 && !salivo_env_cstr_eq(rtmemreadi64(e, 8), text)) { e = rtmemreadi64(e, 0); }
+    let w = salivo_env_x__wgetenv(wk);
     let mut r = 0;
-    if (e != 0) {
-        r = rtmemreadi64(e, 8);
-        salivo_env_x_free(text);
-    } else {
-        e = salivo_env_x_malloc(16);
-        if (e != 0) {
-            rtmemwritei64(e, 0, head);
-            rtmemwritei64(e, 8, text);
-            rtmemwritei64(salivo_env_vals, 0, e);
-            r = text;
-        } else {
-            salivo_env_x_free(text);
+    if (w != 0) {
+        let mut n = 0;
+        let mut wide = 0;
+        while (true) {
+            let u = rtmemreadu16(w, n * 2);
+            if (u == 0) { break; }
+            wide = wide | u;
+            n = n + 1;
+        }
+        let mut size = n;
+        if (wide > 127) { size = salivo_env_x_WideCharToMultiByte(65001, 0, w, n, 0, 0, 0, 0); }
+        r = salivo_rt_smalloc(size + 1);
+        if (r != 0) {
+            if (wide > 127) {
+                salivo_env_x_WideCharToMultiByte(65001, 0, w, n, r, size, 0, 0);
+            } else {
+                for (let mut i = 0; i < n; i = i + 1) { rtmemwritebyte(r, i, rtmemreadu16(w, i * 2)); }
+            }
+            rtmemwritebyte(r, size, 0);
         }
     }
     salivo_env_x_ReleaseSRWLockExclusive(l);
+    salivo_env_x_free(wk);
     return r;
+}
+
+/// Sets the variable wk to wv (both UTF-16); an empty value removes it
+func salivo_env_w_put(wk: int, wv: int) -> int {
+    let l = salivo_env_vals_lock;
+    salivo_env_x_AcquireSRWLockExclusive(l);
+    let rc: int = salivo_env_x__wputenv_s(wk, wv);
+    salivo_env_x_ReleaseSRWLockExclusive(l);
+    if (rc == 0) { return 0; }
+    return 0 - 1;
 }
 
 func salivo_env_os_list() -> string {
@@ -190,11 +174,10 @@ func salivo_env_os_set(key_ptr: int, val_ptr: int) -> int {
         if (wv != 0) { salivo_env_x_free(wv); }
         return 0 - 1;
     }
-    let rc: int = salivo_env_x__wputenv_s(wk, wv);
+    let rc = salivo_env_w_put(wk, wv);
     salivo_env_x_free(wk);
     salivo_env_x_free(wv);
-    if (rc == 0) { return 0; }
-    return 0 - 1;
+    return rc;
 }
 
 func salivo_env_os_unset(key_ptr: int) -> int {
@@ -202,11 +185,10 @@ func salivo_env_os_unset(key_ptr: int) -> int {
     let wk = salivo_env_utf8_to_w(key_ptr);
     if (wk == 0) { return 0 - 1; }
     let wempty = salivo_env_utf8_to_w(rtstrtoptr(""));
-    let rc: int = salivo_env_x__wputenv_s(wk, wempty);
+    let rc = salivo_env_w_put(wk, wempty);
     salivo_env_x_free(wk);
     salivo_env_x_free(wempty);
-    if (rc == 0) { return 0; }
-    return 0 - 1;
+    return rc;
 }
 
 // -----------------------------------------------------------------------------
