@@ -32,7 +32,7 @@ func start(text: string, name: string) -> Result<int, string> {
 
 ## What is in this repository
 
-This is the Salivo compiler, version 1.2.32. Kiln ships in every installer: Windows x64, Linux x86-64 and arm64, and macOS Apple Silicon. The installers are in the [SDK repository](https://github.com/Serion89/Salivo).
+This is the Salivo compiler, version 1.2.33. Kiln ships in every installer: Windows x64, Linux x86-64 and arm64, and macOS Apple Silicon. The installers are in the [SDK repository](https://github.com/Serion89/Salivo).
 
  The production compiler (Stage 3) is written in Salivo and compiles itself; every change is checked by a bootstrap that must rebuild the compiler bit for bit. It has two backends: **LLVM**, and **Kiln**, our own code generator with our own PE, ELF and Mach-O linkers, which needs no LLVM at all. The command-line tools that ship (`sf`, `spm`, `salivofmt`, `salivolint`, `salivo-lsp`, `salivodoc`) are written in Salivo too, in `tools/`. The repository also holds their older Rust versions, which developers use to run the bootstrap and to compare results, the standard library (web, database, UI, desktop and game modules among them), the tests, the benchmarks and the VS Code extension.
 
@@ -86,18 +86,21 @@ Kiln checks its own output (`kiln_check.sal`, `lir_verify.sal`) and can write a 
 | macOS x86-64 (Intel) | yes | no |
 | wasm32 (`--target wasm32`) | yes (needs clang and `wasm-ld`) | no, planned |
 
-## What is new in 1.2.32
+## What is new in 1.2.33
 
-- **Globals:** a `global let` can hold a struct, an `Option`, a `Result`, a string, a vector or a map, and a local variable or parameter may have the same name as a global. Before, such programs did not compile.
-- **Modules and names:** two modules can each have a function, constant, struct, enum or trait of the same name. A program may declare its own `struct Vec` or `enum Result`.
-- **Fixed lost writes:** `set` into a vector inside another vector could change a copy, so the new value was lost.
-- **Fixed crashes and wrong values:** `.error` of an `ok` and `.value` of an `err` or `none`, a parameter that is assigned a field which is replaced later, and one Kiln calculation in call arguments (`f(a, x * 3 + c)`).
-- **New compile errors instead of silent mistakes:** using the result of a function that returns nothing, and `assertEq` on strings (use `assertStrEq`).
-- **`--deny fs`, `process`, `env` and `dynload` work:** before, they refused every program. Several calls they let through are now refused.
-- **Windows:** paths of more than 260 characters and file names in any language work.
-- **Speed:** `text`, `json`, `csv`, `toml`, `regex`, `template` and `encoding` take linear time on long texts; many functions took minutes on 1 MB.
-- **macOS:** `salivo.std.sys` gives the process list, memory, CPU time, disk capacity and network bytes. `spm build --release` writes the program on Linux and macOS.
-- **New functions:** `dirEntries`, `fileKind` and `pathClean` in `salivo.std.fs`, `stdoutOk` in `salivo.std.io`.
+**This release fixes memory faults and wrong results of 1.2.32. Please update.**
+
+- **Memory faults fixed:** a vector, map or struct could be destroyed while the program still used it, for example after `b = a;`, after a second name in a block, or when a field was given to a variable of the same name. Several leaks are closed, too.
+- **A `StrSlice` could show a text that was already destroyed.** Such programs work now or are refused with the line.
+- **Functions passed as values** (`filterVec`, `countVec`, `spawnwith`, ...) gave wrong results for `bool`, `byte`, `char` and `float`.
+- **Mistakes that were built and ran wrong are errors now, with the line:** statements outside a function, a missing comma or bracket, a `match` that leaves out a case, a value of another type for a parameter, a field, a global or a container, `==` on structs (it compared addresses), and a variable read after its block or before it has a value.
+- **A program that was wrong without a message may be refused now.** The message says what to change.
+- **Conversions:** `x:int`, `x:float` and `x:str` work for numbers, chars, enum values and texts. Some of them crashed.
+- **Library:** `regex`, `toml`, `ini`, `base64`, dates and some functions of `math` give correct results in cases where they did not. TOML is read strictly as version 1.0.
+- **`salivofmt` and Format Document could delete code.** The formatter is new: it keeps every word and comment.
+- **`salivolint`, `salivodoc` and the editor** accept all valid programs.
+- **Linux and macOS:** writing to a connection that the other side has closed no longer ends the program without a message.
+- **Windows:** `sf` finds its compiler when it is started from `cmd.exe` or from another program.
 - All fixes: [CHANGELOG.md](CHANGELOG.md).
 
 ## Building from source
