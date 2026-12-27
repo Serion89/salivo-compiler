@@ -34,7 +34,7 @@ func start(text: string, name: string) -> Result<int, string> {
 
 This is the Salivo compiler, version 1.2.33. Kiln ships in every installer: Windows x64, Linux x86-64 and arm64, and macOS Apple Silicon. The installers are in the [SDK repository](https://github.com/Serion89/Salivo).
 
- The production compiler (Stage 3) is written in Salivo and compiles itself; every change is checked by a bootstrap that must rebuild the compiler bit for bit. It has two backends: **LLVM**, and **Kiln**, our own code generator with our own PE, ELF and Mach-O linkers, which needs no LLVM at all. The command-line tools that ship (`sf`, `spm`, `salivofmt`, `salivolint`, `salivo-lsp`, `salivodoc`) are written in Salivo too, in `tools/`. The repository also holds their older Rust versions, which developers use to run the bootstrap and to compare results, the standard library (web, database, UI, desktop and game modules among them), the tests, the benchmarks and the VS Code extension.
+The production compiler (Stage 3) is written in Salivo and compiles itself; every change is checked by a bootstrap that must rebuild the compiler bit for bit. It has two backends: **LLVM**, and **Kiln**, our own code generator with our own PE, ELF and Mach-O linkers, which needs no LLVM at all. The command-line tools that ship (`sf`, `spm`, `salivofmt`, `salivolint`, `salivo-lsp`, `salivodoc`) are written in Salivo too, in `tools/`. The repository also holds their older Rust versions, which developers use to run the bootstrap and to compare results, the standard library (web, database, UI, desktop and game modules among them), the tests, the benchmarks and the VS Code extension.
 
 ## Architecture
 
@@ -64,9 +64,8 @@ This is the Salivo compiler, version 1.2.33. Kiln ships in every installer: Wind
   the .ll                                ll_lift      .ll -> LIR (typed, block parameters instead of phis)
                                          lir_opt, lir_ra   optimizer and register allocation
                                          isel_x64 / isel_a64, enc_x64 / enc_a64   instruction selection, encoders
-                                         coff_writer / elf_writer   object files (PE, ELF)
-                                         link_pe / link_elf         own linkers, no external linker (the macOS arm64 Mach-O output is
-                                                      written by Kiln too)
+                                         coff_writer / elf_writer / macho_writer   object files (COFF, ELF, Mach-O)
+                                         link_pe / link_elf / link_macho           own linkers, no external linker
       |                                      |
       +------------------+-------------------+
                          v
@@ -80,7 +79,7 @@ Kiln checks its own output (`kiln_check.sal`, `lir_verify.sal`) and can write a 
 | Target | LLVM backend | Kiln |
 | :--- | :--- | :--- |
 | Windows x64 | yes | yes |
-| Linux x64 | yes | yes (links statically against musl) |
+| Linux x64 | yes | yes (links statically against musl or glibc) |
 | Linux arm64 | not verified | yes (run under QEMU by `scripts/native_run.py`) |
 | macOS arm64 | yes | yes (Mach-O, ad-hoc signed) |
 | macOS x86-64 (Intel) | yes | no |
@@ -133,11 +132,14 @@ Try it:
 | Fixpoint | The compiler rebuilt by itself is bit-identical (C2 equals C3) | `sf bootstrap --clean --freeze` |
 | Differential fuzz | Random typed programs give the same output through LLVM and through Kiln | `python scripts/fuzz_sal.py --count 200 --jobs 4` |
 | `ll_diff` | The `.ll` of every test program survives LIR and a round trip, and Kiln-built programs match the LLVM-built ones | `python compiler/custom_backend_test/tools/ll_diff.py --native` |
+| Runtime and language features | Each program prints the right result on both backends, and the wrong ones are refused | `python tests/runtime_feat/run.py --comp=PATH --backend=both` |
+| Ownership fuzz | Random programs that share, move and drop values: no use after free, no double free, no leak | `python scripts/fuzz_owners.py --salivoc PATH --seeds 1-200` |
+| Leak audit | Every test program gives back the memory it allocates | `python scripts/leak_audit.py --salivoc PATH --backend kiln` |
 | Golden encodings | Each x64 or arm64 instruction encoding matches the bytes clang assembles | `python compiler/custom_backend_test/tools/golden.py check x64` |
 | LIR tests | The LIR text format, verifier and interpreter | `python compiler/custom_backend_test/tools/lir_tests.py` |
 | Programs | Each file in `tests/` is a runnable program | `sf run tests/test_vec.sal` |
 
-The Kiln tools use the Stage 3 compiler in `~/.salivo/bin` unless `KILN_SALIVOC` names another one.
+The Kiln tools use the Stage 3 compiler in `~/.salivo/bin` unless `KILN_SALIVOC` names another one. `PATH` above is a Stage 3 compiler, for example `~/.salivo/bin/salivoc`.
 
 ## Benchmarks
 
@@ -192,7 +194,7 @@ Report vulnerabilities privately, as described in [SECURITY.md](SECURITY.md).
 
 ## Source and license
 
-The compiler and Kiln source is coming soon to this repository, with no date set yet. It will be source available under the Functional Source License, and each release becomes open source (Apache-2.0) after two years. The FSL is not an OSI open-source license.
+The source of the compiler and of Kiln is in this repository. It is source available under the Functional Source License, and each release becomes open source (Apache-2.0) after two years. The FSL is not an OSI open-source license.
 
 - The compiler, Kiln, the tools and the scripts are under the **Functional Source License 1.1 with an Apache 2.0 future license (FSL-1.1-ALv2)** ([LICENSE](LICENSE)). In plain words: you may read, build, modify and use the code for any purpose, including commercial use, except offering a competing product or a hosted service made from it. Two years after a release is published, that release becomes Apache-2.0.
 - The standard library in `std/`, including `std/runtime/`, is under **Apache-2.0** ([std/LICENSE](std/LICENSE)). It is compiled into your programs.
