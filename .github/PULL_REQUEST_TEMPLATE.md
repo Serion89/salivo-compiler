@@ -16,7 +16,7 @@ Thank you for contributing to **Salivo**! Please complete the checklist below be
 
 ## Verification Checklist
 
-- [ ] I have read the [CONTRIBUTING.md](CONTRIBUTING.md) guide.
+- [ ] I have read the [CONTRIBUTING.md](https://github.com/Serion89/salivo-compiler/blob/main/CONTRIBUTING.md) guide.
 - [ ] My code builds cleanly without warnings (`cargo build --release --bin sf`).
 - [ ] I have added tests covering my changes.
 - [ ] All unit and end-to-end integration tests pass (`cargo test --workspace`).
