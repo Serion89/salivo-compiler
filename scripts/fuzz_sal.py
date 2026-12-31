@@ -70,7 +70,7 @@ class Gen:
         if c < 0.65:
             return "(%s >> (%s & 7))" % (a, self.iexpr(s, d - 1))
         if c < 0.68:
-            return "(-%s)" % a
+            return "(- %s)" % a          # (the space: `--` is refused, SYN009)
         if c < 0.72:
             return "(~%s)" % a
         if c < 0.8 and self.funcs:

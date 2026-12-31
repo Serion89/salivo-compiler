@@ -6,13 +6,16 @@
 The expected mask comes from the operand text of golden_x64.txt (the clang-checked asm column): the first
 operand when it is a general register, plus the implicit writes (mul/div: rax rdx, cqo: rdx, xchg/xadd:
 both operands, cmpxchg: rax, mulx: two registers, call: the ABI's caller-saved registers). Forms kcWrites
-does not classify (it returns 65535) are listed and allowed; a wrong non-65535 mask fails.
+does not classify (it returns 65535) are listed and allowed; a wrong non-65535 mask fails. So does an encoding that the
+checker does not decode at all (SKIP) unless REFUSED names it: --certify would refuse a program that holds it.
 """
 import os
 import re
 import subprocess
 import sys
 import tempfile
+
+import sandbox
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(HERE)))
@@ -28,7 +31,9 @@ for table in (R64, R32, R16, R8):
 REG.update({"ah": 0, "ch": 1, "dh": 2, "bh": 3})
 
 NOWRITE = {"cmp", "test", "nop", "int3", "ud2", "mfence", "ret", "ucomiss", "ucomisd", "comiss", "comisd",
-           "vzeroupper"}
+           "vzeroupper", "bt"}
+# what the checker refuses on purpose: a jump through a register (certified builds have no jump tables), a call through memory
+REFUSED = re.compile(r"jmp \w+$|call qword ptr ")
 WIN_CALL = [0, 1, 2, 8, 9, 10, 11]
 SYSV_CALL = WIN_CALL + [6, 7]
 
@@ -80,6 +85,9 @@ def expected(asm):
         byte = ops[0].startswith("byte") or ops[0] in R8
         m = 1 if byte else 5
         return m, m
+    if mn in ("cpuid", "xgetbv"):
+        m = 15 if mn == "cpuid" else 5
+        return m, m
     bits = []
     if mn == "mulx":
         bits = [reg_bit(ops[0]), reg_bit(ops[1])]
@@ -95,9 +103,7 @@ def expected(asm):
 
 def main():
     if "--no-build" not in sys.argv:
-        b = subprocess.run(["sf", "build", "compiler/custom_backend_test", "--compiler", "rust"], cwd=ROOT, capture_output=True, text=True)
-        if b.returncode != 0:
-            sys.exit("sandbox build failed:\n" + b.stdout + b.stderr)
+        sandbox.build()
     rows = [l.rstrip("\n").split("\t") for l in open(os.path.join(HERE, "golden_x64.txt"), encoding="utf-8") if "\t" in l]
     lines = []
     for asm, hx in rows:
@@ -110,7 +116,10 @@ def main():
     r = subprocess.run([exe, "writes-table", path], capture_output=True, text=True)
     os.unlink(path)
     print(r.stdout.rstrip())
-    sys.exit(r.returncode)
+    unknown = [l for l in r.stdout.splitlines() if l.startswith("SKIP ") and not REFUSED.match(l[5:])]
+    if unknown:
+        print("%d encodings the checker does not know" % len(unknown))
+    sys.exit(r.returncode or int(bool(unknown)))
 
 
 if __name__ == "__main__":

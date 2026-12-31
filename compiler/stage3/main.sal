@@ -3147,7 +3147,7 @@ pub func specializedStructs(toks: Vec<Token>, user_structs: HashMap<string, int>
         }
         i = i + 1;
     }
-    let mut spec = mapNew<string, int>();
+    let mut spec = specializedEnums(toks, user_structs);
     i = 0;
     while (i < n) {
         if (get<Token>(toks, i).kind == TokenKind::KeywordStruct && isGenericDeclAt(toks, i)) {
@@ -3198,7 +3198,38 @@ pub func specializedStructs(toks: Vec<Token>, user_structs: HashMap<string, int>
     return spec;
 }
 
-/// Generic structs declared in the program's own source (`user_raw`), as opposed to the std sources joined in
+/// The program's own enums with type parameters and payloads, which get a concrete enum per use (`Either<int, string>` ->
+/// `Either__int__string`), with the index of their `enum`. An enum with an `impl` for all its types at once stays erased.
+func specializedEnums(toks: Vec<Token>, user_types: HashMap<string, int>) -> HashMap<string, int> {
+    let n = veclen<Token>(toks);
+    let mut spec = mapNew<string, int>();
+    for (let mut i = 0; i < n; i = i + 1) {
+        if (get<Token>(toks, i).kind == TokenKind::KeywordEnum && isGenericDeclAt(toks, i)) {
+            let name = get<Token>(toks, i + 1).text;
+            let open = closeAngle(toks, i + 2) + 1;
+            let close = skipBracketGroup(toks, open) - 1;
+            if (name != "Option" && name != "Result" && has<string, int>(user_types, name) &&
+                (findTopLevel(toks, open + 1, close, TokenKind::OpenParen) < close || findTopLevel(toks, open + 1, close, TokenKind::OpenBrace) < close)) {
+                spec = put<string, int>(spec, name, i);
+            }
+        }
+    }
+    if (maplen<string, int>(spec) == 0) { return spec; }
+    for (let mut i = 0; i < n; i = i + 1) {
+        if (get<Token>(toks, i).kind == TokenKind::KeywordImpl) {
+            let own_params = get<Token>(toks, i + 1).kind == TokenKind::Less;
+            let mut j = i + 1;
+            while (j < n && get<Token>(toks, j).kind != TokenKind::OpenBrace && get<Token>(toks, j).kind != TokenKind::Semicolon) {
+                let name = get<Token>(toks, j).text;
+                if (has<string, int>(spec, name) && (own_params || typeArgsAt(toks, j) < 0)) { spec = delete<string, int>(spec, name); }
+                j = j + 1;
+            }
+        }
+    }
+    return spec;
+}
+
+/// Generic structs and enums declared in the program's own source (`user_raw`), as opposed to the std sources joined in
 pub func userGenericStructs(user_raw: Vec<Token>, user_items: Vec<TopItem>) -> HashMap<string, int> {
     let mut names = mapNew<string, int>();
     let mut qi = 0;
@@ -3209,7 +3240,7 @@ pub func userGenericStructs(user_raw: Vec<Token>, user_items: Vec<TopItem>) -> H
             if (get<Token>(user_raw, j).kind == TokenKind::KeywordPub) {
                 j = j + 1;
             }
-            if (get<Token>(user_raw, j).kind == TokenKind::KeywordStruct && isGenericItem(user_raw, it)) {
+            if ((get<Token>(user_raw, j).kind == TokenKind::KeywordStruct || get<Token>(user_raw, j).kind == TokenKind::KeywordEnum) && isGenericItem(user_raw, it)) {
                 names = put<string, int>(names, it.name, 1);
             }
         }
@@ -4023,13 +4054,801 @@ func renameShadowingTypeParams(toks: Vec<Token>) -> Vec<Token> {
     return out;
 }
 
+/// What explicitEnumTypes knows about the program. Types are texts without spaces (`Either<int,string>`).
+struct EnumTypeWork {
+    toks: Vec<Token>,
+    /// enums with type parameters, structs and enums, functions (`name`, `Type.method`): the index of their keyword
+    generic: HashMap<string, int>,
+    types: HashMap<string, int>,
+    funcs: HashMap<string, int>,
+    /// the token of the function each token belongs to, or -1 (functionValueScopes)
+    scopes: Vec<int>,
+    /// the type found for the enum name or the generic call at a token
+    found: HashMap<int, string>,
+    /// names bound by match patterns: they hold from the `=>` at from[k] to until[k]
+    names: Vec<string>,
+    name_types: Vec<string>,
+    from: Vec<int>,
+    until: Vec<int>
+}
+
+func etKind(w: EnumTypeWork, i: int) -> TokenKind {
+    if (i < 0 || i >= veclen<Token>(w.toks)) { return TokenKind::Eof; }
+    return get<Token>(w.toks, i).kind;
+}
+
+func etText(w: EnumTypeWork, i: int) -> string {
+    if (i < 0 || i >= veclen<Token>(w.toks)) { return ""; }
+    return get<Token>(w.toks, i).text;
+}
+
+/// Index of the bracket that opens the group closed at i (`)`, `]`, `}` or `>`), or -1
+func etOpenOf(w: EnumTypeWork, i: int) -> int {
+    let angle = etKind(w, i) == TokenKind::Greater;
+    let mut depth = 0;
+    for (let mut j = i; j >= 0; j = j - 1) {
+        let k = etKind(w, j);
+        if (angle) {
+            if (k == TokenKind::Greater) { depth = depth + 1; }
+            if (k == TokenKind::Less) { depth = depth - 1; }
+        } else {
+            if (k == TokenKind::CloseParen || k == TokenKind::CloseBracket || k == TokenKind::CloseBrace) { depth = depth + 1; }
+            if (k == TokenKind::OpenParen || k == TokenKind::OpenBracket || k == TokenKind::OpenBrace) { depth = depth - 1; }
+        }
+        if (depth == 0) { return j; }
+    }
+    return 0 - 1;
+}
+
+/// Top-level comma-separated pieces of the expressions in toks(open, close) as start/end pairs. A `<` opens type arguments
+/// only when names follow up to its `>` and then a `(`, `{` or `::`; else it compares (`f(a < b, c)`).
+func etSplit(toks: Vec<Token>, open: int, close: int) -> Vec<int> {
+    let mut res = vecNew<int>();
+    let mut start = open + 1;
+    let mut j = open + 1;
+    while (j < close) {
+        let k = get<Token>(toks, j).kind;
+        if (k == TokenKind::OpenParen || k == TokenKind::OpenBrace || k == TokenKind::OpenBracket) {
+            j = skipBracketGroup(toks, j);
+        } else if (k == TokenKind::Less) {
+            let end = closeAngle(toks, j);
+            let mut types = end > 0 && end < close;
+            for (let mut q = j + 1; types && q < end; q = q + 1) {
+                let qk = get<Token>(toks, q).kind;
+                types = qk == TokenKind::Identifier || qk == TokenKind::Comma || qk == TokenKind::Less || qk == TokenKind::Greater;
+            }
+            if (types) {
+                let after = get<Token>(toks, end + 1).kind;
+                types = after == TokenKind::OpenParen || after == TokenKind::OpenBrace || after == TokenKind::ColonColon;
+            }
+            if (types) { j = end; }
+            j = j + 1;
+        } else {
+            if (k == TokenKind::Comma) {
+                res = push<int>(res, start);
+                res = push<int>(res, j);
+                start = j + 1;
+            }
+            j = j + 1;
+        }
+    }
+    if (close > start) {
+        res = push<int>(res, start);
+        res = push<int>(res, close);
+    }
+    return res;
+}
+
+/// The names of the type parameters of the declaration whose keyword stands at decl
+func etTypeParams(w: EnumTypeWork, decl: int) -> Vec<string> {
+    let mut res = vecNew<string>();
+    if (etKind(w, decl + 2) != TokenKind::Less) { return res; }
+    let parts = splitTopLevel(w.toks, decl + 2, closeAngle(w.toks, decl + 2));
+    for (let mut i = 0; i + 1 < veclen<int>(parts); i = i + 2) { res = push<string>(res, etText(w, get<int>(parts, i))); }
+    return res;
+}
+
+/// `ty` with every name of `params` replaced by the type at the same place of `args`
+func etSubstitute(ty: string, params: Vec<string>, args: Vec<string>) -> string {
+    if (veclen<string>(params) == 0 || veclen<string>(params) != veclen<string>(args)) { return ty; }
+    let mut out = "";
+    let mut start = 0;
+    for (let mut i = 0; i <= len(ty); i = i + 1) {
+        let end = i == len(ty);
+        if (end || rtcharat(ty, i) == 60 || rtcharat(ty, i) == 62 || rtcharat(ty, i) == 44) {
+            let mut name = slice(ty, start, i);
+            for (let mut k = 0; k < veclen<string>(params); k = k + 1) {
+                if (get<string>(params, k) == name) {
+                    name = get<string>(args, k);
+                    break;
+                }
+            }
+            out = out + name;
+            if (!end) { out = out + slice(ty, i, i + 1); }
+            start = i + 1;
+        }
+    }
+    return out;
+}
+
+/// Fills `got` (one entry for each name of params, "" when open) from a value of type `given` where `want` is declared
+func etUnify(want: string, given: string, params: Vec<string>, got: Vec<string>) {
+    if (want == "" || given == "") { return; }
+    for (let mut k = 0; k < veclen<string>(params); k = k + 1) {
+        if (get<string>(params, k) == want) {
+            if (get<string>(got, k) == "") { set<string>(got, k, given); }
+            return;
+        }
+    }
+    if (extractBaseType(want) != extractBaseType(given)) { return; }
+    let a = splitGenericArgs(want);
+    let b = splitGenericArgs(given);
+    if (veclen<string>(a) != veclen<string>(b)) { return; }
+    for (let mut i = 0; i < veclen<string>(a); i = i + 1) { etUnify(get<string>(a, i), get<string>(b, i), params, got); }
+}
+
+/// `name<a,b>`, or "" when one of the types is open
+func etApplied(name: string, args: Vec<string>) -> string {
+    let mut res = name + "<";
+    for (let mut i = 0; i < veclen<string>(args); i = i + 1) {
+        if (get<string>(args, i) == "") { return ""; }
+        if (i > 0) { res = res + ","; }
+        res = res + get<string>(args, i);
+    }
+    return res + ">";
+}
+
+/// The type arguments between the `<` at lt and its `>`
+func etArgsAt(w: EnumTypeWork, lt: int) -> Vec<string> {
+    let mut res = vecNew<string>();
+    let parts = splitTopLevel(w.toks, lt, closeAngle(w.toks, lt));
+    for (let mut i = 0; i + 1 < veclen<int>(parts); i = i + 2) { res = push<string>(res, tokenText(w.toks, get<int>(parts, i), get<int>(parts, i + 1))); }
+    return res;
+}
+
+/// Type of the member declared in toks[s, e) (`name: T`, `T name`), "" when it is not called `name`
+func etMemberType(w: EnumTypeWork, s0: int, e: int, name: string) -> string {
+    let mut s = s0;
+    if (etKind(w, s) == TokenKind::KeywordPub || etKind(w, s) == TokenKind::KeywordMut) { s = s + 1; }
+    if (etKind(w, s + 1) == TokenKind::Colon) {
+        if (etText(w, s) == name) { return tokenText(w.toks, s + 2, e); }
+        return "";
+    }
+    if (e - s >= 2 && etText(w, e - 1) == name) { return tokenText(w.toks, s, e - 1); }
+    return "";
+}
+
+/// Type of the field `name` of a value of type `ty`, "" when unknown
+func etFieldType(w: EnumTypeWork, ty: string, name: string) -> string {
+    let base = extractBaseType(ty);
+    let args = splitGenericArgs(ty);
+    if ((base == "Option" && veclen<string>(args) == 1) || (base == "Result" && veclen<string>(args) == 2)) {
+        if (name == "value") { return get<string>(args, 0); }
+        if (name == "error" && base == "Result") { return get<string>(args, 1); }
+        return "";
+    }
+    let decl = lookupOr<string, int>(w.types, base, 0 - 1);
+    if (decl < 0 || etKind(w, decl) != TokenKind::KeywordStruct) { return ""; }
+    let open = findTopLevel(w.toks, decl, veclen<Token>(w.toks), TokenKind::OpenBrace);
+    let close = skipBracketGroup(w.toks, open) - 1;
+    let mut s = open + 1;
+    while (s < close) {
+        let e = payloadEnd(w.toks, s, close);
+        let ty2 = etMemberType(w, s, e, name);
+        if (ty2 != "") { return etSubstitute(ty2, etTypeParams(w, decl), args); }
+        s = e + 1;
+    }
+    return "";
+}
+
+/// Type of payload k (or of the payload `name` when k is -1) of `variant` of the enum type `ty`, "" when unknown
+func etPayloadType(w: EnumTypeWork, ty: string, variant: string, k: int, name: string) -> string {
+    let args = splitGenericArgs(ty);
+    if ((variant == "Some" || variant == "Ok") && veclen<string>(args) > 0) { return get<string>(args, 0); }
+    if (variant == "Err" && veclen<string>(args) == 2) { return get<string>(args, 1); }
+    let decl = lookupOr<string, int>(w.types, extractBaseType(ty), 0 - 1);
+    if (decl < 0 || etKind(w, decl) != TokenKind::KeywordEnum) { return ""; }
+    let open = findTopLevel(w.toks, decl, veclen<Token>(w.toks), TokenKind::OpenBrace);
+    let close = skipBracketGroup(w.toks, open) - 1;
+    let mut v = open + 1;
+    while (v < close) {
+        let v_end = findTopLevel(w.toks, v, close, TokenKind::Comma);
+        if (etText(w, v) == variant && v + 1 < v_end) {
+            let inner = skipBracketGroup(w.toks, v + 1) - 1;
+            let mut s = v + 2;
+            let mut at = 0;
+            while (s < inner) {
+                let e = payloadEnd(w.toks, s, inner);
+                let mut found = "";
+                if (k == at) { found = tokenText(w.toks, s, e); }
+                if (k < 0) { found = etMemberType(w, s, e, name); }
+                if (found != "") { return etSubstitute(found, etTypeParams(w, decl), args); }
+                at = at + 1;
+                s = e + 1;
+            }
+            return "";
+        }
+        v = v_end + 1;
+    }
+    return "";
+}
+
+/// Index of the `(` of the parameters of the function at decl
+func etParamsAt(w: EnumTypeWork, decl: int) -> int {
+    if (etKind(w, decl + 2) == TokenKind::Less) { return closeAngle(w.toks, decl + 2) + 1; }
+    return decl + 2;
+}
+
+/// Type of parameter k of the function at decl, "" when there is none
+func etParamType(w: EnumTypeWork, decl: int, k: int) -> string {
+    let open = etParamsAt(w, decl);
+    let parts = splitTopLevel(w.toks, open, matchParen(w.toks, open));
+    if (2 * k + 1 >= veclen<int>(parts)) { return ""; }
+    let mut s = get<int>(parts, 2 * k);
+    let e = get<int>(parts, 2 * k + 1);
+    if (etKind(w, s) == TokenKind::KeywordMut) { s = s + 1; }
+    if (etKind(w, s + 1) == TokenKind::Colon) { return tokenText(w.toks, s + 2, e); }
+    return tokenText(w.toks, s, e - 1);
+}
+
+func etResultType(w: EnumTypeWork, decl: int) -> string {
+    let close = matchParen(w.toks, etParamsAt(w, decl));
+    if (close < 0 || etKind(w, close + 1) != TokenKind::Arrow) { return ""; }
+    return tokenText(w.toks, close + 2, tokTypeEnd(w.toks, close + 2));
+}
+
+/// The type arguments of the call at `at` of the generic function at decl, found from its arguments ("" for the open ones)
+func etInferredArgs(w: EnumTypeWork, at: int, decl: int) -> Vec<string> {
+    let params = etTypeParams(w, decl);
+    let mut got = vecNew<string>();
+    for (let mut i = 0; i < veclen<string>(params); i = i + 1) { got = push<string>(got, ""); }
+    let parts = etSplit(w.toks, at + 1, matchParen(w.toks, at + 1));
+    for (let mut i = 0; i + 1 < veclen<int>(parts); i = i + 2) {
+        etUnify(etParamType(w, decl, i / 2), etExprType(w, get<int>(parts, i), get<int>(parts, i + 1)), params, got);
+    }
+    return got;
+}
+
+/// Result type of the built-in container function `name` called with the type arguments `args`, "" for any other name
+func etBuiltinResult(name: string, args: Vec<string>) -> string {
+    let sig = containerSignature(name);
+    if (sig == "" || rtcharat(sig, 0) - 48 != veclen<string>(args)) { return ""; }
+    let t = get<string>(args, 0);
+    if (name == "get" || name == "deqget") { return t; }
+    if (name == "lookupOr") { return get<string>(args, 1); }
+    if (name == "lookup" || name == "mapTake") { return "Option<" + get<string>(args, 1) + ">"; }
+    if (name == "pop" || name == "tryGet" || name == "take" || name == "popFront" || name == "popfront" || name == "popBack" || name == "some" || name == "none") { return "Option<" + t + ">"; }
+    if (name == "ok" || name == "err") { return "Result<" + t + "," + get<string>(args, 1) + ">"; }
+    let kind = slice(sig, 1, len(sig));
+    let holds = len(kind) > 0 && name != "veclen" && name != "isEmpty" && name != "deqlen" && name != "setlen" && name != "maplen" && name != "has" && name != "member" && name != "mapIsEmpty";
+    if (name == "vecNew" || name == "vecnew" || name == "vecCap" || name == "veccap" || name == "vecWithCapacity" || (holds && slice(kind, 0, 1) == "V")) { return "Vec<" + t + ">"; }
+    if (name == "deqNew" || name == "deqnew" || name == "dequeNew" || name == "dequeWithCapacity" || (holds && slice(kind, 0, 1) == "D")) { return "Deque<" + t + ">"; }
+    if (name == "setNew" || name == "setnew" || name == "setWithCapacity" || (holds && slice(kind, 0, 1) == "S")) { return "HashSet<" + t + ">"; }
+    if (name == "mapNew" || name == "mapnew" || name == "mapWithCapacity" || (holds && slice(kind, 0, 1) == "M")) { return "HashMap<" + t + "," + get<string>(args, 1) + ">"; }
+    return "";
+}
+
+/// Type of the call at `at` with the explicit type arguments that open at lt (-1: none), "" when unknown
+func etCallType(w: EnumTypeWork, at: int, lt: int) -> string {
+    let name = etText(w, at);
+    let mut args = vecNew<string>();
+    if (lt >= 0) { args = etArgsAt(w, lt); }
+    let own = etBuiltinResult(name, args);
+    if (own != "") { return own; }
+    let decl = lookupOr<string, int>(w.funcs, name, 0 - 1);
+    if (decl < 0) { return ""; }
+    let params = etTypeParams(w, decl);
+    if (veclen<string>(params) > 0 && lt < 0) {
+        args = etInferredArgs(w, at, decl);
+        if (etApplied(name, args) == "") { return ""; }
+    }
+    return etSubstitute(etResultType(w, decl), params, args);
+}
+
+/// Type of the enum value constructed at i (`Tree::Node(4, kids)`) when its payloads tell every type argument, else ""
+func etConstructed(w: EnumTypeWork, i: int) -> string {
+    let name = etText(w, i);
+    let params = etTypeParams(w, lookupOr<string, int>(w.generic, name, 0));
+    let mut got = vecNew<string>();
+    for (let mut q = 0; q < veclen<string>(params); q = q + 1) { got = push<string>(got, ""); }
+    let open = i + 3;
+    if (etKind(w, open) == TokenKind::OpenParen || etKind(w, open) == TokenKind::OpenBrace) {
+        let declared = etApplied(name, params);
+        let parts = etSplit(w.toks, open, skipBracketGroup(w.toks, open) - 1);
+        for (let mut q = 0; q + 1 < veclen<int>(parts); q = q + 2) {
+            let ps = get<int>(parts, q);
+            if (etKind(w, open) == TokenKind::OpenParen) {
+                etUnify(etPayloadType(w, declared, etText(w, i + 2), q / 2, ""), etExprType(w, ps, get<int>(parts, q + 1)), params, got);
+            } else if (etKind(w, ps + 1) == TokenKind::Colon) {
+                etUnify(etPayloadType(w, declared, etText(w, i + 2), 0 - 1, etText(w, ps)), etExprType(w, ps + 2, get<int>(parts, q + 1)), params, got);
+            }
+        }
+    }
+    return etApplied(name, got);
+}
+
+/// Type of the expression toks[s0, e0), "" when it cannot be told from the tokens
+func etExprType(w: EnumTypeWork, s0: int, e0: int) -> string {
+    let mut s = s0;
+    if (e0 <= s) { return ""; }
+    let first = get<Token>(w.toks, s);
+    let mut ty = "";
+    let mut i = s + 1;
+    if (first.kind == TokenKind::OpenParen) {
+        i = matchParen(w.toks, s) + 1;
+        if (i <= 0) { return ""; }
+        ty = etExprType(w, s + 1, i - 1);
+    } else if (first.kind == TokenKind::Minus && e0 > s + 1) {
+        return etExprType(w, s + 1, e0);
+    } else if (first.kind == TokenKind::CharLiteral) {
+        ty = "char";
+    } else if (first.kind != TokenKind::Identifier) {
+        ty = tokLiteralTypeName(first.kind);
+        if (ty == "") { return ""; }
+    } else {
+        let lt = typeArgsAt(w.toks, s);
+        let mut after = s + 1;
+        if (lt >= 0) { after = closeAngle(w.toks, lt) + 1; }
+        let k = etKind(w, after);
+        if (k == TokenKind::ColonColon && etKind(w, after + 1) == TokenKind::Identifier) {
+            ty = first.text;
+            if (lt >= 0) { ty = etApplied(first.text, etArgsAt(w, lt)); }
+            else if (has<string, int>(w.generic, first.text)) {
+                ty = lookupOr<int, string>(w.found, s, "");
+                if (ty == "") { ty = etConstructed(w, s); }
+            }
+            i = after + 2;
+            if (etKind(w, i) == TokenKind::OpenParen || etKind(w, i) == TokenKind::OpenBrace) { i = skipBracketGroup(w.toks, i); }
+        } else if (k == TokenKind::OpenParen) {
+            ty = etCallType(w, s, lt);
+            i = skipBracketGroup(w.toks, after);
+        } else if (k == TokenKind::OpenBrace && after < e0) {
+            ty = first.text;
+            if (lt >= 0) { ty = etApplied(first.text, etArgsAt(w, lt)); }
+            i = skipBracketGroup(w.toks, after);
+        } else if (lt < 0) {
+            ty = etNameType(w, first.text, s);
+        }
+    }
+    while (i < e0 && ty != "") {
+        let k = etKind(w, i);
+        if (k == TokenKind::TryOp) {
+            ty = etPayloadType(w, ty, "Some", 0, "");
+            i = i + 1;
+        } else if (k == TokenKind::Dot && etKind(w, i + 2) == TokenKind::OpenParen) {
+            let decl = lookupOr<string, int>(w.funcs, extractBaseType(ty) + "." + etText(w, i + 1), 0 - 1);
+            if (decl < 0) { return ""; }
+            ty = etResultType(w, decl);
+            i = skipBracketGroup(w.toks, i + 2);
+        } else if (k == TokenKind::Dot) {
+            ty = etFieldType(w, ty, etText(w, i + 1));
+            i = i + 2;
+        } else if (k == TokenKind::Plus || k == TokenKind::Minus || k == TokenKind::Star || k == TokenKind::Slash || k == TokenKind::Percent) {
+            return ty;
+        } else {
+            return "";
+        }
+    }
+    return ty;
+}
+
+/// Type of the variable, parameter or global `name` as seen from token `at`, "" when unknown
+func etNameType(w: EnumTypeWork, name: string, at: int) -> string {
+    let f = get<int>(w.scopes, at);
+    // a name bound by a match pattern
+    let mut bound = 0 - 1;
+    for (let mut k = veclen<string>(w.names) - 1; k >= 0 && bound < 0; k = k - 1) {
+        if (get<int>(w.from, k) < at && at < get<int>(w.until, k) && get<string>(w.names, k) == name) { bound = k; }
+    }
+    let mut j = at - 1;
+    while (j > f && j >= 0) {
+        if (bound >= 0 && j <= get<int>(w.from, bound)) { return get<string>(w.name_types, bound); }
+        let k = etKind(w, j);
+        if (k == TokenKind::CloseBrace) {
+            // a block that has ended
+            j = etOpenOf(w, j);
+            if (j < 0) { return ""; }
+        } else if (k == TokenKind::Identifier && etText(w, j) == name && (etKind(w, j + 1) == TokenKind::Colon || etKind(w, j + 1) == TokenKind::Equal || etKind(w, j + 1) == TokenKind::Semicolon)) {
+            let prev = etKind(w, j - 1);
+            let end = findTopLevel(w.toks, j, veclen<Token>(w.toks), TokenKind::Semicolon);
+            if (prev == TokenKind::KeywordLet || prev == TokenKind::KeywordMut) {
+                // (`let x = f(x);` reads the x before it)
+                if (end < at) {
+                    if (etKind(w, j + 1) == TokenKind::Colon) { return tokenText(w.toks, j + 2, tokTypeEnd(w.toks, j + 2)); }
+                    if (etKind(w, j + 1) == TokenKind::Equal) { return etExprType(w, j + 2, end); }
+                    return "";
+                }
+            } else if (prev == TokenKind::Identifier && end < at) {
+                return etText(w, j - 1);
+            } else if (prev == TokenKind::Greater && end < at) {
+                let lt = etOpenOf(w, j - 1);
+                if (lt > 0) { return tokenText(w.toks, lt - 1, j); }
+            }
+        }
+        j = j - 1;
+    }
+    if (f < 0) { return ""; }
+    if (name == "self") { return etOwner(w, f); }
+    let p = tokParamType(w.toks, f, name);
+    if (p.ok) {
+        if (p.base != "") { return p.base + "<" + tokenText(w.toks, p.s, p.e) + ">"; }
+        return tokenText(w.toks, p.s, p.e);
+    }
+    let g = lookupOr<string, int>(w.funcs, "#" + name, 0 - 1);
+    if (g < 0) { return ""; }
+    if (etKind(w, g + 1) == TokenKind::Colon) { return tokenText(w.toks, g + 2, tokTypeEnd(w.toks, g + 2)); }
+    return etExprType(w, g + 2, findTopLevel(w.toks, g, veclen<Token>(w.toks), TokenKind::Semicolon));
+}
+
+/// The type whose impl holds the function at f, "" for a function of its own
+func etOwner(w: EnumTypeWork, f: int) -> string {
+    let mut depth = 0;
+    for (let mut j = f; j >= 0; j = j - 1) {
+        let k = etKind(w, j);
+        if (k == TokenKind::CloseBrace) { depth = depth + 1; }
+        if (k == TokenKind::OpenBrace) {
+            if (depth == 0) {
+                let e = j;
+                let mut s = j - 1;
+                if (etKind(w, s) == TokenKind::Greater) { s = etOpenOf(w, s) - 1; }
+                if (s < 1) { return ""; }
+                return tokenText(w.toks, s, e);
+            }
+            depth = depth - 1;
+        }
+    }
+    return "";
+}
+
+/// Type that the place of the expression starting at i asks for, "" when the place asks for none
+func etWantedType(w: EnumTypeWork, i: int) -> string {
+    let p = i - 1;
+    let k = etKind(w, p);
+    if (k == TokenKind::KeywordReturn) {
+        let f = get<int>(w.scopes, i);
+        if (f < 0) { return ""; }
+        return etResultType(w, f);
+    }
+    if (k == TokenKind::Equal) {
+        let mut s = p;
+        while (s > 0 && etKind(w, s - 1) != TokenKind::Semicolon && etKind(w, s - 1) != TokenKind::OpenBrace && etKind(w, s - 1) != TokenKind::CloseBrace && etKind(w, s - 1) != TokenKind::FatArrow) {
+            s = s - 1;
+            if (etKind(w, s) == TokenKind::CloseParen) { s = etOpenOf(w, s); }
+        }
+        if (etKind(w, s) == TokenKind::KeywordPub) { s = s + 1; }
+        if (etKind(w, s) == TokenKind::KeywordGlobal) { s = s + 1; }
+        if (etKind(w, s) == TokenKind::KeywordLet || etKind(w, s) == TokenKind::KeywordConst) {
+            s = s + 1;
+            if (etKind(w, s) == TokenKind::KeywordMut) { s = s + 1; }
+            if (etKind(w, s + 1) == TokenKind::Colon) { return tokenText(w.toks, s + 2, p); }
+            return "";
+        }
+        // `Either<int, string> e = ..`
+        if (p - s >= 2 && etKind(w, p - 1) == TokenKind::Identifier && (etKind(w, p - 2) == TokenKind::Greater || (etKind(w, p - 2) == TokenKind::Identifier && p - s == 2))) { return tokenText(w.toks, s, p - 1); }
+        return etExprType(w, s, p);
+    }
+    if (k == TokenKind::Colon) {
+        // a field of a struct literal or of a variant
+        let mut open = p;
+        while (open >= 0 && etKind(w, open) != TokenKind::OpenBrace) {
+            if (etKind(w, open) == TokenKind::OpenParen) { return ""; }
+            if (etKind(w, open) == TokenKind::CloseParen || etKind(w, open) == TokenKind::CloseBrace || etKind(w, open) == TokenKind::CloseBracket) { open = etOpenOf(w, open); }
+            open = open - 1;
+        }
+        if (open < 1) { return ""; }
+        let ty = etTypeBefore(w, open);
+        if (etKind(w, open - 2) == TokenKind::ColonColon) { return etPayloadType(w, ty, etText(w, open - 1), 0 - 1, etText(w, p - 1)); }
+        return etFieldType(w, ty, etText(w, p - 1));
+    }
+    if (k == TokenKind::FatArrow || (k == TokenKind::OpenBrace && etKind(w, p - 1) == TokenKind::FatArrow)) {
+        // the value of a match arm goes where the match stands
+        let mut open = p - 1;
+        while (open >= 0 && etKind(w, open) != TokenKind::OpenBrace) {
+            if (etKind(w, open) == TokenKind::CloseParen || etKind(w, open) == TokenKind::CloseBrace || etKind(w, open) == TokenKind::CloseBracket) { open = etOpenOf(w, open); }
+            open = open - 1;
+        }
+        let mut m = open - 1;
+        while (m >= 0 && etKind(w, m) != TokenKind::KeywordMatch) {
+            if (etKind(w, m) == TokenKind::CloseParen || etKind(w, m) == TokenKind::CloseBrace) { m = etOpenOf(w, m); }
+            m = m - 1;
+        }
+        if (m < 1) { return ""; }
+        return etWantedType(w, m);
+    }
+    if (k != TokenKind::OpenParen && k != TokenKind::Comma) { return ""; }
+    // an argument
+    let mut open = p;
+    while (open >= 0 && etKind(w, open) != TokenKind::OpenParen) {
+        if (etKind(w, open) == TokenKind::OpenBrace || etKind(w, open) == TokenKind::OpenBracket) { return ""; }
+        if (etKind(w, open) == TokenKind::CloseParen || etKind(w, open) == TokenKind::CloseBrace || etKind(w, open) == TokenKind::CloseBracket) { open = etOpenOf(w, open); }
+        open = open - 1;
+    }
+    if (open < 1) { return ""; }
+    let parts = etSplit(w.toks, open, matchParen(w.toks, open));
+    let mut k_arg = 0;
+    while (2 * k_arg + 1 < veclen<int>(parts) && get<int>(parts, 2 * k_arg + 1) <= i) { k_arg = k_arg + 1; }
+    return etArgumentType(w, open, k_arg, i);
+}
+
+/// The type in front of the `(` or `{` at open: `Either<int,string>` for `Either<int, string>::Left(` and for `Either::Left(`
+/// when it is known already, `Box` for `Box {`
+func etTypeBefore(w: EnumTypeWork, open: int) -> string {
+    let mut e = open;
+    if (etKind(w, open - 2) == TokenKind::ColonColon) { e = open - 2; }
+    let mut s = e - 1;
+    if (etKind(w, s) == TokenKind::Greater) {
+        s = etOpenOf(w, s) - 1;
+        if (etKind(w, s) == TokenKind::ColonColon) { s = s - 1; }
+    }
+    if (s < 0) { return ""; }
+    if (s == e - 1 && has<string, int>(w.generic, etText(w, s))) { return lookupOr<int, string>(w.found, s, ""); }
+    return tokenText(w.toks, s, e);
+}
+
+/// Type of argument k of the call whose `(` stands at open; the argument starts at i
+func etArgumentType(w: EnumTypeWork, open: int, k: int, i: int) -> string {
+    if (etKind(w, open - 1) != TokenKind::Identifier && etKind(w, open - 1) != TokenKind::Greater) {
+        // plain parentheses
+        if (etKind(w, open - 1) == TokenKind::KeywordIf || etKind(w, open - 1) == TokenKind::KeywordWhile) { return ""; }
+        return etWantedType(w, open);
+    }
+    if (etKind(w, open - 2) == TokenKind::ColonColon && etKind(w, open - 1) == TokenKind::Identifier) {
+        return etPayloadType(w, etTypeBefore(w, open), etText(w, open - 1), k, "");
+    }
+    let mut at = open - 1;
+    let mut args = vecNew<string>();
+    let mut explicit = false;
+    if (etKind(w, at) == TokenKind::Greater) {
+        let lt = etOpenOf(w, at);
+        // (`a > (b)`)
+        if (lt < 1 || closeAngle(w.toks, lt) != at) { return ""; }
+        args = etArgsAt(w, lt);
+        explicit = true;
+        at = lt - 1;
+        if (etKind(w, at) == TokenKind::ColonColon) { at = at - 1; }
+    }
+    let name = etText(w, at);
+    if (etKind(w, at - 1) == TokenKind::Dot) {
+        // a method: the receiver is what stands before the dot
+        let mut s = at - 1;
+        while (s > 0) {
+            let pk = etKind(w, s - 1);
+            if (pk == TokenKind::CloseParen) { s = etOpenOf(w, s - 1); }
+            else if (pk == TokenKind::Identifier || pk == TokenKind::Dot || pk == TokenKind::TryOp) { s = s - 1; }
+            else { break; }
+        }
+        let decl = lookupOr<string, int>(w.funcs, extractBaseType(etExprType(w, s, at - 1)) + "." + name, 0 - 1);
+        if (decl < 0) { return ""; }
+        return etParamType(w, decl, k + 1);
+    }
+    if (name == "some" || name == "ok" || name == "err" || name == "Some" || name == "Ok" || name == "Err") {
+        if (!explicit) { args = splitGenericArgs(etWantedType(w, at)); }
+        if (name == "err" || name == "Err") {
+            if (veclen<string>(args) == 2) { return get<string>(args, 1); }
+            return "";
+        }
+        if (veclen<string>(args) > 0) { return get<string>(args, 0); }
+        return "";
+    }
+    if (explicit) {
+        let sig = containerSignature(name);
+        if (sig != "" && k + 1 < len(sig) && rtcharat(sig, 0) - 48 == veclen<string>(args)) {
+            let c = slice(sig, k + 1, k + 2);
+            if (c == "T") { return get<string>(args, 0); }
+            if (c == "U") { return get<string>(args, 1); }
+            return "";
+        }
+    }
+    let decl = lookupOr<string, int>(w.funcs, name, 0 - 1);
+    if (decl < 0) { return ""; }
+    let params = etTypeParams(w, decl);
+    if (!explicit && veclen<string>(params) > 0) {
+        // the other arguments may tell the type
+        args = etInferredArgs(w, at, decl);
+        let want = etSubstitute(etParamType(w, decl, k), params, args);
+        for (let mut q = 0; q < veclen<string>(args); q = q + 1) { if (get<string>(args, q) == "") { return ""; } }
+        return want;
+    }
+    return etSubstitute(etParamType(w, decl, k), params, args);
+}
+
+/// Notes the types of the enum names and of the bound names in the pattern toks[s0, e), which is matched with a `ty`;
+/// the names hold from `from` until `until`
+func etPattern(w0: EnumTypeWork, ty: string, s0: int, e: int, from: int, until: int) -> EnumTypeWork {
+    let mut w = w0;
+    let mut s = s0;
+    let bar = findTopLevel(w.toks, s, e, TokenKind::Pipe);
+    if (bar < e) {
+        w = etPattern(w, ty, bar + 1, e, from, until);
+        return etPattern(w, ty, s, bar, from, until);
+    }
+    if (s >= e || etKind(w, s) != TokenKind::Identifier) { return w; }
+    let mut own = ty;
+    let mut variant = "";
+    let mut open = s + 1;
+    let lt = typeArgsAt(w.toks, s);
+    if (lt >= 0) { open = closeAngle(w.toks, lt) + 1; }
+    if (etKind(w, open) == TokenKind::ColonColon) {
+        variant = etText(w, open + 1);
+        if (lt >= 0) { own = etApplied(etText(w, s), etArgsAt(w, lt)); }
+        else if (has<string, int>(w.generic, etText(w, s))) {
+            if (extractBaseType(ty) != etText(w, s)) { own = ""; }
+            if (own != "") { w.found = put<int, string>(w.found, s, own); }
+        } else if (etText(w, s) != "Option" && etText(w, s) != "Result") { own = etText(w, s); }
+        open = open + 2;
+    } else if (etText(w, s) == "Some" || etText(w, s) == "Ok" || etText(w, s) == "Err") {
+        variant = etText(w, s);
+    }
+    if (open >= e) {
+        if (variant == "" && isPatternBindingAt(w.toks, s) && ty != "") {
+            w.names = push<string>(w.names, etText(w, s));
+            w.name_types = push<string>(w.name_types, ty);
+            w.from = push<int>(w.from, from);
+            w.until = push<int>(w.until, until);
+        }
+        return w;
+    }
+    let named = etKind(w, open) == TokenKind::OpenBrace;
+    if (!named && etKind(w, open) != TokenKind::OpenParen) { return w; }
+    let parts = etSplit(w.toks, open, skipBracketGroup(w.toks, open) - 1);
+    for (let mut i = 0; i + 1 < veclen<int>(parts); i = i + 2) {
+        let ps = get<int>(parts, i);
+        let mut sub = ps;
+        let mut sub_ty = "";
+        if (named) {
+            if (etKind(w, ps + 1) == TokenKind::Colon) { sub = ps + 2; }
+            if (variant == "") { sub_ty = etFieldType(w, etText(w, s), etText(w, ps)); } else { sub_ty = etPayloadType(w, own, variant, 0 - 1, etText(w, ps)); }
+        } else {
+            sub_ty = etPayloadType(w, own, variant, i / 2, "");
+        }
+        w = etPattern(w, sub_ty, sub, get<int>(parts, i + 1), from, until);
+    }
+    return w;
+}
+
+/// `Either::Left(5)` as `Either<int, string>::Left(5)` for every enum with type parameters, in patterns too, and calls of
+/// generic functions that take or return such an enum with their type arguments. eraseGenerics then makes one enum for each
+/// set of type arguments, as it does for structs. A type that cannot be told is an error (SYN031) at the front of the result.
+func explicitEnumTypes(toks: Vec<Token>, user_types: HashMap<string, int>) -> Vec<Token> {
+    let n = veclen<Token>(toks);
+    let generic = specializedEnums(toks, user_types);
+    if (maplen<string, int>(generic) == 0) { return toks; }
+    let mut w = EnumTypeWork { toks: toks, generic: generic, types: mapNew<string, int>(), funcs: mapNew<string, int>(), scopes: functionValueScopes(toks),
+        found: mapNew<int, string>(), names: vecNew<string>(), name_types: vecNew<string>(), from: vecNew<int>(), until: vecNew<int>() };
+    let mut depth = 0;
+    let mut owner = "";
+    for (let mut i = 0; i < n; i = i + 1) {
+        let k = get<Token>(toks, i).kind;
+        if (k == TokenKind::OpenBrace) { depth = depth + 1; }
+        if (k == TokenKind::CloseBrace) {
+            depth = depth - 1;
+            if (depth == 0) { owner = ""; }
+        }
+        if (k == TokenKind::KeywordImpl && depth == 0) {
+            let open = findTopLevel(toks, i, n, TokenKind::OpenBrace);
+            let mut s = open - 1;
+            if (etKind(w, s) == TokenKind::Greater) { s = etOpenOf(w, s) - 1; }
+            owner = etText(w, s) + ".";
+        }
+        if (k == TokenKind::KeywordStruct || k == TokenKind::KeywordEnum) { w.types = put<string, int>(w.types, etText(w, i + 1), i); }
+        if (k == TokenKind::KeywordFunc && etKind(w, i + 1) == TokenKind::Identifier) { w.funcs = put<string, int>(w.funcs, owner + etText(w, i + 1), i); }
+        if (k == TokenKind::KeywordLet && depth == 0) {
+            let mut at = i + 1;
+            if (etKind(w, at) == TokenKind::KeywordMut) { at = at + 1; }
+            w.funcs = put<string, int>(w.funcs, "#" + etText(w, at), at);
+        }
+    }
+    // the generic functions with such an enum in their signature, and the functions that need a look
+    let mut takes = mapNew<string, int>();
+    let mut looks = mapNew<int, int>();
+    for (let mut i = 0; i < n; i = i + 1) {
+        if (get<Token>(toks, i).kind == TokenKind::KeywordFunc && isGenericDeclAt(toks, i)) {
+            let end = findTopLevel(toks, etParamsAt(w, i), n, TokenKind::OpenBrace);
+            for (let mut j = i; j < end; j = j + 1) { if (has<string, int>(generic, etText(w, j))) { takes = put<string, int>(takes, etText(w, i + 1), i); } }
+        }
+    }
+    for (let mut i = 0; i + 1 < n; i = i + 1) {
+        let name = etText(w, i);
+        let nk = etKind(w, i + 1);
+        if (get<Token>(toks, i).kind == TokenKind::Identifier && ((nk == TokenKind::ColonColon && has<string, int>(generic, name)) || (nk == TokenKind::OpenParen && has<string, int>(takes, name)))) {
+            looks = put<int, int>(looks, get<int>(w.scopes, i), 1);
+        }
+    }
+    let mut errors = vecNew<Token>();
+    // the function of the last error: what follows from it there needs no error of its own
+    let mut wrong = 0 - 2;
+    for (let mut i = 0; i + 1 < n; i = i + 1) {
+        if (!has<int, int>(looks, get<int>(w.scopes, i))) { continue; }
+        let t = get<Token>(toks, i);
+        if (t.kind == TokenKind::KeywordMatch) {
+            let open = findTopLevel(toks, i + 1, n, TokenKind::OpenBrace);
+            if (open < n) {
+                let ty = etExprType(w, i + 1, open);
+                let arms = dcArms(toks, open, n);
+                for (let mut q = 0; q + 3 < veclen<int>(arms); q = q + 4) {
+                    let mut end = get<int>(arms, q + 1);
+                    if (get<int>(arms, q + 2) < end) { end = get<int>(arms, q + 2); }
+                    // (a guard reads the names, too)
+                    w = etPattern(w, ty, get<int>(arms, q), end, end - 1, get<int>(arms, q + 3));
+                }
+            }
+        }
+        if (t.kind != TokenKind::Identifier || has<int, string>(w.found, i) || etKind(w, i - 1) == TokenKind::KeywordFunc || etKind(w, i - 1) == TokenKind::Dot) { continue; }
+        if (etKind(w, i + 1) == TokenKind::OpenParen && has<string, int>(takes, t.text)) {
+            let ty = etApplied("", etInferredArgs(w, i, lookupOr<string, int>(takes, t.text, 0)));
+            if (ty != "") { w.found = put<int, string>(w.found, i, ty); }
+        }
+        if (etKind(w, i + 1) == TokenKind::ColonColon && etKind(w, i + 2) == TokenKind::Identifier && has<string, int>(generic, t.text)) {
+            let mut ty = etWantedType(w, i);
+            if (extractBaseType(ty) != t.text || veclen<string>(splitGenericArgs(ty)) == 0) {
+                ty = etConstructed(w, i);
+            }
+            if (ty != "") {
+                w.found = put<int, string>(w.found, i, ty);
+            } else if (get<int>(w.scopes, i) != wrong) {
+                wrong = get<int>(w.scopes, i);
+                let params = etTypeParams(w, lookupOr<string, int>(generic, t.text, 0));
+                errors = push<Token>(errors, createToken(TokenKind::SyntaxError, "SYN031 the type arguments of '" + t.text + "' cannot be told here: write '" + t.text + "<" + etJoined(params, ", ", ", ") + ">::" + etText(w, i + 2) +
+                    "' with types for " + etJoined(params, ", ", " and ") + ", or give the variable its type", t.span.line, t.span.column));
+            }
+        }
+    }
+    let mut out = errors;
+    for (let mut i = 0; i < n; i = i + 1) {
+        let t = get<Token>(toks, i);
+        let ty = lookupOr<int, string>(w.found, i, "");
+        out = push<Token>(out, t);
+        if (ty != "") { out = pushTypeText(out, slice(ty, len(extractBaseType(ty)), len(ty)), t); }
+    }
+    return out;
+}
+
+/// The names with `between` between them and `last` before the last one
+func etJoined(names: Vec<string>, between: string, last: string) -> string {
+    let mut res = "";
+    for (let mut i = 0; i < veclen<string>(names); i = i + 1) {
+        if (i > 0 && i == veclen<string>(names) - 1) { res = res + last; } else if (i > 0) { res = res + between; }
+        res = res + get<string>(names, i);
+    }
+    return res;
+}
+
+/// "1 type argument", "2 type arguments"
+func countText(n: int, what: string) -> string {
+    if (n == 1) { return "1 " + what; }
+    return intToStr(n) + " " + what + "s";
+}
+
+/// Errors (SYN032) for uses of generic types and functions with a wrong number of type arguments (`Box<int, string>`)
+func typeArgumentCounts(toks: Vec<Token>, generic_types: HashMap<string, int>, generic_funcs: HashMap<string, int>) -> Vec<Token> {
+    let mut errors = vecNew<Token>();
+    for (let mut i = 0; i + 1 < veclen<Token>(toks); i = i + 1) {
+        let t = get<Token>(toks, i);
+        if (t.kind != TokenKind::Identifier || (get<Token>(toks, i + 1).kind != TokenKind::Less && get<Token>(toks, i + 1).kind != TokenKind::ColonColon)) { continue; }
+        if (i > 0 && (get<Token>(toks, i - 1).kind == TokenKind::Dot || isGenericDeclAt(toks, i - 1))) { continue; }
+        let mut decl = lookupOr<string, int>(generic_types, t.text, 0 - 1);
+        if (decl < 0) { decl = lookupOr<string, int>(generic_funcs, t.text, 0 - 1); }
+        let lt = typeArgsAt(toks, i);
+        if (decl < 0 || lt < 0) { continue; }
+        let close = closeAngle(toks, lt);
+        // (`max < b, c > (d)`: a function's name can stand in a comparison)
+        if (get<Token>(toks, decl).kind == TokenKind::KeywordFunc && get<Token>(toks, close + 1).kind != TokenKind::OpenParen) { continue; }
+        let given = veclen<int>(splitTopLevel(toks, lt, close)) / 2;
+        let wanted = veclen<int>(splitTopLevel(toks, decl + 2, closeAngle(toks, decl + 2))) / 2;
+        if (given != wanted) {
+            errors = push<Token>(errors, createToken(TokenKind::SyntaxError, "SYN032 '" + t.text + "' takes " + countText(wanted, "type argument") + ", found " + intToStr(given), t.span.line, t.span.column));
+        }
+    }
+    return errors;
+}
+
 /// Generic functions: each explicit instantiation (`f::<int>(..)`, `f<int>(..)`) gets a specialized copy, and uses
 /// without type arguments share one copy with its type parameters erased to `Any` (every Stage 3 value is a
 /// 64-bit word); a use whose arguments name a struct gets explicit type arguments first (inferGenericCallTypes).
 /// Generic structs and enums are erased, except the program's own generic structs without an impl: a use with
 /// concrete type arguments (`Box<int>`) gets its own struct (`Box__int`) so its fields keep their types.
 pub func eraseGenerics(toks_raw: Vec<Token>, user_structs: HashMap<string, int>) -> Vec<Token> {
-    let toks_in = renameShadowingTypeParams(toks_raw);
+    let toks_in = explicitEnumTypes(renameShadowingTypeParams(toks_raw), user_structs);
     let mut pre_funcs = mapNew<string, int>();
     let mut gi = 0;
     while (gi < veclen<Token>(toks_in)) {
@@ -4054,6 +4873,7 @@ pub func eraseGenerics(toks_raw: Vec<Token>, user_structs: HashMap<string, int>)
         }
         i = i + 1;
     }
+    let count_errors = typeArgumentCounts(toks, generic_types, generic_funcs);
     let spec_types = specializedStructs(toks, user_structs);
     let mut type_params = mapNew<string, int>();
     i = 0;
@@ -4206,7 +5026,7 @@ pub func eraseGenerics(toks_raw: Vec<Token>, user_structs: HashMap<string, int>)
             }
             let layout_type = t.kind == TokenKind::Identifier && !prev_dot && lt >= 0 &&
                 (in_layout_struct || isLayoutGenericStruct(out, i, generic_types) || isSpecStructUse(out, i, spec_types, type_params)) && has<string, int>(generic_types, t.text) &&
-                get<Token>(toks, lookupOr<string, int>(generic_types, t.text, 0)).kind == TokenKind::KeywordStruct &&
+                (get<Token>(toks, lookupOr<string, int>(generic_types, t.text, 0)).kind == TokenKind::KeywordStruct || has<string, int>(spec_types, t.text)) &&
                 !typeArgsMentionParams(out, lt, type_params);
             if (layout_type) {
                 let key = instanceName(out, t.text, lt);
@@ -4258,6 +5078,7 @@ pub func eraseGenerics(toks_raw: Vec<Token>, user_structs: HashMap<string, int>)
             i = i + 1;
         }
     }
+    if (veclen<Token>(count_errors) > 0) { return appendTokens(count_errors, erased); }
     return erased;
 }
 
@@ -4336,13 +5157,18 @@ pub func collectPayloadEnums(toks: Vec<Token>) -> HashMap<string, string> {
     return info;
 }
 
-/// After errors: match arms do not know the payload types of an enum with type parameters (only of Option and Result),
-/// which the errors show as 'Any'
+/// After errors: match arms do not know the payload types of an enum with type parameters and an `impl` for all its types
+/// at once, which the errors show as 'Any'
 func noteGenericEnums(toks: Vec<Token>) {
+    let mut names = mapNew<string, int>();
+    for (let mut i = 0; i + 1 < veclen<Token>(toks); i = i + 1) {
+        if (get<Token>(toks, i).kind == TokenKind::KeywordEnum) { names = put<string, int>(names, get<Token>(toks, i + 1).text, i); }
+    }
+    let known = specializedEnums(toks, names);
     for (let mut i = 0; i + 2 < veclen<Token>(toks); i = i + 1) {
         if (get<Token>(toks, i).kind == TokenKind::KeywordEnum && get<Token>(toks, i + 2).kind == TokenKind::Less) {
             let name = get<Token>(toks, i + 1);
-            if (name.text != "Option" && name.text != "Result") {
+            if (name.text != "Option" && name.text != "Result" && !has<string, int>(known, name.text)) {
                 outln("[Stage 3 Semantic Note] enum '" + name.text + "' has type parameters: the types of its payloads are not known in match arms ('Any'). Write the payload types in the enum instead, for example Left(int) (line " + intToStr(name.span.line) + ")");
             }
         }

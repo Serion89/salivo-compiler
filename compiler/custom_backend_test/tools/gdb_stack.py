@@ -6,11 +6,14 @@
 Runs EXE under gdb (`run`, then `bt`) in Docker image kiln-x64-gdb:1 (kiln-x64:1 plus `apk add gdb`).
 An arm64 EXE runs under `qemu-aarch64 -g` (an emulated arm64 container has no ptrace) with
 gdb-multiarch attached, in kiln-xa64-gdb:1 (kiln-x64-gdb:1 plus `apk add gdb-multiarch qemu-aarch64`).
+On x64 Linux with gdb installed, an x64 EXE runs under that gdb, without Docker.
 gdb unwinds with the .eh_frame CFI and names frames from .symtab / DWARF; --lines needs DWARF. Checks as dbg_stack.py does: consecutive frames named expect, from the
 first frame named like expect[0]. Exit 0 when the checks pass.
 """
 import os
+import platform
 import re
+import shutil
 import subprocess
 import sys
 
@@ -24,7 +27,10 @@ def main():
     want_lines = "--lines" in sys.argv
     exe = os.path.abspath(args[0])
     d, name = os.path.split(exe)
-    if arch == "x64":
+    here = arch == "x64" and sys.platform == "linux" and platform.machine() == "x86_64" and shutil.which("gdb")
+    if here:
+        cmd = ["gdb", "-batch", "-nx", "-iex", "set debuginfod enabled off", "-ex", "run", "-ex", "bt", exe]
+    elif arch == "x64":
         cmd = ["docker", "run", "--rm", "--platform", "linux/amd64", "-v", "%s:/w" % d, "-w", "/w", "kiln-x64-gdb:1",
                "gdb", "-batch", "-nx", "-ex", "run", "-ex", "bt", "./" + name]
     else:

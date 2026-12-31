@@ -15,6 +15,7 @@ second loses it, or a container in the element changed. They check themselves an
 Seeds from 30001 on are the first kind with many second names (`let b = a;`, also in branches) and swaps; a write through
 one name that does not show in the other prints TWIN.
 Seeds from 40001 on are the first kind with local variables and parameters that have the name of a field (`v = b.v;`).
+Seeds from 80001 on also use enums with type parameters: a text, a vector, a struct and the enum itself as payloads.
 """
 import argparse
 import concurrent.futures as cf
@@ -89,6 +90,38 @@ func gT(t: Tree, i: int) -> Tree { if (veclen<Tree>(t.kids) == 0) { return t; } 
 func same<X>(x: X) -> X { return x; }
 """
 
+# enums with type parameters (seeds from 80001 on)
+GENERIC = """
+enum Either<L, R> { Left(L), Right(R) }
+enum Nest<T> { Empty, Item(T), Many { what: T, kids: Vec<Nest<T>> } }
+struct Slot { e: Either<string, A>, n: Nest<string> }
+impl Either<string, A> { func text(self) -> string { return match self { Either::Left(s) => s + "l", Either::Right(a) => a.a, }; } }
+func hEL(x: Either<string, A>) -> int { return match x { Either::Left(s) => hS(s) + 1, Either::Right(a) => hA(a) * 3 % 1000003, }; }
+func hER(x: Either<A, string>) -> int { return match x { Either::Left(a) => hA(a) + 1, Either::Right(s) => hS(s) * 3 % 1000003, }; }
+func hEV(x: Either<Vec<string>, B>) -> int { match x { Either::Left(v) => { return hVS(v); }, Either::Right(b) => { return hB(b) + 2; }, } }
+func hNS(x: Nest<string>) -> int {
+    match x {
+        Nest::Empty => { return 41; },
+        Nest::Item(s) => { return hS(s) + 5; },
+        Nest::Many { what, kids } => {
+            let mut h = hS(what);
+            for (let mut i = 0; i < veclen<Nest<string>>(kids); i = i + 1) { h = (h * 31 + hNS(get<Nest<string>>(kids, i))) % 1000003; }
+            return h;
+        },
+    }
+}
+func hVN(v: Vec<Nest<string>>) -> int { let mut h = 5; for (let mut i = 0; i < veclen<Nest<string>>(v); i = i + 1) { h = (h * 31 + hNS(get<Nest<string>>(v, i))) % 1000003; } return h; }
+func hOE(x: Option<Either<string, A>>) -> int { match x { Some(Either::Left(s)) => { return hS(s) + 2; }, Some(Either::Right(a)) => { return hA(a) + 4; }, None => { return 43; }, } }
+func hSL(x: Slot) -> int { return (hEL(x.e) * 31 + hNS(x.n)) % 1000003; }
+func flip<X, Y>(e: Either<X, Y>) -> Either<Y, X> { match e { Either::Left(a) => { return Either::Right(a); }, Either::Right(b) => { return Either::Left(b); }, } }
+func item<X>(x: X, n: Nest<X>) -> Nest<X> { return Nest::Many { what: x, kids: push<Nest<X>>(vecNew<Nest<X>>(), n) }; }
+"""
+# type -> its variants: (name, payload types, payload names)
+VARIANTS = {"EL": [("Left", ["S"], []), ("Right", ["A"], [])], "ER": [("Left", ["A"], []), ("Right", ["S"], [])], "EV": [("Left", ["VS"], []), ("Right", ["B"], [])],
+            "NS": [("Empty", [], []), ("Item", ["S"], []), ("Many", ["S", "VN"], ["what", "kids"])]}
+GTY = {"EL": "Either<string, A>", "ER": "Either<A, string>", "EV": "Either<Vec<string>, B>", "NS": "Nest<string>", "VN": "Vec<Nest<string>>",
+       "OE": "Option<Either<string, A>>", "SL": "Slot"}
+
 TY = {"I": "int", "S": "string", "VI": "Vec<int>", "VS": "Vec<string>", "A": "A", "B": "B", "C": "C", "T": "Tree",
       "OS": "Option<string>", "OB": "Option<B>", "RA": "Result<A, string>", "MS": "HashMap<string, string>",
       "VA": "Vec<A>", "VV": "Vec<Vec<string>>", "E": "E", "D": "D", "F": "F", "OD": "Option<D>", "VD": "Vec<D>", "OA": "Option<A>",
@@ -99,6 +132,8 @@ OPT = {"OS": "S", "OB": "B", "OD": "D", "OA": "A", "OO": "OS"}
 OWN = [t for t in TY if t != "I"]
 ELEM = {"VI": "I", "VS": "S", "VA": "A", "VV": "VS", "VD": "D", "VO": "OS"}
 FIELD = {"A": {"a": "S", "n": "I"}, "B": {"v": "VS", "k": "A", "s": "S"}, "C": {"m": "MS", "b": "B", "o": "OS"}, "T": {"name": "S"}, "F": {"d": "D", "e": "E", "ma": "MA"}}
+TY.update(GTY)
+OPT["OE"], ELEM["VN"], FIELD["SL"] = "EL", "NS", {"e": "EL", "n": "NS"}
 BASE = ["I", "S", "VI", "VS", "A", "B", "C", "T", "OS", "OB", "RA", "MS", "VA", "VV"]
 
 
@@ -116,6 +151,10 @@ class Gen:
         self.built = seed > 70000
         self.direct = False
         self.own = OWN if self.wide else [t for t in OWN if t in BASE]
+        # seeds from 80001 on have enums with type parameters
+        self.generic = seed > 80000
+        if self.generic:
+            self.own = self.own + list(GTY) * 3
         self.r = random.Random(seed)
         self.funcs = []  # (name, param types, result)
         self.n = 0
@@ -140,6 +179,10 @@ class Gen:
         if t == "S":
             return r.choice(['"s%d"' % r.randint(0, 9), 'intstr(%s)' % e("I"), '"p" + intstr(%s)' % e("I"), '""',
                              '(%s + %s)' % (e("S"), e("S")), '$"<{%s}>"' % (self.pick(env, "S") or "i"), "upper(%s)" % e("S")])
+        if t in VARIANTS:
+            return self.variant(t, e)
+        if t == "SL":
+            return self.struct("Slot", ["e: " + e("EL"), "n: " + e("NS")])
         if t in ELEM:
             el, ty = e(ELEM[t]), TY[ELEM[t]]
             return r.choice(["vecNew<%s>()" % ty, "push<%s>(vecNew<%s>(), %s)" % (ty, ty, el), "push<%s>(vecNew<%s>(), %s)" % (ty, ty, el)])
@@ -177,6 +220,28 @@ class Gen:
         if t == "MS":
             return r.choice(["mapNew<string, string>()", "put<string, string>(mapNew<string, string>(), %s, %s)" % (self.key(), e("S"))])
 
+    def element(self, t, env, lit=False):
+        """A value for a vector that exists already. A nest could hold that very vector, and a vector in itself never ends."""
+        if t == "VN":
+            return "Nest::Item(%s)" % self.expr("S", env, 1)
+        return self.lit(ELEM[t], env, 1) if lit else self.expr(ELEM[t], env, 1)
+
+    def variant(self, t, e):
+        """A value of an enum with type parameters, with its type arguments or without"""
+        r = self.r
+        if t in ("EL", "ER") and r.random() < 0.15:
+            o = "ER" if t == "EL" else "EL"
+            nm, pay, _ = r.choice(VARIANTS[o])
+            return "flip(%s::%s(%s))" % (GTY[o], nm, e(pay[0]))
+        if t == "NS" and r.random() < 0.15:
+            return "item(%s, %s)" % (e("S"), e("NS"))
+        nm, pay, names = r.choice(VARIANTS[t])
+        head = GTY[t] if r.random() < 0.3 else GTY[t].split("<")[0]
+        args = [e(q) for q in pay]
+        if names:
+            return "%s::%s { %s }" % (head, nm, ", ".join("%s: %s" % x for x in zip(names, args)))
+        return "%s::%s%s" % (head, nm, "(%s)" % ", ".join(args) if args else "")
+
     def key(self):
         return self.r.choice(['"k%d"' % self.r.randint(0, 5), '"k" + intstr(i % 6)'])
 
@@ -199,7 +264,9 @@ class Gen:
                     "MS": "mapNew<string, string>()", "VA": "vecNew<A>()", "VV": "vecNew<Vec<string>>()",
                     "E": "E::Nil", "D": 'mkD("d" + intstr(i))', "F": 'F { d: mkD("f"), e: E::Leaf("lf" + intstr(i)), ma: mapNew<string, A>() }', "OD": "none<D>()", "VD": "vecNew<D>()",
                     "OA": "none<A>()", "MA": "mapNew<string, A>()", "HS": "setNew<string>()", "DQ": "deqNew<string>()", "RV": 'err<Vec<string>, string>("v" + intstr(i))',
-                    "OO": "none<Option<string>>()", "VO": "vecNew<Option<string>>()"}[t]
+                    "OO": "none<Option<string>>()", "VO": "vecNew<Option<string>>()",
+                    "EL": 'Either::Left("el" + intstr(i))', "ER": 'Either::Right("er" + intstr(i))', "EV": "Either::Left(vecNew<string>())", "NS": "Nest::Empty",
+                    "VN": "vecNew<Nest<string>>()", "OE": "none<Either<string, A>>()", "SL": 'Slot { e: Either::Left("sl"), n: Nest::Item("n" + intstr(i)) }'}[t]
         k = r.random()
         if v and k < 0.35:
             return v
@@ -219,6 +286,8 @@ class Gen:
                 if self.wide:
                     c += {("A", "S"): [x + ".grow()"], ("A", "A"): [x + ".other()"], ("B", "A"): [x + ".first()"], ("B", "VS"): [x + ".all()"],
                           ("VS", "S"): ["joinAll(%s)" % x]}.get((xt, t), [])
+                if xt == "EL" and t in ("S", "ER"):
+                    c.append(x + ".text()" if t == "S" else "flip(%s)" % x)
                 if t == "I":
                     c.append("h%s(%s)" % (xt, x))
             if c:
@@ -282,7 +351,7 @@ class Gen:
             return []
         x, t = r.choice(c)
         et, y = TY[ELEM[t]], self.name("s")
-        gone = r.choice(["%s = remove<%s>(%s, 0);" % (x, et, x), "set<%s>(%s, 0, %s);" % (et, x, self.lit(ELEM[t], env, 1)), "%s = %s;" % (x, self.lit(t, env, 1)),
+        gone = r.choice(["%s = remove<%s>(%s, 0);" % (x, et, x), "set<%s>(%s, 0, %s);" % (et, x, self.element(t, env, True)), "%s = %s;" % (x, self.lit(t, env, 1)),
                          "let _ = pop<%s>(%s);" % (et, x)])
         return ["%sif (veclen<%s>(%s) > 0) {" % (p, et, x), "%s    let %s = get<%s>(%s, 0);" % (p, y, et, x), "%s    %s" % (p, gone),
                 "%s    acc = (acc * 7 + h%s(%s)) %% 1000003;" % (p, ELEM[t], y), p + "}"]
@@ -330,7 +399,7 @@ class Gen:
             k = 0.8 if depth > 1 and r.random() < 0.5 else 0.83
         if k < 0.24:
             t, m, x = r.choice(self.own), r.random() < 0.6, self.name("v")
-            s = "%slet %s%s = %s;" % (p, "mut " if m else "", x, self.expr(t, env, 2))
+            s = "%slet %s%s%s = %s;" % (p, "mut " if m else "", x, ": " + TY[t] if t in GTY else "", self.expr(t, env, 2))
             env[x] = (t, m)
             return [s]
         if k < 0.36:
@@ -345,9 +414,14 @@ class Gen:
                 et = TY[ELEM[t]]
                 q = r.random()
                 if q < 0.7:
-                    return ["%s%s = push<%s>(%s, %s);" % (p, x, et, x, self.expr(ELEM[t], env, 1))]
+                    return ["%s%s = push<%s>(%s, %s);" % (p, x, et, x, self.element(t, env))]
                 if q < 0.8:
-                    return ["%sif (veclen<%s>(%s) > 0) { set<%s>(%s, 0, %s); }" % (p, et, x, et, x, self.expr(ELEM[t], env, 1))]
+                    e = self.element(t, env)
+                    if re.search(r"\bf\d+\(", e):
+                        # the called function may empty the vector (or another name of it): the length is asked after the call
+                        y = self.name("w")
+                        return ["%slet %s = %s;" % (p, y, e), "%sif (veclen<%s>(%s) > 0) { set<%s>(%s, 0, %s); }" % (p, et, x, et, x, y)]
+                    return ["%sif (veclen<%s>(%s) > 0) { set<%s>(%s, 0, %s); }" % (p, et, x, et, x, e)]
                 if q < 0.9:
                     return ["%sif (veclen<%s>(%s) > 0) { %s = remove<%s>(%s, 0); }" % (p, et, x, x, et, x)]
                 y = self.name("w")
@@ -373,7 +447,7 @@ class Gen:
             if c:
                 x, t = r.choice(c)
                 if t in ELEM and r.random() < 0.5:
-                    return ["%s%s = push<%s>(%s, %s);" % (p, x, TY[ELEM[t]], x, self.expr(ELEM[t], env, 1))]
+                    return ["%s%s = push<%s>(%s, %s);" % (p, x, TY[ELEM[t]], x, self.element(t, env))]
                 return ["%s%s = %s;" % (p, x, self.expr(t, env, 1))]
         if k < 0.70 and depth > 0:
             s = ["%sif (%s) {" % (p, self.cond(env))] + self.block(env, depth - 1, loop, ret, ind + 1, r.randint(1, 3))
@@ -386,6 +460,15 @@ class Gen:
             e2[q] = ("I", False)
             return ["%sfor (let mut %s = 0; %s < %d; %s = %s + 1) {" % (p, q, q, r.randint(2, 3), q, q)] + self.block(e2, depth - 1, loop + 1, ret, ind + 1, r.randint(1, 4)) + [p + "}"]
         if k < 0.82 and depth > 0:
+            x = r.choice([v for v, (t, _) in env.items() if t in VARIANTS] or [None]) if self.generic else None
+            if x and r.random() < 0.7:
+                s = ["%smatch %s {" % (p, x)]
+                for nm, pay, names in VARIANTS[env[x][0]]:
+                    ys, e2 = [self.name("y") for _ in pay], dict(env)
+                    e2.update({y: (q, False) for y, q in zip(ys, pay)})
+                    pat = " { %s }" % ", ".join("%s: %s" % q for q in zip(names, ys)) if names else "(%s)" % ", ".join(ys) if ys else ""
+                    s += ["%s    %s::%s%s => {" % (p, GTY[env[x][0]].split("<")[0], nm, pat)] + self.block(e2, depth - 1, loop, ret, ind + 2, 2) + [p + "    },"]
+                return s + [p + "}"]
             x = self.pick(env, "E")
             if x and r.random() < 0.5:
                 y, z, w = self.name("y"), self.name("y"), self.name("y")
@@ -440,7 +523,7 @@ class Gen:
             s = ["func run_%s(i: int) -> int {" % nm, "    let mut h = 0;"]
             save, self.funcs = self.funcs, []
             for j, t in enumerate(ps):
-                s.append("    let a%d = %s;" % (j, self.expr(t, {"i": ("I", False)}, 2)))
+                s.append("    let a%d%s = %s;" % (j, ": " + TY[t] if t in GTY else "", self.expr(t, {"i": ("I", False)}, 2)))
             self.funcs = save
             s.append("    let x = %s(%s);" % (nm, ", ".join(["i"] + ["a%d" % j for j in range(len(ps))])))
             s.append("    h = h%s(x);" % ret)
@@ -454,7 +537,7 @@ class Gen:
     left = activeAllocations() - base;
     outln("%s " + intstr(t));
     outln("#%s " + intstr(left));""" % (nm, nm, nm, nm))
-        return HEAD + "\n".join(out) + "\n\nfunc main() -> int {\n    let mut t = 0;\n    let mut base = 0;\n    let mut left = 0;\n    CELL = alloc(16, 8);\n    writei64(CELL, 0, 0);\n    writei64(CELL, 8, 0);\n" + "\n".join(calls) + "\n    outln(\"#drops \" + intstr(readi64(CELL, 8) - readi64(CELL, 0)));\n    outln(\"end\");\n    return 0;\n}\n"
+        return HEAD + (GENERIC if self.generic else "") + "\n".join(out) + "\n\nfunc main() -> int {\n    let mut t = 0;\n    let mut base = 0;\n    let mut left = 0;\n    CELL = alloc(16, 8);\n    writei64(CELL, 0, 0);\n    writei64(CELL, 8, 0);\n" + "\n".join(calls) + "\n    outln(\"#drops \" + intstr(readi64(CELL, 8) - readi64(CELL, 0)));\n    outln(\"end\");\n    return 0;\n}\n"
 
 
 FIELD_NAMES = ["a", "n", "v", "k", "s", "m", "b", "o", "name", "kids", "d", "e", "ma", "id", "value", "error"]

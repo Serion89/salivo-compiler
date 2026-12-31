@@ -1,0 +1,192 @@
+module runtime.clibcalloc;
+// SPDX-License-Identifier: Apache-2.0
+
+// malloc for the C programs that salivocc links, and errno. (std/runtime/alloc.sal is the allocator of Salivo's runtime: a
+// 48-byte header, meant for Salivo's own bookkeeping. salivo_clibc_malloc in clibc.sal uses it.)
+//
+// Every block has an 8-byte header in front that holds its class. A block is 16 * k + 8 bytes long, header included, and
+// starts 8 bytes past a multiple of 16, so the memory of the caller is aligned to 16. Classes 1 to 64 are 16 * class - 8
+// bytes for the caller; above 1,016 there are four classes for each power of two, up to 64 MB. Free blocks wait in a list
+// for their class, one set of lists for each thread, so nothing locks: a block goes to the lists of the thread that frees it.
+// Small blocks are cut from chunks and never go back to the system. Blocks above 128 KB have a mapping of their own, which
+// goes back unless less than 64 MB wait in the lists.
+
+// +0 list heads (one word for each class, 160 are enough), +1280 where the chunk goes on, +1288 its end, +1296 the size of
+// the next one, +1304 bytes of large blocks in the lists
+threadlocal let mut salivo_libc_heap: [int; 168];
+
+/// The low half of a C int argument with its sign
+func salivo_libc_i32(x: int) -> int { return (x << 32) >> 32; }
+
+pub func salivo_libc_set_errno(e: int) { salivo_clibc_os_set_errno(e); }
+
+/// Position of the highest bit of x > 0
+func salivo_libc_top(x: int) -> int {
+    let mut v = x;
+    let mut n = 0;
+    if (v >= 4294967296) { v = v >> 32; n = 32; }
+    if (v >= 65536) { v = v >> 16; n = n + 16; }
+    if (v >= 256) { v = v >> 8; n = n + 8; }
+    if (v >= 16) { v = v >> 4; n = n + 4; }
+    if (v >= 4) { v = v >> 2; n = n + 2; }
+    if (v >= 2) { n = n + 1; }
+    return n;
+}
+
+/// The class of a block for n bytes, n above 1,016 and at most 64 MB. Class 65 + 4 * j + q has room for
+/// (5 + q) * 2^(8 + j) - 8 bytes
+func salivo_libc_class(n: int) -> int {
+    let m = n + 7;
+    let t = salivo_libc_top(m);
+    return 65 + 4 * (t - 10) + ((m >> (t - 2)) & 3);
+}
+/// The bytes for the caller in a block of class c
+func salivo_libc_room(c: int) -> int {
+    if (c <= 64) { return c * 16 - 8; }
+    let k = c - 65;
+    return ((5 + (k & 3)) << (8 + (k >> 2))) - 8;
+}
+
+/// A block of a class whose list is empty
+func salivo_libc_fresh(c: int) -> int {
+    let h = salivo_libc_heap;
+    let size = salivo_libc_room(c) + 8;
+    if (size > 131072) {
+        // the header lies 16 bytes into the mapping, at 8 the caller's part starts
+        let p = salivo_libc_os_map(size + 16);
+        if (p == 0) { return 0; }
+        rtmemwritei64(p, 8, c);
+        return p + 16;
+    }
+    let mut at = rtmemreadi64(h, 1280);
+    let end = rtmemreadi64(h, 1288);
+    if (at + size > end) {
+        // what is left of the chunk: blocks for the lists
+        while (end - at >= 16) {
+            let mut k = (end - at) >> 4;
+            if (k > 64) { k = 64; }
+            rtmemwritei64(at, 0, k);
+            rtmemwritei64(at, 8, rtmemreadi64(h, k * 8));
+            rtmemwritei64(h, k * 8, at + 8);
+            at = at + k * 16;
+        }
+        let mut chunk = rtmemreadi64(h, 1296);
+        if (chunk == 0) { chunk = 65536; }
+        while (chunk < size + 16) { chunk = chunk * 2; }
+        at = salivo_libc_os_map(chunk);
+        if (at == 0) { rtmemwritei64(h, 1280, 0); rtmemwritei64(h, 1288, 0); return 0; }
+        rtmemwritei64(h, 1288, at + chunk - 8);
+        if (chunk < 1048576) { chunk = chunk * 2; }
+        rtmemwritei64(h, 1296, chunk);
+        at = at + 8;
+    }
+    rtmemwritei64(h, 1280, at + size);
+    rtmemwritei64(at, 0, c);
+    return at + 8;
+}
+
+/// A block above 64 MB: class 0, and the length of the mapping in front of the header
+func salivo_libc_huge(n: int) -> int {
+    if (n < 0 || n > 9223372036854710272) { return 0; }
+    let size = (n + 16 + 65535) & (0 - 65536);
+    let p = salivo_libc_os_map(size);
+    if (p == 0) { return 0; }
+    rtmemwritei64(p, 0, size);
+    rtmemwritei64(p, 8, 0);
+    return p + 16;
+}
+
+/// Everything but a small block from a list. n is a size_t: above 2^63 it is negative here
+func salivo_libc_malloc_slow(n: int) -> int {
+    let mut p = 0;
+    if (n < 0 || n > 67108856) { p = salivo_libc_huge(n); }
+    else {
+        let mut c = (n + 23) >> 4;
+        if (n > 1016) { c = salivo_libc_class(n); }
+        let h = salivo_libc_heap;
+        p = rtmemreadi64(h, c * 8);
+        if (p != 0) {
+            rtmemwritei64(h, c * 8, rtmemreadi64(p, 0));
+            let size = salivo_libc_room(c) + 8;
+            if (size > 131072) { rtmemwritei64(h, 1304, rtmemreadi64(h, 1304) - size); }
+            return p;
+        }
+        p = salivo_libc_fresh(c);
+    }
+    if (p == 0) { salivo_libc_set_errno(12); }
+    return p;
+}
+
+pub func salivo_libc_malloc(n: int) -> int {
+    if (n >= 0 && n <= 1016) {
+        let list = salivo_libc_heap + (((n + 23) >> 4) << 3);
+        let p = rtmemreadi64(list, 0);
+        if (p != 0) {
+            rtmemwritei64(list, 0, rtmemreadi64(p, 0));
+            return p;
+        }
+    }
+    return salivo_libc_malloc_slow(n);
+}
+
+func salivo_libc_free_slow(p: int, c: int) {
+    if (c == 0) { salivo_libc_os_unmap(p - 16, rtmemreadi64(p, 0 - 16)); return; }
+    let h = salivo_libc_heap;
+    let size = salivo_libc_room(c) + 8;
+    if (size > 131072) {
+        let wait = rtmemreadi64(h, 1304) + size;
+        if (wait > 67108864) { salivo_libc_os_unmap(p - 16, size + 16); return; }
+        rtmemwritei64(h, 1304, wait);
+    }
+    rtmemwritei64(p, 0, rtmemreadi64(h, c * 8));
+    rtmemwritei64(h, c * 8, p);
+}
+
+pub func salivo_libc_free(p: int) {
+    if (p == 0) { return; }
+    let c = rtmemreadi64(p, 0 - 8);
+    if (c >= 1 && c <= 64) {
+        let list = salivo_libc_heap + (c << 3);
+        rtmemwritei64(p, 0, rtmemreadi64(list, 0));
+        rtmemwritei64(list, 0, p);
+        return;
+    }
+    salivo_libc_free_slow(p, c);
+}
+
+/// The bytes that a block has for its owner
+func salivo_libc_has(p: int) -> int {
+    let c = rtmemreadi64(p, 0 - 8);
+    if (c == 0) { return rtmemreadi64(p, 0 - 16) - 16; }
+    return salivo_libc_room(c);
+}
+
+pub func salivo_libc_realloc(p: int, n: int) -> int {
+    if (p == 0) { return salivo_libc_malloc(n); }
+    if (n == 0) { salivo_libc_free(p); return 0; }
+    let has = salivo_libc_has(p);
+    // it stays where it is unless it would leave more than half of a larger block unused
+    if (n > 0 && n <= has && (has <= 1024 || n > has >> 1)) { return p; }
+    let q = salivo_libc_malloc(n);
+    if (q == 0) { return 0; }
+    let mut keep = has;
+    if (n > 0 && n < has) { keep = n; }
+    salivo_libc_x_memcpy(q, p, keep);
+    salivo_libc_free(p);
+    return q;
+}
+
+extern "c" func salivo_libc_x_memcpy(to: int, from: int, n: int) -> int = "salivo_c_memcpy";
+extern "c" func salivo_libc_x_memset(to: int, c: i32, n: int) -> int = "salivo_c_memset";
+
+pub func salivo_libc_calloc(count: int, size: int) -> int {
+    let mut n = count * size;
+    // count and size below 2^31 cannot overflow
+    if (((count | size) >> 31) != 0 && count != 0) {
+        if (count < 0 || size < 0 || n < 0 || n / count != size) { salivo_libc_set_errno(12); return 0; }
+    }
+    let p = salivo_libc_malloc(n);
+    // a block with a mapping of its own that is new is zero already, but one from a list is not
+    if (p != 0 && n <= 67108856) { salivo_libc_x_memset(p, 0, n); }
+    return p;
+}

@@ -23,6 +23,8 @@ import os
 import subprocess
 import sys
 
+import sandbox
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(HERE)))
 sys.path.insert(0, HERE)
@@ -74,9 +76,7 @@ def read(path):
 def main():
     args = [a for a in sys.argv[1:] if not a.startswith("--")]
     if "--no-build" not in sys.argv:
-        b = run(["sf", "build", "compiler/custom_backend_test", "--compiler", "rust"], cwd=ROOT, timeout=600)
-        if b[0] != 0:
-            sys.exit("sandbox build failed:\n" + b[1] + b[2])
+        sandbox.build()
     files = args or sorted(glob.glob(os.path.join(ROOT, "tests", "*.sal")) + glob.glob(os.path.join(ROOT, "tests", "integration", "*.sal")))
     os.makedirs(WORK, exist_ok=True)
     counts = {}

@@ -26,7 +26,7 @@ OUT = os.path.join(ROOT, "build", "runtime_feat")
 os.makedirs(OUT, exist_ok=True)
 windows = os.name == "nt"
 
-POSITIVE = ["owner_literals", "value_calls", "view_lives", "lea_args", "absent_payload", "global_store", "modules", "decl_order", "void_ok", "global_types", "nested_set", "type_names", "builtin_names", "runtime_names", "borrow_copy", "borrow_view", "local_names", "first_value", "env_own", "second_name", "owner_names", "text_strings", "text_types", "text_of", "number_of", "match_patterns", "library_names", "function_names", "std_edges", "enum_nested", "payload_types", "math_accuracy", "own_std_names", "bool_compare", "map_text_value", "loop_first", "shared_binding", "member_types", "string_free", "u3_misc", "rtstr_diff", "rtstr_dead", "alloc_diff", "cfile_diff", "task_diff", "thread_diff", "aio_diff", "http_diff", "fnvalue_scope", "str_leak", "db_diff", "db_leak", "db_stress", "wrap", "atomic", "tls", "os_layer", "net", "mem", "fmt", "fs", "fs_durable", "fs_unicode", "fs_long", "env", "process", "sysinfo", "ident", "time", "sync", "compress", "crypto", "rsa", "shims", "immut_ok", "edge_a", "edge_b", "edge_c", "text_scale", "fs_copymode", "fs_dirread", "fs_kind", "fs_clean", "io_stdout"] + (["extern_win", "callback", "gfx", "gfx_diff", "gfx_f32"] if windows else ["extern_posix", "read_proc"])
+POSITIVE = ["owner_literals", "value_calls", "view_lives", "lea_args", "absent_payload", "global_store", "modules", "decl_order", "void_ok", "global_types", "nested_set", "type_names", "builtin_names", "runtime_names", "borrow_copy", "borrow_view", "local_names", "first_value", "env_own", "second_name", "param_values", "code_after_return", "field_from_call", "owner_names", "text_strings", "text_types", "text_of", "number_of", "enum_type_params", "none_types", "match_patterns", "library_names", "function_names", "std_edges", "enum_nested", "payload_types", "math_accuracy", "own_std_names", "total_ranges", "bool_compare", "shared_read", "map_text_value", "loop_first", "shared_binding", "member_types", "string_free", "u3_misc", "rtstr_diff", "rtstr_dead", "alloc_diff", "cfile_diff", "task_diff", "thread_diff", "aio_diff", "http_diff", "fnvalue_scope", "str_leak", "db_diff", "db_leak", "db_stress", "wrap", "atomic", "tls", "os_layer", "net", "mem", "fmt", "fs", "fs_durable", "fs_unicode", "fs_long", "env", "process", "sysinfo", "ident", "time", "sync", "compress", "crypto", "rsa", "shims", "immut_ok", "edge_a", "edge_b", "edge_c", "text_scale", "fs_copymode", "fs_dirread", "fs_kind", "fs_clean", "io_stdout", "clibc_diff"] + (["extern_win", "callback", "gfx", "gfx_diff", "gfx_f32"] if windows else ["extern_posix", "read_proc"])
 # name: (SALIVO_OVERFLOW_CHECKS on, text the output must contain)
 TRAPS = {
     "wrap_checked": (True, ""),
@@ -48,17 +48,9 @@ NEGATIVE = {
     "neg_extern_user": "only allowed in runtime and std modules",
     "neg_threadlocal_user": "only allowed in runtime and std modules",
     "neg_import_runtime": "runtime modules cannot be imported",
+    "neg_keyword_name": "'in' is a keyword and cannot be the name of a variable",
     "neg_immutable_let": "'x' is reassigned here but declared immutable: declare it 'let mut x'",
     "neg_local_names": "'string' is reassigned here but declared immutable: declare it 'let mut string' (declared on line 5)",
-    "neg_set_value": "'set' returns nothing: its result cannot be used as a value",
-    "neg_type_call": "'float' is a type, not a function: write x:float to convert a value",
-    "neg_generic_enum": "enum 'Either' has type parameters: the types of its payloads are not known in match arms",
-    "neg_shadowed_std": "argument count mismatch for function 'round': expected 2, found 1",
-    "neg_field_write": "a field of 'p' is assigned here but 'p' is declared immutable",
-    "neg_missing_field": "struct literal 'Pair' is missing field 'b'",
-    "neg_dup_variant": "duplicate variant 'Red' in enum 'Color'",
-    "neg_recursive_instantiation": "recursive instantiation never terminates",
-    "neg_keyword_name": "'in' is a keyword and cannot be the name of a variable",
     "neg_view_new_text": "a StrSlice shows a text that is stored somewhere else",
     "neg_view_local": "SEM080",
     "neg_view_option": "SEM080",
@@ -134,6 +126,16 @@ NEGATIVE = {
     "neg_try_place": "'?' cannot stand here",
     "neg_type_arguments": "'Vec' takes one type argument, found 'Vec<int,string>'",
     "neg_method": "unknown method 'nope'",
+    "neg_set_value": "'set' returns nothing: its result cannot be used as a value",
+    "neg_type_call": "'float' is a type, not a function: write x:float to convert a value",
+    "neg_generic_enum": "SYN031: the type arguments of 'Either' cannot be told here: write 'Either<L, R>::Right'",
+    "neg_generic_enum_payload": "expected int, found string",
+    "neg_type_argument_count": "SYN032: 'Box' takes 1 type argument, found 2",
+    "neg_shadowed_std": "argument count mismatch for function 'round': expected 2, found 1",
+    "neg_field_write": "a field of 'p' is assigned here but 'p' is declared immutable",
+    "neg_missing_field": "struct literal 'Pair' is missing field 'b'",
+    "neg_dup_variant": "duplicate variant 'Red' in enum 'Color'",
+    "neg_recursive_instantiation": "recursive instantiation never terminates",
 }
 
 
@@ -249,6 +251,14 @@ for backend in backends:
     check("own_trace [%s] lines" % backend, sorted(got) == sorted(want), "\n".join(["missing: " + x for x in want if x not in got] + ["not expected: " + x for x in got if x not in want]))
     check("own_trace [%s] same code, silent without it, one function" % backend, ir == ir_traced and "own: " not in plain and
           [x for x in one.splitlines() if x.startswith("own: ")] == [x for x in got if ") leaks: " in x], plain[-300:] + one[-900:])
+
+# total func: the lines of neg_total_ranges.sal marked with BAD are refused, and no others
+if not names or "neg_total_ranges" in names:
+    exe, rc, log = compile_one("neg_total_ranges", "llvm", False)
+    source = open(os.path.join(HERE, "neg_total_ranges.sal"), encoding="utf-8").read().splitlines()
+    want = {n for n, text in enumerate(source, 1) if "// BAD" in text}
+    got = {int(x.split("(line ")[1].split(",")[0]) for x in log.splitlines() if "SEM085" in x and "(line " in x}
+    check("neg_total_ranges", rc != 0 and got == want, "accepted: %s, refused: %s" % (sorted(want - got), sorted(got - want)))
 
 print("FAILED: %d" % fails if fails else "ALL PASSED")
 sys.exit(1 if fails else 0)

@@ -14,6 +14,8 @@ import subprocess
 import sys
 import tempfile
 
+import sandbox
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(HERE)))
 CLANG = r"C:\Program Files\LLVM\bin\clang.exe" if os.name == "nt" else "clang"
@@ -22,9 +24,7 @@ TARGETS = {"x64": ("x86_64-linux-gnu", ".intel_syntax noprefix\n", []),
 
 
 def salivo_output(isa):
-    b = subprocess.run(["sf", "build", "compiler/custom_backend_test", "--compiler", "rust"], cwd=ROOT, capture_output=True, text=True)
-    if b.returncode != 0:
-        sys.exit("sandbox build failed:\n" + b.stdout + b.stderr)
+    sandbox.build()
     exe = os.path.join(ROOT, "build", "custom_backend_test" + (".exe" if os.name == "nt" else ""))
     out = subprocess.run([exe, f"enc-{isa}"], capture_output=True, text=True)
     if out.returncode != 0:

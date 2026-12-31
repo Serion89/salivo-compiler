@@ -32,7 +32,7 @@ func start(text: string, name: string) -> Result<int, string> {
 
 ## What is in this repository
 
-This is the Salivo compiler, version 1.2.33. Kiln ships in every installer: Windows x64, Linux x86-64 and arm64, and macOS Apple Silicon. The installers are in the [SDK repository](https://github.com/Serion89/Salivo).
+This is the Salivo compiler, version 1.3.34. Kiln ships in every installer: Windows x64, Linux x86-64 and arm64, and macOS Apple Silicon. The installers are in the [SDK repository](https://github.com/Serion89/Salivo).
 
 The production compiler (Stage 3) is written in Salivo and compiles itself; every change is checked by a bootstrap that must rebuild the compiler bit for bit. It has two backends: **LLVM**, and **Kiln**, our own code generator with our own PE, ELF and Mach-O linkers, which needs no LLVM at all. The command-line tools that ship (`sf`, `spm`, `salivofmt`, `salivolint`, `salivo-lsp`, `salivodoc`) are written in Salivo too, in `tools/`. The repository also holds their older Rust versions, which developers use to run the bootstrap and to compare results, the standard library (web, database, UI, desktop and game modules among them), the tests, the benchmarks and the VS Code extension.
 
@@ -85,21 +85,20 @@ Kiln checks its own output (`kiln_check.sal`, `lir_verify.sal`) and can write a 
 | macOS x86-64 (Intel) | yes | no |
 | wasm32 (`--target wasm32`) | yes (needs clang and `wasm-ld`) | no, planned |
 
-## What is new in 1.2.33
+## What is new in 1.3.34
 
-**This release fixes memory faults and wrong results of 1.2.32. Please update.**
+**This release fixes a memory fault of 1.2.33 and closes several leaks. Please update.**
 
-- **Memory faults fixed:** a vector, map or struct could be destroyed while the program still used it, for example after `b = a;`, after a second name in a block, or when a field was given to a variable of the same name. Several leaks are closed, too.
-- **A `StrSlice` could show a text that was already destroyed.** Such programs work now or are refused with the line.
-- **Functions passed as values** (`filterVec`, `countVec`, `spawnwith`, ...) gave wrong results for `bool`, `byte`, `char` and `float`.
-- **Mistakes that were built and ran wrong are errors now, with the line:** statements outside a function, a missing comma or bracket, a `match` that leaves out a case, a value of another type for a parameter, a field, a global or a container, `==` on structs (it compared addresses), and a variable read after its block or before it has a value.
-- **A program that was wrong without a message may be refused now.** The message says what to change.
-- **Conversions:** `x:int`, `x:float` and `x:str` work for numbers, chars, enum values and texts. Some of them crashed.
-- **Library:** `regex`, `toml`, `ini`, `base64`, dates and some functions of `math` give correct results in cases where they did not. TOML is read strictly as version 1.0.
-- **`salivofmt` and Format Document could delete code.** The formatter is new: it keeps every word and comment.
-- **`salivolint`, `salivodoc` and the editor** accept all valid programs.
-- **Linux and macOS:** writing to a connection that the other side has closed no longer ends the program without a message.
-- **Windows:** `sf` finds its compiler when it is started from `cmd.exe` or from another program.
+- **Memory fault fixed:** swapping text parameters (`let mut z = b; b = v; v = z; z = b;`) could read freed memory.
+- **Leaks closed:** a struct given to a parameter, a map stored twice in the same field, and a field that gets its own value back from a function.
+- **Enums with type parameters can hold values:** `enum Either<L, R> { Left(L), Right(R) }`, also recursive ones such as `Tree<T>`.
+- **`[policy]` in `salivo.toml`:** `deny = ["net", "process"]` refuses every build of a program that can reach one of these, and shows the calls that lead there.
+- **`spm audit --caps`** lists what each dependency can reach in the operating system. With `--accept-caps` the list is saved, and a later `spm audit` fails when a dependency gains something.
+- **`sf check --strict`** also runs `salivolint` and treats its warnings as errors.
+- **`total func`** accepts vector reads, loops and divisions that a check before them makes safe.
+- **Faster:** a struct that is only read from a vector, deque or map is no longer copied. The compiler builds itself with 18% less CPU time. On Windows, `env()` is about 50 times faster.
+- **Linux and macOS:** sending to a closed connection returns an error in `salivo.std.net` and in the database clients; it could end the program. `spm` writes secret keys and login tokens to files that only their owner can read from the start.
+- **A program with a wrong number of type arguments is refused now,** for example `Box<int, string>` for `struct Box<T>`.
 - All fixes: [CHANGELOG.md](CHANGELOG.md).
 
 ## Building from source

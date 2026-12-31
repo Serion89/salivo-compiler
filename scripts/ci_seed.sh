@@ -11,14 +11,14 @@
 # After a release, set SEED_VERSION and the four checksums (SHA256SUMS.txt of that release). An older seed fails as
 # soon as compiler/stage3 or std uses a language feature that it does not know.
 set -euo pipefail
-SEED_VERSION=1.2.32
+SEED_VERSION=1.2.33
 out=${1:?usage: ci_seed.sh OUT_DIR}
 mkdir -p "$out"; out=$(cd "$out" && pwd)
 case "$(uname -s)-$(uname -m)" in
-    Darwin-arm64) name=salivo-sdk-$SEED_VERSION-macos-arm64.tar.gz; exe=; sha=65658f4d9615e71a2d30be35e1837f249e3838fcfd8ade1e3aeb153f9923abbc ;;
-    Linux-x86_64) name=salivo-sdk-$SEED_VERSION-linux-x64.tar.gz; exe=; sha=2f55116d3dbd46a206140d4ccacf873a2d91dc4bb00f0733977105445e20f328 ;;
-    Linux-aarch64) name=salivo-sdk-$SEED_VERSION-linux-arm64.tar.gz; exe=; sha=75062f46c6c89266d17000d02349177a1abb24bdaff565160e8a234610b53f3d ;;
-    MINGW*|MSYS*) name=salivo-sdk-$SEED_VERSION-windows-x64.zip; exe=.exe; sha=211f6fba62839ecdc4247ddaa197ecc817bf4dcb0f9937850dfb2d0264493e77 ;;
+    Darwin-arm64) name=salivo-sdk-$SEED_VERSION-macos-arm64.tar.gz; exe=; sha=af37526ef653675b3bf2fddbf1e27249cb030d3503dbe390739c41ef6798c86c ;;
+    Linux-x86_64) name=salivo-sdk-$SEED_VERSION-linux-x64.tar.gz; exe=; sha=e52e6bfb2241213a5b21cfb1113a1acdba6d76f902d29bc6027fc1bdaed57b9d ;;
+    Linux-aarch64) name=salivo-sdk-$SEED_VERSION-linux-arm64.tar.gz; exe=; sha=21a275384d28fa01cc690f2f96897a0417dfa052a146bf57628738db4a86857d ;;
+    MINGW*|MSYS*) name=salivo-sdk-$SEED_VERSION-windows-x64.zip; exe=.exe; sha=688669d206d8acb28c6a0cd63798caad86f95091aab4d709da51af393ecdfb02 ;;
     *) echo "ci_seed: no released SDK for $(uname -s) $(uname -m)" >&2; exit 1 ;;
 esac
 native() { if command -v cygpath >/dev/null 2>&1; then cygpath -m "$1"; else printf '%s' "$1"; fi; }

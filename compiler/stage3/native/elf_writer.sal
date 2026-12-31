@@ -11,7 +11,7 @@ module compiler.stage3.native.elf_writer;
 // compile unit and a subprogram per function), .debug_line and .debug_ranges.
 
 ><compiler.stage3.native.rawvec::{rvNew, rvLen, rvGet, rvSet, rvPush, rvFree, rvFilled};
-><compiler.stage3.native.lir::{LirModule, lirNumSyms, lirSymName, lirNumFuncs, lirFunc, lirFuncSym, lirFlags, lirDeclLine, lirLineFile, lirLineNo, lirNumDebugFiles, lirDebugFile, mget, mlen, M_GSYM, M_GKIND, M_GALIGN, M_GOFF, M_GLEN, M_GDATA, M_GFLAGS, M_RGLOB, M_ROFF, M_RSYM, M_RADD, G_DATA, G_RODATA, G_BSS, G_TLS, FN_EXPORT};
+><compiler.stage3.native.lir::{M_KEEP, LirModule, lirNumSyms, lirSymName, lirNumFuncs, lirFunc, lirFuncSym, lirFlags, lirDeclLine, lirLineFile, lirLineNo, lirNumDebugFiles, lirDebugFile, mget, mlen, M_GSYM, M_GKIND, M_GALIGN, M_GOFF, M_GLEN, M_GDATA, M_GFLAGS, M_RGLOB, M_ROFF, M_RSYM, M_RADD, G_DATA, G_RODATA, G_BSS, G_TLS, FN_EXPORT};
 ><compiler.stage3.native.sys::{nsAllocZero, nsDealloc, nsWrite8, nsFileOpen, nsFileOk, nsFileWrite, nsFileClose};
 ><compiler.stage3.native.isel_a64::{AI_CODE, AI_RPOS, AI_RSYM, AI_RTYPE, AI_FOFF, AI_ABS64, AI_TPREL_HI12, AI_TPREL_LO12, AI_LPOS, AI_LLINE, AI_LFUN, AI_EPI, AI_SAVE};
 ><compiler.stage3.native.isel_x64::{XI_FUNW, XI_SAVE};
@@ -101,9 +101,39 @@ func ewCie(b: int, x64: bool) {
     ewSet32(b, 0, rvLen(b) - 4);
 }
 
+/// The epilogue in front of the ret at offset e, in a function without a frame pointer: `add rsp, frame`, then the pops of the
+/// registers in mask, highest first. Behind each of them the CFA is that much nearer to rsp, and the register is itself again.
+/// `at` is how far the table has come; the result is where it is then (past the ret, where the body goes on).
+func ewEpiNoFp(b: int, mask: int, frame: int, at: int, e: int) -> int {
+    let mut n = 0;
+    let mut bytes = 0;
+    for (let mut r = 0; r < 16; r = r + 1) {
+        if ((mask / (1 << r)) % 2 == 1) {
+            n = n + 1;
+            bytes = bytes + 1;
+            if (r >= 8) { bytes = bytes + 1; }
+        }
+    }
+    if (n == 0 && frame == 0) { return at; }
+    ewAdvance(b, e - bytes - at);
+    rvPush(b, 10);                              // remember_state
+    if (frame != 0) { rvPush(b, 14); ewULeb(b, 8 + 8 * n); }    // def_cfa_offset
+    for (let mut r = 15; r >= 0; r = r - 1) {
+        if ((mask / (1 << r)) % 2 == 1) {
+            if (r >= 8) { ewAdvance(b, 2); } else { ewAdvance(b, 1); }
+            n = n - 1;
+            rvPush(b, 14); ewULeb(b, 8 + 8 * n);
+            if (r == 5) { rvPush(b, 198); } else { rvPush(b, 192 + r); }    // restore (DWARF rbp 6, rbx 3, r12-r15 12-15)
+        }
+    }
+    ewAdvance(b, 1);                            // past ret
+    rvPush(b, 11);                              // restore_state
+    return e + 1;
+}
+
 /// Function f's FDE (the CIE is at offset 0).
 /// x86-64: push rbp; mov rbp, rsp, then the CFA is rbp + 16; after each epilogue's pop rbp the
-/// CFA is rsp + 8 until its ret. AArch64: stp x29, x30, [sp, #-16]!; mov x29, sp, then the CFA
+/// CFA is rsp + 8 until its ret. Without a frame pointer the CFA is an offset from rsp everywhere (ewEpiNoFp). AArch64: stp x29, x30, [sp, #-16]!; mov x29, sp, then the CFA
 /// is x29 + 16; after each epilogue's ldp it is sp until its ret. The pc_begin field takes a
 /// PC-relative relocation (returned through rpos/rsym/rtype/radd) against the function.
 func ewEhFrame(b: int, x64: bool, s: int, f: int, start: int, size: int, sym: int, rpos: int, rsym: int, rtype: int, radd: int) {
@@ -122,11 +152,15 @@ func ewEhFrame(b: int, x64: bool, s: int, f: int, start: int, size: int, sym: in
         let funw = rvGet(s, XI_FUNW);
         let pushEnd = rvGet(funw, 4 * f);
         let movEnd = rvGet(funw, 4 * f + 1);
-        ewAdvance(b, pushEnd);
-        rvPush(b, 14); rvPush(b, 16);                   // def_cfa_offset 16
-        rvPush(b, 134); rvPush(b, 2);                   // offset rbp, cfa - 16
-        ewAdvance(b, movEnd - pushEnd);
-        rvPush(b, 13); rvPush(b, 6);                    // def_cfa_register rbp
+        // no frame pointer: the CFA stays an offset from rsp
+        let fp = movEnd != 0;
+        if (fp) {
+            ewAdvance(b, pushEnd);
+            rvPush(b, 14); rvPush(b, 16);                   // def_cfa_offset 16
+            rvPush(b, 134); rvPush(b, 2);                   // offset rbp, cfa - 16
+            ewAdvance(b, movEnd - pushEnd);
+            rvPush(b, 13); rvPush(b, 6);                    // def_cfa_register rbp
+        }
         at = movEnd;
         // the pushed callee-saved registers: offset r, cfa - 24 - 8k (DWARF rbx 3, r12-r15 12-15)
         let mask = rvGet(rvGet(s, XI_SAVE), f);
@@ -137,9 +171,27 @@ func ewEhFrame(b: int, x64: bool, s: int, f: int, start: int, size: int, sym: in
                 if (r >= 8) { len = 2; }
                 ewAdvance(b, len);
                 at = at + len;
-                rvPush(b, 128 + r); rvPush(b, 3 + k);
+                if (!fp) { rvPush(b, 14); ewULeb(b, 16 + 8 * k); }
+                let mut reg = r;
+                if (r == 5) { reg = 6; }                // rbp
+                if (fp) { rvPush(b, 128 + reg); rvPush(b, 3 + k); } else { rvPush(b, 128 + reg); rvPush(b, 2 + k); }
                 k = k + 1;
             }
+        }
+        let frame = rvGet(funw, 4 * f + 3);
+        if (!fp && frame >= 4096) {
+            // the probe loop: lea r11, [rsp - whole] (8 bytes), then 20 bytes in which only r11 stands still
+            let whole = frame / 4096 * 4096;
+            ewAdvance(b, 8);
+            rvPush(b, 12); rvPush(b, 11); ewULeb(b, 8 + 8 * k + whole);     // def_cfa r11
+            ewAdvance(b, 20);
+            rvPush(b, 12); rvPush(b, 7); ewULeb(b, 8 + 8 * k + whole);      // def_cfa rsp
+            at = at + 28;
+        }
+        if (!fp && frame % 4096 != 0) {
+            ewAdvance(b, rvGet(funw, 4 * f + 2) - at);
+            at = rvGet(funw, 4 * f + 2);
+            rvPush(b, 14); ewULeb(b, 8 + 8 * k + frame);                    // def_cfa_offset
         }
     } else {
         ewAdvance(b, 1);
@@ -173,9 +225,13 @@ func ewEhFrame(b: int, x64: bool, s: int, f: int, start: int, size: int, sym: in
         }
     }
     let epi = rvGet(s, AI_EPI);
+    let mut nofp = false;
+    if (x64) { nofp = rvGet(rvGet(s, XI_FUNW), 4 * f + 1) == 0; }
     for (let mut k = 0; k < rvLen(epi); k = k + 1) {
         let e = rvGet(epi, k) - start;
-        if (e > 0 && e <= size) {
+        if (e > 0 && e <= size && nofp) {
+            at = ewEpiNoFp(b, rvGet(rvGet(s, XI_SAVE), f), rvGet(rvGet(s, XI_FUNW), 4 * f + 3), at, e);
+        } else if (e > 0 && e <= size) {
             let mut unit = 1;
             if (!x64) { unit = 4; }
             ewAdvance(b, (e - at) / unit);
@@ -645,6 +701,10 @@ pub func elfWrite(m: LirModule, s: int, path: string, x64: bool) -> string {
     let symName = ewStr(shstr, ".symtab");
     let strName = ewStr(shstr, ".strtab");
     let shName = ewStr(shstr, ".shstrtab");
+    // an object for other linkers says that it needs no executable stack; without the section GNU ld makes it one
+    let note = mlen(m, M_KEEP) > 0;
+    let mut noteName = 0;
+    if (note) { noteName = ewStr(shstr, ".note.GNU-stack"); }
     let shstrOff = rvLen(out);
     for (let mut i = 0; i < rvLen(shstr); i = i + 1) { rvPush(out, rvGet(shstr, i)); }
 
@@ -709,7 +769,17 @@ pub func elfWrite(m: LirModule, s: int, path: string, x64: bool) -> string {
     ewU(out, 0, 8);
     ewU(out, 1, 8);
     ewU(out, 0, 8);
-    let shnum = symIdx + 3;
+    let mut shnum = symIdx + 3;
+    if (note) {
+        ewU(out, noteName, 4);
+        ewU(out, 1, 4);
+        ewU(out, 0, 16);
+        ewU(out, shoff, 8);
+        ewU(out, 0, 16);
+        ewU(out, 1, 8);
+        ewU(out, 0, 8);
+        shnum = shnum + 1;
+    }
     let mut x = shoff;
     for (let mut i = 0; i < 8; i = i + 1) {
         rvSet(out, shoffAt + i, x % 256);
@@ -717,8 +787,8 @@ pub func elfWrite(m: LirModule, s: int, path: string, x64: bool) -> string {
     }
     rvSet(out, shnumAt, shnum % 256);
     rvSet(out, shnumAt + 1, shnum / 256);
-    rvSet(out, shnumAt + 2, (shnum - 1) % 256);
-    rvSet(out, shnumAt + 3, (shnum - 1) / 256);
+    rvSet(out, shnumAt + 2, (symIdx + 2) % 256);
+    rvSet(out, shnumAt + 3, (symIdx + 2) / 256);
     let err = ewSave(path, out);
     for (let mut k = 0; k < nslot; k = k + 1) {
         rvFree(rvGet(bytes, k));

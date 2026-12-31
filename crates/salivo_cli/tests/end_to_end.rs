@@ -2986,7 +2986,7 @@ func main() -> int { outln("start"); return deep(3); }
 }
 
 /// A program's own use of a denied capability is refused with its call chain, also when it is the very import the
-/// runtime's crash handling uses (_wfopen, _wgetenv, TerminateProcess, GetProcAddress) or comes from a function with the runtime's name.
+/// runtime's crash handling uses (_wfopen, TerminateProcess, GetProcAddress) or comes from a function with the runtime's name.
 #[test]
 #[cfg(windows)]
 fn test_deny_refuses_programs_with_the_capability() {
@@ -3057,7 +3057,7 @@ func main() -> int { let r = childKill(1); outln("done"); return 0; }
 func main() -> int { outln(env("PATH", "none")); return 0; }
 "#,
             "env",
-            "_wgetenv",
+            "GetEnvironmentVariableW",
         ),
         (
             "deny_loads_code",

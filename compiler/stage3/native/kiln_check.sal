@@ -6,10 +6,10 @@ module compiler.stage3.native.kiln_check;
 // instruction of every function, and proves:
 // - Decoding: each byte belongs to an instruction form Kiln emits; anything else is rejected
 //   (including `syscall`, which would bypass the capability check).
-// - Frames: the prologue is `push rbp; mov rbp, rsp`, pushes of callee-saved registers in increasing
-//   order (S bytes), then `sub rsp, N` (or its stack-probe forms); rsp and rbp are written nowhere
-//   else (no other push or pop) except the epilogue `add rsp, N`, the pops in reverse order,
-//   `pop rbp; ret`, so the stack is balanced at every return.
+// - Frames: the prologue is `push rbp; mov rbp, rsp` or, in a function without a frame pointer, nothing, then pushes of
+//   callee-saved registers in increasing order (S bytes), then `sub rsp, N` (or its stack-probe forms, or none: N is 0); rsp
+//   (and rbp where it is the frame pointer) is written nowhere else (no other push or pop) except in the epilogue: `add rsp,
+//   N`, the pops in reverse order, `pop rbp` if it was pushed first, `ret`. So the stack is balanced at every return.
 // - Stack memory: every rbp-relative access lies inside the frame [rbp - S - N, rbp - S) or the incoming
 //   argument area, every rsp-relative access inside [rsp, rsp + N); stack accesses are never indexed.
 // - Control flow: every jump lands on an instruction boundary inside its function; every direct call
@@ -29,7 +29,7 @@ module compiler.stage3.native.kiln_check;
 ><compiler.stage3.native.sys::{nsAllocZero, nsDealloc, nsRead64, nsRead8, nsChr, nsFileOpen, nsFileOk, nsFileSize, nsFileRead, nsFileClose};
 
 /// Result: "" or the first violation; the recomputed stack bounds (-1 Unknown) and access counts.
-pub struct KcOut { err: string, mainStack: int, taskStack: int, functions: int, frameAcc: int, globalAcc: int, tlsAcc: int, ptrAcc: int, mainInsns: int, mainCcalls: int, taskInsns: int, taskCcalls: int, insnWhy: string, loopsOk: int, loopsBad: int, loopsBy: string }
+pub struct KcOut { err: string, mainStack: int, taskStack: int, functions: int, frameAcc: int, globalAcc: int, tlsAcc: int, ptrAcc: int, mainInsns: int, mainCcalls: int, taskInsns: int, taskCcalls: int, mainCpuid: int, taskCpuid: int, insnWhy: string, loopsOk: int, loopsBad: int, loopsBy: string }
 
 func kcU16(a: int, o: int) -> int { return nsRead8(a, o) + nsRead8(a, o + 1) * 256; }
 func kcU32(a: int, o: int) -> int { return kcU16(a, o) + kcU16(a, o + 2) * 65536; }
@@ -299,12 +299,17 @@ func kcSseWidth(rep: int) -> int {
 
 /// Second opcode bytes of the 66 0F xmm, xmm/m128 integer and packed forms Kiln's vector lowering emits:
 /// paddb/w/d/q, psubb/w/d/q, pmullw, pmulhuw, pand, por, pxor, punpcklbw, packuswb, unpcklpd, punpcklqdq,
-/// psubusb, pminub, psadbw.
+/// psubusb, pminub, psadbw, pminsw, pmaxsw, punpcklwd, punpckldq.
 func kcIsPackedOp(o2: int) -> bool {
-    if (o2 == 216 || o2 == 218 || o2 == 246) { return true; }
+    if (o2 == 216 || o2 == 218 || o2 == 246 || o2 == 234 || o2 == 238 || o2 == 97 || o2 == 98) { return true; }
     if (o2 >= 252 && o2 <= 254) { return true; }
     if (o2 >= 248 && o2 <= 251) { return true; }
     return o2 == 212 || o2 == 213 || o2 == 228 || o2 == 244 || o2 == 219 || o2 == 235 || o2 == 239 || o2 == 96 || o2 == 103 || o2 == 20 || o2 == 108;
+}
+
+/// The scalar FMA3 forms (VEX.66.0F38 99 to BF): vf[n]madd and vf[n]msub, 132, 213 and 231, ss (W0) or sd (W1).
+func kcIsFma(map: int, pp: int, o: int) -> bool {
+    return map == 2 && pp == 1 && o >= 153 && o <= 191 && o % 16 >= 9 && o % 2 == 1;
 }
 
 /// Decodes the instruction at code + p (function bytes [0, n)) into d; false on an unknown form.
@@ -371,16 +376,18 @@ func kcDecode(code: int, p: int, n: int, d: int) -> bool {
         }
         vex = true;
     }
-    // EVEX (62 P0 P1 P2): only the 512-bit forms on zmm0-15 that isel emits, unmasked except the one
-    // masked store (opmask in P2's aaa; checked below)
+    // EVEX (62 P0 P1 P2): only the 512-bit forms on zmm0-15 that isel emits, unmasked except the masked
+    // stores and load (opmask in P2's aaa, zeroing in its top bit; checked below)
     let mut evex = false;
     let mut evexW = 0;
     let mut evexK = 0;
+    let mut evexZ = 0;
     if (i == p && i + 4 <= n && nsRead8(code, i) == 98) {
         let p0 = nsRead8(code, i + 1);
         let p1 = nsRead8(code, i + 2);
-        if ((p0 / 4) % 8 != 4 || (p1 / 4) % 2 != 1 || nsRead8(code, i + 3) < 72 || nsRead8(code, i + 3) > 79) { return false; }
-        evexK = nsRead8(code, i + 3) - 72;
+        if ((p0 / 4) % 8 != 4 || (p1 / 4) % 2 != 1 || nsRead8(code, i + 3) % 128 < 72 || nsRead8(code, i + 3) % 128 > 79) { return false; }
+        evexK = nsRead8(code, i + 3) % 128 - 72;
+        evexZ = nsRead8(code, i + 3) / 128;
         rexR = 1 - p0 / 128;
         rexX = 1 - (p0 / 64) % 2;
         rexB = 1 - (p0 / 32) % 2;
@@ -428,6 +435,9 @@ func kcDecode(code: int, p: int, n: int, d: int) -> bool {
         } else if (vexMap == 2 && vexPp == 1 && o == 64) {
             // vpmullq zmm, zmm, zmm/m512 (AVX-512DQ)
             if (evexW != 1) { return false; }
+        } else if (vexMap == 2 && vexPp == 1 && (o == 57 || o == 59 || o == 61 || o == 63)) {
+            // vpminsq vpminuq vpmaxsq vpmaxuq zmm, zmm, zmm/m512
+            if (evexW != 1) { return false; }
         } else if (vexMap == 1 && vexPp == 1 && (o == 113 || o == 114 || o == 115)) {
             // vpsrlw/vpsllw (71 /2 /6, W0); 64-bit lanes: vpsrlq/vpsllq (73 /2 /6) and vpsraq (72 /4), all W1
             if (i >= n || (evexW != 0) != (o != 113)) { return false; }
@@ -457,10 +467,17 @@ func kcDecode(code: int, p: int, n: int, d: int) -> bool {
         } else if (vexMap == 1 && vexPp == 3 && o == 127) {
             // vmovdqu8 m512 {k}, zmm (AVX-512BW): a store under an opmask, memory destination only
             if (vexV != 0 || evexW != 0 || evexK == 0 || i >= n || nsRead8(code, i) >= 192) { return false; }
+        } else if (vexMap == 1 && vexPp == 2 && (o == 127 || o == 111)) {
+            // vmovdqu64 m512 {k}, zmm and vmovdqu64 zmm {k}{z}, m512 (AVX-512F): under an opmask, memory only
+            if (vexV != 0 || evexW != 1 || evexK == 0 || (evexZ == 1) != (o == 111) || i >= n || nsRead8(code, i) >= 192) { return false; }
+        } else if (vexMap == 2 && vexPp == 2 && o == 57) {
+            // vpmovq2m k, zmm (AVX-512DQ)
+            if (vexV != 0 || evexW != 1 || i >= n || nsRead8(code, i) < 192) { return false; }
         } else {
             return false;
         }
-        if (evexK != 0 && !(vexMap == 1 && vexPp == 3 && o == 127)) { return false; }
+        if (evexK != 0 && !(vexMap == 1 && (vexPp == 3 && o == 127 || vexPp == 2 && (o == 127 || o == 111)))) { return false; }
+        if (evexZ != 0 && !(vexMap == 1 && vexPp == 2 && o == 111)) { return false; }
         d8 = width;
     } else if (vex) {
         // AVX/AVX2 forms Kiln's vector lowering emits (vzeroupper; xmm/ymm moves, packed arithmetic,
@@ -469,7 +486,9 @@ func kcDecode(code: int, p: int, n: int, d: int) -> bool {
         regKind = 2;
         rmKind = 2;
         width = 16 + 16 * vexL;
-        if (vexW == 1 && !(vexMap == 2 && vexPp == 3 && o == 246) && !(vexMap == 1 && vexPp == 1 && o == 110)) { return false; }
+        let bls = vexMap == 2 && vexPp == 0 && o == 243;
+        let bext = vexMap == 2 && vexPp == 0 && o == 247;
+        if (vexW == 1 && !(vexMap == 2 && vexPp == 3 && o == 246) && !(vexMap == 1 && vexPp == 1 && o == 110) && !bls && !bext && !kcIsFma(vexMap, vexPp, o) && !(vexMap == 2 && vexPp == 1 && (o == 140 || o == 142))) { return false; }
         if (vexMap == 2 && vexPp == 3 && o == 246) {
             // mulx r64, r64, r/m64 (BMI2): hi in reg, lo in vvvv, rdx implicit; the register forms touch no memory
             if (vexW != 1 || vexL != 0 || i >= n || nsRead8(code, i) < 192) { return false; }
@@ -477,6 +496,25 @@ func kcDecode(code: int, p: int, n: int, d: int) -> bool {
             rmKind = 1;
             width = 8;
             if (kcSpBp(vexV, false, true, rvGet(d, KC_FP) != 0)) { rvSet(d, KC_SPBP, 1); }
+        } else if (bls) {
+            // blsr (/1) and blsi (/3) r64, r64 (BMI1): the destination is vvvv; register forms only
+            if (vexW != 1 || vexL != 0 || i >= n || nsRead8(code, i) < 192) { return false; }
+            let ext = (nsRead8(code, i) / 8) % 8;
+            if (ext != 1 && ext != 3) { return false; }
+            regKind = 0;
+            rmKind = 1;
+            width = 8;
+            if (kcSpBp(vexV, false, true, rvGet(d, KC_FP) != 0)) { rvSet(d, KC_SPBP, 1); }
+        } else if (bext) {
+            // bextr r64, r64, r64 (BMI1): the destination in reg, the control value in vvvv; register forms only
+            if (vexW != 1 || vexL != 0 || i >= n || nsRead8(code, i) < 192) { return false; }
+            regKind = 1;
+            rmKind = 1;
+            width = 8;
+        } else if (kcIsFma(vexMap, vexPp, o)) {
+            // xmm, vvvv, xmm/m32|m64: the third operand is all that it reads from memory
+            if (vexL != 0) { return false; }
+            width = 4 + 4 * vexW;
         } else if (vexMap == 1 && o == 119) {
             if (vexPp != 0 || vexL != 0 || vexV != 0) { return false; }
             modrm = false;
@@ -486,8 +524,8 @@ func kcDecode(code: int, p: int, n: int, d: int) -> bool {
             // vmovq xmm, m64 / vmovq m64, xmm (8-byte vector loads and stores)
             if (vexV != 0 || vexL != 0) { return false; }
             width = 8;
-        } else if (vexMap == 1 && (vexPp == 2 || vexPp == 3) && (o == 88 || o == 89 || o == 92 || o == 94 || o == 81)) {
-            // vaddss/vaddsd, vmulss, vsubss, vdivss, vsqrtss and the sd forms (F3 / F2, VEX.LIG, L = 0 as isel emits
+        } else if (vexMap == 1 && (vexPp == 2 || vexPp == 3) && ((o >= 92 && o <= 95) || o == 88 || o == 89 || o == 81)) {
+            // vaddss/vaddsd, vmulss, vsubss, vdivss, vminss, vmaxss, vsqrtss and the sd forms (F3 / F2, VEX.LIG, L = 0 as isel emits
             // it): xmm, vvvv, xmm/m32|m64
             if (vexL != 0) { return false; }
             width = 4 + 4 * (vexPp - 2);
@@ -511,10 +549,19 @@ func kcDecode(code: int, p: int, n: int, d: int) -> bool {
         } else if (vexMap == 2 && vexPp == 1 && o == 25) {
             if (vexV != 0 || vexL != 1) { return false; }
             width = 8;
-        } else if (vexMap == 2 && vexPp == 1 && (o == 121 || o == 89 || o == 120)) {
-            // vpbroadcastw / vpbroadcastq / vpbroadcastb
+        } else if (vexMap == 2 && vexPp == 1 && o == 0) {
+            // vpshufb: reads vvvv
+        } else if (vexMap == 2 && vexPp == 1 && (o == 41 || o == 55)) {
+            // vpcmpeqq, vpcmpgtq ymm, ymm, ymm
+            if (vexL != 1 || i >= n || nsRead8(code, i) < 192) { return false; }
+        } else if (vexMap == 2 && vexPp == 1 && (o == 140 || o == 142)) {
+            // vpmaskmovq ymm, mask, m256 and m256, mask, ymm (AVX2, W1)
+            if (vexL != 1 || vexW != 1 || i >= n || nsRead8(code, i) >= 192) { return false; }
+        } else if (vexMap == 2 && vexPp == 1 && (o == 121 || o == 88 || o == 89 || o == 120)) {
+            // vpbroadcastw / vpbroadcastd / vpbroadcastq / vpbroadcastb
             if (vexV != 0) { return false; }
             width = 2;
+            if (o == 88) { width = 4; }
             if (o == 89) { width = 8; }
             if (o == 120) { width = 1; }
         } else if (vexMap == 3 && vexPp == 1 && o == 57) {
@@ -530,6 +577,17 @@ func kcDecode(code: int, p: int, n: int, d: int) -> bool {
         i = i + 1;
         if (o2 == 11) {
             // ud2
+        } else if (o2 == 162) {
+            // cpuid: rax rbx rcx rdx, no memory. Accepted: it needs no privilege, does the same on every run on one
+            // processor, and counts as one instruction like any other (inside a virtual machine it takes far longer than one)
+        } else if (o2 == 1) {
+            // xgetbv only (0F 01 D0): the other instructions of this group belong to an operating system
+            if (i >= n || nsRead8(code, i) != 208) { return false; }
+            i = i + 1;
+        } else if (o2 == 163 || o2 == 171 || o2 == 179 || o2 == 187) {
+            // bt, bts, btr, btc r, r. Not with memory: there the bit number reaches past the operand
+            if (i >= n || nsRead8(code, i) < 192) { return false; }
+            modrm = true;
         } else if (o2 >= 200 && o2 <= 207) {
             // bswap r32/r64: the register is in the opcode
         } else if (o2 == 31) {
@@ -874,6 +932,7 @@ func kcFunc(o: int, fi: int, stackArgs: int, frames: int, callFrom: int, callSym
     // instructions and C calls the frame allocation runs
     let mut proI = 1;
     let mut proC = 0;
+    let mut proW = 0;       // the registers it changes
     if (kcBytesAre(code, b, n, "48 83 EC")) {
         frame = nsRead8(code, b + 3);
         p = b + 4;
@@ -885,21 +944,42 @@ func kcFunc(o: int, fi: int, stackArgs: int, frames: int, callFrom: int, callSym
         p = b + 13;
         proI = 3;
         proC = 1;
-    } else if (kcBytesAre(code, b, n, "B8") && kcBytesAre(code, b + 5, n, "48 81 EC 00 10 00 00 C6 04 24 00 48 2D 00 10 00 00 48 3D 00 10 00 00 0F 87") && kcS32(code, b + 31) == 0 - 30 && kcBytesAre(code, b + 35, n, "48 29 C4")) {
-        frame = kcU32(code, b + 1);
-        p = b + 38;
-        proI = 2 + 5 * (frame / 4096 + 1);
+        proW = 1;
+    } else if (kcBytesAre(code, b, n, "4C 8D 9C 24") && kcBytesAre(code, b + 8, n, "48 81 EC 00 10 00 00 C6 04 24 00 4C 39 DC 0F 85") && kcS32(code, b + 24) == 0 - 20) {
+        // lea r11, [rsp - whole]; the loop: sub rsp, 4096; mov byte [rsp], 0; cmp rsp, r11; jne; then the rest of a page
+        frame = 0 - kcS32(code, b + 4);
+        if (frame <= 0 || frame % 4096 != 0) {
+            rvFree(pushed);
+            return name + ": unrecognized stack probe";
+        }
+        p = b + 28;
+        proI = 1 + 4 * (frame / 4096);
+        proW = 2048;
+        if (kcBytesAre(code, p, n, "48 83 EC") && nsRead8(code, p + 3) < 128) {
+            frame = frame + nsRead8(code, p + 3);
+            p = p + 4;
+            proI = proI + 1;
+        } else if (kcBytesAre(code, p, n, "48 81 EC") && kcU32(code, p + 3) < 4096) {
+            frame = frame + kcU32(code, p + 3);
+            p = p + 7;
+            proI = proI + 1;
+        }
+    } else if (!fp) {
+        // nothing below the pushed registers
+        p = b;
+        proI = 0;
     } else {
         rvFree(pushed);
         return name + ": unrecognized frame allocation";
     }
     // the epilogue: add rsp, frame; the pops in reverse order; pop rbp; ret
     let epi = rvNew();
-    rvPush(epi, 72);
-    if (frame < 128) {
-        rvPush(epi, 131); rvPush(epi, 196); rvPush(epi, frame);
+    if (frame == 0) {
+        // (no add)
+    } else if (frame < 128) {
+        rvPush(epi, 72); rvPush(epi, 131); rvPush(epi, 196); rvPush(epi, frame);
     } else {
-        rvPush(epi, 129); rvPush(epi, 196);
+        rvPush(epi, 72); rvPush(epi, 129); rvPush(epi, 196);
         let mut x = frame;
         for (let mut k = 0; k < 4; k = k + 1) {
             rvPush(epi, x % 256);
@@ -922,10 +1002,10 @@ func kcFunc(o: int, fi: int, stackArgs: int, frames: int, callFrom: int, callSym
     rvPush(info, rvLen(pushed) + 2 * fpn + proI);
     rvPush(info, proC);
     rvPush(info, rvLen(epi));
-    rvPush(info, 2 + rvLen(pushed) + fpn);
+    if (frame == 0) { rvPush(info, 1 + rvLen(pushed) + fpn); } else { rvPush(info, 2 + rvLen(pushed) + fpn); }
     rvPush(info, pmask);
     rvPush(info, fpn);
-    rvPush(info, 0);
+    rvPush(info, proW);
     rvFree(pushed);
     if (fp) { rvPush(frames, frame + 16 + saved); } else { rvPush(frames, frame + 8 + saved); }
     let d = rvFilled(KC_NF + 1, 0);
@@ -967,7 +1047,10 @@ func kcRules(o: int, sec: int, d: int, code: int, q: int, n: int, p: int, frame:
         if (!same) { return name + ": rsp or rbp used as a register at +" + intstr(q); }
         return "";
     }
-    if (br == 4) { return name + ": ret without the epilogue at +" + intstr(q); }
+    if (br == 4) {
+        if (rvLen(epi) == 1) { return ""; }     // nothing pushed, nothing allocated: the ret is the whole epilogue
+        return name + ": ret without the epilogue at +" + intstr(q);
+    }
     if (br == 1) {
         let t = rvGet(d, KC_TARGET);
         if (t < p || t >= n || rvGet(start, t) == 0) { return name + ": jump to +" + intstr(t) + " is not an instruction of the function"; }
@@ -1081,7 +1164,8 @@ func kcNextChild(eFrom: int, eTo: int, color: int, depth: int, v: int, from: int
 // From the machine code alone: an upper bound on the instructions Kiln-compiled code executes per call
 // of a function, and on its calls into C. A loop is bounded only when its trip count is proven from an
 // exit test `cmp R, imm; jcc`, a single constant step of R and a constant entry value (kcTripAt); every
-// other case is unbounded, with the first reason. Instructions in C code are not counted.
+// other case is unbounded, with the first reason. Instructions in C code are not counted. A cpuid is not among them either:
+// it takes as long as hundreds of others, so its count is reported next to the bound.
 
 const KC_ALLW: int = 65535;    // kcWrites: not classified, may write any register
 const KC_ABI: int = 13;        // d slot (past KC_FP): 1 when the ABI is System V
@@ -1145,8 +1229,17 @@ func kcWritesVex(code: int, i: int, n: int) -> int {
         let m = nsRead8(code, oi + 1);
         return (1 << ((m / 8) % 8 + 8 * r)) | (1 << v);
     }
+    if (b0 == 196 && map == 2 && pp == 0 && o == 243) { return 1 << v; }     // blsr, blsi
+    if (b0 == 196 && map == 2 && pp == 0 && o == 247 && w == 1) {
+        // bextr
+        if (oi + 1 >= n) { return KC_ALLW; }
+        return 1 << ((nsRead8(code, oi + 1) / 8) % 8 + 8 * r);
+    }
+    if (kcIsFma(map, pp, o)) { return 0; }
+    // vpshufb; vpminsq vpminuq vpmaxsq vpmaxuq
+    if (map == 2 && pp == 1 && (o == 0 || o == 59 || o == 61 || o == 63)) { return 0; }
     // the other forms kcDecode accepts (moves, packed arithmetic, shifts, broadcasts, vmovd/vmovq to xmm)
-    if (o == 16 || o == 17 || o == 40 || o == 41 || o == 119 || o == 214 || o == 88 || o == 89 || o == 92 || o == 94 || o == 81) { return 0; }
+    if (o == 16 || o == 17 || o == 40 || o == 41 || o == 119 || o == 214 || o == 88 || o == 89 || (o >= 92 && o <= 95) || o == 81) { return 0; }
     if ((o >= 113 && o <= 115) || o == 110 || o == 48 || o == 25 || o == 121 || o == 120 || o == 127 || o == 57 || kcIsPackedOp(o)) { return 0; }
     if (o == 126 && pp == 2) { return 0; }
     // vpmullq (EVEX.66.0F38.W1 40, decoded by kcDecode): writes a vector register only
@@ -1154,6 +1247,9 @@ func kcWritesVex(code: int, i: int, n: int) -> int {
     // vpcmpuq / vpcmpq (EVEX.66.0F3A.W1 1E / 1F) and vpmovm2q (EVEX.F3.0F38.W1 38): write opmask or vector register only
     if (b0 == 98 && map == 3 && pp == 1 && (o == 30 || o == 31)) { return 0; }
     if (b0 == 98 && map == 2 && pp == 2 && o == 56) { return 0; }
+    // vpcmpgtq, vpmaskmovq (load and store), vmovdqu64 zmm {k}{z}, m512
+    if (map == 2 && pp == 1 && (o == 55 || o == 140 || o == 142)) { return 0; }
+    if (b0 == 98 && map == 1 && pp == 2 && o == 111) { return 0; }
     return KC_ALLW;
 }
 
@@ -1220,7 +1316,12 @@ func kcWrites(code: int, q: int, n: int, d: int) -> int {
         if ((o2 >= 88 && o2 <= 95) || (o2 >= 128 && o2 <= 143)) { return 0; }
         // bswap: the register in the opcode
         if (o2 >= 200 && o2 <= 207) { return 1 << ((o2 % 8) + 8 * rexB); }
+        if (o2 == 162) { return 15; }      // cpuid
+        if (o2 == 1) { return 5; }         // xgetbv
         if (!hasM) { return KC_ALLW; }
+        // bt; bts, btr, btc
+        if (o2 == 163) { return 0; }
+        if (o2 == 171 || o2 == 179 || o2 == 187) { return kcDstRm(md, rm, false, rex); }
         // cvtt*2si, cmovcc, imul, bsf/bsr/popcnt, movzx/movsx: the reg field is written
         if (o2 == 44 || o2 == 45 || (o2 >= 64 && o2 <= 79) || o2 == 175 || o2 == 184 || o2 == 188 || o2 == 189 || o2 == 182 || o2 == 183 || o2 == 190 || o2 == 191) { return kcRb(reg, false, rex); }
         if (o2 >= 144 && o2 <= 159) { return kcDstRm(md, rm, true, rex); }
@@ -1313,6 +1414,7 @@ const KI_EPILEN: int = 3;   // epilogue bytes
 const KI_EPICOST: int = 4;  // epilogue instructions
 const KI_PUSHED: int = 5;   // mask of the registers the prologue pushes
 const KI_FP: int = 6;
+const KI_PROW: int = 7;     // mask of the registers the frame allocation changes
 const KI_N: int = 8;
 
 // per-function results (stride KR_N)
@@ -1324,7 +1426,8 @@ const KR_WC: int = 4;       // 0 none, 1 recursion, 2 irreducible, 3 loop, 4 ove
 const KR_WS: int = 5;
 const KR_WO: int = 6;
 const KR_DONE: int = 7;
-const KR_N: int = 8;
+const KR_S: int = 8;        // cpuid instructions, which the bound leaves out: each takes hundreds of cycles
+const KR_N: int = 9;
 
 // shared context (rawvec of handles)
 const CX_O: int = 0;
@@ -1402,7 +1505,9 @@ const KG_REP: int = 19;     // block -> header of the outermost loop folded so f
 const KG_INNER: int = 20;   // block lies in a folded loop
 const KG_MARK: int = 21;    // loop stamp
 const KG_DP: int = 22;
-const KG_NCOLS: int = 23;
+const KG_ES: int = 23;      // cpuid instructions of the instruction, and of the block (like KG_CC)
+const KG_CS: int = 24;
+const KG_NCOLS: int = 25;
 
 func kcGet(g: int, c: int, i: int) -> int { return rvGet(rvGet(g, c), i); }
 func kcSet(g: int, c: int, i: int, v: int) { rvSet(rvGet(g, c), i, v); }
@@ -1427,7 +1532,7 @@ func kcFill(g: int, c: int, n: int, v: int) {
 }
 
 /// The effect of call entry k: ef = instructions, C calls, clobbered registers, a callee not done, an
-/// unbounded callee. Several callees (an indirect call) take the maximum.
+/// unbounded callee, cpuid instructions. Several callees (an indirect call) take the maximum.
 func kcCallEff(cx: int, k: int, ef: int) {
     let nf = rvLen(rvGet(cx, CX_TK));
     let tk = rvGet(cx, CX_TK);
@@ -1437,6 +1542,7 @@ func kcCallEff(cx: int, k: int, ef: int) {
     rvSet(ef, 2, 0);
     rvSet(ef, 3, -1);
     rvSet(ef, 4, -1);
+    rvSet(ef, 5, 0);
     let c = rvGet(rvGet(cx, CX_CE), k);
     if (c == -2) { rvSet(ef, 1, 1); }
     if (c >= 0) { kcAcc(cx, ef, c); }
@@ -1458,6 +1564,7 @@ func kcAcc(cx: int, ef: int, c: int) {
     if (ib < 0 && rvGet(ef, 4) < 0) { rvSet(ef, 4, c); }
     rvSet(ef, 0, kcMax(rvGet(ef, 0), ib));
     rvSet(ef, 1, kcMax(rvGet(ef, 1), cb));
+    rvSet(ef, 5, kcMax(rvGet(ef, 5), kcRes(cx, c, KR_S)));
     rvSet(ef, 2, rvGet(ef, 2) | kcRes(cx, c, KR_CLOB));
 }
 
@@ -1471,7 +1578,7 @@ func kcBuild(cx: int, fi: int, g: int, d: int) -> bool {
     let epiLen = rvGet(info, fi * KI_N + KI_EPILEN);
     let epiCost = rvGet(info, fi * KI_N + KI_EPICOST);
     let mut ck = rvGet(rvGet(cx, CX_CS), fi);
-    let ef = rvFilled(5, 0);
+    let ef = rvFilled(6, 0);
     kcFill(g, KG_AT, n + 1, -1);
     let mut ok = true;
     let mut q = p;
@@ -1487,6 +1594,12 @@ func kcBuild(cx: int, fi: int, g: int, d: int) -> bool {
         let mut tgt = 0;
         let mut ei = 1;
         let mut ec = 0;
+        let mut es = 0;
+        if (b0 == 15 && q + 1 < n && nsRead8(code, q + 1) == 162) {
+            // cpuid: hundreds of cycles, thousands in a virtual machine: an item of its own
+            ei = 0;
+            es = 1;
+        }
         if (rvGet(d, KC_SPBP) != 0) {
             // the epilogue, one pseudo-instruction (kcRules checked its bytes)
             kind = 4;
@@ -1516,8 +1629,9 @@ func kcBuild(cx: int, fi: int, g: int, d: int) -> bool {
             if (rvGet(ef, 4) >= 0) { kcInherit(cx, fi, rvGet(ef, 4)); }
             ei = kcAdd(1, rvGet(ef, 0));
             ec = rvGet(ef, 1);
+            es = rvGet(ef, 5);
             w = w | rvGet(ef, 2);
-        } else if (b0 == 15 && q + 1 < n && nsRead8(code, q + 1) == 11) {
+        } else if (br == 4 || b0 == 15 && q + 1 < n && nsRead8(code, q + 1) == 11) {
             kind = 4;
         }
         kcPut(g, KG_POS, q);
@@ -1526,6 +1640,7 @@ func kcBuild(cx: int, fi: int, g: int, d: int) -> bool {
         kcPut(g, KG_W, w);
         kcPut(g, KG_EI, ei);
         kcPut(g, KG_EC, ec);
+        kcPut(g, KG_ES, es);
         q = q + step;
     }
     rvFree(ef);
@@ -1600,15 +1715,19 @@ func kcBlocks(g: int) {
     kcFill(g, KG_DP, nb, 0);
     kcFill(g, KG_CI, nb, 0);
     kcFill(g, KG_CC, nb, 0);
+    kcFill(g, KG_CS, nb, 0);
     for (let mut b = 0; b < nb; b = b + 1) {
         let mut ci = 0;
         let mut cc = 0;
+        let mut cs = 0;
         for (let mut i = kcGet(g, KG_BS, b); i < kcGet(g, KG_BE, b); i = i + 1) {
             ci = kcAdd(ci, kcGet(g, KG_EI, i));
             cc = kcAdd(cc, kcGet(g, KG_EC, i));
+            cs = kcAdd(cs, kcGet(g, KG_ES, i));
         }
         kcSet(g, KG_CI, b, ci);
         kcSet(g, KG_CC, b, cc);
+        kcSet(g, KG_CS, b, cs);
     }
 }
 
@@ -2045,6 +2164,7 @@ func kcLoops(cx: int, fi: int, g: int, code: int, rets: int) -> bool {
             }
             let pi = kcPath(g, KG_CI, h, stamp, true, r, hi);
             let pc = kcPath(g, KG_CC, h, stamp, true, r, hi);
+            let ps = kcPath(g, KG_CS, h, stamp, true, r, hi);
             let off = kcGet(g, KG_POS, kcGet(g, KG_BS, h));
             let lstat = rvLen(rvGet(cx, CX_TK)) * KR_N;
             if (trips < 0) {
@@ -2052,10 +2172,12 @@ func kcLoops(cx: int, fi: int, g: int, code: int, rets: int) -> bool {
                 kcWhy(cx, fi, fi, 3, 0 - trips - 1, off);
                 kcSet(g, KG_CI, h, -1);
                 kcSet(g, KG_CC, h, -1);
+                kcSet(g, KG_CS, h, -1);
             } else {
                 rvSet(rvGet(cx, CX_RES), lstat, rvGet(rvGet(cx, CX_RES), lstat) + 1);
                 kcSet(g, KG_CI, h, kcMul(trips + 1, pi));
                 kcSet(g, KG_CC, h, kcMul(trips + 1, pc));
+                kcSet(g, KG_CS, h, kcMul(trips + 1, ps));
                 if (pi >= 0 && kcGet(g, KG_CI, h) < 0) { kcWhy(cx, fi, fi, 4, 0, off); }
             }
             for (let mut k = 0; k < rvLen(body); k = k + 1) {
@@ -2078,6 +2200,7 @@ func kcFnBound(cx: int, fi: int, d: int) {
     rvSet(d, KC_FP, rvGet(info, fi * KI_N + KI_FP));
     let mut bi = -1;
     let mut bc = -1;
+    let mut bs = -1;
     if (kcBuild(cx, fi, g, d)) {
         kcBlocks(g);
         let rets = rvNew();
@@ -2092,10 +2215,11 @@ func kcFnBound(cx: int, fi: int, d: int) {
                 for (let mut r = 0; r < nr; r = r + 1) { kcSet(g, KG_MARK, kcGet(g, KG_ORD, r), stamp); }
                 let pi = kcPath(g, KG_CI, 0, stamp, false, 0, nr - 1);
                 let pc = kcPath(g, KG_CC, 0, stamp, false, 0, nr - 1);
+                bs = kcPath(g, KG_CS, 0, stamp, false, 0, nr - 1);
                 bi = kcAdd(rvGet(info, fi * KI_N + KI_PRO), pi);
                 bc = kcAdd(rvGet(info, fi * KI_N + KI_PROC), pc);
                 // registers the callers see changed: everything written but the pushed and the frame registers
-                let mut clob = 0;
+                let mut clob = rvGet(info, fi * KI_N + KI_PROW);
                 for (let mut i = 0; i < kcCnt(g, KG_POS); i = i + 1) { clob = clob | kcGet(g, KG_W, i); }
                 let mut keep = rvGet(info, fi * KI_N + KI_PUSHED) | 16;
                 if (rvGet(info, fi * KI_N + KI_FP) != 0) { keep = keep | 32; }
@@ -2108,15 +2232,17 @@ func kcFnBound(cx: int, fi: int, d: int) {
     if (bi < 0 || bc < 0) {
         bi = -1;
         bc = -1;
+        bs = -1;
         kcResSet(cx, fi, KR_CLOB, KC_ALLW);
     }
     kcResSet(cx, fi, KR_I, bi);
     kcResSet(cx, fi, KR_C, bc);
+    kcResSet(cx, fi, KR_S, bs);
     kcResSet(cx, fi, KR_DONE, 1);
     kcFreeG(g);
 }
 
-/// Instruction and C-call bounds of every function, callees first. Returns res (stride KR_N).
+/// Instruction, C-call and cpuid bounds of every function, callees first. Returns res (stride KR_N).
 func kcBounds(o: int, info: int, callFrom: int, callSym: int, fnSig: int, sysv: bool) -> int {
     let nf = kn(o, KO_FSYM);
     let nc = rvLen(callFrom);
@@ -2222,7 +2348,7 @@ func kcBounds(o: int, info: int, callFrom: int, callSym: int, fnSig: int, sysv: 
 /// calls in code order (indCount[k] of them for function sigNames[k]).
 pub func kcCheckObject(path: string, coff: bool, sigNames: Vec<string>, sigArgs: Vec<int>, sigFn: Vec<int>, indSig: Vec<int>, indCount: Vec<int>, allowance: int) -> KcOut {
     let f = nsFileOpen(path, "rb");
-    if (!nsFileOk(f)) { return KcOut { err: "cannot read " + path, mainStack: -1, taskStack: -1, functions: 0, frameAcc: 0, globalAcc: 0, tlsAcc: 0, ptrAcc: 0, mainInsns: -1, mainCcalls: -1, taskInsns: -1, taskCcalls: -1, insnWhy: "", loopsOk: 0, loopsBad: 0, loopsBy: "{}" }; }
+    if (!nsFileOk(f)) { return KcOut { err: "cannot read " + path, mainStack: -1, taskStack: -1, functions: 0, frameAcc: 0, globalAcc: 0, tlsAcc: 0, ptrAcc: 0, mainInsns: -1, mainCcalls: -1, taskInsns: -1, taskCcalls: -1, mainCpuid: -1, taskCpuid: -1, insnWhy: "", loopsOk: 0, loopsBad: 0, loopsBy: "{}" }; }
     let size = nsFileSize(f);
     let buf = nsAllocZero(size + 16, 16);
     nsFileRead(f, buf, size);
@@ -2263,6 +2389,8 @@ pub func kcCheckObject(path: string, coff: bool, sigNames: Vec<string>, sigArgs:
     let mut mainCcalls = -1;
     let mut taskInsns = -1;
     let mut taskCcalls = -1;
+    let mut mainCpuid = -1;
+    let mut taskCpuid = -1;
     let mut insnWhy = "";
     let mut loopsOk = 0;
     let mut loopsBad = 0;
@@ -2273,12 +2401,14 @@ pub func kcCheckObject(path: string, coff: bool, sigNames: Vec<string>, sigArgs:
         taskStack = 0;
         taskInsns = 0;
         taskCcalls = 0;
+        taskCpuid = 0;
         let mut taskWhy = "";
         for (let mut g = 0; g < nf; g = g + 1) {
             if (kcSymIs(o, kg(o, KO_FSYM, g), "main")) {
                 mainStack = rvGet(depth, g);
                 mainInsns = rvGet(res, g * KR_N + KR_I);
                 mainCcalls = rvGet(res, g * KR_N + KR_C);
+                mainCpuid = rvGet(res, g * KR_N + KR_S);
                 if (mainInsns < 0 || mainCcalls < 0) { insnWhy = kcWhyText(o, rvGet(res, g * KR_N + KR_WF), rvGet(res, g * KR_N + KR_WC), rvGet(res, g * KR_N + KR_WS), rvGet(res, g * KR_N + KR_WO)); }
             }
             if (kcTaken(o, kg(o, KO_FSYM, g))) {
@@ -2288,6 +2418,7 @@ pub func kcCheckObject(path: string, coff: bool, sigNames: Vec<string>, sigArgs:
                 if ((ti < 0 || tc < 0) && taskWhy == "") { taskWhy = "tasks: " + kcWhyText(o, rvGet(res, g * KR_N + KR_WF), rvGet(res, g * KR_N + KR_WC), rvGet(res, g * KR_N + KR_WS), rvGet(res, g * KR_N + KR_WO)); }
                 taskInsns = kcMax(taskInsns, ti);
                 taskCcalls = kcMax(taskCcalls, tc);
+                taskCpuid = kcMax(taskCpuid, rvGet(res, g * KR_N + KR_S));
             }
         }
         if (insnWhy == "") { insnWhy = taskWhy; }
@@ -2303,7 +2434,7 @@ pub func kcCheckObject(path: string, coff: bool, sigNames: Vec<string>, sigArgs:
         rvFree(res);
         rvFree(depth);
     }
-    let out = KcOut { err: err, mainStack: mainStack, taskStack: taskStack, functions: nf, frameAcc: rvGet(stats, 0), globalAcc: rvGet(stats, 1), tlsAcc: rvGet(stats, 2), ptrAcc: rvGet(stats, 3), mainInsns: mainInsns, mainCcalls: mainCcalls, taskInsns: taskInsns, taskCcalls: taskCcalls, insnWhy: insnWhy, loopsOk: loopsOk, loopsBad: loopsBad, loopsBy: loopsBy + "}" };
+    let out = KcOut { err: err, mainStack: mainStack, taskStack: taskStack, functions: nf, frameAcc: rvGet(stats, 0), globalAcc: rvGet(stats, 1), tlsAcc: rvGet(stats, 2), ptrAcc: rvGet(stats, 3), mainInsns: mainInsns, mainCcalls: mainCcalls, taskInsns: taskInsns, taskCcalls: taskCcalls, mainCpuid: mainCpuid, taskCpuid: taskCpuid, insnWhy: insnWhy, loopsOk: loopsOk, loopsBad: loopsBad, loopsBy: loopsBy + "}" };
     rvFree(info);
     rvFree(frames);
     rvFree(callFrom);

@@ -282,7 +282,8 @@ def main():
         print(line + "; TRACE ERROR: " + err)
         sys.exit(2)
     if cert is not None and cert["main"] is not None:
-        bound, cb = cert["main"], cert["cCalls"]
+        # (a cpuid is counted apart, and single-stepped like the others)
+        bound, cb = cert["main"] + (cert.get("cpuid") or 0), cert["cCalls"]
         print("%s; bound %d / %d ccalls %d / %d ratio %.3f" % (line, bound, insns, cb, ccalls, bound / max(insns, 1)))
         sys.exit(0 if insns <= bound and ccalls <= cb else 1)
     print(line)

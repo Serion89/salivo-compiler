@@ -235,6 +235,9 @@ WebAssembly UI (salivo.std.ui) that the backend serves from the same origin. Kee
   route starts with `/api/`; everything else is the frontend's files.
 - Imports use `><` only. Types and structs are PascalCase without underscores.
 - Do not add files to the project root or move code between `backend/` and `frontend/`.
+- After a change, run `sf check --strict .` in each package you touched and fix every message.
+- Never edit `[policy]` in a `salivo.toml`: it lists what the program must not reach. If a build is refused
+  because of it, stop and ask the owner of the project.
 - After changing the layout, run `spm check-layout` from the project root: it fails on any rule above.
 
 ## Build and run

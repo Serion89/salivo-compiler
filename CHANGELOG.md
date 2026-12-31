@@ -1,5 +1,38 @@
 # Changelog
 
+## 1.3.34
+
+### Fixed
+- **Swapping text parameters could read freed memory:** after `let mut z = b; b = v; v = z; z = b;`, `v` pointed at a text that was already freed. Found by the random ownership programs; 1.2.33 has it too.
+- **A struct given to a parameter was never freed** (`p = Point { ... };`) when the function had no other local that owns something.
+- **A map stored twice in the same field was never freed** when the second store was in a branch (`p.m = d; if (c) { p.m = d; }`).
+- **A field that got its own value back from a function kept it allocated for ever** (`d.items = update(d);`, where `update` stores the vector, map or struct in `d.items` and returns it).
+- **Code behind the last `return` of a function was refused** with "MIR control-flow validation failed" (`return 0; outln("x");`). It compiles now and is left out of the program. 1.2.33 has the fault too.
+- **Linux and macOS: sending to a closed connection ended the program** without a message (signal SIGPIPE), in `salivo.std.net` and in the database clients. The send now returns an error. Programs that use `salivo.std.runtime` were not affected.
+- **`let o: Option<string> = None;` was refused** ("expected 'Option<string>', found 'Option<int>'"), also with `none()` and `Option::None`. Only `Option<int>` was accepted without `none<string>()`.
+- **Linux: `listen` with an address that is not an IPv4 address** (`"999.999.999.999"`) succeeded. It now fails, as on Windows.
+- **Linux and macOS: `spm` wrote a new secret key or login token before it restricted the file.** For a moment, other users of the machine could read it. The file now belongs to its owner only before the first byte is written, and `spm` stops with an error when it cannot restrict the file.
+- **`spm mirror sync`** checks the signatures of every kind of registry event. Deprecated packages, security advisories, releases and rollbacks were missing, and packages with deprecation or ABI data could be refused.
+- **`spm` error messages** name the kind of error (`File Error: ...`), show a dependency's path as it is written in `salivo.toml`, and give the server's answer without the protocol version: `Login failed (400 Bad Request)`.
+
+### New
+- **`[policy]` in `salivo.toml`:** `deny = ["net", "process"]` refuses every `sf build` and `sf run` of a program that can reach one of these, without a flag on the command line. The error shows the calls that lead there. Kiln builds such a package. See `docs/STAGE_34_6_SUPPLY_CHAIN.md`.
+- **`sf check --strict`** also runs `salivolint` and treats its warnings as errors.
+- The `AGENTS.md` of `spm new --template fullstack` tells coding agents to run `sf check --strict` and never to edit `[policy]`.
+- **`spm audit --caps`** lists what each dependency can reach in the operating system (`net`, `fs`, `process`, `env`, ...) and the calls that lead there. It reads the call graph of the finished program. `spm audit --accept-caps` saves the list in `salivo.lock`; from then on `spm audit` fails when a dependency gains something. See `docs/STAGE_34_6_SUPPLY_CHAIN.md`.
+
+- **Enums with type parameters work with payloads:** `enum Either<L, R> { Left(L), Right(R) }`, `enum Tree<T> { Leaf, Node(T, Vec<Tree<T>>) }`. Match arms know the types of the payloads, generic functions can take and return such enums, and an `impl` can be written for one set of types (`impl Show for Either<int, string>`). `Either::Left(5)` takes its types from the place it stands in (a declared type, a parameter, a field, a result) or from its payloads; where neither tells them, the compiler asks for `Either<int, string>::Left(5)` (SYN031).
+
+### Changed
+- **A generic type or function with a wrong number of type arguments is an error** (SYN032). `Box<int, string>` for `struct Box<T>` was accepted.
+- Errors show generic types as they are written, `Box<int>` instead of `Box__int`.
+- **`total func` accepts what the checks before it make safe:** `if (i >= 0 && i < veclen<int>(v)) { return get<int>(v, i); }`, a counting loop over a vector, a binary search, `a / b` after `if (b < 1) { return 0; }`. Before, `get`, `set` and every int `+ - * / %` were refused. See `docs/SYNTAX_AND_CLEAN_DESIGN_SPEC.md`, section 5.
+- **Reading a struct from a vector, deque or map no longer copies it** when the program only reads it or stores it in another container. This concerns structs without containers inside. The compiler builds itself with 18% less CPU time.
+- A keyword used as a name (`let global = 1;`) is reported as such (SYN026).
+- **Windows: `env()` is about 50 times faster** (4 to 0.08 microseconds with 104 variables set). A build with many functions spent 5% of its time there.
+- **Kiln:** loops that convert floats to integers, that end on a sum (`i + d < n`) or that divide by a power of two can run on vectors, registers are chosen by the real nesting of the loops, and small functions are inlined in large callers too.
+- `alloczero` clears memory with `memset`. Programs built with Kiln cleared it 8 bytes at a time.
+
 ## 1.2.33
 
 ### Fixed

@@ -583,6 +583,32 @@ write("t29_atomics", prog("""  v0 = addr s0
   fence
 """ + printer(["v3", "v4", "v7", "v8", "v9", "v10"]), slots="  slot s0 8 align 8\n"), out=[10, 15, 15, 100, 100, 5])
 
+# the narrow types and the logical operations: what was there before, and what is there after the last one
+narrow = ""
+want = []
+for q, (t, b) in enumerate((("i8", 8), ("i16", 16), ("i32", 32), ("i64", 64))):
+    v = "v%d" % (20 * q)
+    n = lambda k: "v%d" % (20 * q + k)
+    narrow += """  %s = addr s%d
+  %s = iconst.%s 90
+  %s = iconst.%s -4
+  %s = iconst.%s 51
+  %s = iconst.%s 7
+  atomic.store.%s %s, %s
+""" % (n(0), q, n(1), t, n(2), t, n(3), t, n(4), t, t, n(1), n(0))
+    x = 90
+    for k, (op, r, c) in enumerate((("and", 2, -4), ("xor", 3, 51), ("or", 4, 7), ("add", 2, -4), ("xchg", 3, 51), ("xor", 2, -4))):
+        narrow += "  %s = atomic.%s.%s %s, %s\n" % (n(5 + k), op, t, n(0), n(r))
+        want.append(x)
+        x = {"and": x & c, "xor": x ^ c, "or": x | c, "add": x + c, "xchg": c}[op]
+    narrow += "  %s = atomic.cas.%s %s, %s, %s\n  %s = atomic.cas.%s %s, %s, %s\n  %s = atomic.load.%s %s\n" % (n(11), t, n(0), n(1), n(3), n(12), t, n(0), n(11), n(4), n(13), t, n(0))
+    want += [x, x, 7]
+    if t != "i64":
+        for k in range(5, 14):
+            narrow += "  v%d = sext.i64 %s\n" % (100 + 20 * q + k, n(k))
+shown = ["v%d" % ((100 if q < 3 else 0) + 20 * q + k) for q in range(4) for k in range(5, 14)]
+write("t56_atomics_narrow", prog(narrow + printer(shown), slots="".join("  slot s%d 8 align 8\n" % q for q in range(4))), out=want)
+
 write("t30_call_ind", NL + """
 
 func @double(i64) -> i64 {
@@ -1006,6 +1032,22 @@ write("t53_clz_export", prog("""  v0 = iconst.i64 1
   v7 = addr @shared
   v8 = load.i64 v7, 0
 """ + printer(["v1", "v3", "v6", "v8"])), out=[63, 64, 16, 9], globals_="global export @shared data align 8 = x:09 z:7")
+
+# (1 + 2^-30) (1 - 2^-30) = 1 - 2^-60, which a double cannot hold: one rounding keeps the rest
+write("t55_fma", prog("""  v0 = fconst.f64 %s
+  v1 = fconst.f64 %s
+  v2 = fconst.f64 %s
+  v3 = fma.f64 v0, v1, v2, 0
+  v4 = bitcast.i64 v3
+  v5 = fma.f64 v0, v1, v2, 1
+  v6 = bitcast.i64 v5
+  v7 = fconst.f64 %s
+  v8 = fma.f64 v0, v1, v7, 2
+  v9 = bitcast.i64 v8
+  v10 = fma.f64 v0, v1, v2, 3
+  v11 = bitcast.i64 v10
+""" % tuple(hexbits(f64bits(x)) for x in (1 + 2.0 ** -30, 1 - 2.0 ** -30, -1.0, 1.0)) + printer(["v4", "v6", "v9", "v11"])),
+    out=[f64bits(-(2.0 ** -60)), f64bits(-2.0), f64bits(-(2.0 ** -60)), f64bits(2.0 ** -60)])
 
 # ---------------------------------------------------------------- malformed programs
 bad("b01_missing_brace", "LIR001", """func export @main() -> i64

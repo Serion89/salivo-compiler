@@ -128,6 +128,23 @@ pub func getCallReturnLlvmType(inst: SsaInstruction, all_functions: Vec<SsaFunct
     return res;
 }
 
+/// Puts the return type of every callee in `insts` into getCallReturnLlvmType's cache, found by `fn_index` (each function name
+/// to its first index) and not by a search of all functions
+func noteCallReturnTypes(insts: Vec<SsaInstruction>, all_functions: Vec<SsaFunction>, fn_index: HashMap<string, int>) {
+    for (let mut i = 0; i < veclen<SsaInstruction>(insts); i = i + 1) {
+        let inst = get<SsaInstruction>(insts, i);
+        if (inst.opcode != "call") { continue; }
+        let callee = stripDropSuffix(inst.callee);
+        if (scratchCacheGet("fn_ret:" + callee) != "") { continue; }
+        let at = lookupOr<string, int>(fn_index, callee, 0 - 1);
+        if (at >= 0) {
+            scratchCachePut("fn_ret:" + callee, "=" + mapToLlvmType(get<SsaFunction>(all_functions, at).return_type));
+        } else {
+            scratchCachePut("fn_ret:" + callee, "=" + getRuntimeCallReturnLlvmType(callee));
+        }
+    }
+}
+
 /// Storage type of a local binding's `%slot_<name>`: its parameter type, or the single type
 /// declared by the bindings that store into it. Returns "" when no declaration exists or
 /// declarations disagree (e.g. shadowing with a different type).
@@ -2398,8 +2415,8 @@ pub func emitInstruction(inst: SsaInstruction, ret_type: string, fn_base_id: int
             let vp = findInstructionIndexById(instructions, inst.op2);
             // (a binding read here is an owner that ends with this store: the ones that go on get a clone or a share)
             if (vp >= 0 && (get<SsaInstruction>(instructions, vp).opcode == "var" || get<SsaInstruction>(instructions, vp).opcode == "phi" ||
-                (get<SsaInstruction>(instructions, vp).opcode == "call" && (startsWithType(get<SsaInstruction>(instructions, vp).callee, "rtnclone__") ||
-                startsWithType(get<SsaInstruction>(instructions, vp).callee, "rtnshare__"))))) {
+                (get<SsaInstruction>(instructions, vp).opcode == "call" && (get<SsaInstruction>(instructions, vp).callee == "rtnown" || startsWithType(get<SsaInstruction>(instructions, vp).callee, "rtnclone__") ||
+                startsWithType(get<SsaInstruction>(instructions, vp).callee, "rtnshare__") || startsWithType(get<SsaInstruction>(instructions, vp).callee, "rtntake__"))))) {
                 // the new value carries an owner of its own, even when it is the same shared object: the old owner always ends
                 return sf_ir + "  " + old_s + " = load i64, ptr %sf_" + id_str + "\n" +
                     "  store i64 " + val_s + ", ptr %sf_" + id_str + "\n" + emitHandleDestroy(old_s, fdef.type_name, "sf_dd_" + id_str);
@@ -2545,9 +2562,14 @@ pub func emitInstruction(inst: SsaInstruction, ret_type: string, fn_base_id: int
             call_target = nestedResizeName(nest_elem);
         } else if (nest_elem != "" && inst.nest > 0) {
             // A plain struct stored by value: the container keeps its own copy (markNestedFieldOps)
-            let k = inst.nest - 1;
+            let mut k = inst.nest - 1;
+            let mut own_fn = nestedCloneName(nest_elem);
+            if (inst.nest > NEST_SHARE) {
+                k = k - NEST_SHARE;
+                own_fn = "__salivo_nshare_" + mangleTypeForSymbol(nest_elem);
+            }
             let a = formattedArgAt(args_str, k);
-            nest_prefix = "  %nci_" + intToStr(inst.id) + " = call i64 @" + nestedCloneName(nest_elem) + "(i64 " + stripArgType(a) + ")\n";
+            nest_prefix = "  %nci_" + intToStr(inst.id) + " = call i64 @" + own_fn + "(i64 " + stripArgType(a) + ")\n";
             args_str = replaceArgAt(args_str, k, "i64 %nci_" + intToStr(inst.id));
         }
         let mut discard_before = "";
@@ -2577,10 +2599,12 @@ pub func emitInstruction(inst: SsaInstruction, ret_type: string, fn_base_id: int
         if (llvm_call_ret == "void") {
             return coerce_prefix + prefix_call + nest_prefix + discard_before + "  call void @" + call_target + "(" + args_str + ")\n" + discard_after + coerce_suffix + temp_after;
         }
-        if (nest_elem != "" && inst.nest == 0 - 1) {
-            // A kept element read out by value is a copy (markNestedFieldOps)
+        if (nest_elem != "" && (inst.nest == 0 - 1 || inst.nest == 0 - 3)) {
+            // A kept element read out by value is a copy, or gets one more owner when it is only read (markNestedFieldOps)
+            let mut own_fn = nestedCloneName(nest_elem);
+            if (inst.nest == 0 - 3) { own_fn = "__salivo_nshare_" + mangleTypeForSymbol(nest_elem); }
             return coerce_prefix + prefix_call + discard_before + "  %nco_" + intToStr(inst.id) + " = call " + llvm_call_ret + " @" + call_target + "(" + args_str + ")\n" +
-                "  %v_" + intToStr(inst.id) + " = call i64 @" + nestedCloneName(nest_elem) + "(i64 %nco_" + intToStr(inst.id) + ")\n" + discard_after + coerce_suffix + temp_after;
+                "  %v_" + intToStr(inst.id) + " = call i64 @" + own_fn + "(i64 %nco_" + intToStr(inst.id) + ")\n" + discard_after + coerce_suffix + temp_after;
         }
         return coerce_prefix + prefix_call + nest_prefix + discard_before + "  %v_" + intToStr(inst.id) + " = call " + llvm_call_ret + " @" + call_target + "(" + args_str + ")\n" + discard_after + coerce_suffix + temp_after;
     }
@@ -5670,6 +5694,7 @@ pub func emitLlvmIrToFile(ssa_in: SsaProgram, struct_defs: Vec<StructDef>, drop_
         scratchCacheClear();
         if (ssa_fn.name != "main" && ssa_fn.name != "init" && ssa_fn.name != "" && ssa_fn.name != "strConcat" && ssa_fn.name != "env") {
             if (trace) { outln("TRACE " + ssa_fn.name + " n=" + intToStr(veclen<SsaInstruction>(ssa_fn.instructions)) + " live=" + intToStr(activeAllocations())); }
+            noteCallReturnTypes(ssa_fn.instructions, ssa_prog.functions, plain_facts.fn_index);
             let fn_insts = normalizeFieldAccessTypes(ssa_fn.instructions, ssa_prog.functions, ssa_fn.param_names, ssa_fn.param_types, struct_defs, plain_facts.fn_index);
             noteZeroPayloads(zero_need, fn_insts, struct_defs);
             backend_errors = backend_errors + validateFunctionTypes(ssa_fn.name, ssa_fn.return_type, fn_insts, ssa_prog.functions, ssa_fn.param_names, ssa_fn.param_types);
@@ -7674,6 +7699,10 @@ pub func collectSharedBindings(functions: Vec<SsaFunction>, struct_defs: Vec<Str
     for (let mut fi = 0; fi < veclen<SsaFunction>(functions); fi = fi + 1) {
         let f = get<SsaFunction>(functions, fi);
         let insts = f.instructions;
+        for (let mut i = 0; i < veclen<SsaInstruction>(insts); i = i + 1) {
+            // an element owned by the binding that reads it, too (nestedBorrowedGets)
+            if (get<SsaInstruction>(insts, i).nest == 0 - 3 || get<SsaInstruction>(insts, i).nest > NEST_SHARE) { shared = put<string, int>(shared, get<SsaInstruction>(insts, i).nest_ty + "", 1); }
+        }
         let types = structBindings(f, insts, struct_defs, drop_types);
         if (maplen<string, string>(types) == 0) { continue; }
         let mut reads = mapNew<int, string>();
@@ -7733,6 +7762,7 @@ pub func collectSharedTypes(functions: Vec<SsaFunction>, struct_defs: Vec<Struct
         let mut k = 0;
         while (k < veclen<SsaInstruction>(insts)) {
             let it = get<SsaInstruction>(insts, k);
+            if (it.nest == 0 - 3 || it.nest > NEST_SHARE) { shared = put<string, int>(shared, it.nest_ty + "", 1); }
             if (it.opcode == "call" && startsWithType(it.callee, "rtnshare__")) { shared = put<string, int>(shared, canonicalTypeName(it.type_name), 1); }
             k = k + 1;
         }
@@ -8036,6 +8066,28 @@ pub func nestedReadCredits(insts: Vec<SsaInstruction>, ro: HashMap<string, int>)
             }
         }
         i = i + 1;
+    }
+    return credit;
+}
+
+/// True when the call is a container's own that stores its argument by value (some, ok and err are not: a match can hand
+/// their payload to a function that writes it)
+func isContainerInsert(base: string) -> bool {
+    return nestedInsertArg(base) >= 0 && base != "some" && base != "ok" && base != "err" && base != "salivo_vec_resize";
+}
+
+/// credit plus one for each plain struct that a container stores
+func insertionCredits(insts: Vec<SsaInstruction>, credit_in: HashMap<int, int>, struct_defs: Vec<StructDef>, drop_types: HashMap<string, int>) -> HashMap<int, int> {
+    let mut credit = credit_in;
+    for (let mut i = 0; i < veclen<SsaInstruction>(insts); i = i + 1) {
+        if (get<SsaInstruction>(insts, i).opcode != "call") { continue; }
+        let base = nestedCallBase(get<SsaInstruction>(insts, i).callee);
+        if (!isContainerInsert(base)) { continue; }
+        let ids = callArgumentIds(get<SsaInstruction>(insts, i));
+        let k = nestedInsertArg(base);
+        if (k >= veclen<int>(ids)) { continue; }
+        let elem = nestedCallElemType(get<SsaInstruction>(insts, i), insts, struct_defs, drop_types);
+        if (elem != "" && !isOwnedTextType(elem)) { credit = bumpUseCount(credit, get<int>(ids, k), 1); }
     }
     return credit;
 }
@@ -8444,6 +8496,78 @@ func typeHolds(d: string, want: string, struct_defs: Vec<StructDef>, drop_types:
     return false;
 }
 
+/// True when a read-only binding may own the element of type ty that it reads together with its container
+func canShareRead(ty: string, unshared: HashMap<string, int>, struct_defs: Vec<StructDef>, drop_types: HashMap<string, int>) -> bool {
+    if (ty == "" || has<string, int>(unshared, "*") || has<string, int>(unshared, ty) || !isNestedStructType(ty, struct_defs, drop_types)) { return false; }
+    let layout = getStructSemanticLayout(ty, struct_defs);
+    return layout.size_bytes <= 65536 && layout.align_bytes <= 8;
+}
+
+/// A built-in that leaves the objects in a container as they are: it stores or removes them whole, and what it destroys
+/// goes through the destructor, which asks for other owners
+func keepsElementObjects(base: string) -> bool {
+    return base == "get" || base == "set" || base == "push" || base == "veclen" || base == "vecNew" || base == "vecnew" || base == "vecCap" || base == "veccap" || base == "some" || base == "ok" ||
+        base == "err" || base == "none" || base == "salivo_vec_truncate" || base == "salivo_vec_clear" || base == "salivo_vec_insert" ||
+        base == "salivo_vec_remove" || base == "salivo_vec_swap_remove" || base == "salivo_vec_reserve" || base == "salivo_deque_get" ||
+        base == "salivo_deque_len" || base == "salivo_deque_push_back" || base == "salivo_deque_push_front" || base == "salivo_deque_new" ||
+        base == "salivo_map_put" || base == "salivo_map_has" || base == "salivo_map_len" || base == "salivo_map_lookup_or" || base == "mapNew" || base == "mapnew" || base == "salivo_map_with_capacity" || base == "salivo_map_delete" ||
+        base == "salivo_map_clear" || base == "salivo_map_is_empty" || base == "salivo_deque_with_capacity" || base == "salivo_deque_clear" || base == "rtnown" || base == "rtnkeep" || startsWithType(base, "rtntake__") || startsWithType(base, "rtnsettle__") ||
+        startsWithType(base, "rtnclone__") || startsWithType(base, "rtnshare__");
+}
+
+/// The struct types whose elements a read must copy, because something in the program can write an element where it lies, or
+/// hands it out as it is: `get<T>(v, i).n = 1`, and every built-in on T that keepsElementObjects does not name (pop, take, a
+/// slice, raw memory). "*" stands for every type.
+func unsharedReadTypes(functions: Vec<SsaFunction>, fn_index: HashMap<string, int>, struct_defs: Vec<StructDef>) -> HashMap<string, int> {
+    let mut out = mapNew<string, int>();
+    let mut seen = mapNew<string, int>();
+    for (let mut fi = 0; fi < veclen<SsaFunction>(functions); fi = fi + 1) {
+        let f = get<SsaFunction>(functions, fi);
+        // a function that hands out the stored object itself, to be written through
+        if (startsWithType(f.name, "slicegetview__")) { out = noteTypeNames(out, f.return_type); }
+        let insts = f.instructions;
+        let n = veclen<SsaInstruction>(insts);
+        let mut writes = false;
+        for (let mut i = 0; i < n; i = i + 1) {
+            let op = get<SsaInstruction>(insts, i).opcode;
+            if (op == "set_field") { writes = true; }
+            if (op != "call") { continue; }
+            let callee = get<SsaInstruction>(insts, i).callee;
+            if (has<string, int>(fn_index, stripDropSuffix(callee)) || keepsElementObjects(nestedCallBase(callee))) { continue; }
+            let ty = get<SsaInstruction>(insts, i).type_name;
+            if (ty == "" || has<string, int>(seen, ty)) { continue; }
+            seen = put<string, int>(seen, ty + "", 1);
+            out = noteTypeNames(out, ty);
+        }
+        if (!writes) { continue; }
+        let uses = nestedUseCounts(insts);
+        let mut producer = mapNew<int, int>();
+        for (let mut i = 0; i < n; i = i + 1) { producer = put<int, int>(producer, get<SsaInstruction>(insts, i).id, i); }
+        for (let mut i = 0; i < n; i = i + 1) {
+            if (get<SsaInstruction>(insts, i).opcode != "set_field") { continue; }
+            let oi = lookupOr<int, int>(producer, get<SsaInstruction>(insts, i).dest_var, 0 - 1);
+            let mut ri = 0 - 1;
+            if (oi >= 0) { ri = fieldRoot(insts, producer, oi); }
+            if (ri < 0) { continue; }
+            let root = get<SsaInstruction>(insts, ri);
+            if (root.opcode == "var" || root.opcode == "param" || root.opcode == "phi" || root.opcode == "struct_alloc") { continue; }
+            // a call whose result is used as a whole, too, gave out a copy
+            if (root.opcode == "call" && lookupOr<int, int>(uses, root.id, 0) > 0) { continue; }
+            if (root.type_name == "" || root.type_name == "assign") { out = put<string, int>(out, "*", 1); }
+            out = noteTypeNames(out, root.type_name);
+        }
+    }
+    return out;
+}
+
+/// Adds each type name in ty (`Option<Token>`: Option, Token) to set
+func noteTypeNames(set_in: HashMap<string, int>, ty: string) -> HashMap<string, int> {
+    let mut out = put<string, int>(set_in, canonicalTypeName(ty), 1);
+    let args = splitGenericArgs(canonicalTypeName(ty));
+    for (let mut i = 0; i < veclen<string>(args); i = i + 1) { out = noteTypeNames(out, get<string>(args, i)); }
+    return out;
+}
+
 /// Gets whose element can be borrowed instead of copied out: `let x = get<T>(v, i);` where x is
 /// stored once and only reached into (x.f) or lent to read-only parameters, and v is a parameter, or a
 /// field of one, that this function only reads (nestedReadOnlyParams). No copy is made and none is
@@ -8452,7 +8576,9 @@ func typeHolds(d: string, want: string, struct_defs: Vec<StructDef>, drop_types:
 /// the element); a map never aliases a Vec. For the same reason nothing here, and no function called here, may destroy
 /// a value that holds one of x's type (typesDestroyed): the caller can pass v twice. x is copied, too, when a container
 /// in it (sharesField) is used other than for reading: `push(x.items, e)` must not change v's element.
-pub func nestedBorrowedGets(insts: Vec<SsaInstruction>, uses: HashMap<int, int>, ro: HashMap<string, int>, gone: DestroyedTypes, functions: Vec<SsaFunction>, fi: int, struct_defs: Vec<StructDef>, drop_types: HashMap<string, int>, fn_index: HashMap<string, int>) -> HashMap<int, int> {
+/// A value of 1 in the result is such a borrow. 2 is a read of the same kind for which the rest is not proven: x becomes one
+/// more owner of the element (__salivo_nshare_T), when its type allows it (unsharedReadTypes, in `unshared`).
+pub func nestedBorrowedGets(insts: Vec<SsaInstruction>, uses: HashMap<int, int>, ro: HashMap<string, int>, gone: DestroyedTypes, unshared: HashMap<string, int>, functions: Vec<SsaFunction>, fi: int, struct_defs: Vec<StructDef>, drop_types: HashMap<string, int>, fn_index: HashMap<string, int>) -> HashMap<int, int> {
     let mut out = mapNew<int, int>();
     let n = veclen<SsaInstruction>(insts);
     let mut producer = mapNew<int, int>();
@@ -8460,15 +8586,21 @@ pub func nestedBorrowedGets(insts: Vec<SsaInstruction>, uses: HashMap<int, int>,
     let mut store_of = mapNew<string, int>();
     let mut set_obj = mapNew<int, int>();
     let mut bind_drops = mapNew<string, int>();
+    let mut any_get = false;
+    let mut mutates = false;
+    let mut may_share = true;
     let mut i = 0;
     while (i < n) {
         let op = get<SsaInstruction>(insts, i).opcode;
         producer = put<int, int>(producer, get<SsaInstruction>(insts, i).id, i);
         if (op == "call") {
             let base = nestedCallBase(get<SsaInstruction>(insts, i).callee);
+            if (base == "get") { any_get = true; }
+            // an arena is taken back without freeing what the function made, so nobody would give the owner up
+            if (base == "arenaMark" || base == "arenaReset") { may_share = false; }
             if (base == "set" || base == "pop" || base == "remove" || base == "clear" || base == "truncate" || base == "insert" || base == "swap" ||
                 startsWithType(base, "salivo_vec_") || startsWithType(base, "salivo_deque_")) {
-                return mapNew<int, int>();
+                mutates = true;
             }
         } else if (op == "store" && get<SsaInstruction>(insts, i).str_val != "") {
             let b = get<SsaInstruction>(insts, i).str_val;
@@ -8488,8 +8620,10 @@ pub func nestedBorrowedGets(insts: Vec<SsaInstruction>, uses: HashMap<int, int>,
         }
         i = i + 1;
     }
-    let lent = nestedReadCredits(insts, ro);
-    let credit = creditReadOnlyBindings(insts, uses, nestedReadCredits(insts, ro));
+    if (!any_get || (mutates && !may_share)) { return out; }
+    // a container that stores the value makes a copy or one more owner of it (markNestedFieldOps): it only reads
+    let lent = insertionCredits(insts, nestedReadCredits(insts, ro), struct_defs, drop_types);
+    let credit = creditReadOnlyBindings(insts, uses, insertionCredits(insts, nestedReadCredits(insts, ro), struct_defs, drop_types));
     let mut elem_of = mapNew<int, string>();
     // bindings and parameters read other than to reach into them or to lend them read-only, and
     // parameter fields ("field:p.f") any read of which is used other than for reading
@@ -8536,6 +8670,7 @@ pub func nestedBorrowedGets(insts: Vec<SsaInstruction>, uses: HashMap<int, int>,
             let g = get<SsaInstruction>(insts, i).op1;
             let mut g_uses = lookupOr<int, int>(uses, g, 0);
             let mut gi = lookupOr<int, int>(producer, g, 0 - 1);
+            let direct = gi;
             if (gi >= 0 && get<SsaInstruction>(insts, gi).opcode == "call" && startsWithType(get<SsaInstruction>(insts, gi).callee, "rtnclone__")) {
                 g_uses = g_uses - lookupOr<string, int>(bind_drops, intToStr(g) + "|" + b, 0);
             }
@@ -8566,14 +8701,28 @@ pub func nestedBorrowedGets(insts: Vec<SsaInstruction>, uses: HashMap<int, int>,
                 }
                 if (holder >= 0 && get<SsaInstruction>(insts, holder).opcode == "param") {
                     let pname = get<SsaInstruction>(insts, holder).callee;
-                    if (pname != "" && !has<string, int>(stores, pname) && !has<string, int>(bad, "param:" + pname)) {
+                    if (!mutates && pname != "" && !has<string, int>(stores, pname) && !has<string, int>(bad, "param:" + pname)) {
                         out = put<int, int>(out, g, 1);
                         elem_of = put<int, string>(elem_of, g, canonicalTypeName(get<SsaInstruction>(insts, gi).type_name));
                     }
                 }
+                if (may_share && gi == direct && !has<int, int>(out, g)) {
+                    let ety = canonicalTypeName(get<SsaInstruction>(insts, gi).type_name);
+                    if (canShareRead(ety, unshared, struct_defs, drop_types)) { out = put<int, int>(out, g, 2); }
+                }
             }
         }
         i = i + 1;
+    }
+    if (may_share) {
+        // no binding: `push(out, get<T>(v, i))`, where both containers own the element, and `f(get<T>(v, i))` with an f that only reads
+        for (let mut gi = 0; gi < n; gi = gi + 1) {
+            if (get<SsaInstruction>(insts, gi).opcode != "call" || nestedCallBase(get<SsaInstruction>(insts, gi).callee) != "get") { continue; }
+            let g = get<SsaInstruction>(insts, gi).id;
+            let g_uses = lookupOr<int, int>(uses, g, 0);
+            if (g_uses == 0 || g_uses != lookupOr<int, int>(lent, g, 0) || has<int, int>(set_obj, g) || has<string, int>(bad, "val:" + intToStr(g))) { continue; }
+            if (canShareRead(canonicalTypeName(get<SsaInstruction>(insts, gi).type_name), unshared, struct_defs, drop_types)) { out = put<int, int>(out, g, 2); }
+        }
     }
     if (maplen<int, int>(out) == 0) { return out; }
     // the types that can go while this function runs
@@ -8619,7 +8768,9 @@ pub func nestedBorrowedGets(insts: Vec<SsaInstruction>, uses: HashMap<int, int>,
     i = 0;
     while (i < n) {
         let g = get<SsaInstruction>(insts, i).id;
-        if (has<int, int>(out, g)) {
+        if (lookupOr<int, int>(out, g, 0) == 2) {
+            safe = put<int, int>(safe, g, 2);
+        } else if (has<int, int>(out, g)) {
             let ty = lookupOr<int, string>(elem_of, g, "");
             if (!has<string, int>(verdict, ty)) {
                 let mut ok = 1;
@@ -8630,7 +8781,11 @@ pub func nestedBorrowedGets(insts: Vec<SsaInstruction>, uses: HashMap<int, int>,
                 }
                 verdict = put<string, int>(verdict, ty, ok);
             }
-            if (lookupOr<string, int>(verdict, ty, 0) == 1) { safe = put<int, int>(safe, g, 1); }
+            if (lookupOr<string, int>(verdict, ty, 0) == 1) {
+                safe = put<int, int>(safe, g, 1);
+            } else if (may_share && nestedCallBase(get<SsaInstruction>(insts, i).callee) == "get" && canShareRead(ty, unshared, struct_defs, drop_types)) {
+                safe = put<int, int>(safe, g, 2);
+            }
         }
         i = i + 1;
     }
@@ -8809,6 +8964,14 @@ func readsGlobal(insts: Vec<SsaInstruction>, producer: HashMap<int, int>, at: in
     return false;
 }
 
+/// Added to the nest mark of a stored argument (its position + 1) that gets one more owner instead of a copy
+const NEST_SHARE: int = 20;
+
+/// True when the container makes its own copy, or its own owner, of the argument at position k
+func insertCopies(nest: int, k: int) -> bool {
+    return nest > 0 && nest != 9 && (k == nest - 1 || k == nest - 1 - NEST_SHARE);
+}
+
 /// Tags the accesses of nested struct fields (isNestedStructType) in op3, which they never use
 /// otherwise: a get_field whose value is used other than to reach into the object clones it (-1, its
 /// type_name becomes the field type); a set_field clones the value it stores (-1) or takes over a
@@ -8829,6 +8992,7 @@ pub func markNestedFieldOps(functions: Vec<SsaFunction>, struct_defs: Vec<Struct
     let writers = textDestroyers(functions, fn_index);
     let ro_params = nestedReadOnlyParams(functions, struct_defs, drop_types, fn_index);
     let gone = typesDestroyed(functions, struct_defs, fn_index);
+    let unshared = unsharedReadTypes(functions, fn_index, struct_defs);
     let mut out = vecNew<SsaFunction>();
     fi = 0;
     while (fi < nf) {
@@ -8861,7 +9025,15 @@ pub func markNestedFieldOps(functions: Vec<SsaFunction>, struct_defs: Vec<Struct
             i = i + 1;
         }
         kept = keepEndangeredText(norm, producer, kept, writers);
-        let borrowed = nestedBorrowedGets(norm, uses, ro_params, gone, functions, fi, struct_defs, drop_types, fn_index);
+        let borrowed = nestedBorrowedGets(norm, uses, ro_params, gone, unshared, functions, fi, struct_defs, drop_types, fn_index);
+        // bindings that hold an element as it lies in its container: storing one elsewhere needs no copy either
+        let mut elem_bind = mapNew<string, int>();
+        if (maplen<int, int>(borrowed) > 0) {
+            for (let mut bi = 0; bi < n; bi = bi + 1) {
+                let bit = get<SsaInstruction>(norm, bi);
+                if (bit.opcode == "store" && bit.str_val != "" && has<int, int>(borrowed, bit.op1)) { elem_bind = put<string, int>(elem_bind, bit.str_val + "", 1); }
+            }
+        }
         // A borrowed read of a slot struct: its deep copy (rtnclone__S) is dropped and so is the binding's drop
         let mut elided = mapNew<int, int>();
         let mut elided_bind = mapNew<string, int>();
@@ -8869,7 +9041,7 @@ pub func markNestedFieldOps(functions: Vec<SsaFunction>, struct_defs: Vec<Struct
             let mut bi = 0;
             while (bi < n) {
                 let bit = get<SsaInstruction>(norm, bi);
-                if (bit.opcode == "store" && bit.str_val != "" && has<int, int>(borrowed, bit.op1)) {
+                if (bit.opcode == "store" && bit.str_val != "" && lookupOr<int, int>(borrowed, bit.op1, 0) == 1) {
                     let wi = lookupOr<int, int>(producer, bit.op1, 0 - 1);
                     if (wi >= 0 && get<SsaInstruction>(norm, wi).opcode == "call" && startsWithType(get<SsaInstruction>(norm, wi).callee, "rtnclone__")) {
                         elided = put<int, int>(elided, bit.op1, get<int>(callArgumentIds(get<SsaInstruction>(norm, wi)), 0));
@@ -8937,11 +9109,18 @@ pub func markNestedFieldOps(functions: Vec<SsaFunction>, struct_defs: Vec<Struct
                             (get<SsaInstruction>(norm, pi).opcode == "struct_alloc" || has<int, int>(tagged, v));
                         if (!fresh) {
                             nest = k + 1;
+                            // an element of a container, only read here: both containers own it (NEST_SHARE)
+                            if (pi >= 0 && isContainerInsert(base) && canShareRead(elem, unshared, struct_defs, drop_types) &&
+                                ((get<SsaInstruction>(norm, pi).opcode == "var" && has<string, int>(elem_bind, get<SsaInstruction>(norm, pi).callee)) || has<int, int>(borrowed, v))) {
+                                nest = k + 1 + NEST_SHARE;
+                            }
                         }
                     }
-                } else if ((lookupOr<int, int>(uses, it.id, 0) > 0 && (!isOwnedTextType(elem) || has<int, int>(kept, it.id)) && !has<int, int>(borrowed, it.id)) || base == "salivo_map_lookup_or") {
+                } else if ((lookupOr<int, int>(uses, it.id, 0) > 0 && (!isOwnedTextType(elem) || has<int, int>(kept, it.id)) && lookupOr<int, int>(borrowed, it.id, 0) != 1) || base == "salivo_map_lookup_or") {
                     // lookupOr may hand back its fallback argument: always a copy
                     nest = 0 - 1;
+                    // one more owner of the element instead of a copy
+                    if (lookupOr<int, int>(borrowed, it.id, 0) == 2) { nest = 0 - 3; }
                     tagged = put<int, int>(tagged, it.id, 1);
                     tagged_ty = put<int, string>(tagged_ty, it.id, elem);
                 }
@@ -9556,6 +9735,10 @@ func planOwnSlots(f: SsaFunction, insts: Vec<SsaInstruction>, fresh_ty: HashMap<
         }
         // Its type, and whether it holds anything it must free
         let mut ty = canonicalTypeName(lookupOr<string, string>(b_type, b, lookupOr<string, string>(struct_types, b, "")));
+        // a store by assignment names no type ("assign"): a parameter that only gets such stores has its declared one
+        for (let mut p = 0; ty == "" && p < veclen<string>(f.param_names) && p < veclen<string>(f.param_types); p = p + 1) {
+            if (get<string>(f.param_names, p) == b) { ty = canonicalTypeName(get<string>(f.param_types, p)); }
+        }
         let mut needs = false;
         let mut ok = true;
         let mut k = 0;
@@ -9924,7 +10107,7 @@ pub func analyzePlainStructs(f: SsaFunction, insts: Vec<SsaInstruction>, fn_inde
         if (it.opcode == "struct_alloc" && isShellStructType(it.callee, struct_defs, drop_types)) {
             fresh_ty = put<int, string>(fresh_ty, it.id, it.callee);
             fresh_idx = put<int, int>(fresh_idx, it.id, i);
-        } else if (it.opcode == "call" && it.nest == 0 - 1 && it.nest_ty != "") {
+        } else if (it.opcode == "call" && (it.nest == 0 - 1 || it.nest == 0 - 3) && it.nest_ty != "") {
             // A plain struct copied out of its container (markNestedFieldOps)
             fresh_ty = put<int, string>(fresh_ty, it.id, it.nest_ty);
             fresh_idx = put<int, int>(fresh_idx, it.id, i);
@@ -10072,7 +10255,7 @@ pub func analyzePlainStructs(f: SsaFunction, insts: Vec<SsaInstruction>, fn_inde
             let mut k = 0;
             while (k < veclen<int>(ids)) {
                 let v = get<int>(ids, k);
-                if (v == moved_arg && !(it.nest > 0 && it.nest != 9 && k == it.nest - 1) && has<int, string>(read_of, v) && !has<int, string>(fresh_ty, v) && !isParamName(f.param_names, lookupOr<int, string>(read_of, v, ""))) {
+                if (v == moved_arg && !insertCopies(it.nest, k) && has<int, string>(read_of, v) && !has<int, string>(fresh_ty, v) && !isParamName(f.param_names, lookupOr<int, string>(read_of, v, ""))) {
                     last_use = put<int, int>(last_use, v, i);
                     b_moved = put<string, int>(b_moved, lookupOr<int, string>(read_of, v, "") + "", 1);
                     moved_calls = put<int, string>(moved_calls, it.id, lookupOr<int, string>(read_of, v, "") + "");
@@ -10083,7 +10266,7 @@ pub func analyzePlainStructs(f: SsaFunction, insts: Vec<SsaInstruction>, fn_inde
                         // destroyed after the call by its MIR temporary drop (collectTempArgDrops)
                         esc = put<int, int>(esc, v, 1);
                     }
-                    let copied = (it.nest > 0 && it.nest != 9 && k == it.nest - 1) || (it.nest == 9 && k == 2) ||
+                    let copied = insertCopies(it.nest, k) || (it.nest == 9 && k == 2) ||
                         (it.nest == 0 - 1 && k == 2 && nestedCallBase(it.callee) == "salivo_map_lookup_or");
                     // The text address of a parameter or of a binding stored once keeps nothing when it is only read through
                     // (fromCString, fromStr). The value itself stands for the binding it was stored in when the read of the
@@ -10188,6 +10371,13 @@ pub func analyzePlainStructs(f: SsaFunction, insts: Vec<SsaInstruction>, fn_inde
     let mut store_keep = mapNew<int, int>();
     // guarded bindings: binding -> the parameter whose value the binding may hold (never freed)
     let mut guarded = mapNew<string, string>();
+    // (the stores of the function, so that the loops below do not read every instruction for each name)
+    let mut st_at = vecNew<int>();
+    if (veclen<string>(b_shared_names) > 0) {
+        for (let mut q = 0; q < n; q = q + 1) {
+            if (get<SsaInstruction>(insts, q).opcode == "store") { st_at = push<int>(st_at, q); }
+        }
+    }
     let mut sni = 0;
     while (sni < veclen<string>(b_shared_names)) {
         let b = get<string>(b_shared_names, sni);
@@ -10196,14 +10386,12 @@ pub func analyzePlainStructs(f: SsaFunction, insts: Vec<SsaInstruction>, fn_inde
         let at = lookupOr<string, int>(b_shared_at, b, 0 - 1);
         let mut later = 0 - 1;
         let mut nstores = 0;
-        let mut k = 0;
-        while (k < n) {
-            let sk = get<SsaInstruction>(insts, k);
-            if (sk.opcode == "store" && sk.str_val == b) {
+        for (let mut q = 0; q < veclen<int>(st_at); q = q + 1) {
+            let k = get<int>(st_at, q);
+            if (get<SsaInstruction>(insts, k).str_val == b) {
                 nstores = nstores + 1;
                 if (k > at && later < 0) { later = k; }
             }
-            k = k + 1;
         }
         let mut kept = false;
         if (!uses_arena && lookupOr<string, int>(b_shared_store, b, 0) == 1 && nstores == 2 && at >= 0 && later > at &&

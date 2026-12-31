@@ -612,6 +612,185 @@ func salivo_fmt_parse_hex(p: int, start: int, sign_bit: int) -> int {
     return salivo_fmt_round(mant, bexp, sticky, sign_bit);
 }
 
+// 10^s for s from -344 to 344, two words each from word 0 on: the top 126 bits, 63 and 63. From 1378 on 10^0 to 10^18, then
+// whether the table is there, and how many numbers were read without it
+shared let mut salivo_fmt_tens: [int; 1399];
+
+func salivo_fmt_make_tens() {
+    let w = salivo_fmt_x_malloc(64);
+    if (w == 0) { return; }
+    let mut down = 0;
+    while (down < 2) {
+        // 192 bits, 32 in a word, the top one set; every step cuts off less than the last of them
+        rtmemwritei64(w, 40, 2147483648);
+        let mut k = 0;
+        while (k < 5) { rtmemwritei64(w, k * 8, 0); k = k + 1; }
+        let mut s = 0;
+        while (s <= 344) {
+            let t4 = rtmemreadi64(w, 32);
+            let mut at = (344 + s) * 16;
+            if (down != 0) { at = (344 - s) * 16; }
+            rtmemwritei64(salivo_fmt_tens, at, (rtmemreadi64(w, 40) << 31) | (t4 >> 1));
+            rtmemwritei64(salivo_fmt_tens, at + 8, ((t4 & 1) << 62) | (rtmemreadi64(w, 24) << 30) | (rtmemreadi64(w, 16) >> 2));
+            if (down == 0) {
+                // times 5, then down by 2 or 3 bits
+                let mut carry = 0;
+                k = 0;
+                while (k < 6) {
+                    let v = rtmemreadi64(w, k * 8) * 5 + carry;
+                    rtmemwritei64(w, k * 8, v & 4294967295);
+                    carry = v >> 32;
+                    k = k + 1;
+                }
+                let mut by = 2;
+                if (carry >= 4) { by = 3; }
+                k = 0;
+                while (k < 6) {
+                    let mut above = carry;
+                    if (k < 5) { above = rtmemreadi64(w, k * 8 + 8); }
+                    rtmemwritei64(w, k * 8, ((rtmemreadi64(w, k * 8) >> by) | (above << (32 - by))) & 4294967295);
+                    k = k + 1;
+                }
+            } else {
+                // times 4 or 8, divided by 5
+                let mut by = 4;
+                if (rtmemreadi64(w, 40) < 2684354560) { by = 8; }
+                let mut rest = 0;
+                let mut low = 0;
+                k = 5;
+                while (k >= 0) {
+                    let v = rest * 4294967296 + rtmemreadi64(w, k * 8) * by;
+                    let q = v / 5;
+                    rest = v - q * 5;
+                    // (a quotient of the first word above 32 bits cannot come up: the value is below 5 * 2^32)
+                    rtmemwritei64(w, k * 8, q);
+                    k = k - 1;
+                }
+                // digits above 32 bits go up
+                k = 0;
+                low = 0;
+                while (k < 6) {
+                    let v = rtmemreadi64(w, k * 8) + low;
+                    rtmemwritei64(w, k * 8, v & 4294967295);
+                    low = v >> 32;
+                    k = k + 1;
+                }
+            }
+            s = s + 1;
+        }
+        down = down + 1;
+    }
+    let mut p = 1;
+    let mut j = 0;
+    while (j < 19) { rtmemwritei64(salivo_fmt_tens, (1378 + j) * 8, p); p = p * 10; j = j + 1; }
+    salivo_fmt_x_free(w);
+    atomicStore(salivo_fmt_tens + 11176, 1);
+}
+/// Where the table is, made when it is not there yet; 0 without memory
+pub func salivo_fmt_tens_made() -> int {
+    if (atomicLoad(salivo_fmt_tens + 11176) == 0) {
+        salivo_fmt_make_tens();
+        if (atomicLoad(salivo_fmt_tens + 11176) == 0) { return 0; }
+    }
+    return salivo_fmt_tens + 0;
+}
+
+/// v >> k without its sign, k from 1 to 63
+func salivo_fmt_lshr(v: int, k: int) -> int { return (v >> k) & ((1 << (64 - k)) - 1); }
+
+/// The high 64 bits of a * b, both from 0 to 2^63 - 1
+pub func salivo_fmt_mulhi(a: int, b: int) -> int {
+    let a0 = a & 4294967295;
+    let a1 = a >> 32;
+    let b0 = b & 4294967295;
+    let b1 = b >> 32;
+    let t = a0 * b1 + salivo_fmt_lshr(a0 * b0, 32);
+    let u = a1 * b0 + (t & 4294967295);
+    return a1 * b1 + salivo_fmt_lshr(t, 32) + salivo_fmt_lshr(u, 32);
+}
+
+/// The bits of the double nearest to w * 10^q, w from 1 to 2^63 - 1, from one product of 63 and 126 bits (Eisel and Lemire's
+/// way). -1: the product does not settle the rounding, or the result is 0 or infinite.
+pub func salivo_fmt_quick_double(w: int, q: int) -> int {
+    if (q < 0 - 344 || q > 344) { return 0 - 1; }
+    let tens = salivo_fmt_tens_made();
+    if (tens == 0) { return 0 - 1; }
+    // w with bit 62 set
+    let mut m = w;
+    let mut z = 0;
+    let mut by = 32;
+    while (by > 0) {
+        if ((m >> (63 - by)) == 0) { m = m << by; z = z + by; }
+        by = by >> 1;
+    }
+    let at = (344 + q) * 16;
+    let th = rtmemreadi64(tens, at);
+    let tl = rtmemreadi64(tens, at + 8);
+    // m * (th * 2^63 + tl) / 2^63 = hi * 2^64 + lo, and less than 2 more
+    let l2 = m * tl;
+    let b = (salivo_fmt_mulhi(m, tl) << 1) | salivo_fmt_lshr(l2, 63);
+    let lo = m * th + b;
+    let mut hi = salivo_fmt_mulhi(m, th);
+    if ((lo ^ (1 << 63)) < (b ^ (1 << 63))) { hi = hi + 1; }
+    // hi has 61 or 62 bits, the double takes 53 of them
+    let mut up = 8 + (hi >> 61);
+    let mut e = up + 1077 - z + ((q * 217706) >> 16);
+    // a subnormal double takes fewer
+    if (e < 1) { up = up + 1 - e; e = 1; }
+    if (e > 2045 || up > 60) { return 0 - 1; }
+    let mut n = hi >> up;
+    let rest = hi & ((1 << up) - 1);
+    let half = 1 << (up - 1);
+    if (rest > half || (rest == half && lo != 0)) { n = n + 1; }
+    else if (rest == half) {
+        // 10^q is exact from 0 to 54, and the product then when nothing was cut off; cut off powers are too small
+        if (q >= 0 && q <= 54 && (l2 & 9223372036854775807) == 0) { n = n + (n & 1); } else { n = n + 1; }
+    }
+    else if (rest == half - 1 && lo < 0 && lo >= 0 - 4) { return 0 - 1; }
+    // (a carry out of the 53 bits goes on into the exponent)
+    return (e << 52) + n - 4503599627370496;
+}
+
+/// The bits of the decimal number whose first digit or point is at p + i, or -1: only the exact parser can tell, or there is no
+/// digit. The table costs as much as about ten numbers in the exact parser, so a program's first numbers do without.
+func salivo_fmt_parse_quick(p: int, start: int) -> int {
+    let mut i = start;
+    let mut m = 0;
+    let mut n = 0;
+    let mut e = 0;
+    let mut dot = 0 - 1;
+    let mut more = false;
+    let mut c = rtmemreadbyte(p, i);
+    while (true) {
+        if (c >= 48 && c <= 57) {
+            if (n < 18) {
+                m = m * 10 + c - 48;
+                if (m != 0) { n = n + 1; }
+            } else {
+                // the digits from the 19th on only say that the number is above m
+                if (c != 48) { more = true; }
+                e = e + 1;
+            }
+        } else if (c == 46 && dot < 0) { dot = i; }
+        else { break; }
+        i = i + 1;
+        c = rtmemreadbyte(p, i);
+    }
+    let mut digits = i - start;
+    if (dot >= 0) { digits = digits - 1; e = e - (i - dot - 1); }
+    if (digits == 0) { return 0 - 1; }
+    if (m == 0) { return 0; }
+    e = e + salivo_fmt_exp_at(p, i, 101);
+    if (atomicLoad(salivo_fmt_tens + 11176) == 0) {
+        let seen = rtmemreadi64(salivo_fmt_tens, 11184);
+        rtmemwritei64(salivo_fmt_tens, 11184, seen + 1);
+        if (seen < 16) { return 0 - 1; }
+    }
+    let bits = salivo_fmt_quick_double(m, e);
+    if (more && bits >= 0 && salivo_fmt_quick_double(m + 1, e) != bits) { return 0 - 1; }
+    return bits;
+}
+
 /// Returns the IEEE-754 bits of strtod(p, NULL) for the NUL-terminated text at p, exactly rounded
 pub func salivo_fmt_parse_f64(p: int) -> int {
     if (p == 0) { return 0; }
@@ -644,6 +823,8 @@ pub func salivo_fmt_parse_f64(p: int) -> int {
     if (rtmemreadbyte(p, i) == 48 && (rtmemreadbyte(p, i + 1) | 32) == 120) {
         return salivo_fmt_parse_hex(p, i + 2, sign_bit);
     }
+    let quick = salivo_fmt_parse_quick(p, i);
+    if (quick >= 0) { return sign_bit | quick; }
 
     // Decimal: D = the first 800 significant digits, value = D * 10^dexp
     let p_D = salivo_fmt_big_alloc();

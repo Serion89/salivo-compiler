@@ -1,0 +1,311 @@
+module runtime.clibctime;
+// SPDX-License-Identifier: Apache-2.0
+
+// time.h for the C programs that salivocc links. struct tm: nine ints, tm_sec +0, tm_min +4, tm_hour +8, tm_mday +12,
+// tm_mon +16, tm_year +20, tm_wday +24, tm_yday +28, tm_isdst +32. The Gregorian calendar holds for all years.
+// The local time zone comes from salivo_libc_os_zone: clibczone.sal (TZ and the zone files) or clibcoswin.sal.
+
+// +0 the struct tm of gmtime and localtime, +40 the text of asctime (32 bytes), +72 spare
+shared let mut salivo_libc_tm: [int; 16];
+
+/// a / b rounded down, b > 0
+func salivo_libc_fdiv(a: int, b: int) -> int {
+    let q = a / b;
+    if (q * b > a) { return q - 1; }
+    return q;
+}
+
+/// Days from 1970-01-01 to the first day of the year y (all of it, 1970 is 1970)
+func salivo_libc_year_days(y: int) -> int {
+    let p = y - 1;
+    return 365 * (y - 1970) + (salivo_libc_fdiv(p, 4) - 492) - (salivo_libc_fdiv(p, 100) - 19) + (salivo_libc_fdiv(p, 400) - 4);
+}
+func salivo_libc_leap(y: int) -> int {
+    if ((y & 3) == 0 && (y % 100 != 0 || y % 400 == 0)) { return 1; }
+    return 0;
+}
+/// Days of the year before month m (0 to 11)
+func salivo_libc_month_days(m: int, leap: int) -> int {
+    if (m < 2) { return m * 31; }
+    // from March: 31 30 31 30 31 | 31 30 31 30 31
+    return 59 + leap + ((m - 2) * 153 + 2) / 5;
+}
+
+/// Seconds since 1970 (already in the wanted zone) to tm; 0 when the year does not fit an int
+func salivo_libc_split(t: int, tm: int, isdst: int) -> int {
+    let days = salivo_libc_fdiv(t, 86400);
+    let rest = t - days * 86400;
+    let mut y = 1970 + salivo_libc_fdiv(days * 400, 146097);
+    while (salivo_libc_year_days(y) > days) { y = y - 1; }
+    while (salivo_libc_year_days(y + 1) <= days) { y = y + 1; }
+    if (y - 1900 > 2147483647 || y - 1900 < 0 - 2147483648) { return 0; }
+    let yday = days - salivo_libc_year_days(y);
+    let leap = salivo_libc_leap(y);
+    let mut m = 11;
+    while (salivo_libc_month_days(m, leap) > yday) { m = m - 1; }
+    let week = days + 4;
+    rtmemwritei32(tm, 0, rest % 60);
+    rtmemwritei32(tm, 4, rest / 60 % 60);
+    rtmemwritei32(tm, 8, rest / 3600);
+    rtmemwritei32(tm, 12, yday - salivo_libc_month_days(m, leap) + 1);
+    rtmemwritei32(tm, 16, m);
+    rtmemwritei32(tm, 20, y - 1900);
+    rtmemwritei32(tm, 24, week - salivo_libc_fdiv(week, 7) * 7);
+    rtmemwritei32(tm, 28, yday);
+    rtmemwritei32(tm, 32, isdst);
+    return 1;
+}
+/// The other way, for a tm whose members may lie outside their ranges; tm_wday and tm_yday do not count
+func salivo_libc_join(tm: int) -> int {
+    let mon = rtmemreadi32(tm, 16);
+    let more = salivo_libc_fdiv(mon, 12);
+    let y = rtmemreadi32(tm, 20) + 1900 + more;
+    let days = salivo_libc_year_days(y) + salivo_libc_month_days(mon - more * 12, salivo_libc_leap(y)) + rtmemreadi32(tm, 12) - 1;
+    return ((days * 24 + rtmemreadi32(tm, 8)) * 60 + rtmemreadi32(tm, 4)) * 60 + rtmemreadi32(tm, 0);
+}
+
+func salivo_libc_too_big() -> int {
+    let mut e = 75;
+    if (salivo_clibc_os_is_win() != 0) { e = 22; }
+    salivo_libc_set_errno(e);
+    return 0;
+}
+
+pub func salivo_libc_gmtime(t: int) -> int {
+    let v = rtmemreadi64(t, 0);
+    // far outside what an int year can hold, days * 400 would overflow
+    if (v > 100000000000000000 || v < 0 - 100000000000000000 || salivo_libc_split(v, salivo_libc_tm, 0) == 0) { return salivo_libc_too_big(); }
+    return salivo_libc_tm;
+}
+pub func salivo_libc_localtime(t: int) -> int {
+    let v = rtmemreadi64(t, 0);
+    if (v > 100000000000000000 || v < 0 - 100000000000000000) { return salivo_libc_too_big(); }
+    let z = salivo_libc_os_zone(v);
+    if (salivo_libc_split(v + (z >> 1), salivo_libc_tm, z & 1) == 0) { return salivo_libc_too_big(); }
+    return salivo_libc_tm;
+}
+pub func salivo_libc_mktime(tm: int) -> int {
+    let want = salivo_libc_join(tm);
+    let dst = rtmemreadi32(tm, 32);
+    // the offset depends on the time that is looked for: try what holds shortly before and after
+    let mut a = salivo_libc_os_zone(want - 86400);
+    let mut b = salivo_libc_os_zone(want + 86400);
+    if (dst >= 0) {
+        let mut flag = 0;
+        if (dst > 0) { flag = 1; }
+        if ((a & 1) != flag && (b & 1) != flag) {
+            // summer time asked for in winter, or the other way round: an hour (or what the zone has) apart
+            let mut shift = salivo_libc_os_dst_shift(want);
+            if (shift == 0) { shift = 3600; }
+            a = a + 2 * (2 * flag - 1) * shift;
+            b = a;
+        } else if ((a & 1) != flag) { a = b; }
+        else if ((b & 1) != flag) { b = a; }
+    }
+    let mut t = want - (a >> 1);
+    let mut z = salivo_libc_os_zone(t);
+    if (dst < 0 && (z >> 1) != (a >> 1)) {
+        // not the offset from before: the one after, unless the clocks skip this hour
+        let t2 = want - (b >> 1);
+        let z2 = salivo_libc_os_zone(t2);
+        if ((z2 >> 1) == (b >> 1)) { t = t2; z = z2; }
+    }
+    if (t < 0 && salivo_clibc_os_is_win() != 0) { salivo_libc_set_errno(22); return 0 - 1; }
+    if (salivo_libc_split(t + (z >> 1), tm, z & 1) == 0) { salivo_libc_too_big(); return 0 - 1; }
+    return t;
+}
+
+pub func salivo_libc_difftime(end: int, start: int) -> float {
+    // one rounding: the difference of two time_t fits an int unless they are absurd
+    return rtinttofloat(end - start);
+}
+pub func salivo_libc_clock() -> int { return salivo_libc_os_clock(); }
+pub func salivo_libc_time(to: int) -> int {
+    let ts = salivo_libc_tm + 80;
+    salivo_libc_os_now(ts);
+    let t = rtmemreadi64(ts, 0);
+    if (to != 0) { rtmemwritei64(to, 0, t); }
+    return t;
+}
+pub func salivo_libc_timespec_get(ts: int, base: int) -> int {
+    if (salivo_libc_i32(base) != 1 || salivo_libc_os_now(ts) != 0) { return 0; }
+    return 1;
+}
+
+/// Name i of the days (from 0, three letters each) or months
+func salivo_libc_day(i: int) -> int {
+    if (i < 0 || i > 6) { return rtstrtoptr("?"); }
+    if (i == 0) { return rtstrtoptr("Sunday"); }
+    if (i == 1) { return rtstrtoptr("Monday"); }
+    if (i == 2) { return rtstrtoptr("Tuesday"); }
+    if (i == 3) { return rtstrtoptr("Wednesday"); }
+    if (i == 4) { return rtstrtoptr("Thursday"); }
+    if (i == 5) { return rtstrtoptr("Friday"); }
+    return rtstrtoptr("Saturday");
+}
+func salivo_libc_month(i: int) -> int {
+    if (i < 0 || i > 11) { return rtstrtoptr("?"); }
+    if (i == 0) { return rtstrtoptr("January"); }
+    if (i == 1) { return rtstrtoptr("February"); }
+    if (i == 2) { return rtstrtoptr("March"); }
+    if (i == 3) { return rtstrtoptr("April"); }
+    if (i == 4) { return rtstrtoptr("May"); }
+    if (i == 5) { return rtstrtoptr("June"); }
+    if (i == 6) { return rtstrtoptr("July"); }
+    if (i == 7) { return rtstrtoptr("August"); }
+    if (i == 8) { return rtstrtoptr("September"); }
+    if (i == 9) { return rtstrtoptr("October"); }
+    if (i == 10) { return rtstrtoptr("November"); }
+    return rtstrtoptr("December");
+}
+
+/// ISO 8601: the week of tm, with *year the year it belongs to
+func salivo_libc_iso_week(tm: int, year: int) -> int {
+    let wday = (rtmemreadi32(tm, 24) + 6) % 7;
+    let yday = rtmemreadi32(tm, 28);
+    let mut y = rtmemreadi32(tm, 20) + 1900;
+    // the week with a Thursday in the year counts
+    let mut w = (yday - wday + 10) / 7;
+    if (w < 1) {
+        y = y - 1;
+        w = (yday + 365 + salivo_libc_leap(y) - wday + 10) / 7;
+    } else if (w == 53 && yday - wday + 3 >= 365 + salivo_libc_leap(y)) {
+        y = y + 1;
+        w = 1;
+    }
+    rtmemwritei64(year, 0, y);
+    return w;
+}
+
+// ---- strftime: one place in the output, as snprintf has it ----
+
+/// Writes v with at least width digits (pad: the character in front) at position n of s, which has room bytes
+func salivo_libc_tnum(s: int, room: int, n: int, v_in: int, width: int, pad: int) -> int {
+    let mut at = n;
+    let mut v = v_in;
+    if (v < 0) { at = salivo_clibc_emit_byte(s, room, at, 45); v = 0 - v; }
+    let mut p = 1;
+    let mut k = 1;
+    while (v / p >= 10) { p = p * 10; k = k + 1; }
+    while (k < width) { at = salivo_clibc_emit_byte(s, room, at, pad); k = k + 1; }
+    while (p > 0) { at = salivo_clibc_emit_byte(s, room, at, 48 + v / p % 10); p = p / 10; }
+    return at;
+}
+/// Writes at most most characters of text
+func salivo_libc_ttext(s: int, room: int, n: int, text: int, most: int) -> int {
+    let mut at = n;
+    let mut i = 0;
+    while (i < most && rtmemreadbyte(text, i) != 0) { at = salivo_clibc_emit_byte(s, room, at, rtmemreadbyte(text, i)); i = i + 1; }
+    return at;
+}
+func salivo_libc_tformat(s: int, room: int, n: int, format: int, tm: int) -> int {
+    let mut at = n;
+    let mut f = format;
+    let sec = rtmemreadi32(tm, 0);
+    let min = rtmemreadi32(tm, 4);
+    let hour = rtmemreadi32(tm, 8);
+    let mday = rtmemreadi32(tm, 12);
+    let mon = rtmemreadi32(tm, 16);
+    let year = rtmemreadi32(tm, 20) + 1900;
+    let wday = rtmemreadi32(tm, 24);
+    let yday = rtmemreadi32(tm, 28);
+    let mut h12 = hour % 12;
+    if (h12 == 0) { h12 = 12; }
+    while (true) {
+        let mut c = rtmemreadbyte(f, 0);
+        if (c == 0) { return at; }
+        f = f + 1;
+        if (c != 37) { at = salivo_clibc_emit_byte(s, room, at, c); continue; }
+        c = rtmemreadbyte(f, 0);
+        f = f + 1;
+        // E and O ask for other forms that the C locale does not have
+        if (c == 69 || c == 79) { c = rtmemreadbyte(f, 0); f = f + 1; }
+        if (c == 97) { at = salivo_libc_ttext(s, room, at, salivo_libc_day(wday), 3); }
+        else if (c == 65) { at = salivo_libc_ttext(s, room, at, salivo_libc_day(wday), 99); }
+        else if (c == 98 || c == 104) { at = salivo_libc_ttext(s, room, at, salivo_libc_month(mon), 3); }
+        else if (c == 66) { at = salivo_libc_ttext(s, room, at, salivo_libc_month(mon), 99); }
+        else if (c == 99) { at = salivo_libc_tformat(s, room, at, rtstrtoptr("%a %b %e %H:%M:%S %Y"), tm); }
+        else if (c == 67) { at = salivo_libc_tnum(s, room, at, salivo_libc_fdiv(year, 100), 2, 48); }
+        else if (c == 100) { at = salivo_libc_tnum(s, room, at, mday, 2, 48); }
+        else if (c == 68 || c == 120) { at = salivo_libc_tformat(s, room, at, rtstrtoptr("%m/%d/%y"), tm); }
+        else if (c == 101) { at = salivo_libc_tnum(s, room, at, mday, 2, 32); }
+        else if (c == 70) { at = salivo_libc_tformat(s, room, at, rtstrtoptr("%Y-%m-%d"), tm); }
+        else if (c == 71 || c == 103 || c == 86) {
+            let y = salivo_libc_tm + 72;
+            let w = salivo_libc_iso_week(tm, y);
+            let iso = rtmemreadi64(y, 0);
+            if (c == 86) { at = salivo_libc_tnum(s, room, at, w, 2, 48); }
+            else if (c == 71) { at = salivo_libc_tnum(s, room, at, iso, 1, 48); }
+            else { at = salivo_libc_tnum(s, room, at, iso - salivo_libc_fdiv(iso, 100) * 100, 2, 48); }
+        }
+        else if (c == 72) { at = salivo_libc_tnum(s, room, at, hour, 2, 48); }
+        else if (c == 73) { at = salivo_libc_tnum(s, room, at, h12, 2, 48); }
+        else if (c == 106) { at = salivo_libc_tnum(s, room, at, yday + 1, 3, 48); }
+        else if (c == 109) { at = salivo_libc_tnum(s, room, at, mon + 1, 2, 48); }
+        else if (c == 77) { at = salivo_libc_tnum(s, room, at, min, 2, 48); }
+        else if (c == 110) { at = salivo_clibc_emit_byte(s, room, at, 10); }
+        else if (c == 112) {
+            let mut half = rtstrtoptr("AM");
+            if (hour >= 12) { half = rtstrtoptr("PM"); }
+            at = salivo_libc_ttext(s, room, at, half, 2);
+        }
+        else if (c == 114) { at = salivo_libc_tformat(s, room, at, rtstrtoptr("%I:%M:%S %p"), tm); }
+        else if (c == 82) { at = salivo_libc_tformat(s, room, at, rtstrtoptr("%H:%M"), tm); }
+        else if (c == 83) { at = salivo_libc_tnum(s, room, at, sec, 2, 48); }
+        else if (c == 115) {
+            // an extension that glibc and BSD have: seconds since 1970. mktime would change tm
+            let copy = salivo_libc_tm + 80;
+            rtmemcopy(tm, copy, 36);
+            at = salivo_libc_tnum(s, room, at, salivo_libc_mktime(copy), 1, 48);
+        }
+        else if (c == 116) { at = salivo_clibc_emit_byte(s, room, at, 9); }
+        else if (c == 84 || c == 88) { at = salivo_libc_tformat(s, room, at, rtstrtoptr("%H:%M:%S"), tm); }
+        else if (c == 117) { at = salivo_libc_tnum(s, room, at, (wday + 6) % 7 + 1, 1, 48); }
+        else if (c == 85) { at = salivo_libc_tnum(s, room, at, (yday + 7 - wday) / 7, 2, 48); }
+        else if (c == 119) { at = salivo_libc_tnum(s, room, at, wday, 1, 48); }
+        else if (c == 87) { at = salivo_libc_tnum(s, room, at, (yday + 7 - (wday + 6) % 7) / 7, 2, 48); }
+        else if (c == 121) { at = salivo_libc_tnum(s, room, at, year - salivo_libc_fdiv(year, 100) * 100, 2, 48); }
+        else if (c == 89) { at = salivo_libc_tnum(s, room, at, year, 1, 48); }
+        else if (c == 122 || c == 90) {
+            // tm has no zone of its own: the local one at that time
+            let dst = rtmemreadi32(tm, 32);
+            if (dst >= 0) {
+                let copy = salivo_libc_tm + 80;
+                rtmemcopy(tm, copy, 36);
+                let t = salivo_libc_mktime(copy);
+                if (c == 90) { at = salivo_libc_ttext(s, room, at, salivo_libc_os_zone_name(t), 99); }
+                else {
+                    let mut off = salivo_libc_os_zone(t) >> 1;
+                    if (off < 0) { at = salivo_clibc_emit_byte(s, room, at, 45); off = 0 - off; } else { at = salivo_clibc_emit_byte(s, room, at, 43); }
+                    at = salivo_libc_tnum(s, room, at, off / 3600 * 100 + off / 60 % 60, 4, 48);
+                }
+            }
+        }
+        else if (c == 37) { at = salivo_clibc_emit_byte(s, room, at, 37); }
+        else if (c == 0) { return at; }
+        else { at = salivo_clibc_emit_byte(s, room, at, 37); at = salivo_clibc_emit_byte(s, room, at, c); }
+    }
+    return at;
+}
+pub func salivo_libc_strftime(s: int, n: int, format: int, tm: int) -> int {
+    let k = salivo_libc_tformat(s, n, 0, format, tm);
+    if (k >= n) { return 0; }
+    rtmemwritebyte(s, k, 0);
+    return k;
+}
+
+pub func salivo_libc_asctime(tm: int) -> int {
+    let s = salivo_libc_tm + 40;
+    // 26 bytes as long as the year has four digits; 32 are there
+    let mut n = salivo_libc_tformat(s, 32, 0, rtstrtoptr("%a %b "), tm);
+    n = salivo_libc_tnum(s, 32, n, rtmemreadi32(tm, 12), 2, 32);
+    n = salivo_libc_tformat(s, 32, n, rtstrtoptr(" %H:%M:%S %Y\n"), tm);
+    if (n > 31) { return salivo_libc_too_big(); }
+    rtmemwritebyte(s, n, 0);
+    return s;
+}
+pub func salivo_libc_ctime(t: int) -> int {
+    let tm = salivo_libc_localtime(t);
+    if (tm == 0) { return 0; }
+    return salivo_libc_asctime(tm);
+}

@@ -296,8 +296,8 @@ long long salivo_stdout_check(void) { return fflush(stdout) == 0 && !ferror(stdo
    overflow or out-of-bounds index prints the call stack to stderr before the program exits.
    Windows: RtlCaptureStackBackTrace (unwind info), named by dbghelp from the PDB (functions and
    lines; Kiln and lld write one under sf -g), else from the image's COFF symbol table (Kiln
-   executables carry one unless stripped). Linux: the frame-pointer chain (Kiln keeps rbp / x29),
-   named from /proc/self/exe's .symtab. macOS: backtrace(). ---- */
+   executables carry one unless stripped). Linux: the unwind tables (.eh_frame) on x86-64, else the
+   frame-pointer chain (Kiln keeps x29), named from /proc/self/exe's .symtab. macOS: backtrace(). ---- */
 #if defined(__wasm__)
 void salivo_panic_trace(void) {}
 #else
@@ -491,6 +491,141 @@ static __attribute__((noinline)) FILE* shim_open_self(void) {
     return fopen("/proc/self/exe", "rb");
 }
 
+/* A frame of the walk: where it goes on in its function, and the registers there that lead to its caller */
+typedef struct { unsigned long long pc, sp, fp; } ShimFrame;
+
+#if defined(__x86_64__)
+#include <elf.h>
+#include <sys/auxv.h>
+/* The caller of frame f by the unwind tables (.eh_frame, found through its sorted index .eh_frame_hdr): Kiln's functions
+   have no frame pointer. Only rsp and rbp are followed. 1: f is the caller now; 0: no table covers f->pc; -1: the walk ends
+   (nobody called this function, or its table needs more: an expression, another base register). */
+static unsigned long long shim_uleb(const unsigned char** q) {
+    unsigned long long v = 0;
+    int s = 0;
+    unsigned char b;
+    do {
+        b = *(*q)++;
+        if (s < 64) v |= (unsigned long long)(b & 127) << s;
+        s += 7;
+    } while (b & 128);
+    return v;
+}
+
+static long long shim_sleb(const unsigned char** q) {
+    const unsigned char* from = *q;
+    unsigned long long v = shim_uleb(q);
+    long n = (long)(*q - from);
+    if (((*q)[-1] & 64) && 7 * n < 64) v |= ~0ULL << (7 * n);
+    return (long long)v;
+}
+
+static const unsigned char* shim_eh_index(void) {
+    const Elf64_Phdr* ph = (const Elf64_Phdr*)getauxval(AT_PHDR);
+    unsigned long n = getauxval(AT_PHNUM);
+    unsigned long long bias = 0;
+    for (unsigned long i = 0; ph && i < n; i++) {
+        if (ph[i].p_type == PT_PHDR) bias = (unsigned long long)(size_t)ph - ph[i].p_vaddr;
+    }
+    for (unsigned long i = 0; ph && i < n; i++) {
+        if (ph[i].p_type == PT_GNU_EH_FRAME) return (const unsigned char*)(size_t)(bias + ph[i].p_vaddr);
+    }
+    return NULL;
+}
+
+/* The state while a table's instructions run: the CFA as register + offset, and where the caller's rbp is (0: still in rbp) */
+typedef struct { unsigned long long reg; long long off, fpAt; } ShimCfa;
+
+static int shim_cfa_run(const unsigned char* q, const unsigned char* end, unsigned long long at, unsigned long long pc,
+                        unsigned long long code, long long data, ShimCfa* c, const ShimCfa* first) {
+    ShimCfa kept[8];
+    int n = 0;
+    while (q < end) {
+        unsigned char op = *q++;
+        unsigned long long r = op & 63;
+        switch (op >> 6) {
+        case 1: at += r * code; break;
+        case 2: { long long v = (long long)shim_uleb(&q) * data; if (r == 6) c->fpAt = v; break; }
+        case 3: if (r == 6) c->fpAt = first->fpAt; break;
+        default:
+            switch (op) {
+            case 0: break;                                                                 /* nop */
+            case 2: at += shim_rd(q, 1) * code; q += 1; break;                             /* advance_loc1, 2, 4 */
+            case 3: at += shim_rd(q, 2) * code; q += 2; break;
+            case 4: at += shim_rd(q, 4) * code; q += 4; break;
+            case 5: { r = shim_uleb(&q); long long v = (long long)shim_uleb(&q) * data; if (r == 6) c->fpAt = v; break; }
+            case 6: r = shim_uleb(&q); if (r == 6) c->fpAt = first->fpAt; break;           /* restore_extended */
+            case 7: if (shim_uleb(&q) == 16) return 0; break;                              /* undefined: nobody called _start */
+            case 8: r = shim_uleb(&q); if (r == 6) c->fpAt = 0; break;                     /* same_value */
+            case 10: if (n == 8) return 0; kept[n++] = *c; break;                          /* remember_state, restore_state */
+            case 11: if (n == 0) return 0; *c = kept[--n]; break;
+            case 12: c->reg = shim_uleb(&q); c->off = (long long)shim_uleb(&q); break;     /* def_cfa, _register, _offset */
+            case 13: c->reg = shim_uleb(&q); break;
+            case 14: c->off = (long long)shim_uleb(&q); break;
+            case 46: shim_uleb(&q); break;                                                 /* GNU_args_size */
+            default: return 0;
+            }
+        }
+        if (at > pc) break;
+    }
+    return 1;
+}
+
+static int shim_unwind(const unsigned char* hdr, ShimFrame* f) {
+    /* version 1, then the encodings that every linker writes: pcrel sdata4, udata4, datarel sdata4 */
+    if (!hdr || hdr[0] != 1 || hdr[1] != 0x1b || hdr[2] != 3 || hdr[3] != 0x3b) return 0;
+    unsigned long long pc = f->pc - 1;      /* inside the call */
+    long long want = (long long)(pc - (unsigned long long)(size_t)hdr);
+    size_t lo = 0, hi = (size_t)shim_rd(hdr + 8, 4);
+    const unsigned char* tab = hdr + 12;
+    while (lo < hi) {
+        size_t mid = (lo + hi) / 2;
+        if ((long long)(int)shim_rd(tab + 8 * mid, 4) <= want) lo = mid + 1; else hi = mid;
+    }
+    if (lo == 0) return 0;
+    const unsigned char* fde = hdr + (long long)(int)shim_rd(tab + 8 * (lo - 1) + 4, 4);
+    const unsigned char* fdeEnd = fde + 4 + shim_rd(fde, 4);
+    const unsigned char* cie = fde + 4 - shim_rd(fde + 4, 4);
+    const unsigned char* cieEnd = cie + 4 + shim_rd(cie, 4);
+    if (cie[8] != 1 || cie[9] != 'z') return 0;
+    const unsigned char* aug = cie + 10;
+    const unsigned char* q = aug;
+    while (*q++) {}
+    unsigned long long code = shim_uleb(&q);
+    long long data = shim_sleb(&q);
+    if (*q++ != 16) return 0;
+    unsigned long long augLen = shim_uleb(&q);
+    const unsigned char* cieProg = q + augLen;
+    int enc = 0;
+    for (; *aug; aug++) {
+        if (*aug == 'R') enc = *q++;
+        else if (*aug == 'L') q++;
+        else if (*aug == 'P') { int e = *q++ & 15; q += e == 0 || e == 4 || e == 12 ? 8 : e == 2 || e == 10 ? 2 : 4; }
+    }
+    if (enc != 0x1b) return 0;
+    unsigned long long start = (unsigned long long)(size_t)(fde + 8) + (unsigned long long)(long long)(int)shim_rd(fde + 8, 4);
+    if (pc < start || pc - start >= shim_rd(fde + 12, 4)) return 0;
+    q = fde + 16;
+    augLen = shim_uleb(&q);
+    q += augLen;
+    ShimCfa c = {0, 0, 0}, first = {0, 0, 0};
+    if (!shim_cfa_run(cieProg, cieEnd, 0, ~0ULL, code, data, &c, &first)) return -1;
+    first = c;
+    if (!shim_cfa_run(q, fdeEnd, start, pc, code, data, &c, &first)) return -1;
+    if (c.reg != 7 && c.reg != 6) return -1;
+    unsigned long long cfa = (c.reg == 7 ? f->sp : f->fp) + (unsigned long long)c.off;
+    /* the stack only gets shorter on the way out, and by no more than a whole stack */
+    if (cfa <= f->sp || cfa - f->sp > (8 << 20) || (cfa & 7) != 0) return -1;
+    f->pc = *(unsigned long long*)(size_t)(cfa - 8);
+    if (c.fpAt != 0) f->fp = *(unsigned long long*)(size_t)(cfa + (unsigned long long)c.fpAt);
+    f->sp = cfa;
+    return 1;
+}
+#else
+static const unsigned char* shim_eh_index(void) { return NULL; }
+static int shim_unwind(const unsigned char* hdr, ShimFrame* f) { (void)hdr; (void)f; return 0; }
+#endif
+
 void salivo_panic_trace(void) {
     if (!shim_bt_wanted()) return;
     ShimFn* fns = NULL;
@@ -537,22 +672,30 @@ void salivo_panic_trace(void) {
     }
     fflush(stdout);
     fputs("stack backtrace:\n", stderr);
-    void** fp = (void**)__builtin_frame_address(0);
-    char* lo = (char*)fp;
-    for (int i = 0; i < 64 && fp; i++) {
-        unsigned long long pc = (unsigned long long)(size_t)fp[1];
-        if (pc == 0) break;
+    void** self = (void**)__builtin_frame_address(0);
+    const unsigned char* hdr = shim_eh_index();
+    ShimFrame f1 = {(unsigned long long)(size_t)self[1], (unsigned long long)(size_t)(self + 2), (unsigned long long)(size_t)self[0]};
+    unsigned long long low = f1.sp;
+    for (int i = 0; i < 64 && f1.pc != 0; i++) {
+        unsigned long long pc = f1.pc;
         const char* name = NULL;
         unsigned long long best = 0;
         for (size_t k = 0; k < nfn; k++) {
             unsigned long long a = fns[k].addr + (unsigned long long)bias;
-            if (a <= pc - 1 && a >= best && (fns[k].size == 0 || pc - 1 < a + fns[k].size)) { best = a; name = strs + fns[k].name; }
+            if (a <= pc - 1 && a >= best && pc - 1 - a < (fns[k].size ? fns[k].size : 4096)) { best = a; name = strs + fns[k].name; }
         }
         if (name) fprintf(stderr, "  %2d: %s+0x%llx\n", i, name, pc - best);
         else fprintf(stderr, "  %2d: 0x%llx\n", i, pc);
-        void** next = (void**)fp[0];
-        if ((char*)next <= (char*)fp || (char*)next - lo > (8 << 20) || ((size_t)next & 7) != 0) break;
-        fp = next;
+        int up = shim_unwind(hdr, &f1);
+        if (up < 0) break;
+        if (up == 0) {
+            /* no table: a frame that hangs on the frame pointer (every one of arm64, and code built with rbp) */
+            if (f1.fp < f1.sp || f1.fp - low > (8 << 20) || (f1.fp & 7) != 0) break;
+            void** at = (void**)(size_t)f1.fp;
+            f1.pc = (unsigned long long)(size_t)at[1];
+            f1.sp = f1.fp + 16;
+            f1.fp = (unsigned long long)(size_t)at[0];
+        }
     }
     fflush(stderr);
     free(fns);

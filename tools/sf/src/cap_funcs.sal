@@ -1,0 +1,214 @@
+module sf.cap_funcs;
+
+// The .fn file of `spm audit --caps`: the functions of the user's files, and which of them run code at an address that
+// is not simply the name of a function. Read from the compiler's IR of a debug build, which has one stack slot for each
+// binding and no inlining.
+
+><salivo.std.collections::{
+    Vec, HashMap, vecNew, push, get, veclen, mapNew, put, has, lookupOr
+};
+><salivo.std.text::{byteAtUnchecked, findFrom};
+><sf.util::{sfAbs, sfLines, sfRead, sfWrite};
+><sf.driver::{SfLineMap, SfWhere, sfMapWhere};
+
+/// Text between `from` and the next `to` of s, "" when either is missing
+pub func capBetween(s: string, from: string, to: string) -> string {
+    let a = findFrom(s, from, 0);
+    if (a < 0) { return ""; }
+    let b = findFrom(s, to, a + len(from));
+    if (b < 0) { return ""; }
+    return slice(s, a + len(from), b);
+}
+
+/// Functions that keep an address and run it later, with the number of that parameter. An address that is called where it
+/// was passed needs no entry (capCollect sees it).
+const CAP_KEEPERS: string = " salivo_aio_spawn#0 salivo_aio_spawn_in#1 salivo_aio_spawn_in_ex#1 salivo_aio_spawn_owning#0 salivo_aio_blocking#0 salivo_task_spawn_fn#0 salivo_thread_spawn#0 runtimeRun#1 spawnOn#1 route#3 useMiddleware#1 setClock#1 onError#1 rateLimit#5 requirePolicy#2 ";
+
+/// The operands of a call or the parameters of a define: the last word of each comma part of the first (...) after `at`
+func capArgs(l: string, at: int) -> Vec<string> {
+    let mut out = vecNew<string>();
+    let n = len(l);
+    let mut i = findFrom(l, "(", at);
+    if (i < 0) { return out; }
+    i = i + 1;
+    let mut from = i;
+    let mut depth = 0;
+    while (i < n) {
+        let c = byteAtUnchecked(l, i);
+        if (c == 40 || c == 91) { depth = depth + 1; }
+        if ((c == 41 && depth == 0) || (c == 44 && depth == 0)) {
+            if (i > from) {
+                let mut w = i;
+                while (w > from && byteAtUnchecked(l, w - 1) != 32) { w = w - 1; }
+                out = push<string>(out, slice(l, w, i));
+            }
+            if (c == 41) { return out; }
+            from = i + 1;
+        }
+        if (c == 41 || c == 93) { depth = depth - 1; }
+        i = i + 1;
+    }
+    return out;
+}
+
+/// What is known about the function being read. val: register -> "k" (the name of a function, or 0), "pN" (parameter N),
+/// "sSLOT" (read from SLOT). slots: SLOT -> all registers stored to it.
+struct CapFlow {
+    HashMap<string, string> val;
+    HashMap<string, string> slots;
+}
+
+/// Where the value of reg can come from: " pN" for each parameter, " ?" when it can be anything else than those or a name
+func capOrigin(f: CapFlow, reg: string, depth: int) -> string {
+    let v = lookupOr<string, string>(f.val, reg, "?");
+    if (v == "k") { return ""; }
+    if (startswith(v, "p")) { return " " + v; }
+    if (v == "?" || depth > 6) { return " ?"; }
+    let from = lookupOr<string, string>(f.slots, slice(v, 1, len(v)), "");
+    // no store seen: the address of the slot went somewhere else
+    if (from == "") { return " ?"; }
+    let mut out = "";
+    let mut at = 0;
+    while (at < len(from)) {
+        let e = findFrom(from, " ", at);
+        let one = capOrigin(f, slice(from, at, e), depth + 1);
+        if (one != "" && findFrom(out + " ", one + " ", 0) < 0) { out = out + one; }
+        at = e + 1;
+    }
+    return out;
+}
+
+/// One use of a value: the function `who` hands its parameter `par` (or, with -1, a value that is no function name) to
+/// `target` = "CALLEE#N"
+struct CapPass {
+    string who;
+    int par;
+    string target;
+}
+
+/// Writes one line "NAME<tab>FILE<tab>KIND" to out for each function of the joined source, read from the debug information
+/// of the compiler's IR (ll). FILE is the absolute path of the user's file. KIND is "i" when the function has an address
+/// called that is not the name of a function (a computed or stored number), so that nobody can say what runs; "w" when it
+/// writes memory by address; else "d". A function that only passes on its own parameter is "d": its caller is judged.
+pub func capWriteFunctions(ll: string, joined: string, m: SfLineMap, out: string) -> bool {
+    let ls = sfLines(sfRead(ll));
+    let n = veclen<string>(ls);
+    let mut file = "";
+    let mut names = vecNew<string>();
+    let mut wheres = vecNew<string>();
+    let mut mine = mapNew<string, int>();
+    for (let mut i = 0; i < n && file == ""; i = i + 1) {
+        let l = get<string>(ls, i);
+        if (startswith(l, "!") && findFrom(l, "= !DIFile(filename: \"" + joined + "\"", 0) >= 0) { file = trim(slice(l, 0, findFrom(l, "=", 0))); }
+    }
+    if (file == "") { return false; }
+    for (let mut i = 0; i < n; i = i + 1) {
+        let l = get<string>(ls, i);
+        if (startswith(l, "!") && findFrom(l, "!DISubprogram(", 0) > 0 && findFrom(l, "file: " + file + ",", 0) > 0) {
+            let name = capBetween(l, "name: \"", "\"");
+            let w = sfMapWhere(m, "(line " + capBetween(l, "line: ", ",") + ")");
+            names = push<string>(names, name);
+            wheres = push<string>(wheres, sfAbs(w.file));
+            mine = put<string, int>(mine, name, 1);
+        }
+    }
+
+    // called: "F#N" when parameter N of F is run as code
+    let mut called = mapNew<string, int>();
+    let mut passes = vecNew<CapPass>();
+    let mut named = vecNew<CapPass>();          // a function of the user that names the function `target` as a value
+    let mut kind = mapNew<string, string>();
+    let mut cur = "";
+    let mut flow = CapFlow { val: mapNew<string, string>(), slots: mapNew<string, string>() };
+    let mut calls = vecNew<string>();
+    for (let mut i = 0; i < n; i = i + 1) {
+        let l = get<string>(ls, i);
+        if (startswith(l, "define ")) {
+            cur = capBetween(l, "@", "(");
+            flow = CapFlow { val: mapNew<string, string>(), slots: mapNew<string, string>() };
+            calls = vecNew<string>();
+            let ps = capArgs(l, 0);
+            for (let mut k = 0; k < veclen<string>(ps); k = k + 1) { flow.val = put<string, string>(flow.val, get<string>(ps, k), "p" + intstr(k)); }
+            continue;
+        }
+        if (startswith(l, "}")) {
+            // the end of a function: every store has been seen
+            for (let mut c = 0; c < veclen<string>(calls); c = c + 1) {
+                let cl = get<string>(calls, c);
+                let at = findFrom(cl, "@", 0);
+                let callee = capBetween(cl, "@", "(");
+                let args = capArgs(cl, at);
+                for (let mut k = 0; k < veclen<string>(args); k = k + 1) {
+                    let from = capOrigin(flow, get<string>(args, k), 0);
+                    if (from == "") { continue; }
+                    let target = callee + "#" + intstr(k);
+                    for (let mut p = 0; p < 32; p = p + 1) {
+                        if (findFrom(from + " ", " p" + intstr(p) + " ", 0) >= 0) { passes = push<CapPass>(passes, CapPass { who: cur, par: p, target: target }); }
+                    }
+                    if (findFrom(from, "?", 0) >= 0 && has<string, int>(mine, cur)) { passes = push<CapPass>(passes, CapPass { who: cur, par: 0 - 1, target: target }); }
+                }
+            }
+            cur = "";
+            continue;
+        }
+        if (cur == "" || !startswith(l, "  ")) { continue; }
+        if (startswith(l, "  store i64 ")) {
+            // "  store i64 %v, ptr %slot"; 0 is the empty value of a slot and never code
+            let reg = capBetween(l, "i64 ", ",");
+            let slot = capBetween(l + ",", "ptr ", ",");
+            if (reg != "0") { flow.slots = put<string, string>(flow.slots, slot, lookupOr<string, string>(flow.slots, slot, "") + reg + " "); }
+            continue;
+        }
+        let eq = findFrom(l, " = ", 0);
+        if (eq > 0) {
+            let reg = slice(l, 2, eq);
+            let rest = slice(l, eq + 3, len(l)) + ",";
+            if (startswith(rest, "load i64, ptr ")) { flow.val = put<string, string>(flow.val, reg, "s" + capBetween(rest, "ptr ", ",")); }
+            else if (startswith(rest, "add i64 0, 0,")) { flow.val = put<string, string>(flow.val, reg, "k"); }
+            else if (startswith(rest, "ptrtoint ptr @")) {
+                flow.val = put<string, string>(flow.val, reg, "k");
+                if (has<string, int>(mine, cur)) { named = push<CapPass>(named, CapPass { who: cur, par: 0 - 1, target: capBetween(rest, "@", " ") }); }
+            }
+        }
+        if (findFrom(l, "call ", 0) >= 0) {
+            let callee = capBetween(l, "@", "(");
+            if (callee == "" || startswith(callee, "llvm.")) { continue; }
+            if (has<string, int>(mine, cur) && (startswith(callee, "writeval__") || startswith(callee, "slicewriteval__"))) { kind = put<string, string>(kind, cur, "w"); }
+            calls = push<string>(calls, l);
+        }
+    }
+
+    let mut grew = true;
+    while (grew) {
+        grew = false;
+        for (let mut i = 0; i < veclen<CapPass>(passes); i = i + 1) {
+            let p = get<CapPass>(passes, i);
+            if (p.par < 0 || !capRuns(called, p.target)) { continue; }
+            let key = p.who + "#" + intstr(p.par);
+            if (!has<string, int>(called, key)) { called = put<string, int>(called, key, 1); grew = true; }
+        }
+    }
+    for (let mut i = 0; i < veclen<CapPass>(passes); i = i + 1) {
+        let p = get<CapPass>(passes, i);
+        if (p.par < 0 && capRuns(called, p.target)) { kind = put<string, string>(kind, p.who, "i"); }
+    }
+    // a function that runs its parameter, itself passed as a value: whoever calls it chooses the address
+    for (let mut i = 0; i < veclen<CapPass>(named); i = i + 1) {
+        let p = get<CapPass>(named, i);
+        for (let mut k = 0; k < 32; k = k + 1) {
+            if (capRuns(called, p.target + "#" + intstr(k))) { kind = put<string, string>(kind, p.who, "i"); }
+        }
+    }
+    let mut text = "";
+    for (let mut i = 0; i < veclen<string>(names); i = i + 1) {
+        let name = get<string>(names, i);
+        text = text + name + "\t" + get<string>(wheres, i) + "\t" + lookupOr<string, string>(kind, name, "d") + "\n";
+    }
+    return sfWrite(out, text);
+}
+
+/// Whether the parameter `target` ("F#N") is run as code
+func capRuns(called: HashMap<string, int>, target: string) -> bool {
+    if (has<string, int>(called, target) || findFrom(CAP_KEEPERS, " " + target + " ", 0) >= 0) { return true; }
+    return endswith(target, "#0") && (startswith(target, "rtcallptr") || startswith(target, "rtaiocall"));
+}

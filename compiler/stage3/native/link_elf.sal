@@ -17,7 +17,7 @@ module compiler.stage3.native.link_elf;
 ><salivo.std.collections::{Vec, vecNew, push, get, veclen};
 ><salivo.std.fs::{pathExists};
 ><compiler.stage3.native.rawvec::{rvNew, rvLen, rvGet, rvSet, rvPush, rvFree, rvTruncate, rvFilled};
-><compiler.stage3.native.sys::{nsAllocZero, nsChr, nsSplit, nsCharAt, nsCopy, nsDealloc, nsRead64, nsRead8, nsWrite64, nsWrite8, nsFileOpen, nsFileOk, nsFileSize, nsFileRead, nsFileWrite, nsFileClose};
+><compiler.stage3.native.sys::{nsAllocZero, nsChr, nsSplit, nsCharAt, nsCopy, nsDealloc, nsRead64, nsRead8, nsWrite64, nsWrite8, nsFileOpen, nsFileOk, nsFileSize, nsFileRead, nsFileText, nsFileWrite, nsFileClose};
 
 // ---- state columns (L is a rawvec of column handles) ----
 const LE_NOFF: int = 0;        // names: offset/length into LE_NBYTES, open-addressing hash
@@ -399,7 +399,8 @@ func leLoadObj(L: int, a: int, fsize: int, path: string, keepDebug: bool) -> str
             if (sty == 10 && shndx > 0 && shndx < 65280) { elp(L, LE_OIF, 1); } else { elp(L, LE_OIF, 0); }
         } else {
             let so = strtab + leU32(a, o);
-            let id = leIntern(L, a + so, leCLen(a, so));
+            let mut id = leIntern(L, a + so, leCLen(a, so));
+            if (elg(L, LE_META, 20) != 0 && leIs(a, so, "main")) { id = leName(L, "salivo_user_main"); }
             elp(L, LE_OKIND, LE_OGLOBAL);
             elp(L, LE_OA, id);
             elp(L, LE_OB, 0);
@@ -1266,7 +1267,7 @@ pub func leCapability(name: string) -> string {
     if (leWord(" pthread_create thrd_create ", name)) { return "thread"; }
     if (leWord(" dlopen dlsym dlclose ", name)) { return "dynload"; }
     if (leWord(" getenv secure_getenv setenv unsetenv putenv clearenv salivo_rt_environ ", name)) { return "env"; }
-    if (leWord(" open open64 openat creat fopen fopen64 freopen tmpfile mkstemp mkdtemp remove rename renameat unlink unlinkat mkdir mkdirat rmdir opendir stat stat64 lstat fstatat access faccessat chdir chmod chown truncate realpath symlink link readlink utime utimes utimensat statvfs mknod getcwd statx mount umount umount2 inotify_add_watch posix_openpt ", name)) { return "fs"; }
+    if (leWord(" open open64 openat openat64 creat creat64 fopen fopen64 freopen tmpfile mkstemp mkdtemp remove rename renameat unlink unlinkat mkdir mkdirat rmdir opendir stat stat64 lstat lstat64 fstatat fstatat64 access faccessat chdir chmod chown truncate truncate64 realpath symlink link readlink utime utimes utimensat statvfs statvfs64 mknod getcwd statx mount umount umount2 inotify_add_watch posix_openpt ", name)) { return "fs"; }
     if (leWord(" clock_gettime gettimeofday time clock nanosleep clock_nanosleep sleep usleep localtime localtime_r ", name)) { return "time"; }
     return "";
 }
@@ -1415,6 +1416,66 @@ func leCapCheck(L: int, start: int, deny: string, manifestPath: string) -> strin
     return "";
 }
 
+/// Writes the live call graph to `path` (SALIVO_CAP_GRAPH, for `spm audit --caps`): "f SECTION NAME" for each live section
+/// ("s" when only a name local to its object is known),
+/// followed by its own lines "e SECTION" (it refers to that section) and "c CATEGORY NAME" (it is that libc function; the
+/// runtime's own uses, leOwnSecs, are left out).
+/// Data sections are in it, too: a reference held in a table counts. The members of the C library's archives (from section
+/// LE_META 21 on) have no "e" lines: each of their functions counts by its own name, as an imported one does on Windows and
+/// macOS, and not by what is inside (malloc reads an environment variable, printf can load a character set converter).
+/// Returns "" or an error.
+func leCapGraph(L: int, start: int, path: string) -> string {
+    let f = nsFileOpen(path, "wb");
+    if (!nsFileOk(f)) { return "cannot write " + path; }
+    let own = leOwnSecs(L);
+    let reach = leReach(L, start, own);
+    let n = eln(L, LE_SSIZE);
+    let names = rvFilled(n, -1);
+    let granted = rvFilled(n, -1);                    // the first libc name of a section that grants something
+    let next = rvFilled(eln(L, LE_GKIND), -1);        // the next one of the same section
+    for (let mut i = 0; i < eln(L, LE_FSEC); i = i + 1) {
+        let sec = elg(L, LE_FSEC, i);
+        if (sec >= 0 && elg(L, LE_FVAL, i) == 0) { rvSet(names, sec, elg(L, LE_FNAME, i)); }
+    }
+    for (let mut id = 0; id < eln(L, LE_GKIND); id = id + 1) {
+        let sec = leDefSection(L, id);
+        if (elg(L, LE_GKIND, id) != LE_DEF || sec < 0) { continue; }
+        rvSet(names, sec, id);
+        if (rvGet(reach, sec) != 0 && leCapability(leText(L, id)) != "") {
+            rvSet(next, id, rvGet(granted, sec));
+            rvSet(granted, sec, id);
+        }
+    }
+    for (let mut sec = 0; sec < n; sec = sec + 1) {
+        if (elg(L, LE_SOUT, sec) < 0 || rvGet(reach, sec) == 0) { continue; }
+        let mut text = "f " + intstr(sec) + " ";
+        let nm = rvGet(names, sec);
+        if (nm >= 0 && !(elg(L, LE_GKIND, nm) == LE_DEF && leDefSection(L, nm) == sec)) { text = "s " + intstr(sec) + " "; }
+        if (nm >= 0) { text = text + leText(L, nm); }
+        nsFileText(f, text + "\n");
+        let mut g = rvGet(granted, sec);
+        while (g >= 0) {
+            nsFileText(f, "c " + leCapability(leText(L, g)) + " " + leText(L, g) + "\n");
+            g = rvGet(next, g);
+        }
+        if (sec >= elg(L, LE_META, 21)) { continue; }
+        let first = elg(L, LE_SRF, sec);
+        for (let mut r = first; r < first + elg(L, LE_SRN, sec); r = r + 1) {
+            let os = elg(L, LE_RSYM, r);
+            let mut t = -1;
+            if (elg(L, LE_OKIND, os) == LE_OLOCAL) { t = elg(L, LE_OA, os); }
+            if (elg(L, LE_OKIND, os) == LE_OGLOBAL && !leOwnRef(L, own, sec, os)) { t = leDefSection(L, elg(L, LE_OA, os)); }
+            if (t >= 0 && t != sec && elg(L, LE_SOUT, t) >= 0) { nsFileText(f, "e " + intstr(t) + "\n"); }
+        }
+    }
+    rvFree(reach);
+    rvFree(names);
+    rvFree(granted);
+    rvFree(next);
+    nsFileClose(f);
+    return "";
+}
+
 func leSetStr(v: Vec<string>, i: int, s: string) -> Vec<string> {
     let mut out = vecNew<string>();
     for (let mut k = 0; k < veclen<string>(v); k = k + 1) {
@@ -1541,10 +1602,69 @@ func leFind(dirs: Vec<string>, name: string) -> string {
 /// members of libgcc.a libgcc_eh.a libc.a libm.a, crtend.o crtn.o, as gcc -static links them.
 /// ledger, when not empty, is embedded as a PT_NOTE ("Salivo", type 1: the Ledger certificate).
 pub func linkElf(objs: Vec<string>, dirs: Vec<string>, x64: bool, outPath: string, deny: string, manifestPath: string, ledger: string) -> string {
+    return linkElfC(objs, 0, dirs, x64, outPath, deny, manifestPath, ledger);
+}
+
+/// Adds the machine code under salivocc's C library, which C cannot express: _start, which calls salivo_c_start(sp),
+/// salivo_syscall(number, six arguments) and, for arm64, salivo_set_tp(thread pointer).
+func leStartCode(L: int, x64: bool) {
+    // x64: xor ebp,ebp; mov rdi,rsp; and rsp,-16; call salivo_c_start; ud2. Then from byte 16 on: mov rax,rdi; mov rdi,rsi;
+    // mov rsi,rdx; mov rdx,rcx; mov r10,r8; mov r8,r9; mov r9,[rsp+8]; syscall; ret
+    let mut code = "31 ed 48 89 e7 48 83 e4 f0 e8 00 00 00 00 0f 0b 48 89 f8 48 89 f7 48 89 d6 48 89 ca 4d 89 c2 4d 89 c8 4c 8b 4c 24 08 0f 05 c3";
+    // arm64: mov x29,#0; mov x30,#0; mov x0,sp; and sp,x0,#-16; bl salivo_c_start; brk #0. Then from byte 24 on:
+    // mov x8,x0; mov x0,x1; ... mov x5,x6; svc #0; ret; and from byte 60 on: msr tpidr_el0,x0; ret
+    if (!x64) {
+        code = "1d 00 80 d2 1e 00 80 d2 e0 03 00 91 1f ec 7c 92 00 00 00 94 00 00 20 d4 e8 03 00 aa e0 03 01 aa e1 03 02 aa e2 03 03 aa e3 03 04 aa e4 03 05 aa e5 03 06 aa 01 00 00 d4 c0 03 5f d6 40 d0 1b d5 c0 03 5f d6";
+    }
+    let bytes = leV(code);
+    let n = veclen<int>(bytes);
+    let at = nsAllocZero(n, 16);
+    for (let mut i = 0; i < n; i = i + 1) { nsWrite8(at, i, get<int>(bytes, i)); }
+    let is = eln(L, LE_SSIZE);
+    elp(L, LE_SDATA, at);
+    elp(L, LE_SSIZE, n);
+    elp(L, LE_SFLAGS, 6);
+    elp(L, LE_SOUT, LE_TEXT);
+    elp(L, LE_SOFF, 0);
+    elp(L, LE_SALIGN, 16);
+    // the call: R_X86_64_PLT32 with -4, or R_AARCH64_CALL26
+    elp(L, LE_SRF, eln(L, LE_ROFF));
+    elp(L, LE_SRN, 1);
+    if (x64) { elp(L, LE_ROFF, 10); elp(L, LE_RTYPE, 4); elp(L, LE_RADD, -4); }
+    else { elp(L, LE_ROFF, 16); elp(L, LE_RTYPE, 283); elp(L, LE_RADD, 0); }
+    elp(L, LE_RSYM, eln(L, LE_OKIND));
+    let start = leName(L, "salivo_c_start");
+    elp(L, LE_OKIND, LE_OGLOBAL);
+    elp(L, LE_OA, start);
+    elp(L, LE_OB, 0);
+    elp(L, LE_OIF, 0);
+    els(L, LE_GREF, start, 1);
+    els(L, LE_GSREF, start, 1);
+    leDefine(L, "_start", is, 0, 16);
+    if (x64) { leDefine(L, "salivo_syscall", is, 16, n - 16); }
+    else { leDefine(L, "salivo_syscall", is, 24, 36); leDefine(L, "salivo_set_tp", is, 60, 8); }
+}
+func leDefine(L: int, name: string, is: int, value: int, size: int) {
+    let id = leName(L, name);
+    els(L, LE_GKIND, id, LE_DEF);
+    els(L, LE_GSEC, id, is);
+    els(L, LE_GVAL, id, value);
+    els(L, LE_GSIZE, id, size);
+    elp(L, LE_FSEC, is);
+    elp(L, LE_FVAL, value);
+    elp(L, LE_FNAME, id);
+    elp(L, LE_FSIZE, size);
+    elp(L, LE_FINFO, 18);
+}
+/// linkElf for C programs (nuser > 0): the first nuser objects are the program's own, the others salivocc's C library.
+/// The program's `main` is called salivo_user_main. A name that no object defines means salivo_c_NAME, salivo_libc_NAME or
+/// salivo_clibc_NAME, the functions of the library. Nothing comes from the platform: no crt files, no libc.a; dirs is not
+/// read.
+pub func linkElfC(objs: Vec<string>, nuser: int, dirs: Vec<string>, x64: bool, outPath: string, deny: string, manifestPath: string, ledger: string) -> string {
     let L = rvNew();
     for (let mut c = 0; c < LE_NCOLS; c = c + 1) { rvPush(L, rvNew()); }
     for (let mut i = 0; i < 1024; i = i + 1) { elp(L, LE_NHASH, 0); }
-    for (let mut i = 0; i < 20; i = i + 1) { elp(L, LE_META, 0); }
+    for (let mut i = 0; i < 22; i = i + 1) { elp(L, LE_META, 0); }
     els(L, LE_META, 0, nsAllocZero(65536, 16));
     if (x64) { els(L, LE_META, 1, 1); }
     let base = 4194304;
@@ -1555,22 +1675,26 @@ pub func linkElf(objs: Vec<string>, dirs: Vec<string>, x64: bool, outPath: strin
         elp(L, LE_OADDR, 0);
         elp(L, LE_OALIGN, 1);
     }
+    let own = nuser > 0;
     // the C library: musl, or glibc (META[13] = 1)
-    let libcPath = leFind(dirs, "libc.a");
+    let mut libcPath = "";
+    if (!own) { libcPath = leFind(dirs, "libc.a"); }
     let glibc = libcPath != "" && !leIsMusl(libcPath) && leIsGlibc(libcPath);
     if (glibc && !x64) { return "static glibc links are x86-64 only for now"; }
     if (glibc) { els(L, LE_META, 13, 1); }
     // inputs: crt1.o crti.o [crtbeginT.o], the objects, archive members, [crtend.o] crtn.o
     let mut inputs = vecNew<string>();
-    let crt1 = leFind(dirs, "crt1.o");
-    let crti = leFind(dirs, "crti.o");
-    let crtn = leFind(dirs, "crtn.o");
-    if (crt1 == "" || crti == "" || crtn == "") {
+    let mut crt1 = "";
+    let mut crti = "";
+    let mut crtn = "";
+    if (!own) { crt1 = leFind(dirs, "crt1.o"); crti = leFind(dirs, "crti.o"); crtn = leFind(dirs, "crtn.o"); }
+    if (!own && (crt1 == "" || crti == "" || crtn == "")) {
         if (glibc) { return "crt1.o, crti.o or crtn.o not found (glibc)"; }
         return "crt1.o, crti.o or crtn.o not found (musl)";
     }
-    inputs = push<string>(push<string>(inputs, crt1), crti);
+    if (own) { leStartCode(L, x64); } else { inputs = push<string>(push<string>(inputs, crt1), crti); }
     let mut firstObj = 2;
+    if (own) { firstObj = 0; }
     let mut crtend = "";
     if (glibc) {
         // crtbeginT.o defines __dso_handle (atexit) and registers .eh_frame for libgcc's unwinder
@@ -1586,15 +1710,39 @@ pub func linkElf(objs: Vec<string>, dirs: Vec<string>, x64: bool, outPath: strin
         let f = leRead(path);
         if (f.addr == 0) { return "cannot read " + path; }
         let firstSec = eln(L, LE_SSIZE);
+        let user = i >= firstObj && i < firstObj + nuser;
+        if (user) { els(L, LE_META, 20, 1); }
         let err = leLoadObj(L, f.addr, f.size, path, i >= firstObj);
+        els(L, LE_META, 20, 0);
         if (err != "") { return err; }
         if (i > firstObj && leEnds(path, "stage3_runtime_shims.o")) {
             els(L, LE_META, 18, firstSec);
             els(L, LE_META, 19, eln(L, LE_SSIZE));
         }
     }
+    let mut mapped = vecNew<int>();
+    for (let mut os = 0; own && os < eln(L, LE_OKIND); os = os + 1) {
+        if (elg(L, LE_OKIND, os) == LE_OGLOBAL && elg(L, LE_GKIND, elg(L, LE_OA, os)) == LE_UNDEF) {
+            let name = leText(L, elg(L, LE_OA, os));
+            let mut ours = leName(L, "salivo_c_" + name);
+            if (elg(L, LE_GKIND, ours) != LE_DEF) { ours = leName(L, "salivo_libc_" + name); }
+            if (elg(L, LE_GKIND, ours) != LE_DEF) { ours = leName(L, "salivo_clibc_" + name); }
+            if (elg(L, LE_GKIND, ours) == LE_DEF) {
+                mapped = push<int>(push<int>(mapped, os), ours);
+                els(L, LE_GREF, ours, 1);
+            }
+        }
+    }
+    for (let mut k = 0; k < veclen<int>(mapped); k = k + 2) {
+        // nobody asks for the plain name any more
+        els(L, LE_GSREF, elg(L, LE_OA, get<int>(mapped, k)), 0);
+        els(L, LE_OA, get<int>(mapped, k), get<int>(mapped, k + 1));
+    }
+    els(L, LE_META, 21, eln(L, LE_SSIZE));
     let archives = vecNew<string>();
-    if (glibc) {
+    if (own) {
+        // the objects are all there is
+    } else if (glibc) {
         // libm.a is a GNU ld script naming libm-<version>.a and libmvec.a (leLoadLib follows it)
         let glibs = push<string>(push<string>(push<string>(push<string>(archives, "libgcc.a"), "libgcc_eh.a"), "libc.a"), "libm.a");
         for (let mut i = 0; i < veclen<string>(glibs); i = i + 1) {
@@ -1624,10 +1772,12 @@ pub func linkElf(objs: Vec<string>, dirs: Vec<string>, x64: bool, outPath: strin
         let eerr = leLoadObj(L, ef.addr, ef.size, crtend, false);
         if (eerr != "") { return eerr; }
     }
-    let cf = leRead(crtn);
-    if (cf.addr == 0) { return "cannot read " + crtn; }
-    let cerr = leLoadObj(L, cf.addr, cf.size, crtn, false);
-    if (cerr != "") { return cerr; }
+    if (!own) {
+        let cf = leRead(crtn);
+        if (cf.addr == 0) { return "cannot read " + crtn; }
+        let cerr = leLoadObj(L, cf.addr, cf.size, crtn, false);
+        if (cerr != "") { return cerr; }
+    }
     // common symbols get .bss sections; linker names; undefined names. glibc's libc.a has no
     // __tls_get_addr: every call to it is part of a GD/LD sequence that relaxes to local-exec, and
     // leApply fails on any other reference (META[17]: its name id + 1)
@@ -1664,6 +1814,10 @@ pub func linkElf(objs: Vec<string>, dirs: Vec<string>, x64: bool, outPath: strin
     let start = leName(L, "_start");
     if (elg(L, LE_GKIND, start) != LE_DEF) { return "no _start"; }
     leGc(L, start);
+    if (env("SALIVO_CAP_GRAPH", "") != "") {
+        let gerr = leCapGraph(L, start, env("SALIVO_CAP_GRAPH", ""));
+        if (gerr != "") { return gerr; }
+    }
     if (deny != "" || manifestPath != "") {
         let caperr = leCapCheck(L, start, deny, manifestPath);
         if (caperr != "") { return caperr; }

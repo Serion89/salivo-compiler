@@ -136,7 +136,7 @@ total func safeDiv(a: int, b: int) -> Result<int, string> {
 
 **The check is a whitelist.** A total function may use: float arithmetic, comparisons, bit operations and shifts, bool logic, string `+` and templates, `if`, `match`, loops, recursion, `?`, struct, enum, `Option` and `Result` constructors, and calls of other total functions. Anything else is an error that names the operation and says what to use instead:
 
-| Rejected | Use instead |
+| Rejected, unless a check before it proves it safe (see below) | Use instead |
 | :--- | :--- |
 | int `+ - *`, compound forms, unary `-` on an int | `checkedAdd`, `checkedSub`, `checkedMul` (return an `Option`), or `wrappingAdd`, `wrappingSub`, `wrappingMul` |
 | int `/ %` | `checkedDiv`, `checkedRem` |
@@ -144,6 +144,29 @@ total func safeDiv(a: int, b: int) -> Result<int, string> {
 | `panic`, `assert*`, `unwrap`, `:int` and other converters that can fail | return an `Option` or `Result`; `unwrapOr` |
 | a call of a function that is not total, an `extern`, a function value, a trait method on a type parameter | mark the callee `total` (it must then pass the check) |
 | an operand whose type is not certain | write the type on the binding |
+
+**Checks before the operation count.** `get`, `set` and int arithmetic are accepted where the values are known to be in range:
+
+```salivo
+total func at(v: Vec<int>, i: int) -> int {
+    if (i < 0 || i >= veclen<int>(v)) { return 0; }
+    return get<int>(v, i);              // i is a valid index here
+}
+
+total func countAbove(v: Vec<int>, limit: int) -> int {
+    let mut n = 0;
+    for (let mut i = 0; i < veclen<int>(v); i = i + 1) {
+        if (get<int>(v, i) > limit && n < 1000000) { n = n + 1; }
+    }
+    return n;
+}
+```
+
+- The compiler follows comparisons with constants, with `veclen(v)` and with other int variables through `if`, `&&`, `||`, `!`, early returns and loops. Counting loops, a binary search and an insertion sort pass as they are usually written.
+- A divisor must be known not to be 0. `a / b` also needs `b != -1` or `a` above the smallest int. In practice: `if (b < 1) { return 0; }`.
+- A sum in a loop has no upper limit, so `sum = sum + get<int>(v, i)` stays an error. Use `checkedAdd` or `wrappingAdd`.
+- What is known about a variable ends when it is assigned something else, and what is known about a vector's length ends when the vector is assigned.
+- The check only accepts what it can prove. A function with `match` gets no range analysis, and neither does one that writes a vector's own fields.
 
 A value whose type has an `impl Drop` whose `drop` is not `total` also makes the function non-total. The std total functions are `min`, `max`, `clamp`, `len`, `veclen`, `isEmpty`, `tryGet`, `checkedAdd`, `checkedSub`, `checkedMul`, `checkedDiv`, `checkedRem`, the `wrapping*` family, and the `Option` and `Result` helpers such as `unwrapOr`, `isSome` and `isOk`.
 

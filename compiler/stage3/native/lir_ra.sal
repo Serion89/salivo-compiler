@@ -11,7 +11,7 @@ module compiler.stage3.native.lir_ra;
 // operands before it writes the result). In order of start, an interval takes a free register; when none is free, whichever of
 // it and the intervals it meets has the lowest weight (uses, times 8 per loop level; ties: ends
 // last) is spilled for its whole life. Constants get no register: isel rematerializes them at each use. Loop levels
-// come from layout back edges (an edge to a block laid out no later), a heuristic only.
+// are those of the natural loops (loLoopNest).
 // Registers come in two kinds: callee-saved ones (any interval) and caller-saved ones, which only
 // intervals free of clobbers get: calls, memory intrinsics, atomics (isel's argument and scratch
 // registers) and the function entry (incoming arguments). Those intervals prefer caller-saved ones.
@@ -21,11 +21,11 @@ module compiler.stage3.native.lir_ra;
 // (be an argument of) or start at a clobber and still get one.
 // isel calls it once per register class (floats, then GPRs with the unplaced floats).
 // The clobber checks (touch, cross) look at the ranges, so a call in a hole does not count.
-// Limit: no interval splitting; splitting first if spills inside loops show up in profiles.
+// Intervals are split before the scan proper, at the calls and the ends of blocks, where a trial scan spilled (raSplit).
 
 ><compiler.stage3.native.rawvec::{rvNew, rvLen, rvGet, rvSet, rvPush, rvPop, rvFree, rvFilled, rvTruncate};
-><compiler.stage3.native.lir::{LirFunc, lirNumBlocks, lirNumInsts, lirNumVregs, lirNumLaid, lirLaid, lirFirst, lirNext, lirOp, lirDst, lirBlockParam, lirBlockParamCount, lirLast, lirArg, lirVregType, lirIsFloat, lirIsVec, lirBits, fget, F_POOL, F_IA, OP_BR, OP_SEXT, OP_ZEXT, OP_TRUNC, OP_BITCAST, OP_CBR, OP_ADD, OP_MUL, OP_SDIV, OP_UDIV, OP_SREM, OP_UREM, OP_AND, OP_OR, OP_XOR, OP_ASHR, OP_FADD, OP_FMUL, OP_FDIV, OP_ICONST, OP_FCONST, OP_CALL, OP_CALLIND, OP_MEMCPY, OP_MEMSET, OP_MEMMOVE, OP_ATOMIC, OP_TRAP, OP_UNREACHABLE};
-><compiler.stage3.native.lir_opt::{loVregPos};
+><compiler.stage3.native.lir::{LirModule, LirFunc, FN_SLOW, lirFlags, lirFunc, lirSymOf, lirFindFuncSym, lirNumBlocks, lirNumInsts, lirNumVregs, lirNumLaid, lirLaid, lirFirst, lirNext, lirOp, lirDst, lirBlockParam, lirBlockParamCount, lirLast, lirArg, lirVregType, lirIsFloat, lirIsVec, lirBits, lirImm, A_STORE, lirAtomicRmw, lirCallAbi, fget, fset, F_IPREV, F_POOL, F_IA, F_IDST, lirLine, lirSetLine, lirNewVreg, lirEmit, T_VOID, T_I1, OP_CHK, OP_BR, OP_SEXT, OP_ZEXT, OP_TRUNC, OP_BITCAST, OP_CBR, OP_ADD, OP_MUL, OP_SDIV, OP_UDIV, OP_SREM, OP_UREM, OP_AND, OP_OR, OP_XOR, OP_ASHR, OP_FADD, OP_FMUL, OP_FDIV, OP_ICONST, OP_FCONST, OP_CALL, OP_CALLIND, OP_MEMCPY, OP_MEMSET, OP_MEMMOVE, OP_ATOMIC, OP_TRAP, OP_UNREACHABLE};
+><compiler.stage3.native.lir_opt::{loLoopNest, loVregPos, loUnlink, loLinkBefore};
 ><compiler.stage3.native.lir_verify::{lirSuccs};
 
 func raExt(lo: int, hi: int, v: int, p: int) {
@@ -147,9 +147,11 @@ func raPrefix2(c: int) {
     for (let mut k = 1; k < rvLen(c); k = k + 1) { rvSet(c, k, rvGet(c, k) + rvGet(c, k - 1)); }
 }
 
+/// The weight of one use at d (loLoopNest): times 8 per loop, half of that in a block that not every round runs.
 func raLevel(d: int) -> int {
     let mut w = 1;
-    for (let mut k = 0; k < d && k < 6; k = k + 1) { w = w * 8; }
+    for (let mut k = 0; k < (d + 1) / 2 && k < 6; k = k + 1) { w = w * 8; }
+    if (d % 2 == 1) { w = w / 2; }
     return w;
 }
 
@@ -195,8 +197,9 @@ func raConflicts(o: int, r: int, v: int, lo: int, hi: int, wt: int, rS: int, rE:
 }
 
 /// Per instruction: 1 for a call (OP_CALL, OP_CALLIND) in a cold block, a block from which every path ends in a
-/// trap or unreachable (a panic path), else 0. The one definition of "cold" (SALIVO_KILN_COLDCALL).
-pub func raColdCalls(f: LirFunc) -> int {
+/// trap or unreachable (a panic path), and for a call of a function marked FN_SLOW, else 0. The one definition of "cold"
+/// (SALIVO_KILN_COLDCALL). all: for every call behind the first block, for the tests.
+pub func raColdCalls(m: LirModule, f: LirFunc, all: bool) -> int {
     let nb = lirNumBlocks(f);
     let cold = rvFilled(nb, 0);
     // one sweep from the last laid-out block back (successors mostly lie later): a chain that runs against the layout is
@@ -222,6 +225,17 @@ pub func raColdCalls(f: LirFunc) -> int {
         }
     }
     let res = rvFilled(lirNumInsts(f), 0);
+    for (let mut k = 0; k < lirNumLaid(f); k = k + 1) {
+        let mut i = lirFirst(f, lirLaid(f, k));
+        while (i >= 0) {
+            if (lirOp(f, i) == OP_CALL) {
+                let gi = lirFindFuncSym(m, lirSymOf(f, i));
+                if (gi >= 0 && (lirFlags(lirFunc(m, gi)) & FN_SLOW) != 0) { rvSet(res, i, 1); }
+            }
+            if (all && k > 0 && (lirOp(f, i) == OP_CALL || lirOp(f, i) == OP_CALLIND)) { rvSet(res, i, 1); }
+            i = lirNext(f, i);
+        }
+    }
     if (!any) {
         rvFree(cold);
         return res;
@@ -240,8 +254,444 @@ pub func raColdCalls(f: LirFunc) -> int {
     return res;
 }
 
+/// Whether op ends the life of the caller-saved registers.
+func raClob(f: LirFunc, i: int) -> bool {
+    let op = lirOp(f, i);
+    return op == OP_CALL || op == OP_CALLIND || op == OP_MEMCPY || op == OP_MEMSET || op == OP_MEMMOVE || (op == OP_ATOMIC && lirAtomicRmw(lirImm(f, i)));
+}
+
+/// Whether the operand at pool position at of instruction i is an argument of a branch to a parameter in v's web: v's slot
+/// is the parameter's, and nothing moves.
+func raStays(f: LirFunc, i: int, at: int, v: int, wo: int) -> bool {
+    let op = lirOp(f, i);
+    if (wo < 0 || (op != OP_BR && op != OP_CBR)) { return false; }
+    let slot = at - fget(f, F_IA, i);
+    let mut p = -1;
+    if (op == OP_BR) { p = lirBlockParam(f, lirArg(f, i, 0), slot - 2); } else {
+        let nt = lirArg(f, i, 2);
+        if (slot >= 3 && slot < 3 + nt) { p = lirBlockParam(f, lirArg(f, i, 1), slot - 3); }
+        if (slot >= 5 + nt) { p = lirBlockParam(f, lirArg(f, i, 3 + nt), slot - 5 - nt); }
+    }
+    return p >= 0 && raWebOf(wo, p) == raWebOf(wo, v);
+}
+
+/// Counts at cnt the uses of the values marked in sp from instruction i to the next clobber (or the block's end);
+/// seen: the values counted before, whose counts go back to 0.
+func raSegment(f: LirFunc, i0: int, sp: int, cnt: int, seen: int, ops: int, wo: int) {
+    while (rvLen(seen) > 0) { rvSet(cnt, rvPop(seen), 0); }
+    let mut i = i0;
+    while (i >= 0) {
+        loVregPos(f, i, ops);
+        for (let mut j = 0; j < rvLen(ops); j = j + 1) {
+            let v = fget(f, F_POOL, rvGet(ops, j));
+            if (v < rvLen(sp) && rvGet(sp, v) != 0 && !raStays(f, i, rvGet(ops, j), v, wo)) {
+                if (rvGet(cnt, v) == 0) { rvPush(seen, v); }
+                rvSet(cnt, v, rvGet(cnt, v) + 1);
+            }
+        }
+        if (raClob(f, i)) { i = -1; } else { i = lirNext(f, i); }
+    }
+}
+
+// dst = src (one type) in block b before instruction t, after it when after is set
+func raCopy(f: LirFunc, b: int, t: int, dst: int, src: int, after: bool) -> int {
+    lirSetLine(f, lirLine(f, t));
+    let i = lirEmit(f, b, OP_BITCAST, lirVregType(f, src), dst, 1, src, 0, 0, 0, 0, -1);
+    loUnlink(f, i);
+    let mut at = t;
+    if (after) { at = lirNext(f, t); }
+    loLinkBefore(f, i, at);
+    return i;
+}
+
+/// raSplit for loops: an innermost loop without a clobber, laid out in one piece and entered at one place, reads a value of sp that it doesn't change from a copy made in front of it. (48_lru_cache's search read its
+/// bound from the stack in every round, with registers free.)
+func raSplitLoops(f: LirFunc, sp: int, made: int, wo: int) {
+    let nv = rvLen(sp);
+    let at = rvFilled(lirNumBlocks(f), -1);
+    for (let mut k = 0; k < lirNumLaid(f); k = k + 1) { rvSet(at, lirLaid(f, k), k); }
+    let copy = rvFilled(nv, -1);
+    let held = rvNew();
+    let ops = rvNew();
+    let mut top = 0;        // where the loop starts that ends at the block e: the latest back edge not yet left
+    for (let mut e = 0; e < lirNumLaid(f); e = e + 1) {
+        let sc = lirSuccs(f, lirLaid(f, e));
+        let mut h = -1;
+        for (let mut j = 0; j < rvLen(sc); j = j + 1) {
+            let t = rvGet(at, rvGet(sc, j));
+            if (t >= 0 && t <= e && t > h) { h = t; }
+        }
+        rvFree(sc);
+        if (h >= top && h >= 0) {
+            let from = raLoopEntry(f, at, h, e);
+            if (from >= 0) { raLoopCopies(f, sp, made, wo, h, e, from, copy, held, ops); }
+            top = e + 1;
+        }
+    }
+    rvFree(at);
+    rvFree(copy);
+    rvFree(held);
+    rvFree(ops);
+}
+
+/// The one block outside the layout places h to e from which they are entered, by one edge of a br or cbr, when none of them
+/// holds a clobber; else -1.
+func raLoopEntry(f: LirFunc, at: int, h: int, e: int) -> int {
+    let mut from = -1;
+    let mut n = 0;
+    for (let mut k = 0; k < lirNumLaid(f); k = k + 1) {
+        let b = lirLaid(f, k);
+        if (k >= h && k <= e) {
+            let mut i = lirFirst(f, b);
+            while (i >= 0) {
+                if (raClob(f, i)) { return -1; }
+                i = lirNext(f, i);
+            }
+        } else {
+            let sc = lirSuccs(f, b);
+            for (let mut j = 0; j < rvLen(sc); j = j + 1) {
+                let t = rvGet(at, rvGet(sc, j));
+                if (t >= h && t <= e) {
+                    from = b;
+                    n = n + 1;
+                }
+            }
+            rvFree(sc);
+        }
+    }
+    if (n != 1 || (lirOp(f, lirLast(f, from)) != OP_BR && lirOp(f, lirLast(f, from)) != OP_CBR)) { return -1; }
+    return from;
+}
+
+func raLoopCopies(f: LirFunc, sp: int, made: int, wo: int, h: int, e: int, from: int, copy: int, held: int, ops: int) {
+    let nv = rvLen(sp);
+    // a compare stays next to the branch that it feeds
+    let mut before = lirLast(f, from);
+    if (lirOp(f, before) == OP_CBR) {
+        let c = fget(f, F_IPREV, before);
+        if (c >= 0 && lirDst(f, c) == lirArg(f, before, 0)) { before = c; }
+    }
+    // what the loop defines (-2) stays as it is
+    for (let mut k = h; k <= e; k = k + 1) {
+        let b = lirLaid(f, k);
+        for (let mut q = 0; q < lirBlockParamCount(f, b); q = q + 1) {
+            let v = lirBlockParam(f, b, q);
+            if (v < nv) {
+                rvSet(copy, v, -2);
+                rvPush(held, v);
+            }
+        }
+        let mut i = lirFirst(f, b);
+        while (i >= 0) {
+            let v = lirDst(f, i);
+            if (v >= 0 && v < nv) {
+                rvSet(copy, v, -2);
+                rvPush(held, v);
+            }
+            i = lirNext(f, i);
+        }
+    }
+    for (let mut k = h; k <= e; k = k + 1) {
+        let mut i = lirFirst(f, lirLaid(f, k));
+        while (i >= 0) {
+            loVregPos(f, i, ops);
+            for (let mut j = 0; j < rvLen(ops); j = j + 1) {
+                let o = rvGet(ops, j);
+                let v = fget(f, F_POOL, o);
+                if (v < nv && rvGet(sp, v) != 0 && rvGet(copy, v) != -2 && !raStays(f, i, o, v, wo)) {
+                    if (rvGet(copy, v) < 0) {
+                        let t = lirNewVreg(f, lirVregType(f, v));
+                        rvPush(made, raCopy(f, from, before, t, v, false));
+                        rvPush(made, 0);
+                        rvSet(copy, v, t);
+                        rvPush(held, v);
+                    }
+                    fset(f, F_POOL, o, rvGet(copy, v));
+                }
+            }
+            i = lirNext(f, i);
+        }
+    }
+    while (rvLen(held) > 0) { rvSet(copy, rvPop(held), -1); }
+}
+
+/// Interval splitting before the allocation proper. res is a trial allocation: a value with want[v] != 0 and no register
+/// is read from its slot at each use. Its uses between two clobbers of a block (and on into blocks entered from there
+/// alone) get one copy, `t = bitcast v`, made at the first of them, and its definition writes such a t and then the
+/// slot. The copies live briefly and cross no call, so the caller-saved registers can hold them.
+/// Before that, loops get copies of their own (raSplitLoops). Returns the copies as pairs (instruction, 0 a reload or 1 a definition's), for raUnsplit; empty: nothing changed.
+pub func raSplit(f: LirFunc, res: int, want: int, wo: int) -> int {
+    let made = rvNew();
+    let nv = lirNumVregs(f);
+    let nb = lirNumBlocks(f);
+    let sp = rvFilled(nv, 0);
+    for (let mut v = 0; v < nv; v = v + 1) {
+        if (rvGet(res, v) < 0 && rvGet(want, v) == 1 && lirVregType(f, v) != T_I1 && lirVregType(f, v) != T_VOID) { rvSet(sp, v, 1); }
+    }
+    let npred = rvFilled(nb, 0);
+    let pred = rvFilled(nb, -1);
+    let mut any = false;
+    let ops = rvNew();
+    for (let mut k = 0; k < lirNumLaid(f); k = k + 1) {
+        let b = lirLaid(f, k);
+        let sc = lirSuccs(f, b);
+        for (let mut j = 0; j < rvLen(sc); j = j + 1) {
+            rvSet(npred, rvGet(sc, j), rvGet(npred, rvGet(sc, j)) + 1);
+            rvSet(pred, rvGet(sc, j), b);
+        }
+        rvFree(sc);
+        // constants are made again at each use, whatever res says
+        let mut i = lirFirst(f, b);
+        while (i >= 0) {
+            let d = lirDst(f, i);
+            if (d >= 0 && (lirOp(f, i) == OP_ICONST || lirOp(f, i) == OP_FCONST)) { rvSet(sp, d, 0); }
+            i = lirNext(f, i);
+        }
+    }
+    if (env("SALIVO_KILN_SPLOOP", "1") != "0") { raSplitLoops(f, sp, made, wo); }
+    let cur = rvFilled(nv, -1);     // the copy that holds v here
+    let live = rvNew();             // the values with one
+    let cnt = rvFilled(nv, 0);
+    let seen = rvNew();
+    let snapAt = rvFilled(nb, -1);  // the (value, copy) pairs at the end of a block: snap[snapAt[b]] is their count
+    let snap = rvNew();
+    for (let mut k = 0; k < lirNumLaid(f); k = k + 1) {
+        let b = lirLaid(f, k);
+        while (rvLen(live) > 0) { rvSet(cur, rvPop(live), -1); }
+        if (k > 0 && rvGet(npred, b) == 1 && rvGet(snapAt, rvGet(pred, b)) >= 0) {
+            let a = rvGet(snapAt, rvGet(pred, b));
+            for (let mut q = 0; q < rvGet(snap, a); q = q + 1) {
+                rvSet(cur, rvGet(snap, a + 1 + 2 * q), rvGet(snap, a + 2 + 2 * q));
+                rvPush(live, rvGet(snap, a + 1 + 2 * q));
+            }
+        }
+        let mut i = lirFirst(f, b);
+        raSegment(f, i, sp, cnt, seen, ops, wo);
+        while (i >= 0) {
+            let nx = lirNext(f, i);
+            loVregPos(f, i, ops);
+            for (let mut j = 0; j < rvLen(ops); j = j + 1) {
+                let at = rvGet(ops, j);
+                let v = fget(f, F_POOL, at);
+                if (v < nv && rvGet(sp, v) != 0 && !raStays(f, i, at, v, wo)) {
+                    if (rvGet(cur, v) < 0 && rvGet(cnt, v) >= 2) {
+                        let t = lirNewVreg(f, lirVregType(f, v));
+                        rvPush(made, raCopy(f, b, i, t, v, false));
+                        rvPush(made, 0);
+                        rvSet(cur, v, t);
+                        rvPush(live, v);
+                    }
+                    if (rvGet(cur, v) >= 0) { fset(f, F_POOL, at, rvGet(cur, v)); }
+                }
+            }
+            if (raClob(f, i)) {
+                while (rvLen(live) > 0) { rvSet(cur, rvPop(live), -1); }
+                raSegment(f, nx, sp, cnt, seen, ops, wo);
+            }
+            let d = lirDst(f, i);
+            if (d >= 0 && d < nv && rvGet(sp, d) != 0 && rvGet(cnt, d) >= 1 && nx >= 0 && lirOp(f, nx) != OP_CHK) {
+                let t = lirNewVreg(f, lirVregType(f, d));
+                fset(f, F_IDST, i, t);
+                rvPush(made, raCopy(f, b, i, d, t, true));
+                rvPush(made, 1);
+                rvSet(cur, d, t);
+                rvPush(live, d);
+            }
+            i = nx;
+        }
+        if (rvLen(live) > 0) {
+            rvSet(snapAt, b, rvLen(snap));
+            rvPush(snap, rvLen(live));
+            for (let mut q = 0; q < rvLen(live); q = q + 1) {
+                rvPush(snap, rvGet(live, q));
+                rvPush(snap, rvGet(cur, rvGet(live, q)));
+            }
+        }
+    }
+    rvFree(cur);
+    rvFree(live);
+    rvFree(cnt);
+    rvFree(seen);
+    rvFree(snapAt);
+    rvFree(snap);
+    rvFree(npred);
+    rvFree(pred);
+    rvFree(sp);
+    rvFree(ops);
+    return made;
+}
+
+/// What v stands for now: a loop's copy (raSplitLoops) may be made from another copy, and both may go.
+func raRep(rep: int, v: int) -> int {
+    let mut r = v;
+    while (rvGet(rep, r) >= 0) { r = rvGet(rep, r); }
+    return r;
+}
+
+/// Takes back the copies of raSplit (made) that a new trial allocation res left without a use or without a register, so
+/// that no value is copied from one slot to another.
+pub func raUnsplit(f: LirFunc, made: int, res: int) {
+    let nv = lirNumVregs(f);
+    let rep = rvFilled(nv, -1);
+    let used = rvFilled(nv, 0);
+    let ops = rvNew();
+    for (let mut k = 0; k < lirNumLaid(f); k = k + 1) {
+        let mut i = lirFirst(f, lirLaid(f, k));
+        while (i >= 0) {
+            loVregPos(f, i, ops);
+            for (let mut j = 0; j < rvLen(ops); j = j + 1) { rvSet(used, fget(f, F_POOL, rvGet(ops, j)), 1); }
+            i = lirNext(f, i);
+        }
+    }
+    for (let mut q = 0; q < rvLen(made); q = q + 2) {
+        let c = rvGet(made, q);
+        let d = lirDst(f, c);
+        let a = lirArg(f, c, 0);
+        if (rvGet(used, d) == 0) {
+            loUnlink(f, c);
+        } else if (rvGet(res, d) < 0 && rvGet(res, a) < 0) {
+            if (rvGet(made, q + 1) == 1) { rvSet(rep, a, d); } else { rvSet(rep, d, a); }
+            loUnlink(f, c);
+        }
+    }
+    for (let mut k = 0; k < lirNumLaid(f); k = k + 1) {
+        let mut i = lirFirst(f, lirLaid(f, k));
+        while (i >= 0) {
+            loVregPos(f, i, ops);
+            for (let mut j = 0; j < rvLen(ops); j = j + 1) {
+                let v = fget(f, F_POOL, rvGet(ops, j));
+                if (rvGet(rep, v) >= 0) { fset(f, F_POOL, rvGet(ops, j), raRep(rep, v)); }
+            }
+            let d = lirDst(f, i);
+            if (d >= 0 && rvGet(rep, d) >= 0) { fset(f, F_IDST, i, raRep(rep, d)); }
+            i = lirNext(f, i);
+        }
+    }
+    rvFree(rep);
+    rvFree(used);
+    rvFree(ops);
+}
+
+/// Options and results of an allocation with webs, for raAllocX's wo: pins, how many of the webs that cost most to spill
+/// keep a callee-saved register whatever else wants it, -1 to try them all (it then holds the best). After it: raWebCost, the weighted loads and stores of what was
+/// spilled, and raWebOf, the vreg that stands for v's web.
+pub func raWebOpt(pins: int) -> int {
+    let w = rvNew();
+    rvPush(w, pins);
+    rvPush(w, 0);
+    rvPush(w, -1);
+    return w;
+}
+/// The options w gave res with, but the members of the webs that found no register stay apart: a value that is hot in one
+/// loop may then have a register there though it is kept for long after. -1 when no such web has two members.
+pub func raWebApart(w: int, res: int) -> int {
+    let nv = rvLen(w) - 3;
+    let size = rvFilled(nv, 0);
+    for (let mut v = 0; v < nv; v = v + 1) { rvSet(size, rvGet(w, 3 + v), rvGet(size, rvGet(w, 3 + v)) + 1); }
+    let ban = rvFilled(nv, 0);
+    let mut any = false;
+    for (let mut v = 0; v < nv; v = v + 1) {
+        if (raBanned(rvGet(w, 2), v)) { rvSet(ban, v, 1); }
+        if (rvGet(res, v) < 0 && rvGet(size, rvGet(w, 3 + v)) > 1) {
+            rvSet(ban, v, 1);
+            any = true;
+        }
+    }
+    rvFree(size);
+    if (!any) {
+        rvFree(ban);
+        return -1;
+    }
+    let n = raWebOpt(rvGet(w, 0));
+    rvSet(n, 2, ban);
+    return n;
+}
+pub func raWebFree(w: int) {
+    if (rvGet(w, 2) >= 0) { rvFree(rvGet(w, 2)); }
+    rvFree(w);
+}
+pub func raWebCost(w: int) -> int { return rvGet(w, 1); }
+pub func raWebOf(w: int, v: int) -> int {
+    if (w < 0 || 3 + v >= rvLen(w)) { return v; }
+    return rvGet(w, 3 + v);
+}
+
+func raBanned(ban: int, v: int) -> bool { return ban >= 0 && v < rvLen(ban) && rvGet(ban, v) != 0; }
+
+// ranges of vreg v as one list (start, end, start, end, ...)
+func raList(rS: int, rE: int, roff: int, v: int) -> int {
+    let l = rvNew();
+    for (let mut j = rvGet(roff, v); j < rvGet(roff, v + 1); j = j + 1) {
+        rvPush(l, rvGet(rS, j));
+        rvPush(l, rvGet(rE, j));
+    }
+    return l;
+}
+
+// the union of two such lists, or -1 when they meet
+func raJoin(a: int, b: int) -> int {
+    let na = rvLen(a);
+    let nb = rvLen(b);
+    let mut i = 0;
+    let mut j = 0;
+    while (i < na && j < nb) {
+        if (rvGet(a, i + 1) < rvGet(b, j)) { i = i + 2; } else if (rvGet(b, j + 1) < rvGet(a, i)) { j = j + 2; } else { return -1; }
+    }
+    let o = rvNew();
+    i = 0;
+    j = 0;
+    while (i < na || j < nb) {
+        let mut x = 0;
+        let mut y = 0;
+        if (j >= nb || (i < na && rvGet(a, i) < rvGet(b, j))) {
+            x = rvGet(a, i);
+            y = rvGet(a, i + 1);
+            i = i + 2;
+        } else {
+            x = rvGet(b, j);
+            y = rvGet(b, j + 1);
+            j = j + 2;
+        }
+        let n = rvLen(o);
+        if (n > 0 && rvGet(o, n - 1) + 1 >= x) { rvSet(o, n - 1, y); } else {
+            rvPush(o, x);
+            rvPush(o, y);
+        }
+    }
+    return o;
+}
+
+/// The web of each vreg: starting with the innermost loops, the two ends of an edge pair (pA, pB; pL its loop level)
+/// join when no member of one web is live together with a member of the other. can: the vregs that take part.
+func raWebs(nv: int, pA: int, pB: int, pL: int, can: int, ban: int, rS: int, rE: int, roff: int, lists: int) -> int {
+    let rep = rvFilled(nv, 0);
+    for (let mut v = 0; v < nv; v = v + 1) { rvSet(rep, v, v); }
+    for (let mut lv = 12; lv >= 0; lv = lv - 1) {
+        for (let mut e = 0; e < rvLen(pA); e = e + 1) {
+            let mut l = rvGet(pL, e);
+            if (l > 12) { l = 12; }
+            let a = raVcFind(rep, rvGet(pA, e));
+            let b = raVcFind(rep, rvGet(pB, e));
+            if (l == lv && !raBanned(ban, a) && !raBanned(ban, b) && a != b && rvGet(can, a) != 0 && rvGet(can, b) != 0) {
+                if (rvGet(lists, a) < 0) { rvSet(lists, a, raList(rS, rE, roff, a)); }
+                if (rvGet(lists, b) < 0) { rvSet(lists, b, raList(rS, rE, roff, b)); }
+                let u = raJoin(rvGet(lists, a), rvGet(lists, b));
+                if (u >= 0) {
+                    rvFree(rvGet(lists, a));
+                    rvFree(rvGet(lists, b));
+                    rvSet(lists, a, u);
+                    rvSet(lists, b, -1);
+                    rvSet(rep, b, a);
+                }
+            }
+        }
+    }
+    for (let mut v = 0; v < nv; v = v + 1) { rvSet(rep, v, raVcFind(rep, v)); }
+    return rep;
+}
+
 pub func raAlloc(f: LirFunc, nregs: int, ncaller: int, nsafe: int, want: int) -> int {
-    return raAllocX(f, nregs, ncaller, nsafe, want, -1, -1, 0, -1);
+    return raAllocX(f, nregs, ncaller, nsafe, want, -1, -1, 0, -1, -1, -1);
 }
 
 // Limit: the cost of a callee-saved register is one push and one pop (2 memory operations, once per call of the
@@ -252,6 +702,7 @@ pub const RA_CSCOST: int = 3;
 // short temporary would be rejected for an unused callee-saved register in turn, and the spills cost far more than
 // the prologue; where the prologue is a large part of the call (der_tlv: a few hundred instructions) the saving holds.
 pub const RA_CSSMALL: int = 200;
+const RA_PIN: int = 4611686018427;
 
 /// Register index for each vreg of f with want[v] != 0 (one register class per call), else -1, as a
 /// new rawvec: 0 to nregs - 1 are callee-saved registers, nregs to nregs + ncaller - 1 caller-saved.
@@ -264,8 +715,12 @@ pub const RA_CSSMALL: int = 200;
 ///    weight (uses and definition, 8 per loop level) is below csCost;
 ///  - cold (rawvec by instruction from raColdCalls): a cold call does not clobber the caller-saved registers across it;
 ///    res then also holds, at nv + i for such a call i, the mask (bit r - nregs) of the caller-saved registers whose value
-///    lives across it, which isel saves and reloads around the call.
-pub func raAllocX(f: LirFunc, nregs: int, ncaller: int, nsafe: int, want: int, pref: int, stk: int, csCost: int, cold: int) -> int {
+///    lives across it, which isel saves and reloads around the call;
+///  - wo (raWebOpt): webs. A block parameter and its arguments that never live at the same time share one register or one
+///    slot, so the copies between them go away; the entry's parameters stay out when they live in the caller's stack;
+///  - ah (rawvec by vreg of a register index, -1 none): isel loads the arguments of a call without a descriptor as a
+///    parallel move, so a value that ends at such a call may sit in any register, best in that of its argument (ah).
+pub func raAllocX(f: LirFunc, nregs: int, ncaller: int, nsafe: int, want: int, pref: int, stk: int, csCost: int, cold: int, wo: int, ah: int) -> int {
     let nv = lirNumVregs(f);
     let nb = lirNumBlocks(f);
     let ni = lirNumInsts(f);
@@ -360,9 +815,9 @@ pub func raAllocX(f: LirFunc, nregs: int, ncaller: int, nsafe: int, want: int, p
     let blks = rvNew();
     let tS = rvNew();
     let tE = rvNew();
-    let rS = rvNew();
-    let rE = rvNew();
-    let roff = rvFilled(nv + 1, 0);
+    let mut rS = rvNew();
+    let mut rE = rvNew();
+    let mut roff = rvFilled(nv + 1, 0);
     for (let mut v = 0; v < nv; v = v + 1) {
         rvSet(roff, v, rvLen(rS));
         let db = rvGet(defB, v);
@@ -405,17 +860,28 @@ pub func raAllocX(f: LirFunc, nregs: int, ncaller: int, nsafe: int, want: int, p
         }
     }
     rvSet(roff, nv, rvLen(rS));
-    // loop level at each position, then the weights
+    // loop level at each position, then the weights (SALIVO_KILN_RANEST=0: the level guessed from the layout, where a block
+    // that stands behind a loop and jumps back over it made everything between look one deeper)
     let dep = rvFilled(pos + 1, 0);
-    for (let mut e = 0; e < rvLen(eTo); e = e + 1) {
-        let fb = rvGet(eFrom, e);
-        let t = rvGet(eTo, e);
-        if (rvGet(bstart, t) >= 0 && rvGet(bstart, t) <= rvGet(bstart, fb)) {
-            rvSet(dep, rvGet(bstart, t), rvGet(dep, rvGet(bstart, t)) + 1);
-            rvSet(dep, rvGet(bend, fb) + 1, rvGet(dep, rvGet(bend, fb) + 1) - 1);
+    if (env("SALIVO_KILN_RANEST", "1") != "0") {
+        let nest = loLoopNest(f);
+        for (let mut k = 0; k < lirNumLaid(f); k = k + 1) {
+            let b = lirLaid(f, k);
+            for (let mut p = rvGet(bstart, b); p <= rvGet(bend, b); p = p + 1) { rvSet(dep, p, rvGet(nest, b)); }
         }
+        rvFree(nest);
+    } else {
+        for (let mut e = 0; e < rvLen(eTo); e = e + 1) {
+            let fb = rvGet(eFrom, e);
+            let t = rvGet(eTo, e);
+            if (rvGet(bstart, t) >= 0 && rvGet(bstart, t) <= rvGet(bstart, fb)) {
+                rvSet(dep, rvGet(bstart, t), rvGet(dep, rvGet(bstart, t)) + 1);
+                rvSet(dep, rvGet(bend, fb) + 1, rvGet(dep, rvGet(bend, fb) + 1) - 1);
+            }
+        }
+        for (let mut k = 1; k <= pos; k = k + 1) { rvSet(dep, k, rvGet(dep, k) + rvGet(dep, k - 1)); }
+        for (let mut k = 0; k <= pos; k = k + 1) { rvSet(dep, k, 2 * rvGet(dep, k)); }
     }
-    for (let mut k = 1; k <= pos; k = k + 1) { rvSet(dep, k, rvGet(dep, k) + rvGet(dep, k - 1)); }
     let wt = rvFilled(nv, 0);
     let rw = rvFilled(nv, 0);
     for (let mut v = 0; v < nv; v = v + 1) {
@@ -434,17 +900,153 @@ pub func raAllocX(f: LirFunc, nregs: int, ncaller: int, nsafe: int, want: int, p
             rvSet(wt, v, w);
         }
     }
+    // webs: the ranges, weights and hulls of each go to the vreg that stands for it, the others have none left
+    let mut rep = -1;
+    let cost = rvNew();
+    let pins = rvNew();
+    let mut tries = 1;
+    if (wo >= 0) {
+        let can = rvFilled(nv, 0);
+        for (let mut v = 0; v < nv; v = v + 1) {
+            if (raWants(defB, konst, uoff, want, v) && rvGet(konst, v) == 0 && !lirIsVec(lirVregType(f, v)) && (stk < 0 || rvGet(stk, v) == 0)) { rvSet(can, v, 1); }
+        }
+        let pA = rvNew();
+        let pB = rvNew();
+        let pL = rvNew();
+        for (let mut k = 0; k < lirNumLaid(f); k = k + 1) {
+            let i = lirLast(f, lirLaid(f, k));
+            if (i >= 0 && lirOp(f, i) == OP_BR) { raHintEdge(f, pA, pB, lirArg(f, i, 0), fget(f, F_IA, i) + 2, lirArg(f, i, 1)); }
+            if (i >= 0 && lirOp(f, i) == OP_CBR) {
+                let nt = lirArg(f, i, 2);
+                raHintEdge(f, pA, pB, lirArg(f, i, 1), fget(f, F_IA, i) + 3, nt);
+                raHintEdge(f, pA, pB, lirArg(f, i, 3 + nt), fget(f, F_IA, i) + 5 + nt, lirArg(f, i, 4 + nt));
+            }
+            if (i >= 0) {
+                while (rvLen(pL) < rvLen(pA)) { rvPush(pL, rvGet(dep, rvGet(ipos, i))); }
+            }
+        }
+        // the loads and stores a spilled value costs: one for each stretch of a block between two clobbers that uses it
+        let ck = rvFilled(2 * pos + 2, 0);
+        for (let mut k = 0; k < lirNumLaid(f); k = k + 1) {
+            let mut i = lirFirst(f, lirLaid(f, k));
+            while (i >= 0) {
+                if (raClob(f, i)) { rvSet(ck, 2 * rvGet(ipos, i) + 1, 1); }
+                i = lirNext(f, i);
+            }
+        }
+        raPrefix2(ck);
+        for (let mut v = 0; v < nv; v = v + 1) {
+            let mut c = 0;
+            if (rvGet(defB, v) >= 0) {
+                if (stk < 0 || rvGet(stk, v) == 0) { c = raLevel(rvGet(dep, rvGet(bstart, rvGet(defB, v)))); }
+                let mut lb = -1;
+                let mut lc = 0;
+                for (let mut u = rvGet(uoff, v); u < rvGet(uoff, v + 1); u = u + 1) {
+                    let i = rvGet(uses, u);
+                    let at = 2 * rvGet(ipos, i);
+                    if (rvGet(iblk, i) != lb || rvGet(ck, at) != lc) { c = c + raLevel(rvGet(dep, rvGet(ipos, i))); }
+                    lb = rvGet(iblk, i);
+                    lc = rvGet(ck, at);
+                }
+            }
+            rvPush(cost, c);
+        }
+        let lists = rvFilled(nv, -1);
+        rep = raWebs(nv, pA, pB, pL, can, rvGet(wo, 2), rS, rE, roff, lists);
+        // an edge between two members moves nothing: its share of the weights goes
+        for (let mut e = 0; e < rvLen(pA); e = e + 1) {
+            let r = rvGet(rep, rvGet(pA, e));
+            if (r == rvGet(rep, rvGet(pB, e))) {
+                let l = raLevel(rvGet(pL, e));
+                rvSet(rw, rvGet(pA, e), rvGet(rw, rvGet(pA, e)) - l);
+                rvSet(cost, rvGet(pA, e), rvGet(cost, rvGet(pA, e)) - l);
+            }
+        }
+        for (let mut v = 0; v < nv; v = v + 1) {
+            let r = rvGet(rep, v);
+            if (r != v) {
+                rvSet(rw, r, rvGet(rw, r) + rvGet(rw, v));
+                rvSet(cost, r, rvGet(cost, r) + rvGet(cost, v));
+                rvSet(cost, v, 0);
+                if (rvGet(lo, v) < rvGet(lo, r)) { rvSet(lo, r, rvGet(lo, v)); }
+                if (rvGet(hi, v) > rvGet(hi, r)) { rvSet(hi, r, rvGet(hi, v)); }
+            }
+        }
+        let nS = rvNew();
+        let nE = rvNew();
+        let no = rvFilled(nv + 1, 0);
+        for (let mut v = 0; v < nv; v = v + 1) {
+            rvSet(no, v, rvLen(nS));
+            let l = rvGet(lists, v);
+            if (l >= 0) {
+                let mut len = 0;
+                for (let mut j = 0; j < rvLen(l); j = j + 2) {
+                    rvPush(nS, rvGet(l, j));
+                    rvPush(nE, rvGet(l, j + 1));
+                    len = len + rvGet(l, j + 1) - rvGet(l, j) + 1;
+                }
+                rvFree(l);
+                let mut w = rvGet(rw, v);
+                if (w < 0) { w = 0; }
+                w = w * 1024 / len;
+                if (w < 1) { w = 1; }
+                rvSet(wt, v, w);
+            } else if (rvGet(rep, v) == v) {
+                for (let mut j = rvGet(roff, v); j < rvGet(roff, v + 1); j = j + 1) {
+                    rvPush(nS, rvGet(rS, j));
+                    rvPush(nE, rvGet(rE, j));
+                }
+            }
+        }
+        rvSet(no, nv, rvLen(nS));
+        rvFree(rS);
+        rvFree(rE);
+        rvFree(roff);
+        rS = nS;
+        rE = nE;
+        roff = no;
+        // the dearest webs across calls, in that order: those pinned keep a register, nothing outweighs them
+        let mut most = rvGet(wo, 0);
+        if (most < 0) { most = nregs - 1; }
+        let cross = rvNew();
+        for (let mut v = 0; v < nv; v = v + 1) {
+            if (rvGet(can, v) != 0 && rvGet(rep, v) == v && raHits(ck, rS, rE, roff, v, false)) { rvPush(cross, v); }
+        }
+        while (rvLen(pins) < most && rvLen(pins) < rvLen(cross)) {
+            let n = rvLen(pins);
+            let mut best = n;
+            for (let mut j = n + 1; j < rvLen(cross); j = j + 1) {
+                let a = rvGet(cross, j);
+                let b = rvGet(cross, best);
+                if (rvGet(cost, a) > rvGet(cost, b) || (rvGet(cost, a) == rvGet(cost, b) && a < b)) { best = j; }
+            }
+            let v = rvGet(cross, best);
+            rvSet(cross, best, rvGet(cross, n));
+            rvSet(cross, n, v);
+            rvPush(pins, v);
+        }
+        rvFree(cross);
+        if (rvGet(wo, 0) >= 0) {
+            for (let mut n = 0; n < rvLen(pins); n = n + 1) { rvSet(wt, rvGet(pins, n), RA_PIN); }
+        } else { tries = rvLen(pins) + 1; }
+        rvFree(ck);
+        rvFree(lists);
+        rvFree(can);
+        rvFree(pA);
+        rvFree(pB);
+        rvFree(pL);
+    }
     // vregs with a definition and a use that are not constants, sorted by start (counting sort)
     let soff = rvFilled(2 * pos + 2, 0);
     for (let mut v = 0; v < nv; v = v + 1) {
-        if (raWants(defB, konst, uoff, want, v)) {
+        if (raWants(defB, konst, uoff, want, v) && (rep < 0 || rvGet(rep, v) == v)) {
             rvSet(soff, rvGet(lo, v) + 1, rvGet(soff, rvGet(lo, v) + 1) + 1);
         }
     }
     raPrefix(soff);
     let order = rvFilled(rvGet(soff, 2 * pos + 1), 0);
     for (let mut v = 0; v < nv; v = v + 1) {
-        if (raWants(defB, konst, uoff, want, v)) {
+        if (raWants(defB, konst, uoff, want, v) && (rep < 0 || rvGet(rep, v) == v)) {
             let l = rvGet(lo, v);
             rvSet(order, rvGet(soff, l), v);
             rvSet(soff, l, rvGet(soff, l) + 1);
@@ -455,18 +1057,22 @@ pub func raAllocX(f: LirFunc, nregs: int, ncaller: int, nsafe: int, want: int, p
     let cl = rvFilled(2 * pos + 2, 0);
     let ct = rvFilled(2 * pos + 2, 0);
     // ct2: the same without the entry, for a parameter that stays in the register it arrives in (pref)
+    let mut anyCall = false;
     let mut ct2 = -1;
     if (pref >= 0) { ct2 = rvFilled(2 * pos + 2, 0); }
     for (let mut k = 0; k < lirNumLaid(f); k = k + 1) {
         let mut i = lirFirst(f, lirLaid(f, k));
         while (i >= 0) {
             let op = lirOp(f, i);
-            if (op == OP_CALL || op == OP_CALLIND || op == OP_MEMCPY || op == OP_MEMSET || op == OP_MEMMOVE || op == OP_ATOMIC) {
+            if (op == OP_CALL || op == OP_CALLIND || op == OP_MEMCPY || op == OP_MEMSET || op == OP_MEMMOVE || (op == OP_ATOMIC && (lirImm(f, i) == A_STORE || lirAtomicRmw(lirImm(f, i))))) {
                 let p = rvGet(ipos, i);
                 if (cold < 0 || rvGet(cold, i) == 0) { rvSet(cl, 2 * p + 1, 1); }
-                rvSet(ct, 2 * p, 1);
-                rvSet(ct, 2 * p + 1, 1);
-                if (ct2 >= 0) {
+                let moves = ah >= 0 && (op == OP_CALL || (op == OP_CALLIND && lirCallAbi(f, i) == 0));
+                if (!moves) {
+                    rvSet(ct, 2 * p, 1);
+                    rvSet(ct, 2 * p + 1, 1);
+                } else { anyCall = true; }
+                if (ct2 >= 0 && !moves) {
                     rvSet(ct2, 2 * p, 1);
                     rvSet(ct2, 2 * p + 1, 1);
                 }
@@ -475,7 +1081,7 @@ pub func raAllocX(f: LirFunc, nregs: int, ncaller: int, nsafe: int, want: int, p
         }
     }
     // the entry clobbers the argument registers; a function without any clobber has none to protect (SALIVO_KILN_PMOV)
-    let mut anyClob = false;
+    let mut anyClob = anyCall;
     for (let mut x = 0; x < rvLen(ct); x = x + 1) {
         if (rvGet(ct, x) != 0) { anyClob = true; }
     }
@@ -519,6 +1125,12 @@ pub func raAllocX(f: LirFunc, nregs: int, ncaller: int, nsafe: int, want: int, p
             raHintEdge(f, hA, hB, lirArg(f, i, 3 + nt), fget(f, F_IA, i) + 5 + nt, lirArg(f, i, 4 + nt));
         }
     }
+    if (rep >= 0) {
+        for (let mut e = 0; e < rvLen(hA); e = e + 1) {
+            rvSet(hA, e, rvGet(rep, rvGet(hA, e)));
+            rvSet(hB, e, rvGet(rep, rvGet(hB, e)));
+        }
+    }
     let hoff = rvFilled(nv + 1, 0);
     for (let mut e = 0; e < rvLen(hA); e = e + 1) {
         rvSet(hoff, rvGet(hA, e) + 1, rvGet(hoff, rvGet(hA, e) + 1) + 1);
@@ -542,6 +1154,12 @@ pub func raAllocX(f: LirFunc, nregs: int, ncaller: int, nsafe: int, want: int, p
     // value classes (SALIVO_KILN_RAVC=0 off): `d = bitcast a` between integer types is a move in isel, so d and a
     // hold the same bits for as long as both live; they may share a register even where their ranges overlap
     // (the i64 result of allocate kept for deallocate, and its ptr copy used by the loops)
+    let multi = rvFilled(nv, 0);
+    if (rep >= 0) {
+        for (let mut v = 0; v < nv; v = v + 1) {
+            if (rvGet(rep, v) != v) { rvSet(multi, rvGet(rep, v), 1); }
+        }
+    }
     let vc = rvFilled(nv, 0);
     for (let mut v = 0; v < nv; v = v + 1) { rvSet(vc, v, v); }
     if (env("SALIVO_KILN_RAVC", "1") != "0") {
@@ -556,7 +1174,9 @@ pub func raAllocX(f: LirFunc, nregs: int, ncaller: int, nsafe: int, want: int, p
                     if (!lirIsFloat(td) && !lirIsFloat(ta) && !lirIsVec(td) && !lirIsVec(ta) && lirBits(td) == 64 && lirBits(ta) == 64) {
                         let ra = raVcFind(vc, a);
                         let rd = raVcFind(vc, d);
-                        if (ra != rd) { rvSet(vc, rd, ra); }
+                        // the ranges of a web hold other values too
+                        let whole = rep >= 0 && (rvGet(multi, rvGet(rep, a)) != 0 || rvGet(multi, rvGet(rep, d)) != 0);
+                        if (ra != rd && !whole) { rvSet(vc, rd, ra); }
                     }
                 }
                 i = lirNext(f, i);
@@ -564,13 +1184,26 @@ pub func raAllocX(f: LirFunc, nregs: int, ncaller: int, nsafe: int, want: int, p
         }
         for (let mut v = 0; v < nv; v = v + 1) { rvSet(vc, v, raVcFind(vc, v)); }
     }
-    let res = rvFilled(nv, -1);
+    rvFree(multi);
+    let mut res = rvFilled(nv, -1);
     let total = nregs + ncaller;
     let csUsed = rvFilled(total, 0);
     let occ = rvFilled(total, 0);
     for (let mut r = 0; r < total; r = r + 1) { rvSet(occ, r, rvNew()); }
     let cw = rvFilled(total, -1);
     let ch = rvFilled(total, 0);
+    // one scan, or (raWebOpt(-1)) one for each number of pinned webs: the one whose spills cost least stays
+    let mut bestRes = -1;
+    let mut bestCost = 0;
+    for (let mut t = 0; t < tries; t = t + 1) {
+    if (t > 0) {
+        rvSet(wt, rvGet(pins, t - 1), RA_PIN);
+        res = rvFilled(nv, -1);
+        for (let mut r = 0; r < total; r = r + 1) {
+            rvSet(csUsed, r, 0);
+            rvTruncate(rvGet(occ, r), 0);
+        }
+    }
     for (let mut k = 0; k < rvLen(order); k = k + 1) {
         let v = rvGet(order, k);
         let touch = raHits(ct, rS, rE, roff, v, true);
@@ -582,7 +1215,7 @@ pub func raAllocX(f: LirFunc, nregs: int, ncaller: int, nsafe: int, want: int, p
         let mut low = -1;
         for (let mut r = 0; r < total; r = r + 1) {
             rvSet(cw, r, -1);
-            if (r < nregs || (r >= total - nsafe && !cross) || (r < total - nsafe && (!touch || r == pv))) {
+            if (r < nregs || (r >= total - nsafe && !cross) || (r < total - nsafe && !cross && (!touch || r == pv))) {
                 raConflicts(rvGet(occ, r), r, v, lo, hi, wt, rS, rE, roff, cw, ch, vc);
                 if (rvGet(cw, r) == 0) {
                     if (free < 0 || (free < nregs && r >= nregs)) { free = r; }
@@ -598,7 +1231,7 @@ pub func raAllocX(f: LirFunc, nregs: int, ncaller: int, nsafe: int, want: int, p
                 let mut need = false;
                 for (let mut h = rvGet(hoff, v); h < rvGet(hoff, v + 1); h = h + 1) {
                     let p = rvGet(hlist, h);
-                    if (rvGet(res, p) < 0 && rvGet(want, p) != 0 && raHits(cl, rS, rE, roff, p, false)) { need = true; }
+                    if (rvGet(res, p) < 0 && p != v && rvGet(want, p) != 0 && raHits(cl, rS, rE, roff, p, false)) { need = true; }
                 }
                 for (let mut r = 0; r < nregs && need; r = r + 1) {
                     if (rvGet(cw, r) == 0) {
@@ -614,6 +1247,7 @@ pub func raAllocX(f: LirFunc, nregs: int, ncaller: int, nsafe: int, want: int, p
                     h = rvGet(hoff, v + 1);
                 }
             }
+            if (ah >= 0 && rvGet(ah, v) >= 0 && rvGet(cw, rvGet(ah, v)) == 0) { free = rvGet(ah, v); }
             if (pref >= 0 && rvGet(pref, v) >= 0 && rvGet(cw, rvGet(pref, v)) == 0) { free = rvGet(pref, v); }
             if (csCost > 0 && free < nregs && rvGet(csUsed, free) == 0 && rvGet(rw, v) < csCost) {
                 // not worth a push and a pop: stays spilled
@@ -664,7 +1298,7 @@ pub func raAllocX(f: LirFunc, nregs: int, ncaller: int, nsafe: int, want: int, p
                 let cross = raHits(cl, rS, rE, roff, v, false);
                 let mut pick = -1;
                 for (let mut r = 0; r < total && pick < 0; r = r + 1) {
-                    if (r < nregs || (r >= total - nsafe && !cross) || (r < total - nsafe && (!touch || r == pv))) {
+                    if (r < nregs || (r >= total - nsafe && !cross) || (r < total - nsafe && !cross && (!touch || r == pv))) {
                         if (r >= nregs || rvGet(csUsed, r) != 0 || rvGet(rw, v) >= minCs) {
                             let o = rvGet(asg, r);
                             let mut fits = true;
@@ -689,6 +1323,33 @@ pub func raAllocX(f: LirFunc, nregs: int, ncaller: int, nsafe: int, want: int, p
         for (let mut r = 0; r < total; r = r + 1) { rvFree(rvGet(asg, r)); }
         rvFree(asg);
     }
+    if (rep >= 0) {
+        let mut c = 0;
+        for (let mut k = 0; k < rvLen(order); k = k + 1) {
+            if (rvGet(res, rvGet(order, k)) < 0) { c = c + rvGet(cost, rvGet(order, k)); }
+        }
+        if (bestRes < 0 || c < bestCost) {
+            if (bestRes >= 0) { rvFree(bestRes); }
+            bestRes = res;
+            bestCost = c;
+            if (tries > 1) { rvSet(wo, 0, t); }
+        } else { rvFree(res); }
+        res = bestRes;
+        if (c == 0) { t = tries; }
+    }
+    }
+    rvFree(pins);
+    if (rep >= 0) {
+        if (rvGet(wo, 0) < 0) { rvSet(wo, 0, 0); }
+        rvSet(wo, 1, bestCost);
+        rvTruncate(wo, 3);
+        for (let mut v = 0; v < nv; v = v + 1) {
+            rvPush(wo, rvGet(rep, v));
+            rvSet(res, v, rvGet(res, rvGet(rep, v)));
+        }
+        rvFree(rep);
+    }
+    rvFree(cost);
     if (cold >= 0) {
         for (let mut i = 0; i < ni; i = i + 1) { rvPush(res, 0); }
         let csv = rvNew();

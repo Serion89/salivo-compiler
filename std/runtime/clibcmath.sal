@@ -1,0 +1,2033 @@
+module runtime.clibcmath;
+// SPDX-License-Identifier: Apache-2.0
+
+// math.h for the C programs that salivocc links (double; the float functions round these results, in
+// compiler/cc/lib/clibc.c). Results with one exact answer (fma, rint, frexp, remainder ...) are exact. The others compute
+// with pairs of doubles h + l, which hold about 100 bits, and round once at the end: the error is well below 1 ULP.
+// sin, cos, tan, exp, log and pow try it first with larger tables and one double for all but the leading part. Its error
+// is known (tests/cc/prove_math.py proves the bounds of exp, log and pow, those of sin, cos and tan are measured); when adding
+// and subtracting more than it gives the same double, that is the nearest one, and the result of the pairs too, otherwise,
+// about once in 100 to 500 times, they are computed.
+// These six then return the nearest double, but for about one result of sin, cos and tan in a million, which is the other
+// neighbor of a value that lies as good as halfway: the largest error is 0.50005 ULP (sin, cos, tan) and 0.50007 ULP (pow).
+// Measured against the 113 bits of _Float128 (libm's sinf128 ...): 1.6 million values of each function through the pairs
+// alone, whose largest error is 0.025 (sin, cos, tan), 0.035 (pow) and 0.0001 (exp, log) times 2^-62 of the result, and 16
+// million results of each function as they are, where 0.500025 was the largest.
+// Where the processor has FMA3 (every arm64 has it) that first try is written a second time, with a * b + c rounded once: the
+// same tables, fewer steps. What its bounds don't settle goes the way without FMA. Every result of either is the one of the
+// pairs, so the bits don't depend on the processor.
+// Constants and polynomials come from tests/cc/gen_math.py. Tables are computed on first use, with pairs too.
+//
+// Conventions: a function whose name ends in _dd returns h and leaves l in the first word of salivo_libc_ml, the thread's
+// scratch; the ones with a scaled result leave the power of two in its second word. "x l" in an argument list is a pair.
+
+// +0 l, +8 a power of two, +16 and +24 a second pair, +32 to +104 the limbs of a large reduction
+threadlocal let mut salivo_libc_ml: [int; 16];
+// words: 0 to 127 2^(i/64), 128 to 383 -log of the 129 factors, 384 to 417 atan(i/16), 418 to 473 sin and cos of i/16,
+// 480 to 483 which are ready
+shared let mut salivo_libc_mt: [int; 484];
+// the tables of the quick first try. From word 0 on 2^(i/256), pairs; from 512 on, four words each: c = n/1024 close to
+// 1/(1 + i/256), -log(c) as a multiple of 2^-42 and its rest; from 1536 on, four words each: sin(i pi/128) as a pair, and
+// again as a multiple of 2^-27 and the rest. 2560 to 2562: which are ready (1), and that the processor has FMA3 (2);
+// 2563: only that, for fma
+shared let mut salivo_libc_mq: [int; 2564];
+
+// build.py replaces the bodies of these two by one bitcast
+pub func salivo_libc_f2b(x: float) -> int { rtmemwritevalfloat(salivo_libc_ml, 120, x); return rtmemreadi64(salivo_libc_ml, 120); }
+pub func salivo_libc_b2f(b: int) -> float { rtmemwritei64(salivo_libc_ml, 120, b); return rtmemreadvalfloat(salivo_libc_ml, 120); }
+
+func salivo_libc_lo() -> float { return rtmemreadvalfloat(salivo_libc_ml, 0); }
+func salivo_libc_setlo(l: float) { rtmemwritevalfloat(salivo_libc_ml, 0, l); }
+func salivo_libc_table(i: int) -> float { return rtmemreadvalfloat(salivo_libc_mt, i * 8); }
+func salivo_libc_absbits(x: float) -> int { return salivo_libc_f2b(x) & 9223372036854775807; }
+func salivo_libc_nan() -> float { return salivo_libc_b2f(9221120237041090560); }
+func salivo_libc_inf() -> float { return salivo_libc_b2f(9218868437227405312); }
+pub func salivo_libc_fabs(x: float) -> float { return salivo_libc_b2f(salivo_libc_f2b(x) & 9223372036854775807); }
+func salivo_libc_flip(x: float) -> float { return salivo_libc_b2f(salivo_libc_f2b(x) ^ (1 << 63)); }
+/// EDOM with the NaN of an invalid operation
+func salivo_libc_edom() -> float { salivo_libc_set_errno(33); return salivo_libc_nan(); }
+/// A NaN argument gives a quiet NaN
+func salivo_libc_quiet(x: float) -> float { return x + x; }
+/// ERANGE with an infinity that has the sign of x. (As in glibc, a result that is too small sets it when it becomes 0.)
+func salivo_libc_erange(x: float) -> float {
+    salivo_libc_set_errno(34);
+    return salivo_libc_b2f((salivo_libc_f2b(x) & (1 << 63)) | 9218868437227405312);
+}
+
+// ---- a * b + c with one rounding: instructions of Kiln, only behind salivo_libc_fused() ----
+
+extern "c" func salivo_libc_x_fma(a: float, b: float, c: float) -> float = "llvm.fma.f64";
+/// c - a * b
+extern "c" func salivo_libc_x_fnma(a: float, b: float, c: float) -> float = "llvm.salivo.fnma.f64";
+/// a * b - c
+extern "c" func salivo_libc_x_fms(a: float, b: float, c: float) -> float = "llvm.salivo.fms.f64";
+extern "c" func salivo_libc_x_leaf1c() -> int = "llvm.salivo.cpu.leaf1c.i64";
+extern "c" func salivo_libc_x_xgetbv() -> int = "llvm.salivo.cpu.xgetbv.i64";
+
+/// Whether the processor has the instructions, and the system keeps the registers they need
+func salivo_libc_ask_fused() -> bool {
+    let c = salivo_libc_x_leaf1c();
+    if (c == 4096) { return true; }         // arm64
+    // FMA3, OSXSAVE and AVX, then the state of xmm and ymm
+    if ((c & 402657280) != 402657280) { return false; }
+    return (salivo_libc_x_xgetbv() & 6) == 6;
+}
+/// 1, or 2 with FMA3: what a table's "ready" word gets
+func salivo_libc_ready() -> int { if (salivo_libc_ask_fused()) { return 2; } return 1; }
+
+// ---- pairs ----
+
+/// The part that s = a + b lost
+func salivo_libc_sumlo(a: float, b: float, s: float) -> float {
+    let bb = s - a;
+    return (a - (s - bb)) + (b - bb);
+}
+/// The same when |a| >= |b|
+func salivo_libc_fastlo(a: float, b: float, s: float) -> float { return b - (s - a); }
+/// The part that p = a * b lost
+func salivo_libc_mullo(a: float, b: float, p: float) -> float {
+    let ah = salivo_libc_b2f(salivo_libc_f2b(a) & (0 - 134217728));
+    let bh = salivo_libc_b2f(salivo_libc_f2b(b) & (0 - 134217728));
+    let al = a - ah;
+    let bl = b - bh;
+    return ((ah * bh - p) + ah * bl + al * bh) + al * bl;
+}
+func salivo_libc_norm_dd(a: float, b: float) -> float {
+    let h = a + b;
+    salivo_libc_setlo(b - (h - a));
+    return h;
+}
+func salivo_libc_add_dd(ah: float, al: float, bh: float, bl: float) -> float {
+    let s = ah + bh;
+    let e = salivo_libc_sumlo(ah, bh, s);
+    let t = al + bl;
+    let f = salivo_libc_sumlo(al, bl, t);
+    let u = s + (e + t);
+    let v = (e + t) - (u - s);
+    return salivo_libc_norm_dd(u, v + f);
+}
+func salivo_libc_mul_dd(ah: float, al: float, bh: float, bl: float) -> float {
+    let p = ah * bh;
+    return salivo_libc_norm_dd(p, salivo_libc_mullo(ah, bh, p) + (ah * bl + al * bh));
+}
+func salivo_libc_div_dd(ah: float, al: float, bh: float, bl: float) -> float {
+    let q = ah / bh;
+    let p = q * bh;
+    return salivo_libc_norm_dd(q, ((ah - p) - salivo_libc_mullo(q, bh, p) + al - q * bl) / bh);
+}
+func salivo_libc_sqrt_dd(ah: float, al: float) -> float {
+    if (ah == 0.0) { salivo_libc_setlo(0.0); return 0.0; }
+    let s = rtsqrt(ah);
+    let p = s * s;
+    return salivo_libc_norm_dd(s, ((ah - p) - salivo_libc_mullo(s, s, p) + al) / (s + s));
+}
+
+/// x * 2^n
+pub func salivo_libc_scalbn(x: float, n_in: int) -> float {
+    let mut n = salivo_libc_i32(n_in);
+    let b = salivo_libc_f2b(x);
+    let sign = b & (1 << 63);
+    let mut m = b ^ sign;
+    if (m == 0 || m >= 9218868437227405312) { return x + x; }
+    let mut e = m >> 52;
+    if (e == 0) {
+        let up = 52 - salivo_libc_top(m);
+        m = m << up;
+        e = 1 - up;
+    }
+    m = (m & 4503599627370495) | 4503599627370496;
+    if (n > 5000) { n = 5000; }
+    if (n < 0 - 5000) { n = 0 - 5000; }
+    e = e + n;
+    if (e >= 2047) { return salivo_libc_erange(x); }
+    if (e >= 1) { return salivo_libc_b2f(sign | (e << 52) | (m & 4503599627370495)); }
+    // subnormal: half to even
+    let k = 1 - e;
+    if (k > 54) { salivo_libc_set_errno(34); return salivo_libc_b2f(sign); }
+    let mut q = m >> k;
+    let rest = m - (q << k);
+    let half = 1 << (k - 1);
+    if (rest > half || (rest == half && (q & 1) != 0)) { q = q + 1; }
+    if (q == 0) { salivo_libc_set_errno(34); }
+    return salivo_libc_b2f(sign | q);
+}
+pub func salivo_libc_ldexp(x: float, n: int) -> float { return salivo_libc_scalbn(x, n); }
+
+/// (h + l) * 2^k rounded once, for 0.25 <= |h| < 4 or so
+func salivo_libc_finish(h_in: float, l_in: float, k: int) -> float {
+    let h = h_in + l_in;
+    let e = ((salivo_libc_f2b(h) >> 52) & 2047) + k;
+    if (e > 0 && e < 2047) { return salivo_libc_b2f(salivo_libc_f2b(h) + (k << 52)); }
+    if (e >= 2047) { return salivo_libc_erange(h); }
+    if (e < 0 - 60) { salivo_libc_set_errno(34); return salivo_libc_b2f(salivo_libc_f2b(h) & (1 << 63)); }
+    // the bits that a subnormal number has are the ones left after adding 1 to a value below 1
+    let l = l_in - (h - h_in);
+    let s = salivo_libc_scalbn(1.0, k + 1022);
+    let a = h * s;
+    let b = l * s;
+    let mut one = 1.0;
+    if (h < 0.0) { one = 0.0 - 1.0; }
+    let t = one + a;
+    let r = t + (salivo_libc_fastlo(one, a, t) + b);
+    let v = (r - one) * salivo_libc_b2f(4503599627370496);
+    if (v == 0.0) { salivo_libc_set_errno(34); return salivo_libc_b2f(salivo_libc_f2b(h) & (1 << 63)); }
+    return v;
+}
+
+// ---- the tables ----
+
+func salivo_libc_quick(i: int) -> float { return rtmemreadvalfloat(salivo_libc_mq, i * 8); }
+func salivo_libc_put_quick(i: int, h: float, l: float) {
+    rtmemwritevalfloat(salivo_libc_mq, i * 8, h);
+    rtmemwritevalfloat(salivo_libc_mq, i * 8 + 8, l);
+}
+func salivo_libc_make_quick_exp() {
+    if (atomicLoad(salivo_libc_mt + 3840) == 0) { salivo_libc_make_exp(); }
+    // 2^(1/256) from 2^(1/64)
+    let mut h = salivo_libc_sqrt_dd(salivo_libc_table(2), salivo_libc_table(3));
+    h = salivo_libc_sqrt_dd(h, salivo_libc_lo());
+    let l = salivo_libc_lo();
+    let mut a = 1.0;
+    let mut b = 0.0;
+    let mut i = 0;
+    while (i < 256) {
+        salivo_libc_put_quick(i * 2, a, b);
+        a = salivo_libc_mul_dd(a, b, h, l);
+        b = salivo_libc_lo();
+        i = i + 1;
+    }
+    atomicStore(salivo_libc_mq + 20480, salivo_libc_ready());
+}
+/// Returns x: a caller then keeps nothing across this call.
+func salivo_libc_make_quick_log(x: float) -> float {
+    let mut h = 0.0;
+    let mut l = 0.0;
+    let mut n = 1024;
+    let mut i = 0;
+    while (i < 256) {
+        // -log(n / 1024), one factor (m - 1) / m at a time
+        let to = (524288 / (256 + i) + 1) >> 1;
+        while (n > to) {
+            let a = salivo_libc_atanh_dd(rtinttofloat(2 * n - 1));
+            h = salivo_libc_add_dd(h, l, a, salivo_libc_lo());
+            l = salivo_libc_lo();
+            n = n - 1;
+        }
+        let top = (h + 1536.0) - 1536.0;
+        salivo_libc_put_quick(512 + i * 4, rtinttofloat(n) * 0.0009765625, top);
+        salivo_libc_put_quick(514 + i * 4, (h - top) + l, 0.0);
+        i = i + 1;
+    }
+    atomicStore(salivo_libc_mq + 20488, salivo_libc_ready());
+    return x;
+}
+func salivo_libc_put_sine(i: int, h: float, l: float) {
+    let top = (h + 50331648.0) - 50331648.0;
+    salivo_libc_put_quick(1536 + i * 4, h, l);
+    salivo_libc_put_quick(1538 + i * 4, top, (h - top) + l);
+}
+func salivo_libc_make_quick_sin() {
+    let mut s = 0.0;
+    let mut t = 0.0;
+    let mut c = 1.0;
+    let mut d = 0.0;
+    let mut i = 0;
+    while (i <= 32) {
+        // the angle i, and with the cosine 64 - i, in all four quadrants
+        salivo_libc_put_sine(i, s, t);
+        salivo_libc_put_sine(128 - i, s, t);
+        salivo_libc_put_sine(64 - i, c, d);
+        salivo_libc_put_sine(64 + i, c, d);
+        salivo_libc_put_sine(128 + i, 0.0 - s, 0.0 - t);
+        salivo_libc_put_sine((256 - i) & 255, 0.0 - s, 0.0 - t);
+        salivo_libc_put_sine(192 - i, 0.0 - c, 0.0 - d);
+        salivo_libc_put_sine(192 + i, 0.0 - c, 0.0 - d);
+        let ah = salivo_libc_mul_dd(s, t, 0.9996988186962042, (0.0 - 2.985148640379975e-17));
+        let al = salivo_libc_lo();
+        let bh = salivo_libc_mul_dd(c, d, 0.024541228522912288, (0.0 - 9.186849012577878e-20));
+        let bl = salivo_libc_lo();
+        let eh = salivo_libc_mul_dd(c, d, 0.9996988186962042, (0.0 - 2.985148640379975e-17));
+        let el = salivo_libc_lo();
+        let fh = salivo_libc_mul_dd(s, t, 0.024541228522912288, (0.0 - 9.186849012577878e-20));
+        let fl = salivo_libc_lo();
+        s = salivo_libc_add_dd(ah, al, bh, bl);
+        t = salivo_libc_lo();
+        c = salivo_libc_add_dd(eh, el, 0.0 - fh, 0.0 - fl);
+        d = salivo_libc_lo();
+        i = i + 1;
+    }
+    atomicStore(salivo_libc_mq + 20496, salivo_libc_ready());
+}
+
+func salivo_libc_put_pair(i: int, h: float, l: float) {
+    rtmemwritevalfloat(salivo_libc_mt, i * 8, h);
+    rtmemwritevalfloat(salivo_libc_mt, i * 8 + 8, l);
+}
+
+func salivo_libc_make_exp() {
+    // 2^(1/64): six square roots
+    let mut h = 2.0;
+    let mut l = 0.0;
+    let mut i = 0;
+    while (i < 6) { h = salivo_libc_sqrt_dd(h, l); l = salivo_libc_lo(); i = i + 1; }
+    let mut a = 1.0;
+    let mut b = 0.0;
+    i = 0;
+    while (i < 64) {
+        salivo_libc_put_pair(i * 2, a, b);
+        a = salivo_libc_mul_dd(a, b, h, l);
+        b = salivo_libc_lo();
+        i = i + 1;
+    }
+    atomicStore(salivo_libc_mt + 3840, 1);
+}
+
+/// 2 * atanh(1 / d) = log((d + 1) / (d - 1)), d >= 200
+func salivo_libc_atanh_dd(d: float) -> float {
+    let h = salivo_libc_div_dd(1.0, 0.0, d, 0.0);
+    let l = salivo_libc_lo();
+    let q = h * h;
+    // 2 (r + r^3 / 3 + r^5 / 5 + r^7 / 7), where the cube has to be exact to 60 bits
+    let ch = salivo_libc_mul_dd(h, l, h, l);
+    let cl = salivo_libc_lo();
+    let dh = salivo_libc_mul_dd(ch, cl, h, l);
+    let dl = salivo_libc_lo();
+    let eh = salivo_libc_div_dd(dh, dl, 3.0, 0.0);
+    let el = salivo_libc_lo() + dh * q * (0.2 + q * (0.14285714285714285 + q * 0.1111111111111111));
+    let s = salivo_libc_add_dd(h, l, eh, el);
+    let t = salivo_libc_lo();
+    salivo_libc_setlo(2.0 * t);
+    return 2.0 * s;
+}
+/// For n from 128 to 256: -log(n / 256), and for n <= 181 -log(n / 128)
+func salivo_libc_make_log() {
+    let mut h = 0.0;
+    let mut l = 0.0;
+    let mut n = 256;
+    salivo_libc_put_pair(384, 0.0, 0.0);
+    while (n > 182) {
+        let a = salivo_libc_atanh_dd(rtinttofloat(2 * n - 1));
+        let b = salivo_libc_lo();
+        h = salivo_libc_add_dd(h, l, a, b);
+        l = salivo_libc_lo();
+        n = n - 1;
+        salivo_libc_put_pair(128 + (n - 128) * 2, h, l);
+    }
+    h = 0.0;
+    l = 0.0;
+    n = 128;
+    salivo_libc_put_pair(128, 0.0, 0.0);
+    while (n < 181) {
+        let a = salivo_libc_atanh_dd(rtinttofloat(2 * n + 1));
+        let b = salivo_libc_lo();
+        h = salivo_libc_add_dd(h, l, 0.0 - a, 0.0 - b);
+        l = salivo_libc_lo();
+        n = n + 1;
+        salivo_libc_put_pair(128 + (n - 128) * 2, h, l);
+    }
+    atomicStore(salivo_libc_mt + 3848, 1);
+}
+func salivo_libc_make_atan() {
+    let mut h = 0.0;
+    let mut l = 0.0;
+    let mut i = 0;
+    salivo_libc_put_pair(386, 0.0, 0.0);
+    while (i < 16) {
+        i = i + 1;
+        // atan(i / 16) - atan((i - 1) / 16) = atan(16 / (256 + i (i - 1)))
+        let x = salivo_libc_div_dd(16.0, 0.0, rtinttofloat(256 + i * (i - 1)), 0.0);
+        let y = salivo_libc_lo();
+        let q = salivo_libc_mul_dd(x, y, x, y);
+        let r = salivo_libc_lo();
+        // the series from its small end; 1/16^26 is below 2^-104
+        let mut a = 0.0;
+        let mut b = 0.0;
+        let mut k = 25;
+        while (k > 0) {
+            let c = salivo_libc_div_dd(1.0, 0.0, rtinttofloat(k), 0.0);
+            let d = salivo_libc_lo();
+            a = salivo_libc_mul_dd(a, b, q, r);
+            b = salivo_libc_lo();
+            a = salivo_libc_add_dd(c, d, 0.0 - a, 0.0 - b);
+            b = salivo_libc_lo();
+            k = k - 2;
+        }
+        a = salivo_libc_mul_dd(a, b, x, y);
+        b = salivo_libc_lo();
+        h = salivo_libc_add_dd(h, l, a, b);
+        l = salivo_libc_lo();
+        salivo_libc_put_pair(386 + i * 2, h, l);
+    }
+    atomicStore(salivo_libc_mt + 3856, 1);
+}
+func salivo_libc_make_sin() {
+    let mut s = 0.0;
+    let mut t = 0.0;
+    let mut c = 1.0;
+    let mut d = 0.0;
+    let mut i = 0;
+    while (i < 14) {
+        salivo_libc_put_pair(420 + i * 4, s, t);
+        salivo_libc_put_pair(422 + i * 4, c, d);
+        // the sum of angles with 1/16
+        let ah = salivo_libc_mul_dd(s, t, 0.9980475107000991, 3.3232291674141346e-17);
+        let al = salivo_libc_lo();
+        let bh = salivo_libc_mul_dd(c, d, 0.0624593178423802, (0.0 - 2.040259504585711e-18));
+        let bl = salivo_libc_lo();
+        let eh = salivo_libc_mul_dd(c, d, 0.9980475107000991, 3.3232291674141346e-17);
+        let el = salivo_libc_lo();
+        let fh = salivo_libc_mul_dd(s, t, 0.0624593178423802, (0.0 - 2.040259504585711e-18));
+        let fl = salivo_libc_lo();
+        s = salivo_libc_add_dd(ah, al, bh, bl);
+        t = salivo_libc_lo();
+        c = salivo_libc_add_dd(eh, el, 0.0 - fh, 0.0 - fl);
+        d = salivo_libc_lo();
+        i = i + 1;
+    }
+    atomicStore(salivo_libc_mt + 3864, 1);
+}
+
+// ---- exp ----
+
+/// 2^(kd / 64) * exp(r + rl) for |r| <= 0.0055; the power of two at +8
+func salivo_libc_expcore_dd(kd: int, h: float, l: float) -> float {
+    if (atomicLoad(salivo_libc_mt + 3840) == 0) { salivo_libc_make_exp(); }
+    let q = h * h;
+    let ql = salivo_libc_mullo(h, h, q);
+    let half = 0.5 * q;
+    let e = h + half;
+    let el = salivo_libc_fastlo(h, half, e) + (0.5 * ql + (l + (h * l + h * q * (0.16666666666666666 + h * (0.041666666666666664 + h * (0.008333333333333333 + h * (0.001388888888888889 + h * (0.0001984126984126984 + h * (2.48015873015873e-5)))))))));
+    let i = (kd & 63) * 2;
+    let th = salivo_libc_table(i);
+    let tl = salivo_libc_table(i + 1);
+    let p = th * e;
+    let s = th + p;
+    let sl = salivo_libc_fastlo(th, p, s) + (salivo_libc_mullo(th, e, p) + (tl + (th * el + tl * e)));
+    rtmemwritei64(salivo_libc_ml, 8, kd >> 6);
+    return salivo_libc_norm_dd(s, sl);
+}
+/// exp(x + l) for |x| < 800
+func salivo_libc_exp_dd(x: float, l: float) -> float {
+    let kd = salivo_libc_nearest(x * 92.33248261689366);
+    let k = rtinttofloat(kd);
+    let a = x - k * 0.010830424695996044;
+    let b = 0.0 - k * 2.5310172166025705e-13;
+    let h = a + b;
+    // l may be as large as 2^-43 (pow): one pair again, whose second part is below the first one's last place
+    let t = salivo_libc_sumlo(a, b, h) + (l - k * 6.251695855647999e-24);
+    let g = h + t;
+    return salivo_libc_expcore_dd(kd, g, salivo_libc_sumlo(h, t, g));
+}
+/// The integer nearest to x, |x| < 2^51
+func salivo_libc_nearest(x: float) -> int {
+    let t = x + 6755399441055744.0;
+    return (salivo_libc_f2b(t) & 4503599627370495) - 2251799813685248;
+}
+
+pub func salivo_libc_exp(x: float) -> float {
+    let a = salivo_libc_absbits(x);
+    // 2^-28 <= |x| < 708
+    if (a >= 4481081629233643520 && a < 4649438849678704640) {
+        let ready = atomicLoad(salivo_libc_mq + 20480);
+        if (ready == 2) {
+            let t = salivo_libc_x_fma(x, 369.3299304675746, 6755399441055744.0);
+            let f = t - 6755399441055744.0;
+            let r = salivo_libc_x_fma(f, 1.6409824502660487e-13, salivo_libc_x_fnma(f, 0.0027076061742263846, x));
+            let k = salivo_libc_f2b(t);
+            let i = (k & 255) * 2;
+            let th = salivo_libc_quick(i);
+            let q = r * r;
+            let qa = salivo_libc_x_fma(r, 0.16666666666666666, 0.5);
+            let qb = salivo_libc_x_fma(r, 0.008333333333333333, 0.041666666666666664);
+            let y = salivo_libc_x_fma(th, salivo_libc_x_fma(q, salivo_libc_x_fma(q, qb, qa), r), salivo_libc_quick(i + 1));
+            // y is less than this far off, together with the rounding of these two (proven by tests/cc/prove_math.py)
+            let u = th + (y - 2.1e-18);
+            if (u == th + (y + 2.1e-18)) { return salivo_libc_b2f(salivo_libc_f2b(u) + ((k >> 8) << 52)); }
+        }
+        if (ready == 0) { return salivo_libc_exp_full(x); }
+        let t = x * 369.3299304675746 + 6755399441055744.0;
+        let f = t - 6755399441055744.0;
+        let r = (x - f * 0.0027076061742263846) - f * (0.0 - 1.6409824502660487e-13);
+        let k = salivo_libc_f2b(t);
+        let i = (k & 255) * 2;
+        let th = salivo_libc_quick(i);
+        let q = r * r;
+        let y = th * (r + q * (0.5 + r * (0.16666666666666666 + r * (0.041666666666666664 + r * 0.008333333333333333)))) + salivo_libc_quick(i + 1);
+        let h = th + y;
+        let l = y - (h - th);
+        let u = h + (l - 1.1709383462843449e-18);
+        if (u == h + (l + 1.1709383462843449e-18)) { return salivo_libc_b2f(salivo_libc_f2b(u) + ((k >> 8) << 52)); }
+    }
+    return salivo_libc_exp_full(x);
+}
+func salivo_libc_exp_full(x: float) -> float {
+    if (atomicLoad(salivo_libc_mq + 20480) == 0) { salivo_libc_make_quick_exp(); }
+    let a = salivo_libc_absbits(x);
+    if (a >= 4649454530587146736) {
+        // |x| >= 709.78
+        if (a > 9218868437227405312) { return salivo_libc_quiet(x); }
+        if (a == 9218868437227405312) { if (x > 0.0) { return x; } return 0.0; }
+        if (x > 709.782712893384) { return salivo_libc_erange(1.0); }
+        if (x < 0.0 - 745.2) { salivo_libc_set_errno(34); return 0.0; }
+    }
+    if (a < 4363988038922010624) { return 1.0 + x; }
+    let h = salivo_libc_exp_dd(x, 0.0);
+    return salivo_libc_finish(h, salivo_libc_lo(), rtmemreadi64(salivo_libc_ml, 8));
+}
+pub func salivo_libc_exp2(x: float) -> float {
+    let a = salivo_libc_absbits(x);
+    if (a >= 4652218415073722368) {
+        // |x| >= 1024
+        if (a > 9218868437227405312) { return salivo_libc_quiet(x); }
+        if (a == 9218868437227405312) { if (x > 0.0) { return x; } return 0.0; }
+        if (x > 0.0) { return salivo_libc_erange(1.0); }
+        if (x < 0.0 - 1075.5) { salivo_libc_set_errno(34); return 0.0; }
+    }
+    let kd = salivo_libc_nearest(x * 64.0);
+    let r = x - rtinttofloat(kd) * 0.015625;
+    let p = r * 0.6931471805599453;
+    let h = salivo_libc_expcore_dd(kd, p, salivo_libc_mullo(r, 0.6931471805599453, p) + r * 2.3190468138462996e-17);
+    return salivo_libc_finish(h, salivo_libc_lo(), rtmemreadi64(salivo_libc_ml, 8));
+}
+pub func salivo_libc_expm1(x: float) -> float {
+    let a = salivo_libc_absbits(x);
+    if (a >= 4630826316843712512) {
+        // |x| >= 40
+        if (a > 9218868437227405312) { return salivo_libc_quiet(x); }
+        if (x < 0.0) { return 0.0 - 1.0; }
+        return salivo_libc_exp(x);
+    }
+    if (a < 4594572339843380019) {
+        // |x| < 0.15
+        if (a < 4363988038922010624) { return x; }
+        let q = x * x;
+        let half = 0.5 * q;
+        let s = x + half;
+        return s + (salivo_libc_fastlo(x, half, s) + (0.5 * salivo_libc_mullo(x, x, q) + x * q * (0.16666666666666666 + x * (0.041666666666666664 + x * (0.008333333333333333 + x * (0.001388888888888889 + x * (0.0001984126984126984 + x * (2.48015873015873e-5 + x * (2.7557319223985893e-6 + x * (2.755731922398589e-7 + x * (2.505210838544172e-8 + x * (2.08767569878681e-9 + x * (1.6059043836821613e-10 + x * (1.1470745597729725e-11 + x * (7.647163731819816e-13)))))))))))))));
+    }
+    let h = salivo_libc_exp_dd(x, 0.0);
+    let l = salivo_libc_lo();
+    let up = salivo_libc_b2f((1023 + rtmemreadi64(salivo_libc_ml, 8)) << 52);
+    let b = h * up;
+    let s = b - 1.0;
+    return s + (salivo_libc_sumlo(b, 0.0 - 1.0, s) + l * up);
+}
+
+// ---- log ----
+
+/// log(1 + h + l) for |h| < 2^-7
+func salivo_libc_log1p_dd(h: float, l: float) -> float {
+    let q = h * h;
+    let half = 0.0 - 0.5 * q;
+    let s = h + half;
+    return salivo_libc_norm_dd(s, salivo_libc_fastlo(h, half, s) + ((l - (0.5 * salivo_libc_mullo(h, h, q) + h * l)) + h * q * (0.3333333333333333 + h * ((0.0 - 0.25) + h * (0.2 + h * ((0.0 - 0.16666666666666666) + h * (0.14285714285714285 + h * ((0.0 - 0.125) + h * (0.1111111111111111 + h * ((0.0 - 0.1) + h * (0.09090909090909091)))))))))));
+}
+/// log(x + l), x > 0 finite and l small against it
+func salivo_libc_log_dd(x: float, l_in: float) -> float {
+    if (atomicLoad(salivo_libc_mt + 3848) == 0) { salivo_libc_make_log(); }
+    let mut b = salivo_libc_f2b(x);
+    let mut l = l_in;
+    let mut k = 0;
+    if (b < 4503599627370496) {
+        b = salivo_libc_f2b(x * 18014398509481984.0);
+        l = l * 18014398509481984.0;
+        k = 0 - 54;
+    }
+    let e = (b >> 52) - 1023;
+    k = k + e;
+    let i = (b >> 45) & 127;
+    // 256 / the middle of the interval, rounded; 256 for the first one, so that log(1) is 0
+    let mut n = (131072 / (257 + 2 * i) + 1) >> 1;
+    if (i == 0) { n = 256; }
+    let mut c = rtinttofloat(n) * 0.00390625;
+    if (n <= 181) { k = k + 1; }
+    // the factor for x itself: c / 2^e, in two steps when e is large
+    let m = salivo_libc_b2f((b & 4503599627370495) | 4607182418800017408);
+    if (l != 0.0) {
+        // |e| <= 1023
+        if (e < 1000) { l = l * salivo_libc_b2f((1023 - e) << 52); } else { l = 0.0; }
+    }
+    if (n <= 181) { c = c + c; }
+    let mut half = 1.0;
+    if (n <= 181) { half = 0.5; }
+    let mh = salivo_libc_b2f(salivo_libc_f2b(m) & (0 - 4294967296));
+    let a = mh * half * c - 1.0;
+    let d = (m - mh) * half * c;
+    let r = a + d;
+    let rl = salivo_libc_sumlo(a, d, r) + l * half * c;
+    let q = r * r;
+    let sq = 0.0 - 0.5 * q;
+    let ql = salivo_libc_mullo(r, r, q);
+    // r^3 (1/3 - r/4 ...) = z + zl
+    let g = r * ((0.0 - 0.25) + r * (0.2 + r * ((0.0 - 0.16666666666666666) + r * (0.14285714285714285 + r * ((0.0 - 0.125) + r * (0.1111111111111111 + r * ((0.0 - 0.1) + r * (0.09090909090909091))))))));
+    let gh = 0.3333333333333333 + g;
+    let o = r * gh;
+    let z = q * o;
+    let zl = salivo_libc_mullo(q, o, z) + (ql * o + q * (salivo_libc_mullo(r, gh, o) + r * (salivo_libc_fastlo(0.3333333333333333, g, gh) + 1.850371707708594e-17)));
+    let s1 = r + sq;
+    let s = s1 + z;
+    let sl = salivo_libc_fastlo(s1, z, s) + (salivo_libc_fastlo(r, sq, s1) + ((rl - (0.5 * ql + rl * (r - q))) + zl));
+    if (k == 0 && n == 256 || n == 128 && k == 0) { return salivo_libc_norm_dd(s, sl); }
+    let kf = rtinttofloat(k);
+    let t = 128 + (n - 128) * 2;
+    let u = kf * 0.6931471805601177;
+    let v = salivo_libc_table(t);
+    let w = u + v;
+    let wl = salivo_libc_sumlo(u, v, w);
+    let y = w + s;
+    return salivo_libc_norm_dd(y, salivo_libc_sumlo(w, s, y) + (wl + (sl + (salivo_libc_table(t + 1) + kf * (0.0 - 1.7239444525614835e-13)))));
+}
+/// What log, log2, log10 and their like do with an argument that is no positive finite number. *: 0 when it is one
+func salivo_libc_log_wrong(x: float) -> float {
+    let b = salivo_libc_f2b(x);
+    if (b << 1 == 0) { return salivo_libc_erange(0.0 - 1.0); }
+    if (b << 1 != 0 && salivo_libc_absbits(x) > 9218868437227405312) { return salivo_libc_quiet(x); }
+    if (b < 0) { return salivo_libc_edom(); }
+    return x;
+}
+func salivo_libc_positive(x: float) -> bool { let b = salivo_libc_f2b(x); return b > 0 && b < 9218868437227405312; }
+
+pub func salivo_libc_log(x: float) -> float {
+    let b = salivo_libc_f2b(x);
+    // normal numbers
+    if (b >= 4503599627370496 && b < 9218868437227405312) {
+        let ready = atomicLoad(salivo_libc_mq + 20488);
+        // x = 2^k m with m from 1 - 2^-10 on; the table's c is close to 1 / m
+        let g = b - 4607173622706995200;
+        let i = 512 + ((g >> 44) & 255) * 4;
+        let kf = rtinttofloat(g >> 52);
+        let mb = b - ((g >> 52) << 52);
+        if (ready == 2) {
+            let m = salivo_libc_b2f(mb);
+            let c = salivo_libc_quick(i);
+            let p = m * c;
+            let d = salivo_libc_x_fms(m, c, p);
+            let a = p - 1.0;
+            let r = a + d;
+            let w = salivo_libc_x_fma(kf, 0.6931471805601177, salivo_libc_quick(i + 1));
+            let h = w + r;
+            let q = r * r;
+            let qa = salivo_libc_x_fma(r, 0.3333333333333333, 0.0 - 0.5);
+            let qb = salivo_libc_x_fma(r, 0.2, 0.0 - 0.25);
+            let qc = salivo_libc_x_fma(r, 0.14285714285714285, 0.0 - 0.16666666666666666);
+            let l = ((w - h) + r) + salivo_libc_x_fma(q * q, salivo_libc_x_fma(q, qc, qb), salivo_libc_x_fma(q, qa, (d - (r - a)) + salivo_libc_x_fnma(kf, 1.7239444525614835e-13, salivo_libc_quick(i + 2))));
+            // log x lies between these two sums (proven by tests/cc/prove_math.py)
+            let u = h + salivo_libc_x_fnma(h, 1.3877787807814458e-18, l);
+            if (u == h + salivo_libc_x_fma(h, 1.3877787807814458e-18, l)) { return u; }
+        }
+        if (ready == 0) { return salivo_libc_log_full(x); }
+        let mh = salivo_libc_b2f(mb & (0 - 4294967296));
+        let c = salivo_libc_quick(i);
+        let a = mh * c - 1.0;
+        let d = (salivo_libc_b2f(mb) - mh) * c;
+        let r = a + d;
+        let rl = d - (r - a);
+        let w = kf * 0.6931471805601177 + salivo_libc_quick(i + 1);
+        let h = w + r;
+        let l = ((w - h) + r) + ((rl + (kf * (0.0 - 1.7239444525614835e-13) + salivo_libc_quick(i + 2))) + r * r * ((0.0 - 0.5) + r * (0.3333333333333333 + r * ((0.0 - 0.25) + r * (0.2 + r * ((0.0 - 0.16666666666666666) + r * 0.14285714285714285))))));
+        let e = h * 1.2e-18;
+        let u = h + (l - e);
+        if (u == h + (l + e)) { return u; }
+    }
+    return salivo_libc_log_full(x);
+}
+func salivo_libc_log_full(x0: float) -> float {
+    let mut x = x0;
+    if (atomicLoad(salivo_libc_mq + 20488) == 0) { x = salivo_libc_make_quick_log(x); }
+    if (!salivo_libc_positive(x)) { return salivo_libc_log_wrong(x); }
+    let h = salivo_libc_log_dd(x, 0.0);
+    return h + salivo_libc_lo();
+}
+pub func salivo_libc_log2(x: float) -> float {
+    if (!salivo_libc_positive(x)) { return salivo_libc_log_wrong(x); }
+    let h = salivo_libc_log_dd(x, 0.0);
+    let r = salivo_libc_mul_dd(h, salivo_libc_lo(), 1.4426950408889634, 2.0355273740931033e-17);
+    return r + salivo_libc_lo();
+}
+pub func salivo_libc_log10(x: float) -> float {
+    if (!salivo_libc_positive(x)) { return salivo_libc_log_wrong(x); }
+    let h = salivo_libc_log_dd(x, 0.0);
+    let r = salivo_libc_mul_dd(h, salivo_libc_lo(), 0.4342944819032518, 1.098319650216765e-17);
+    return r + salivo_libc_lo();
+}
+/// log(1 + h + l), h > -1
+func salivo_libc_log1_dd(h: float, l: float) -> float {
+    if (salivo_libc_absbits(h) < 4575657221408423936) { return salivo_libc_log1p_dd(h, l); }
+    let s = 1.0 + h;
+    let e = salivo_libc_sumlo(1.0, h, s) + l;
+    let t = s + e;
+    return salivo_libc_log_dd(t, e - (t - s));
+}
+pub func salivo_libc_log1p(x: float) -> float {
+    let a = salivo_libc_absbits(x);
+    if (a < 4363988038922010624) { return x; }
+    if (a >= 9218868437227405312 || x <= 0.0 - 1.0) {
+        if (x == 0.0 - 1.0) { return salivo_libc_erange(x); }
+        if (a > 9218868437227405312) { return salivo_libc_quiet(x); }
+        if (x < 0.0) { return salivo_libc_edom(); }
+        return x;
+    }
+    let h = salivo_libc_log1_dd(x, 0.0);
+    return h + salivo_libc_lo();
+}
+
+pub func salivo_libc_pow(x: float, y: float) -> float {
+    let bx = salivo_libc_f2b(x);
+    let by = salivo_libc_f2b(y);
+    let ay = by & 9223372036854775807;
+    if (bx >= 4503599627370496 && bx < 9218868437227405312 && bx != 4607182418800017408 && ay >= 4368491638549381120 && ay < 4872894598302695424) {
+        // x > 0, and 2^-53 <= |y| < 2^59: log x as in salivo_libc_log, times y, and that as in salivo_libc_exp
+        let ready = atomicLoad(salivo_libc_mq + 20488);
+        if (ready == 0 || atomicLoad(salivo_libc_mq + 20480) == 0) { return salivo_libc_pow_full(bx, y, 1.0); }
+        let g = bx - 4607173622706995200;
+        let i = 512 + ((g >> 44) & 255) * 4;
+        let kf = rtinttofloat(g >> 52);
+        let mb = bx - ((g >> 52) << 52);
+        if (ready == 2) {
+            let m = salivo_libc_b2f(mb);
+            let c = salivo_libc_quick(i);
+            let n = m * c;
+            let d = salivo_libc_x_fms(m, c, n);
+            let a = n - 1.0;
+            let r = a + d;
+            let w = salivo_libc_x_fma(kf, 0.6931471805601177, salivo_libc_quick(i + 1));
+            let h1 = w + r;
+            let q = r * r;
+            let qa = salivo_libc_x_fma(r, 0.3333333333333333, 0.0 - 0.5);
+            let qb = salivo_libc_x_fma(r, 0.2, 0.0 - 0.25);
+            let qc = salivo_libc_x_fma(r, 0.14285714285714285, 0.0 - 0.16666666666666666);
+            let l1 = ((w - h1) + r) + salivo_libc_x_fma(q * q, salivo_libc_x_fma(q, qc, qb), salivo_libc_x_fma(q, qa, (d - (r - a)) + salivo_libc_x_fnma(kf, 1.7239444525614835e-13, salivo_libc_quick(i + 2))));
+            // (h + l) y = p + pl
+            let h = h1 + l1;
+            let l = (h1 - h) + l1;
+            let p = h * y;
+            let pl = salivo_libc_x_fma(l, y, salivo_libc_x_fms(h, y, p));
+            let ap = salivo_libc_absbits(p);
+            if (ap >= 4472074429978902528 && ap < 4649438849678704640) {
+                let t = salivo_libc_x_fma(p, 369.3299304675746, 6755399441055744.0);
+                let f = t - 6755399441055744.0;
+                let s = salivo_libc_x_fma(f, 1.6409824502660487e-13, salivo_libc_x_fnma(f, 0.0027076061742263846, p)) + pl;
+                let k = salivo_libc_f2b(t);
+                let j = (k & 255) * 2;
+                let th = salivo_libc_quick(j);
+                let u = s * s;
+                let ua = salivo_libc_x_fma(s, 0.16666666666666666, 0.5);
+                let ub = salivo_libc_x_fma(s, 0.008333333333333333, 0.041666666666666664);
+                let v = salivo_libc_x_fma(th, salivo_libc_x_fma(u, salivo_libc_x_fma(u, ub, ua), s), salivo_libc_quick(j + 1));
+                let e = salivo_libc_x_fma(7.666467083416872e-21, salivo_libc_b2f(ap), salivo_libc_x_fma(3.7e-21, salivo_libc_b2f(ay), 2.1e-18));
+                let zu = th + (v - e);
+                if (zu == th + (v + e)) { return salivo_libc_b2f(salivo_libc_f2b(zu) + ((k >> 8) << 52)); }
+            }
+        }
+        let mh = salivo_libc_b2f(mb & (0 - 4294967296));
+        let c = salivo_libc_quick(i);
+        let a = mh * c - 1.0;
+        let d = (salivo_libc_b2f(mb) - mh) * c;
+        let r = a + d;
+        let rl = d - (r - a);
+        let w = kf * 0.6931471805601177 + salivo_libc_quick(i + 1);
+        let h1 = w + r;
+        let mut l = ((w - h1) + r) + ((rl + (kf * (0.0 - 1.7239444525614835e-13) + salivo_libc_quick(i + 2))) + r * r * ((0.0 - 0.5) + r * (0.3333333333333333 + r * ((0.0 - 0.25) + r * (0.2 + r * ((0.0 - 0.16666666666666666) + r * 0.14285714285714285))))));
+        // the upper half of the logarithm times the one of y is exact
+        let h = salivo_libc_b2f(salivo_libc_f2b(h1 + l) & (0 - 134217728));
+        l = (h1 - h) + l;
+        let yh = salivo_libc_b2f(by & (0 - 134217728));
+        let p = h * yh;
+        let pl = h * (y - yh) + l * y;
+        let ap = salivo_libc_absbits(p);
+        // 2^-30 <= |y log x| < 708
+        if (ap >= 4472074429978902528 && ap < 4649438849678704640) {
+            let t = p * 369.3299304675746 + 6755399441055744.0;
+            let f = t - 6755399441055744.0;
+            let s = ((p - f * 0.0027076061742263846) - f * (0.0 - 1.6409824502660487e-13)) + pl;
+            let k = salivo_libc_f2b(t);
+            let j = (k & 255) * 2;
+            let th = salivo_libc_quick(j);
+            let q = s * s;
+            let v = th * (s + q * (0.5 + s * (0.16666666666666666 + s * (0.041666666666666664 + s * 0.008333333333333333)))) + salivo_libc_quick(j + 1);
+            let z = th + v;
+            let zl = v - (z - th);
+            // the error of the exponential function, and of the logarithm times y (proven by tests/cc/prove_math.py)
+            let e = 1.6e-18 + 3.7e-21 * salivo_libc_b2f(ay) + 4.791541927135544e-21 * salivo_libc_b2f(ap);
+            let u = z + (zl - e);
+            if (u == z + (zl + e)) { return salivo_libc_b2f(salivo_libc_f2b(u) + ((k >> 8) << 52)); }
+        }
+    }
+    return salivo_libc_pow_any(x, y);
+}
+func salivo_libc_pow_any(x: float, y: float) -> float {
+    let bx = salivo_libc_f2b(x);
+    let by = salivo_libc_f2b(y);
+    let ax = bx & 9223372036854775807;
+    let ay = by & 9223372036854775807;
+    if (ay == 0 || bx == 4607182418800017408) { return 1.0; }
+    if (ax > 9218868437227405312 || ay > 9218868437227405312) { return x + y; }
+    // whether y is an integer (1), an odd one (2)
+    let mut whole = 0;
+    let e = (ay >> 52) - 1023;
+    if (e >= 53) { whole = 1; }
+    else if (e >= 0) {
+        let m = (ay & 4503599627370495) | 4503599627370496;
+        if ((m & ((1 << (52 - e)) - 1)) == 0) { whole = 1 + ((m >> (52 - e)) & 1); }
+    }
+    let mut sign = 1.0;
+    if (bx < 0 && whole == 2) { sign = 0.0 - 1.0; }
+    if (ay == 9218868437227405312) {
+        if (ax == 4607182418800017408) { return 1.0; }
+        if ((ax > 4607182418800017408 && by > 0) || (ax <= 4607182418800017408 && by <= 0)) { return salivo_libc_inf(); }
+        return 0.0;
+    }
+    if (ax == 0) {
+        if (by > 0) { return sign * 0.0; }
+        return salivo_libc_erange(sign);
+    }
+    if (ax == 9218868437227405312) {
+        if (by > 0) { return sign * salivo_libc_inf(); }
+        return sign * 0.0;
+    }
+    if (bx < 0 && whole == 0) { return salivo_libc_edom(); }
+    if (ax == 4607182418800017408) { return sign; }
+    return salivo_libc_pow_full(ax, y, sign);
+}
+/// sign * ax^y, ax the bits of a finite number that is neither 0 nor 1
+func salivo_libc_pow_full(ax: int, y: float, sign: float) -> float {
+    if (atomicLoad(salivo_libc_mq + 20488) == 0) { salivo_libc_make_quick_log(0.0); }
+    if (atomicLoad(salivo_libc_mq + 20480) == 0) { salivo_libc_make_quick_exp(); }
+    let h = salivo_libc_log_dd(salivo_libc_b2f(ax), 0.0);
+    let l = salivo_libc_lo();
+    // |y log x| above 800 leaves the range; the product itself may overflow
+    let p = h * y;
+    if (salivo_libc_absbits(p) >= 4650248090236747776) {
+        if (p > 0.0) { return salivo_libc_erange(sign); }
+        salivo_libc_set_errno(34);
+        return sign * 0.0;
+    }
+    if (salivo_libc_absbits(p) < 4336966441157787648) { return sign * (1.0 + p); }
+    let r = salivo_libc_exp_dd(p, salivo_libc_mullo(h, y, p) + l * y);
+    return salivo_libc_finish(sign * r, sign * salivo_libc_lo(), rtmemreadi64(salivo_libc_ml, 8));
+}
+
+// ---- hyperbolic functions ----
+
+/// exp(x) - exp(-x) (sign -1) or + (sign 1), without the factor 1/2, for x > 0.3; the power of two at +8
+func salivo_libc_hyper_dd(x: float, sign: float) -> float {
+    let h = salivo_libc_exp_dd(x, 0.0);
+    let l = salivo_libc_lo();
+    let k = rtmemreadi64(salivo_libc_ml, 8);
+    if (k > 60) { return h; }
+    let a = salivo_libc_div_dd(1.0, 0.0, h, l);
+    let b = salivo_libc_lo();
+    let f = sign * salivo_libc_b2f((1023 - 2 * k) << 52);
+    return salivo_libc_add_dd(h, l, a * f, b * f);
+}
+/// sinh and cosh of |x| < 0.3 without their first terms x and 1
+func salivo_libc_sinh_rest(x: float) -> float { let q = x * x; return x * q * (0.16666666666666666 + q * (0.008333333333333333 + q * (0.0001984126984126984 + q * (2.7557319223985893e-6 + q * (2.505210838544172e-8 + q * (1.6059043836821613e-10 + q * (7.647163731819816e-13 + q * (2.8114572543455206e-15)))))))); }
+pub func salivo_libc_sinh(x: float) -> float {
+    let a = salivo_libc_absbits(x);
+    if (a < 4599075939470750515) { return x + salivo_libc_sinh_rest(x); }
+    if (a >= 4649477045585219584) {
+        if (a >= 9218868437227405312) { return x + x; }
+        if (a >= 4649474000000000000) { return salivo_libc_erange(x); }
+    }
+    let mut s = 1.0;
+    if (x < 0.0) { s = 0.0 - 1.0; }
+    let h = salivo_libc_hyper_dd(salivo_libc_fabs(x), 0.0 - 1.0);
+    return salivo_libc_finish(s * h, s * salivo_libc_lo(), rtmemreadi64(salivo_libc_ml, 8) - 1);
+}
+pub func salivo_libc_cosh(x: float) -> float {
+    let a = salivo_libc_absbits(x);
+    if (a < 4599075939470750515) {
+        let q = x * x;
+        let half = 0.5 * q;
+        let s = 1.0 + half;
+        return s + (salivo_libc_fastlo(1.0, half, s) + (0.5 * salivo_libc_mullo(x, x, q) + q * q * (0.041666666666666664 + q * (0.001388888888888889 + q * (2.48015873015873e-5 + q * (2.755731922398589e-7 + q * (2.08767569878681e-9 + q * (1.1470745597729725e-11 + q * (4.779477332387385e-14 + q * (1.5619206968586225e-16))))))))));
+    }
+    if (a >= 9218868437227405312) { return x * x; }
+    if (a >= 4649474000000000000) { return salivo_libc_erange(1.0); }
+    let h = salivo_libc_hyper_dd(salivo_libc_fabs(x), 1.0);
+    return salivo_libc_finish(h, salivo_libc_lo(), rtmemreadi64(salivo_libc_ml, 8) - 1);
+}
+pub func salivo_libc_tanh(x: float) -> float {
+    let a = salivo_libc_absbits(x);
+    if (a > 9218868437227405312) { return salivo_libc_quiet(x); }
+    if (a < 4363988038922010624) { return x; }
+    let mut s = 1.0;
+    if (x < 0.0) { s = 0.0 - 1.0; }
+    if (a >= 4626322717216342016) { return s; }     // 20
+    let mut r = 0.0;
+    if (a < 4599075939470750515) {
+        let q = x * x;
+        let c = salivo_libc_norm_dd(1.0, 0.5 * q + q * q * (0.041666666666666664 + q * (0.001388888888888889 + q * (2.48015873015873e-5 + q * (2.755731922398589e-7 + q * (2.08767569878681e-9 + q * (1.1470745597729725e-11 + q * (4.779477332387385e-14 + q * (1.5619206968586225e-16)))))))));
+        let cl = salivo_libc_lo();
+        let b = salivo_libc_norm_dd(x, salivo_libc_sinh_rest(x));
+        r = salivo_libc_div_dd(b, salivo_libc_lo(), c, cl);
+        return r + salivo_libc_lo();
+    }
+    // 1 - 2 / (exp(2x) + 1)
+    let h = salivo_libc_exp_dd(2.0 * salivo_libc_fabs(x), 0.0);
+    let l = salivo_libc_lo();
+    let f = salivo_libc_b2f((1023 + rtmemreadi64(salivo_libc_ml, 8)) << 52);
+    let bh = salivo_libc_add_dd(h * f, l * f, 1.0, 0.0);
+    let bl = salivo_libc_lo();
+    let ch = salivo_libc_div_dd(2.0, 0.0, bh, bl);
+    let cl = salivo_libc_lo();
+    r = 1.0 - ch;
+    return s * (r + (salivo_libc_fastlo(1.0, 0.0 - ch, r) - cl));
+}
+pub func salivo_libc_asinh(x: float) -> float {
+    let a = salivo_libc_absbits(x);
+    if (a < 4481081629233643520) { return x; }     // 2^-28
+    if (a >= 9218868437227405312) { return x + x; }
+    let v = salivo_libc_fabs(x);
+    let mut h = 0.0;
+    if (a >= 4733283208366391296) {
+        h = salivo_libc_log_dd(v, 0.0);            // 2^28: log(2 x)
+        h = salivo_libc_add_dd(h, salivo_libc_lo(), 0.6931471805599453, 2.3190468138462996e-17);
+        h = salivo_libc_add_dd(h, salivo_libc_lo(), 0.25 / v / v, 0.0);
+    } else {
+        // log(1 + (x + x^2 / (1 + sqrt(1 + x^2))))
+        let q = v * v;
+        let ql = salivo_libc_mullo(v, v, q);
+        let ah = salivo_libc_add_dd(1.0, 0.0, q, ql);
+        let bh = salivo_libc_sqrt_dd(ah, salivo_libc_lo());
+        let ch = salivo_libc_add_dd(1.0, 0.0, bh, salivo_libc_lo());
+        let dh = salivo_libc_div_dd(q, ql, ch, salivo_libc_lo());
+        let eh = salivo_libc_add_dd(v, 0.0, dh, salivo_libc_lo());
+        h = salivo_libc_log1_dd(eh, salivo_libc_lo());
+    }
+    let r = h + salivo_libc_lo();
+    if (x < 0.0) { return 0.0 - r; }
+    return r;
+}
+pub func salivo_libc_acosh(x: float) -> float {
+    let a = salivo_libc_f2b(x);
+    if (salivo_libc_absbits(x) > 9218868437227405312) { return salivo_libc_quiet(x); }
+    if (x < 1.0) { return salivo_libc_edom(); }
+    if (a == 9218868437227405312) { return x; }
+    let mut h = 0.0;
+    if (a >= 4733283208366391296) {
+        h = salivo_libc_log_dd(x, 0.0);
+        h = salivo_libc_add_dd(h, salivo_libc_lo(), 0.6931471805599453, 2.3190468138462996e-17);
+        h = salivo_libc_add_dd(h, salivo_libc_lo(), 0.0 - 0.25 / x / x, 0.0);
+    } else {
+        // log(1 + (t + sqrt(t (t + 2)))), t = x - 1
+        let t = x - 1.0;
+        let tl = salivo_libc_sumlo(x, 0.0 - 1.0, t);
+        let ah = salivo_libc_add_dd(t, tl, 2.0, 0.0);
+        let bh = salivo_libc_mul_dd(ah, salivo_libc_lo(), t, tl);
+        let ch = salivo_libc_sqrt_dd(bh, salivo_libc_lo());
+        let dh = salivo_libc_add_dd(ch, salivo_libc_lo(), t, tl);
+        h = salivo_libc_log1_dd(dh, salivo_libc_lo());
+    }
+    return h + salivo_libc_lo();
+}
+pub func salivo_libc_atanh(x: float) -> float {
+    let a = salivo_libc_absbits(x);
+    if (a < 4481081629233643520) { return x; }
+    if (a >= 4607182418800017408) {
+        if (a == 4607182418800017408) { return salivo_libc_erange(x); }
+        if (a > 9218868437227405312) { return salivo_libc_quiet(x); }
+        return salivo_libc_edom();
+    }
+    // log(1 + 2 x / (1 - x)) / 2
+    let v = salivo_libc_fabs(x);
+    let s = 1.0 - v;
+    let ch = salivo_libc_div_dd(2.0 * v, 0.0, s, salivo_libc_fastlo(1.0, 0.0 - v, s));
+    let h = salivo_libc_log1_dd(ch, salivo_libc_lo());
+    let r = 0.5 * (h + salivo_libc_lo());
+    if (x < 0.0) { return 0.0 - r; }
+    return r;
+}
+
+// ---- sin, cos, tan ----
+
+/// sin (h at +16 with l at +24) and cos (returned, _dd) of r + rl, |r| < 0.8
+func salivo_libc_sincos_dd(r_in: float, rl_in: float) -> float {
+    if (atomicLoad(salivo_libc_mt + 3864) == 0) { salivo_libc_make_sin(); }
+    let ml = salivo_libc_ml;
+    let mut r = r_in;
+    let mut rl = rl_in;
+    let neg = r < 0.0;
+    if (neg) { r = 0.0 - r; rl = 0.0 - rl; }
+    let j = salivo_libc_nearest(r * 16.0);
+    let a = r - rtinttofloat(j) * 0.0625;
+    let d = a + rl;
+    let dl = salivo_libc_sumlo(a, rl, d);
+    let q = d * d;
+    let ql = salivo_libc_mullo(d, d, q);
+    // sin(d) = d + sm + sn
+    let o = d * q;
+    let sm = 0.0 - o * 0.16666666666666666;
+    let sn = (dl - 0.5 * q * dl) + (o * q * (0.008333333333333333 + q * ((0.0 - 0.0001984126984126984) + q * (2.7557319223985893e-6))) - (salivo_libc_mullo(o, 0.16666666666666666, 0.0 - sm) + (0.16666666666666666 * (salivo_libc_mullo(d, q, o) + d * ql) + o * 9.251858538542970e-18)));
+    // cos(d) - 1 = cm + cn
+    let cm = 0.0 - 0.5 * q;
+    let cn = q * q * (0.041666666666666664 + q * ((0.0 - 0.001388888888888889) + q * (2.48015873015873e-5 + q * ((0.0 - 2.755731922398589e-7))))) - (d * dl + 0.5 * ql);
+    let mut s = d + sm;
+    let mut sr = salivo_libc_fastlo(d, sm, s) + sn;
+    let mut c = 1.0;
+    let mut cr = 0.0;
+    if (j == 0) {
+        c = 1.0 + cm;
+        cr = salivo_libc_fastlo(1.0, cm, c) + cn;
+    } else {
+        let t = 420 + j * 4;
+        let sth = salivo_libc_table(t);
+        let stl = salivo_libc_table(t + 1);
+        let cth = salivo_libc_table(t + 2);
+        let ctl = salivo_libc_table(t + 3);
+        let p = cth * d;
+        // every product above 2^-28 with the part that it lost
+        let s1 = sth + p;
+        let sk = sth * cm;
+        let s2 = s1 + sk;
+        let sj = cth * sm;
+        s = s2 + sj;
+        sr = salivo_libc_fastlo(s2, sj, s) + (salivo_libc_fastlo(s1, sk, s2) + (salivo_libc_fastlo(sth, p, s1) + ((salivo_libc_mullo(cth, d, p) + (salivo_libc_mullo(sth, cm, sk) + salivo_libc_mullo(cth, sm, sj))) + (stl + (ctl * d + (stl * cm + (sth * cn + cth * sn)))))));
+        let u = 0.0 - sth * d;
+        let c1 = cth + u;
+        let ck = cth * cm;
+        let c2 = c1 + ck;
+        let cj = 0.0 - sth * sm;
+        c = c2 + cj;
+        cr = salivo_libc_fastlo(c2, cj, c) + (salivo_libc_fastlo(c1, ck, c2) + (salivo_libc_fastlo(cth, u, c1) + ((salivo_libc_mullo(cth, cm, ck) - (salivo_libc_mullo(sth, d, 0.0 - u) + salivo_libc_mullo(sth, sm, 0.0 - cj))) + (ctl + ((ctl * cm + (cth * cn - stl * d)) - sth * sn)))));
+    }
+    let sh = s + sr;
+    let mut sg = 1.0;
+    if (neg) { sg = 0.0 - 1.0; }
+    rtmemwritevalfloat(ml, 16, sg * sh);
+    rtmemwritevalfloat(ml, 24, sg * (sr - (sh - s)));
+    return salivo_libc_norm_dd(c, cr);
+}
+
+/// 32 bits of 2/pi, from bit 32 i on; 0 in front of the point
+func salivo_libc_twopi(i: int) -> int {
+    let s = rtstrtoptr("a2f9836e4e441529fc2757d1f534ddc0db6295993c439041fe5163abdebbc561b7246e3a424dd2e006492eea09d1921cfe1deb1cb129a73ee88235f52ebb4484e99c7026b45f7e413991d639835339f49c845f8bbdf9283b1ff897ffde05980fef2f118b5a0a6d1f6d367ecf27cb09b74f463f669e5fea2d7527bac7ebe5f17b3d0739f78a5292ea6bfb5fb11f8d5d0856033046fc7b6babf0cfbc209af4361d");
+    if (i < 0) { return 0; }
+    let mut v = 0;
+    let mut k = 0;
+    while (k < 8) { v = v * 16 + salivo_clibc_digit_val(rtmemreadbyte(s, i * 8 + k)); k = k + 1; }
+    return v;
+}
+/// x mod pi/2, for |x| >= 2^20: the quadrant (at +8) and the rest, between -pi/4 and pi/4
+func salivo_libc_reduce_big_dd(x: float) -> float {
+    let b = salivo_libc_absbits(x);
+    let e = (b >> 52) - 1075;
+    let m = (b & 4503599627370495) | 4503599627370496;
+    let ml = salivo_libc_ml;
+    // x = m * 2^e. Bits of 2/pi that only make multiples of 4 are left out: seven words from this one
+    let from = salivo_libc_fdiv(e - 2, 32);
+    // limbs 0 to 6 (32 bits each) of m times those words, from the low end
+    let m0 = m & 4294967295;
+    let m1 = m >> 32;
+    let mut carry0 = 0;
+    let mut carry1 = 0;
+    let mut before = 0;
+    let mut i = 0;
+    while (i < 7) {
+        let w = salivo_libc_twopi(from + 6 - i);
+        let p0 = w * m0 + carry0;
+        carry0 = salivo_clibc_lshr(p0, 32);
+        let mut p1 = carry1;
+        if (i > 0) { p1 = before * m1 + carry1; }
+        carry1 = salivo_clibc_lshr(p1, 32);
+        let mut t = (p0 & 4294967295) + (p1 & 4294967295);
+        if (i > 0) { t = t + rtmemreadi64(ml, 104); }
+        rtmemwritei64(ml, 32 + i * 8, t & 4294967295);
+        rtmemwritei64(ml, 104, t >> 32);
+        before = w;
+        i = i + 1;
+    }
+    // the product counts in units of 2^(e - 32 (from + 7)): the binary point is n bits up
+    let n = 32 * (from + 7) - e;
+    // quadrant: the two bits above the point
+    let word = n >> 5;
+    let bit = n & 31;
+    let mut top = rtmemreadi64(ml, 32 + word * 8) >> bit;
+    if (word < 6) { top = top | (rtmemreadi64(ml, 40 + word * 8) << (32 - bit)); }
+    let mut quad = top & 3;
+    // the fraction, as a signed sum of doubles
+    let mut j = word;
+    let mut h = 0.0;
+    let mut l = 0.0;
+    let mut part = rtmemreadi64(ml, 32 + word * 8) & ((1 << bit) - 1);
+    // half or more: one quadrant up, and the rest is negative
+    let mut half = false;
+    if (bit > 0) { half = ((part >> (bit - 1)) & 1) != 0; }
+    else { half = rtmemreadi64(ml, 24 + word * 8) >> 31 != 0; }
+    if (half) { quad = quad + 1; }
+    let mut scale = salivo_libc_b2f((1023 - bit) << 52);
+    if (half) { h = 0.0 - 1.0; }
+    let mut g = 0;
+    while (j >= 0) {
+        h = salivo_libc_add_dd(h, l, rtinttofloat(part) * scale, 0.0);
+        l = salivo_libc_lo();
+        j = j - 1;
+        scale = scale * 2.3283064365386963e-10;
+        if (j >= 0) { part = rtmemreadi64(ml, 32 + j * 8); }
+        g = g + 1;
+    }
+    let r = salivo_libc_mul_dd(h, l, 1.5707963267948966, 6.123233995736766e-17);
+    if (x < 0.0) {
+        salivo_libc_setlo(0.0 - salivo_libc_lo());
+        rtmemwritei64(ml, 8, 0 - quad);
+        return 0.0 - r;
+    }
+    rtmemwritei64(ml, 8, quad);
+    return r;
+}
+/// x mod pi/2 for finite x: the rest between about -pi/4 and pi/4, the quadrant at +8
+func salivo_libc_reduce_dd(x: float) -> float {
+    let a = salivo_libc_absbits(x);
+    if (a <= 4605249457297304856) {
+        rtmemwritei64(salivo_libc_ml, 8, 0);
+        salivo_libc_setlo(0.0);
+        return x;
+    }
+    if (a >= 4697254411347427328) { return salivo_libc_reduce_big_dd(x); }
+    let k = salivo_libc_nearest(x * 0.6366197723675814);
+    let f = rtinttofloat(k);
+    let u = x - f * 1.5707963267341256;
+    let v = 0.0 - f * 6.077100506303966e-11;
+    let s = u + v;
+    let sl = salivo_libc_sumlo(u, v, s);
+    let w = 0.0 - f * 2.0222662487111665e-21;
+    let t = s + w;
+    let tl = salivo_libc_sumlo(s, w, t);
+    rtmemwritei64(salivo_libc_ml, 8, k);
+    let y = 0.0 - f * 8.4784276603689e-32;
+    let r = salivo_libc_add_dd(t, tl, sl, y);
+    return r;
+}
+/// sin(x + quad * pi/2) for |x| < 16384
+func salivo_libc_plain_sine(x: float, a: int, more: int) -> float {
+    if (atomicLoad(salivo_libc_mq + 20496) == 0) { return salivo_libc_sine(x, more); }
+    if (more == 0 && a < 4578227859533081880) {
+        // |x| < 2^-6.35, about pi/256
+        let q = x * x;
+        let l = x * q * ((0.0 - 0.16666666666666666) + q * (0.008333333333333333 - q * 0.0001984126984126984));
+        let e = x * 2.168404344971009e-19;
+        let u = x + (l - e);
+        if (u == x + (l + e)) { return u; }
+        return salivo_libc_sine(x, 0);
+    }
+    let t = x * 40.74366543152521 + 6755399441055744.0;
+    let k = salivo_libc_f2b(t) + more * 64;
+    let f = t - 6755399441055744.0;
+    let v = x - f * 0.024543692605220713;
+    let w = f * 9.495469541415925e-13;
+    let r = v - w;
+    let rl = (v - r) - w;
+    // close to a zero: more bits of pi are needed
+    if ((k & 127) == 0 && salivo_libc_absbits(r) < 4566650022153682944) { return salivo_libc_sine(x, more); }
+    let i = 1536 + (k & 255) * 4;
+    let j = 1536 + ((k + 64) & 255) * 4;
+    let s = salivo_libc_quick(i);
+    let rh = (r + 6291456.0) - 6291456.0;
+    let p = salivo_libc_quick(j + 2) * rh;
+    let h = s + p;
+    let q = r * r;
+    let l = ((s - h) + p) + (salivo_libc_quick(i + 1) + ((salivo_libc_quick(j + 3) * r + salivo_libc_quick(j + 2) * ((r - rh) + rl)) + (s * (q * ((0.0 - 0.5) + q * (0.041666666666666664 - q * 0.001388888888888889))) + salivo_libc_quick(j) * (r * q) * ((0.0 - 0.16666666666666666) + q * (0.008333333333333333 - q * 0.0001984126984126984)))));
+    let e = h * 2.168404344971009e-19;
+    let u = h + (l - e);
+    if (u == h + (l + e)) { return u; }
+    return salivo_libc_sine(x, more);
+}
+/// The same with FMA3 where the processor has it
+func salivo_libc_quick_sine(x: float, a: int, more: int) -> float {
+    if (atomicLoad(salivo_libc_mq + 20496) != 2) { return salivo_libc_plain_sine(x, a, more); }
+    if (more == 0 && a < 4578227859533081880) {
+        let q = x * x;
+        let l = (x * q) * salivo_libc_x_fma(q, salivo_libc_x_fnma(q, 0.0001984126984126984, 0.008333333333333333), 0.0 - 0.16666666666666666);
+        let u = x + salivo_libc_x_fnma(x, 3.4694469519536144e-19, l);
+        if (u == x + salivo_libc_x_fma(x, 3.4694469519536144e-19, l)) { return u; }
+        return salivo_libc_plain_sine(x, a, 0);
+    }
+    let t = salivo_libc_x_fma(x, 40.74366543152521, 6755399441055744.0);
+    let k = salivo_libc_f2b(t) + more * 64;
+    let f = t - 6755399441055744.0;
+    let v = salivo_libc_x_fnma(f, 0.024543692605220713, x);
+    let w = f * 9.495469541415925e-13;
+    let r = v - w;
+    if ((k & 127) == 0 && salivo_libc_absbits(r) < 4566650022153682944) { return salivo_libc_plain_sine(x, a, more); }
+    let rl = (v - r) - w;
+    let i = 1536 + (k & 255) * 4;
+    let j = 1536 + ((k + 64) & 255) * 4;
+    let s = salivo_libc_quick(i);
+    let c = salivo_libc_quick(j);
+    let q = r * r;
+    // sin(r) - r and cos(r) - 1
+    let sr = (r * q) * salivo_libc_x_fma(q, salivo_libc_x_fnma(q, 0.0001984126984126984, 0.008333333333333333), 0.0 - 0.16666666666666666);
+    let cr = q * salivo_libc_x_fma(q, salivo_libc_x_fnma(q, 0.001388888888888889, 0.041666666666666664), 0.0 - 0.5);
+    let p = c * r;
+    let h = s + p;
+    let l0 = salivo_libc_x_fma(salivo_libc_quick(j + 1), r, salivo_libc_quick(i + 1)) + salivo_libc_x_fms(c, r, p);
+    let l = ((s - h) + p) + salivo_libc_x_fma(s, cr, salivo_libc_x_fma(c, sr + rl, l0));
+    let u = h + salivo_libc_x_fnma(h, 3.4694469519536144e-19, l);
+    if (u == h + salivo_libc_x_fma(h, 3.4694469519536144e-19, l)) { return u; }
+    return salivo_libc_plain_sine(x, a, more);
+}
+/// sin(x + quad * pi/2)
+func salivo_libc_sine(x: float, more: int) -> float {
+    if (atomicLoad(salivo_libc_mq + 20496) == 0) { salivo_libc_make_quick_sin(); }
+    let r = salivo_libc_reduce_dd(x);
+    let quad = rtmemreadi64(salivo_libc_ml, 8) + more;
+    let mut h = salivo_libc_sincos_dd(r, salivo_libc_lo());
+    let mut l = salivo_libc_lo();
+    if ((quad & 1) == 0) { h = rtmemreadvalfloat(salivo_libc_ml, 16); l = rtmemreadvalfloat(salivo_libc_ml, 24); }
+    if ((quad & 2) != 0) { return 0.0 - (h + l); }
+    return h + l;
+}
+pub func salivo_libc_sin(x: float) -> float {
+    let a = salivo_libc_absbits(x);
+    if (a < 4490088828488384512) { return x; }      // 2^-26
+    if (a < 4670232813583204352) { return salivo_libc_quick_sine(x, a, 0); }
+    if (a >= 9218868437227405312) {
+        if (a > 9218868437227405312) { return salivo_libc_quiet(x); }
+        return salivo_libc_edom();
+    }
+    return salivo_libc_sine(x, 0);
+}
+pub func salivo_libc_cos(x: float) -> float {
+    let a = salivo_libc_absbits(x);
+    if (a < 4485585228861014016) { return 1.0; }    // 2^-27
+    if (a < 4670232813583204352) { return salivo_libc_quick_sine(x, a, 1); }
+    if (a >= 9218868437227405312) {
+        if (a > 9218868437227405312) { return salivo_libc_quiet(x); }
+        return salivo_libc_edom();
+    }
+    return salivo_libc_sine(x, 1);
+}
+/// The first try for |x| < 16384
+func salivo_libc_plain_tan(x: float) -> float {
+    // sine and cosine as in salivo_libc_quick_sine, then one division
+    if (atomicLoad(salivo_libc_mq + 20496) == 0) { return salivo_libc_tan_full(x); }
+    let t = x * 40.74366543152521 + 6755399441055744.0;
+    let k = salivo_libc_f2b(t);
+    let f = t - 6755399441055744.0;
+    let v = x - f * 0.024543692605220713;
+    let w = f * 9.495469541415925e-13;
+    let r = v - w;
+    let rl = (v - r) - w;
+    // (a tangent of a small angle needs the lost digits of h too; close to a zero of either, more bits of pi)
+    if ((k & 63) != 0 || salivo_libc_absbits(r) >= 4566650022153682944) {
+        let i = 1536 + (k & 255) * 4;
+        let j = 1536 + ((k + 64) & 255) * 4;
+        let s = salivo_libc_quick(i);
+        let c = salivo_libc_quick(j);
+        let rh = (r + 6291456.0) - 6291456.0;
+        let rd = (r - rh) + rl;
+        let q = r * r;
+        let sr = r * q * ((0.0 - 0.16666666666666666) + q * (0.008333333333333333 - q * 0.0001984126984126984));
+        let cr = q * ((0.0 - 0.5) + q * (0.041666666666666664 - q * 0.001388888888888889));
+        let p = salivo_libc_quick(j + 2) * rh;
+        let h = s + p;
+        let l = ((s - h) + p) + (salivo_libc_quick(i + 1) + ((salivo_libc_quick(j + 3) * r + salivo_libc_quick(j + 2) * rd) + (s * cr + c * sr)));
+        let n = salivo_libc_quick(i + 2) * rh;
+        let g1 = c - n;
+        let m1 = ((c - g1) - n) + (salivo_libc_quick(j + 1) + ((c * cr - s * sr) - (salivo_libc_quick(i + 3) * r + salivo_libc_quick(i + 2) * rd)));
+        let g = g1 + m1;
+        let m = (g1 - g) + m1;
+        // (h + l) / (g + m): the quotient's upper half times g is exact in two parts
+        let gh = salivo_libc_b2f(salivo_libc_f2b(g) & (0 - 134217728));
+        let o = 1.0 / g;
+        let z = salivo_libc_b2f(salivo_libc_f2b(h * o) & (0 - 134217728));
+        let y = (((h - z * gh) - z * (g - gh)) + (l - z * m)) * o;
+        let e = z * 3.5225832509439573e-19;
+        let u = z + (y - e);
+        if (u == z + (y + e)) { return u; }
+    }
+    return salivo_libc_tan_full(x);
+}
+/// The same with FMA3: sine and cosine as in salivo_libc_quick_sine, then one division
+func salivo_libc_fused_tan(x: float) -> float {
+    let t = salivo_libc_x_fma(x, 40.74366543152521, 6755399441055744.0);
+    let k = salivo_libc_f2b(t);
+    let f = t - 6755399441055744.0;
+    let v = salivo_libc_x_fnma(f, 0.024543692605220713, x);
+    let w = f * 9.495469541415925e-13;
+    let r = v - w;
+    if ((k & 63) == 0 && salivo_libc_absbits(r) < 4566650022153682944) { return salivo_libc_plain_tan(x); }
+    let rl = (v - r) - w;
+    let i = 1536 + (k & 255) * 4;
+    let j = 1536 + ((k + 64) & 255) * 4;
+    let s = salivo_libc_quick(i);
+    let c = salivo_libc_quick(j);
+    let q = r * r;
+    let sr = salivo_libc_x_fma(r * q, salivo_libc_x_fma(q, salivo_libc_x_fnma(q, 0.0001984126984126984, 0.008333333333333333), 0.0 - 0.16666666666666666), rl);
+    let cr = q * salivo_libc_x_fma(q, salivo_libc_x_fnma(q, 0.001388888888888889, 0.041666666666666664), 0.0 - 0.5);
+    let p = c * r;
+    let h = s + p;
+    let l0 = salivo_libc_x_fma(salivo_libc_quick(j + 1), r, salivo_libc_quick(i + 1)) + salivo_libc_x_fms(c, r, p);
+    let l = ((s - h) + p) + salivo_libc_x_fma(s, cr, salivo_libc_x_fma(c, sr, l0));
+    let n = s * r;
+    let g1 = c - n;
+    let m0 = salivo_libc_x_fnma(salivo_libc_quick(i + 1), r, salivo_libc_quick(j + 1)) - salivo_libc_x_fms(s, r, n);
+    let m1 = ((c - g1) - n) + salivo_libc_x_fma(c, cr, salivo_libc_x_fnma(s, sr, m0));
+    let g = g1 + m1;
+    let m = (g1 - g) + m1;
+    // (h + l) / (g + m)
+    let o = 1.0 / g;
+    let z = h * o;
+    let y = (salivo_libc_x_fnma(z, g, h) + salivo_libc_x_fnma(z, m, l)) * o;
+    let u = z + y;
+    if (u == z + salivo_libc_x_fnma(z, 5.6361332015103325e-19, y) && u == z + salivo_libc_x_fma(z, 5.6361332015103325e-19, y)) { return u; }
+    return salivo_libc_plain_tan(x);
+}
+pub func salivo_libc_tan(x: float) -> float {
+    let a = salivo_libc_absbits(x);
+    if (a < 4485585228861014016) { return x; }
+    if (a >= 9218868437227405312) {
+        if (a > 9218868437227405312) { return salivo_libc_quiet(x); }
+        return salivo_libc_edom();
+    }
+    if (a < 4670232813583204352) {
+        if (atomicLoad(salivo_libc_mq + 20496) == 2) { return salivo_libc_fused_tan(x); }
+        return salivo_libc_plain_tan(x);
+    }
+    return salivo_libc_tan_full(x);
+}
+func salivo_libc_tan_full(x: float) -> float {
+    if (atomicLoad(salivo_libc_mq + 20496) == 0) { salivo_libc_make_quick_sin(); }
+    let r = salivo_libc_reduce_dd(x);
+    let quad = rtmemreadi64(salivo_libc_ml, 8);
+    let c = salivo_libc_sincos_dd(r, salivo_libc_lo());
+    let cl = salivo_libc_lo();
+    let s = rtmemreadvalfloat(salivo_libc_ml, 16);
+    let sl = rtmemreadvalfloat(salivo_libc_ml, 24);
+    if ((quad & 1) == 0) {
+        let t = salivo_libc_div_dd(s, sl, c, cl);
+        return t + salivo_libc_lo();
+    }
+    let t = salivo_libc_div_dd(c, cl, s, sl);
+    return 0.0 - (t + salivo_libc_lo());
+}
+
+// ---- atan and its family ----
+
+/// atan((nh + nl) / (dh + dl)) for 0 <= n <= d
+func salivo_libc_atan_dd(nh: float, nl: float, dh: float, dl: float) -> float {
+    if (atomicLoad(salivo_libc_mt + 3856) == 0) { salivo_libc_make_atan(); }
+    let j = salivo_libc_nearest(nh / dh * 16.0);
+    let t = rtinttofloat(j) * 0.0625;
+    let p = t * dh;
+    let a = nh - p;
+    let al = salivo_libc_sumlo(nh, 0.0 - p, a) + (nl - (salivo_libc_mullo(t, dh, p) + t * dl));
+    let q = t * nh;
+    let b = dh + q;
+    let bl = salivo_libc_fastlo(dh, q, b) + (salivo_libc_mullo(t, nh, q) + (t * nl + dl));
+    let u = salivo_libc_div_dd(a, al, b, bl);
+    let ul = salivo_libc_lo();
+    let w = u * u;
+    let h = salivo_libc_table(386 + j * 2);
+    let s = h + u;
+    return salivo_libc_norm_dd(s, salivo_libc_sumlo(h, u, s) + (salivo_libc_table(387 + j * 2) + (ul + u * salivo_libc_atan_rest(w))));
+}
+func salivo_libc_atan_rest(q: float) -> float { return q * ((0.0 - 0.3333333333333333) + q * (0.2 + q * ((0.0 - 0.14285714285714285) + q * (0.1111111111111111 + q * ((0.0 - 0.09090909090909091) + q * (0.07692307692307693 + q * ((0.0 - 0.06666666666666667)))))))); }
+
+/// The angle of the point (x, y), x and y >= 0 and not both 0, given as pairs of similar size
+func salivo_libc_angle_dd(yh: float, yl: float, xh: float, xl: float) -> float {
+    if (yh <= xh) { return salivo_libc_atan_dd(yh, yl, xh, xl); }
+    let a = salivo_libc_atan_dd(xh, xl, yh, yl);
+    return salivo_libc_add_dd(1.5707963267948966, 6.123233995736766e-17, 0.0 - a, 0.0 - salivo_libc_lo());
+}
+pub func salivo_libc_atan(x: float) -> float {
+    let a = salivo_libc_absbits(x);
+    if (a > 9218868437227405312) { return salivo_libc_quiet(x); }
+    if (a < 4485585228861014016) { return x; }
+    let mut h = 1.5707963267948966;
+    if (a < 4859383997932765184) {      // 2^56
+        h = salivo_libc_angle_dd(salivo_libc_fabs(x), 0.0, 1.0, 0.0);
+        h = h + salivo_libc_lo();
+    }
+    if (x < 0.0) { return 0.0 - h; }
+    return h;
+}
+pub func salivo_libc_atan2(y: float, x: float) -> float {
+    let by = salivo_libc_f2b(y);
+    let bx = salivo_libc_f2b(x);
+    let ay = by & 9223372036854775807;
+    let ax = bx & 9223372036854775807;
+    if (ax > 9218868437227405312 || ay > 9218868437227405312) { return x + y; }
+    let mut h = 0.0;
+    let mut l = 0.0;
+    let mut d = (ay >> 52) - (ax >> 52);
+    if (ax == 9218868437227405312) { d = 0 - 2000; } else if (ay == 9218868437227405312) { d = 2000; }
+    if (ay == 0) {
+        if (bx >= 0) { return y; }
+        h = 3.141592653589793;
+    } else if (ay == 9218868437227405312 && ax == ay) {
+        h = 3.141592653589793 * 0.25;
+        if (bx < 0) { h = 3.141592653589793 * 0.75; }
+    } else if (ax == 0 || d > 60) { h = 1.5707963267948966; }
+    else if (d < 0 - 60 && bx < 0) { h = 3.141592653589793; }
+    else if (d < 0 - 60) {
+        // x > 0: y / x, which may be too small for a normal number
+        if (ax == 9218868437227405312) { if (by < 0) { return salivo_libc_b2f(1 << 63); } return 0.0; }
+        let r = y / x;
+        if (r == 0.0) { salivo_libc_set_errno(34); }
+        return r;
+    } else {
+        // both to a size around 1; what differs by less than 2^61 stays exact
+        let mut e = ax >> 52;
+        if (ay >> 52 > e) { e = ay >> 52; }
+        let v = salivo_libc_scalbn(salivo_libc_b2f(ay), 1023 - e);
+        let u = salivo_libc_scalbn(salivo_libc_b2f(ax), 1023 - e);
+        h = salivo_libc_angle_dd(v, 0.0, u, 0.0);
+        l = salivo_libc_lo();
+        if (bx < 0) { h = salivo_libc_add_dd(3.141592653589793, 1.2246467991473532e-16, 0.0 - h, 0.0 - l); l = salivo_libc_lo(); }
+    }
+    h = h + l;
+    if (by < 0) { return 0.0 - h; }
+    return h;
+}
+/// sqrt(1 - x^2) for 0 <= x <= 1
+func salivo_libc_leg_dd(x: float) -> float {
+    let q = x * x;
+    let s = 1.0 - q;
+    let h = salivo_libc_norm_dd(s, salivo_libc_fastlo(1.0, 0.0 - q, s) - salivo_libc_mullo(x, x, q));
+    return salivo_libc_sqrt_dd(h, salivo_libc_lo());
+}
+pub func salivo_libc_asin(x: float) -> float {
+    let a = salivo_libc_absbits(x);
+    if (a > 9218868437227405312) { return salivo_libc_quiet(x); }
+    if (a > 4607182418800017408) { return salivo_libc_edom(); }
+    if (a < 4490088828488384512) { return x; }
+    let v = salivo_libc_fabs(x);
+    let w = salivo_libc_leg_dd(v);
+    let h = salivo_libc_angle_dd(v, 0.0, w, salivo_libc_lo());
+    let r = h + salivo_libc_lo();
+    if (x < 0.0) { return 0.0 - r; }
+    return r;
+}
+pub func salivo_libc_acos(x: float) -> float {
+    let a = salivo_libc_absbits(x);
+    if (a > 9218868437227405312) { return salivo_libc_quiet(x); }
+    if (a > 4607182418800017408) { return salivo_libc_edom(); }
+    if (x == 1.0) { return 0.0; }
+    let v = salivo_libc_fabs(x);
+    let w = salivo_libc_leg_dd(v);
+    let mut h = salivo_libc_angle_dd(w, salivo_libc_lo(), v, 0.0);
+    if (x < 0.0) { h = salivo_libc_add_dd(3.141592653589793, 1.2246467991473532e-16, 0.0 - h, 0.0 - salivo_libc_lo()); }
+    return h + salivo_libc_lo();
+}
+
+// ---- roots ----
+
+pub func salivo_libc_sqrt(x: float) -> float {
+    if (x < 0.0) { return salivo_libc_edom(); }
+    return rtsqrt(x);
+}
+pub func salivo_libc_cbrt(x: float) -> float {
+    let a = salivo_libc_absbits(x);
+    if (a == 0 || a >= 9218868437227405312) { return x + x; }
+    // |x| = m * 8^k, 1 <= m < 8
+    let mut b = a;
+    let mut e = 0 - 1023;
+    if (b < 4503599627370496) { b = salivo_libc_f2b(salivo_libc_b2f(b) * 18014398509481984.0); e = e - 54; }
+    e = e + (b >> 52);
+    let k = salivo_libc_fdiv(e, 3);
+    let m = salivo_libc_b2f((b & 4503599627370495) | ((1023 + e - 3 * k) << 52));
+    // Halley's iteration: the error goes to its third power
+    let mut y = 0.8 + 0.2 * m - 0.0085 * m * m;
+    let mut i = 0;
+    while (i < 3) {
+        let c = y * y * y;
+        y = y * (c + m + m) / (c + c + m);
+        i = i + 1;
+    }
+    // one more step with the exact rest
+    let q = y * y;
+    let ch = salivo_libc_mul_dd(q, salivo_libc_mullo(y, y, q), y, 0.0);
+    let r = salivo_libc_finish(y, ((m - ch) - salivo_libc_lo()) / (3.0 * q), k);
+    if (x < 0.0) { return 0.0 - r; }
+    return r;
+}
+pub func salivo_libc_hypot(x: float, y: float) -> float {
+    let mut a = salivo_libc_absbits(x);
+    let mut b = salivo_libc_absbits(y);
+    if (a < b) { let t = a; a = b; b = t; }
+    if (a >= 9218868437227405312) {
+        if (a == 9218868437227405312 || b == 9218868437227405312) { return salivo_libc_inf(); }
+        return x + y;
+    }
+    if (b == 0) { return salivo_libc_b2f(a); }
+    if ((a >> 52) - (b >> 52) > 60) { return salivo_libc_b2f(a) + salivo_libc_b2f(b); }
+    let mut e = a >> 52;
+    if (e == 0) { e = 1; }
+    // a subnormal number needs more than one step up
+    let up = 1023 - e;
+    let mut u = salivo_libc_scalbn(salivo_libc_b2f(a), up);
+    let mut v = salivo_libc_scalbn(salivo_libc_b2f(b), up);
+    let mut k = 0 - up;
+    while (u < 0.5) { u = u * 2.0; v = v * 2.0; k = k - 1; }
+    let p = u * u;
+    let q = v * v;
+    let s = p + q;
+    let h = salivo_libc_sqrt_dd(s, salivo_libc_fastlo(p, q, s) + (salivo_libc_mullo(u, u, p) + salivo_libc_mullo(v, v, q)));
+    return salivo_libc_finish(h, salivo_libc_lo(), k);
+}
+
+// ---- erf ----
+
+/// erfc(x) for 0.5 <= x < 28; the power of two at +8
+func salivo_libc_erfc_dd(x: float) -> float {
+    let mut h = 0.0;
+    let mut gh = 0.0;
+    let mut gl = 0.0;
+    let mut g = 0.0;
+    if (x < 1.0) {
+        h = x - 0.75;
+        gh = 0.5069376502931449; gl = (0.0 - 5.335681035462232e-17);
+        g = (0.0 - 0.3679726916557954) + h * (0.2309581315512983 + h * ((0.0 - 0.12983606199487813) + h * (0.06679054252756783 + h * ((0.0 - 0.03189726204019368) + h * (0.014289198666091785 + h * ((0.0 - 0.006051532258236163) + h * (0.002437637348879293 + h * ((0.0 - 0.0009385135840131843) + h * (0.00034675112699586235 + h * ((0.0 - 0.00012332254905491935) + h * (4.236277872839012e-5 + h * ((0.0 - 1.4426531927022256e-5) + h * (4.6468063021709155e-6)))))))))))));
+    } else if (x < 1.5) {
+        h = x - 1.25;
+        gh = 0.3678229164523611; gl = 1.387401093925035e-19;
+        g = (0.0 - 0.20882187596460985) + h * (0.1067955714965988 + h * ((0.0 - 0.050218274395907286) + h * (0.022011364250857087 + h * ((0.0 - 0.009081627632983702) + h * (0.003553109903243474 + h * ((0.0 - 0.0013257829259341594) + h * (0.0004739703092322156 + h * ((0.0 - 0.00016296015585453164) + h * (5.405410070923268e-5 + h * ((0.0 - 1.7341014492670602e-5) + h * (5.394803262378592e-6 + h * ((0.0 - 1.6632665035773791e-6) + h * (4.887229880775173e-7)))))))))))));
+    } else if (x < 2.25) {
+        h = x - 1.875;
+        gh = 0.2694299851646704; gl = 2.4822829346538205e-17;
+        g = (0.0 - 0.11801672272799837) + h * (0.0481486300496735 + h * ((0.0 - 0.018492027589907062) + h * (0.0067380391592972814 + h * ((0.0 - 0.0023432816664882713) + h * (0.0007814620116349776 + h * ((0.0 - 0.00025086868426330174) + h * (7.777080461514794e-5 + h * ((0.0 - 2.334409289538948e-5) + h * (6.800164716938515e-6 + h * ((0.0 - 1.9261651977733946e-6) + h * (5.31109385196294e-7 + h * ((0.0 - 1.4295512524201081e-7) + h * (3.900295530208302e-8 + h * ((0.0 - 1.0014195904630449e-8)))))))))))))));
+    } else if (x < 3.25) {
+        h = x - 2.75;
+        gh = 0.1936620962790687; gl = (0.0 - 1.2054435056941238e-17);
+        g = (0.0 - 0.06323763756063484) + h * (0.019758592987322885 + h * ((0.0 - 0.005934337896997981) + h * (0.0017195818852875557 + h * ((0.0 - 0.00048219508498069895) + h * (0.0001311818005834703 + h * ((0.0 - 3.469860958919554e-5) + h * (8.940155215716418e-6 + h * ((0.0 - 2.2473732538979122e-6) + h * (5.519829054694128e-7 + h * ((0.0 - 1.3262696089460714e-7) + h * (3.117596600220658e-8 + h * ((0.0 - 7.19281749819821e-9) + h * (1.7112673030898234e-9 + h * ((0.0 - 3.798310146174916e-10)))))))))))))));
+    } else if (x < 4.75) {
+        h = x - 4.0;
+        gh = 0.13699945762506138; gl = 7.196568139158719e-18;
+        g = (0.0 - 0.032383506095021455) + h * (0.007465433244975571 + h * ((0.0 - 0.001681182076746167) + h * (0.0003703524689955657 + h * ((0.0 - 7.99088803042508e-5) + h * (1.6905649257547984e-5 + h * ((0.0 - 3.5103666643982407e-6) + h * (7.160456671719082e-7 + h * ((0.0 - 1.4359635648293555e-7) + h * (2.8331963706699268e-8 + h * ((0.0 - 5.5036566877847755e-9) + h * (1.0531349619098995e-9 + h * ((0.0 - 1.9807245089293995e-10) + h * (3.684658132843842e-11 + h * ((0.0 - 7.328341296629914e-12) + h * (1.324953908457997e-12)))))))))))))));
+    } else if (x < 7.0) {
+        h = x - 5.875;
+        gh = 0.09469759959536303; gl = (0.0 - 5.45808504030193e-18);
+        g = (0.0 - 0.015682371849997035) + h * (0.0025636649766304434 + h * ((0.0 - 0.0004138934081954478) + h * (6.602060174112344e-5 + h * ((0.0 - 1.0408949186612373e-5) + h * (1.622675089684806e-6 + h * ((0.0 - 2.502094380552539e-7) + h * (3.817366125610414e-8 + h * ((0.0 - 5.7642632201438496e-9) + h * (8.617207309805367e-10 + h * ((0.0 - 1.2757076388650263e-10) + h * (1.8710084401731857e-11 + h * ((0.0 - 2.718334843807672e-12) + h * (3.8906125730536995e-13 + h * ((0.0 - 5.553625264091223e-14) + h * (8.838656911770296e-15 + h * ((0.0 - 1.2378458144078506e-15)))))))))))))))));
+    } else if (x < 11.0) {
+        h = x - 9.0;
+        gh = 0.06230772403777468; gl = 3.0956327256323614e-18;
+        g = (0.0 - 0.006840134415568259) + h * (0.000746514297660351 + h * ((0.0 - 8.10038244167346e-5) + h * (8.739938954868317e-6 + h * ((0.0 - 9.377495291624827e-7) + h * (1.0006439747338533e-7 + h * ((0.0 - 1.061998627024334e-8) + h * (1.121130252597166e-9 + h * ((0.0 - 1.1773642774804151e-10) + h * (1.2300487776108576e-11 + h * ((0.0 - 1.278564669866834e-12) + h * (1.3223019114587432e-13 + h * ((0.0 - 1.3608299782729512e-14) + h * (1.395085927722405e-15 + h * ((0.0 - 1.4218470706743807e-16) + h * (1.412065684905984e-17 + h * ((0.0 - 1.4262450626065567e-18) + h * (1.7891310241208144e-19 + h * ((0.0 - 1.7866104673890194e-20)))))))))))))))))));
+    } else if (x < 18.0) {
+        h = x - 14.5;
+        gh = 0.03881774707464722; gl = 7.523978584895344e-19;
+        g = (0.0 - 0.0026645019307432118) + h * (0.00018246907887064828 + h * ((0.0 - 1.2466858079207775e-5) + h * (8.498183610685703e-7 + h * ((0.0 - 5.779673748520913e-8) + h * (3.921889176741601e-9 + h * ((0.0 - 2.655269780012368e-10) + h * (1.7936999502157023e-11 + h * ((0.0 - 1.2089966456998974e-12) + h * (8.130942386994655e-14 + h * ((0.0 - 5.4563822693033594e-15) + h * (3.6535912520481516e-16 + h * ((0.0 - 2.440839159091642e-17) + h * (1.6273418688026573e-18 + h * ((0.0 - 1.0859056984350412e-19) + h * (7.208766643710931e-21 + h * ((0.0 - 4.564518343706808e-22) + h * (3.018713190868787e-23 + h * ((0.0 - 2.7574293656382377e-24) + h * (1.813165657314991e-25)))))))))))))))))));
+    } else {
+        h = x - 23.0;
+        gh = 0.024506862089282606; gl = (0.0 - 4.945393757739731e-19);
+        g = (0.0 - 0.0010635109885127022) + h * (4.610935349045539e-5 + h * ((0.0 - 1.9972388214858816e-6) + h * (8.643029814002604e-8 + h * ((0.0 - 3.736785705855037e-9) + h * (1.6140896846782816e-10 + h * ((0.0 - 6.965551835976667e-12) + h * (3.003190563278881e-13 + h * ((0.0 - 1.2936323162668435e-14) + h * (5.567252806538191e-16 + h * ((0.0 - 2.3937200885912548e-17) + h * (1.0282253916641327e-18 + h * ((0.0 - 4.412956805699635e-20) + h * (1.8950823146458993e-21 + h * ((0.0 - 8.118554216443004e-23) + h * (3.378339702140365e-24 + h * ((0.0 - 1.4448426499517777e-25) + h * (7.990601781039776e-27 + h * ((0.0 - 3.4094969620840435e-28)))))))))))))))))));
+    }
+    // exp(x^2) erfc(x) is smooth
+    let p = h * g;
+    let a = gh + p;
+    let al = salivo_libc_fastlo(gh, p, a) + gl;
+    let q = x * x;
+    let e = salivo_libc_exp_dd(0.0 - q, 0.0 - salivo_libc_mullo(x, x, q));
+    return salivo_libc_mul_dd(e, salivo_libc_lo(), a, al);
+}
+/// erf(x) for |x| < 0.5
+func salivo_libc_erf_dd(x: float) -> float {
+    let q = x * x;
+    let p = x * 1.1283791670955126;
+    let l = salivo_libc_mullo(x, 1.1283791670955126, p) + x * 1.533545961316588e-17;
+    let r = x * q * ((0.0 - 0.37612638903183754) + q * (0.112837916709551 + q * ((0.0 - 0.02686617064510409) + q * (0.005223977624325344 + q * ((0.0 - 0.0008548326793233783) + q * (0.0001205530629440674 + q * ((0.0 - 1.4923829613452872e-5) + q * (1.6389446360450111e-6 + q * ((0.0 - 1.4787385599052157e-7))))))))));
+    let s = p + r;
+    return salivo_libc_norm_dd(s, salivo_libc_fastlo(p, r, s) + l);
+}
+pub func salivo_libc_erf(x: float) -> float {
+    let a = salivo_libc_absbits(x);
+    if (a > 9218868437227405312) { return salivo_libc_quiet(x); }
+    if (a < 4602678819172646912) {
+        // so small that the low part of a pair would be lost
+        if (a < 27021597764222976) { return (x * 1.329227995784916e36 * 1.1283791670955126 + x * 1.329227995784916e36 * 1.533545961316588e-17) * 7.52316384526264e-37; }
+        let h = salivo_libc_erf_dd(x);
+        return h + salivo_libc_lo();
+    }
+    let mut s = 1.0;
+    if (x < 0.0) { s = 0.0 - 1.0; }
+    if (a >= 4618441417868443648) { return s; }     // 6
+    let h = salivo_libc_erfc_dd(salivo_libc_fabs(x));
+    let f = salivo_libc_b2f((1023 + rtmemreadi64(salivo_libc_ml, 8)) << 52);
+    let c = h * f;
+    let r = 1.0 - c;
+    return s * (r + (salivo_libc_fastlo(1.0, 0.0 - c, r) - salivo_libc_lo() * f));
+}
+pub func salivo_libc_erfc(x: float) -> float {
+    let a = salivo_libc_absbits(x);
+    if (a > 9218868437227405312) { return salivo_libc_quiet(x); }
+    if (a < 4602678819172646912) {
+        let h = salivo_libc_erf_dd(x);
+        let r = 1.0 - h;
+        return r + (salivo_libc_fastlo(1.0, 0.0 - h, r) - salivo_libc_lo());
+    }
+    if (x < 0.0) {
+        if (a >= 4618441417868443648) { return 2.0; }
+        let h = salivo_libc_erfc_dd(0.0 - x);
+        let f = salivo_libc_b2f((1023 + rtmemreadi64(salivo_libc_ml, 8)) << 52);
+        let c = h * f;
+        let r = 2.0 - c;
+        return r + (salivo_libc_fastlo(2.0, 0.0 - c, r) - salivo_libc_lo() * f);
+    }
+    if (a >= 4628574517030027264) {                 // 28
+        if (a != 9218868437227405312) { salivo_libc_set_errno(34); }
+        return 0.0;
+    }
+    let h = salivo_libc_erfc_dd(x);
+    return salivo_libc_finish(h, salivo_libc_lo(), rtmemreadi64(salivo_libc_ml, 8));
+}
+
+// ---- gamma ----
+
+/// log(gamma(x + l)) for x >= 16, by Stirling's series
+func salivo_libc_stirling_dd(x: float, l: float) -> float {
+    let h = salivo_libc_log_dd(x, l);
+    let hl = salivo_libc_lo();
+    // (x - 1/2) log x - x + log(2 pi) / 2 + 1 / (12 x) - ...
+    let a = salivo_libc_add_dd(x, l, 0.0 - 0.5, 0.0);
+    let b = salivo_libc_mul_dd(a, salivo_libc_lo(), h, hl);
+    let c = salivo_libc_add_dd(b, salivo_libc_lo(), 0.0 - x, 0.0 - l);
+    let r = 1.0 / x;
+    let d = salivo_libc_add_dd(c, salivo_libc_lo(), 0.9189385332046728, (0.0 - 3.8782941580672414e-17));
+    return salivo_libc_add_dd(d, salivo_libc_lo(), r * salivo_libc_stirling_rest(r * r), 0.0);
+}
+func salivo_libc_stirling_rest(w: float) -> float { return 0.08333333333333333 + w * ((0.0 - 0.002777777777777778) + w * (0.0007936507936507937 + w * ((0.0 - 0.0005952380952380953) + w * (0.0008417508417508417 + w * ((0.0 - 0.0019175269175269176) + w * (0.00641025641025641 + w * ((0.0 - 0.029550653594771242) + w * (0.17964437236883057 + w * ((0.0 - 1.3924322169059011)))))))))); }
+/// x (x + 1) ... up to 16: the product (h, l at +16 and +24) with which log(gamma) above has to be corrected; returns where
+/// the product stops (_dd)
+func salivo_libc_climb_dd(x_in: float, l_in: float) -> float {
+    let mut x = x_in;
+    let mut l = l_in;
+    let mut h = 1.0;
+    let mut t = 0.0;
+    while (x < 16.0) {
+        h = salivo_libc_mul_dd(h, t, x, l);
+        t = salivo_libc_lo();
+        x = salivo_libc_add_dd(x, l, 1.0, 0.0);
+        l = salivo_libc_lo();
+    }
+    rtmemwritevalfloat(salivo_libc_ml, 16, h);
+    rtmemwritevalfloat(salivo_libc_ml, 24, t);
+    salivo_libc_setlo(l);
+    return x;
+}
+/// gamma(x + l) for x > 0; the power of two at +8
+func salivo_libc_gamma_dd(x: float, l: float) -> float {
+    let y = salivo_libc_climb_dd(x, l);
+    let ph = rtmemreadvalfloat(salivo_libc_ml, 16);
+    let pl = rtmemreadvalfloat(salivo_libc_ml, 24);
+    let a = salivo_libc_stirling_dd(y, salivo_libc_lo());
+    let e = salivo_libc_exp_dd(a, salivo_libc_lo());
+    return salivo_libc_div_dd(e, salivo_libc_lo(), ph, pl);
+}
+/// |sin(pi x)| for a finite x that is no integer
+func salivo_libc_sinpi_dd(x: float) -> float {
+    let f = salivo_libc_fabs(x - salivo_libc_rint(x));
+    let p = f * 3.141592653589793;
+    salivo_libc_sincos_any(p, salivo_libc_mullo(f, 3.141592653589793, p) + f * 1.2246467991473532e-16);
+    salivo_libc_setlo(rtmemreadvalfloat(salivo_libc_ml, 24));
+    return rtmemreadvalfloat(salivo_libc_ml, 16);
+}
+/// sincos_dd for an angle up to pi/2
+func salivo_libc_sincos_any(p: float, l: float) {
+    if (p <= 0.79) { salivo_libc_sincos_dd(p, l); return; }
+    let a = salivo_libc_add_dd(1.5707963267948966, 6.123233995736766e-17, 0.0 - p, 0.0 - l);
+    let c = salivo_libc_sincos_dd(a, salivo_libc_lo());
+    rtmemwritevalfloat(salivo_libc_ml, 16, c);
+    rtmemwritevalfloat(salivo_libc_ml, 24, salivo_libc_lo());
+}
+pub func salivo_libc_tgamma(x: float) -> float {
+    let a = salivo_libc_absbits(x);
+    if (a >= 9218868437227405312) {
+        if (x < 0.0) { return salivo_libc_edom(); }
+        return x + x;
+    }
+    if (a == 0) { return salivo_libc_erange(x); }
+    let whole = x == salivo_libc_rint(x);
+    if (x < 0.0 && whole) { return salivo_libc_edom(); }
+    if (x > 171.7) { return salivo_libc_erange(1.0); }
+    if (a < 4363988038922010624) {
+        let r = 1.0 / x;
+        if (salivo_libc_absbits(r) == 9218868437227405312) { salivo_libc_set_errno(34); }
+        return r;
+    }
+    if (whole && x <= 23.0) {
+        // (x - 1)! is exact
+        let mut r = 1.0;
+        let mut i = 2.0;
+        while (i < x) { r = r * i; i = i + 1.0; }
+        return r;
+    }
+    if (x > 0.0) {
+        let h = salivo_libc_gamma_dd(x, 0.0);
+        return salivo_libc_finish(h, salivo_libc_lo(), rtmemreadi64(salivo_libc_ml, 8));
+    }
+    // pi / (sin(pi x) gamma(1 - x)), negative when floor(x) is odd
+    let mut s = 1.0;
+    let f = salivo_libc_floor(x);
+    if (f * 0.5 != salivo_libc_floor(f * 0.5)) { s = 0.0 - 1.0; }
+    if (x < 0.0 - 184.0) { salivo_libc_set_errno(34); return s * 0.0; }
+    let y = 1.0 - x;
+    let g = salivo_libc_gamma_dd(y, salivo_libc_sumlo(1.0, 0.0 - x, y));
+    let gl = salivo_libc_lo();
+    let k = rtmemreadi64(salivo_libc_ml, 8);
+    let p = salivo_libc_sinpi_dd(x);
+    let q = salivo_libc_mul_dd(p, salivo_libc_lo(), g, gl);
+    let r = salivo_libc_div_dd(3.141592653589793, 1.2246467991473532e-16, q, salivo_libc_lo());
+    return salivo_libc_finish(s * r, s * salivo_libc_lo(), 0 - k);
+}
+/// log(gamma(1 + e)) and log(gamma(2 + e)) for |e| <= 1/8: e (a + e (b + e ...)), where a and b are pairs
+func salivo_libc_near(e: float, ah: float, al: float, bh: float, rest: float) -> float {
+    let p = e * ah;
+    let q = e * e * bh;
+    let s = p + q;
+    return s + (salivo_libc_fastlo(p, q, s) + (salivo_libc_mullo(e, ah, p) + e * al + e * e * e * rest));
+}
+pub func salivo_libc_lgamma(x: float) -> float {
+    let a = salivo_libc_absbits(x);
+    if (a >= 9218868437227405312) {
+        if (a > 9218868437227405312) { return salivo_libc_quiet(x); }
+        return salivo_libc_inf();
+    }
+    if (a == 0) { return salivo_libc_erange(1.0); }
+    if (x < 0.0 && x == salivo_libc_rint(x)) { return salivo_libc_erange(1.0); }
+    if (x > 0.0) {
+        if (x >= 0.875 && x <= 1.125) {
+            let e = x - 1.0;
+            if (e == 0.0) { return 0.0; }
+            return salivo_libc_near(e, 0.0 - 0.5772156649015329, 0.0 - (0.0 - 4.942915152430645e-18), 0.8224670334241132, (0.0 - 0.40068563438653143) + e * (0.27058080842778454 + e * ((0.0 - 0.20738555102867398) + e * (0.1695571769974082 + e * ((0.0 - 0.1440498967688461) + e * (0.12550966952474304 + e * ((0.0 - 0.11133426586956469) + e * (0.1000994575127818 + e * ((0.0 - 0.09095401714582904) + e * (0.083353840546109 + e * ((0.0 - 0.0769325164113522) + e * (0.07143294629536133 + e * ((0.0 - 0.06666870588242046) + e * (0.06250095514121304 + e * ((0.0 - 0.058823978658684585) + e * (0.055555767627403614 + e * ((0.0 - 0.05263167937961666) + e * (0.05000004769810169 + e * ((0.0 - 0.047619070330142226) + e * (0.04545455629320467 + e * ((0.0 - 0.04347826605304026))))))))))))))))))))));
+        }
+        if (x >= 1.875 && x <= 2.125) {
+            let e = x - 2.0;
+            if (e == 0.0) { return 0.0; }
+            return salivo_libc_near(e, 0.42278433509846713, 4.942915152430645e-18, 0.3224670334241132, (0.0 - 0.0673523010531981) + e * (0.020580808427784546 + e * ((0.0 - 0.007385551028673986) + e * (0.0028905103307415234 + e * ((0.0 - 0.001192753911703261) + e * (0.0005096695247430425 + e * ((0.0 - 0.00022315475845357939) + e * (9.945751278180853e-5 + e * ((0.0 - 4.492623673813314e-5) + e * (2.050721277567069e-5 + e * ((0.0 - 9.439488275268397e-6) + e * (4.374866789907488e-6 + e * ((0.0 - 2.039215753801366e-6) + e * (9.55141213040742e-7 + e * ((0.0 - 4.492469198764566e-7) + e * (2.1207184805554665e-7 + e * ((0.0 - 1.0043224823968099e-7))))))))))))))))));
+        }
+        if (x >= 288230376151711744.0) {
+            // x (log x - 1), which overflows late
+            let h = salivo_libc_log_dd(x, 0.0);
+            let l = salivo_libc_lo();
+            let b = salivo_libc_add_dd(h, l, 0.0 - 1.0, 0.0);
+            let r = x * b;
+            if (salivo_libc_absbits(r) == 9218868437227405312) { return salivo_libc_erange(1.0); }
+            if (a > 8644407233085865984) { return r; }
+            return r + (salivo_libc_mullo(x, b, r) + x * salivo_libc_lo());
+        }
+        let h = salivo_libc_lgamma_dd(x, 0.0);
+        return h + salivo_libc_lo();
+    }
+    // log(pi / |sin(pi x)|) - log(gamma(1 - x))
+    if (a < 4309944843393564672) { let h = salivo_libc_log_dd(0.0 - x, 0.0); return 0.0 - (h + salivo_libc_lo()); }    // 2^-66
+    let y = 1.0 - x;
+    let g = salivo_libc_lgamma_dd(y, salivo_libc_sumlo(1.0, 0.0 - x, y));
+    let gl = salivo_libc_lo();
+    let p = salivo_libc_sinpi_dd(x);
+    let l = salivo_libc_log_dd(p, salivo_libc_lo());
+    let b = salivo_libc_add_dd(1.1447298858494002, 1.0265951162707826e-17, 0.0 - l, 0.0 - salivo_libc_lo());
+    let r = salivo_libc_add_dd(b, salivo_libc_lo(), 0.0 - g, 0.0 - gl);
+    return r + salivo_libc_lo();
+}
+func salivo_libc_lgamma_dd(x: float, l: float) -> float {
+    let y = salivo_libc_climb_dd(x, l);
+    let ph = rtmemreadvalfloat(salivo_libc_ml, 16);
+    let pl = rtmemreadvalfloat(salivo_libc_ml, 24);
+    let a = salivo_libc_stirling_dd(y, salivo_libc_lo());
+    let al = salivo_libc_lo();
+    if (ph == 1.0) { return a; }
+    let b = salivo_libc_log_dd(ph, pl);
+    return salivo_libc_add_dd(a, al, 0.0 - b, 0.0 - salivo_libc_lo());
+}
+
+// ---- functions with one exact answer ----
+
+/// x rounded to an integer: mode 0 to the nearest (half to even), 1 down, 2 up, 3 towards zero, 4 half away from zero
+func salivo_libc_whole(x: float, mode_in: int) -> float {
+    let b = salivo_libc_f2b(x);
+    let sign = b & (1 << 63);
+    let a = b ^ sign;
+    let e = (a >> 52) - 1023;
+    if (e == 1024) { return x + x; }
+    if (e >= 52) { return x; }
+    let mut mode = mode_in;
+    if (mode == 1) { mode = 3; if (sign != 0) { mode = 5; } }
+    else if (mode == 2) { mode = 5; if (sign != 0) { mode = 3; } }
+    // 3 cuts the fraction off, 5 rounds away from zero
+    if (e < 0) {
+        if (a == 0) { return x; }
+        let one = sign | 4607182418800017408;
+        if (mode == 5 || (mode == 4 && e == 0 - 1) || (mode == 0 && a > 4602678819172646912)) { return salivo_libc_b2f(one); }
+        return salivo_libc_b2f(sign);
+    }
+    let unit = 1 << (52 - e);
+    let rest = a & (unit - 1);
+    if (rest == 0) { return x; }
+    let mut r = a - rest;
+    let half = unit >> 1;
+    if (mode == 5 || (mode == 4 && rest >= half) || (mode == 0 && (rest > half || (rest == half && (r & unit) != 0)))) { r = r + unit; }
+    // with e = 0 the unit is the lowest bit of the exponent: 1 is odd
+    if (mode == 0 && e == 0 && rest == half) { r = 4611686018427387904; }
+    return salivo_libc_b2f(sign | r);
+}
+pub func salivo_libc_floor(x: float) -> float { return salivo_libc_whole(x, 1); }
+pub func salivo_libc_ceil(x: float) -> float { return salivo_libc_whole(x, 2); }
+pub func salivo_libc_trunc(x: float) -> float { return salivo_libc_whole(x, 3); }
+pub func salivo_libc_round(x: float) -> float { return salivo_libc_whole(x, 4); }
+pub func salivo_libc_rint(x: float) -> float { return salivo_libc_whole(x, 0); }
+pub func salivo_libc_nearbyint(x: float) -> float { return salivo_libc_whole(x, 0); }
+
+/// An integral x as an int; what does not fit gives the smallest one, as the processor does (bits 32: long on Windows)
+func salivo_libc_to_int(x: float, bits: int) -> int {
+    let b = salivo_libc_f2b(x);
+    let e = ((b >> 52) & 2047) - 1075;
+    let m = (b & 4503599627370495) | 4503599627370496;
+    let mut v = 0;
+    if (e >= 11) {
+        if (bits == 32) { return 0 - 2147483648; }
+        return 1 << 63;
+    }
+    if (e >= 0) { v = m << e; } else if (e > 0 - 53) { v = m >> (0 - e); }
+    if (b < 0) { v = 0 - v; }
+    if (bits == 32 && (v > 2147483647 || v < 0 - 2147483648)) { return 0 - 2147483648; }
+    return v;
+}
+pub func salivo_libc_llrint(x: float) -> int { return salivo_libc_to_int(salivo_libc_rint(x), 64); }
+pub func salivo_libc_llround(x: float) -> int { return salivo_libc_to_int(salivo_libc_round(x), 64); }
+pub func salivo_libc_lrint(x: float) -> int { return salivo_libc_to_int(salivo_libc_rint(x), salivo_clibc_os_long_bits()); }
+pub func salivo_libc_lround(x: float) -> int { return salivo_libc_to_int(salivo_libc_round(x), salivo_clibc_os_long_bits()); }
+
+pub func salivo_libc_modf(x: float, whole: int) -> float {
+    let w = salivo_libc_trunc(x);
+    rtmemwritevalfloat(whole, 0, w);
+    let b = salivo_libc_f2b(x);
+    if ((b & 9223372036854775807) == 9218868437227405312 || w == x) { return salivo_libc_b2f(b & (1 << 63)); }
+    return x - w;
+}
+pub func salivo_libc_frexp(x: float, exp: int) -> float {
+    let b = salivo_libc_f2b(x);
+    let a = b & 9223372036854775807;
+    if (a == 0 || a >= 9218868437227405312) { rtmemwritei32(exp, 0, 0); return x + x; }
+    if (a < 4503599627370496) {
+        let r = salivo_libc_frexp(x * 18014398509481984.0, exp);
+        rtmemwritei32(exp, 0, rtmemreadi32(exp, 0) - 54);
+        return r;
+    }
+    rtmemwritei32(exp, 0, (a >> 52) - 1022);
+    return salivo_libc_b2f((b & (0 - 9218868437227405313)) | 4602678819172646912);
+}
+/// The exponent of a finite x that is not 0
+func salivo_libc_exponent(a: int) -> int {
+    if (a >= 4503599627370496) { return (a >> 52) - 1023; }
+    return salivo_libc_top(a) - 1074;
+}
+pub func salivo_libc_logb(x: float) -> float {
+    let a = salivo_libc_absbits(x);
+    if (a >= 9218868437227405312) { return x * x; }
+    if (a == 0) { return 0.0 - salivo_libc_inf(); }
+    return rtinttofloat(salivo_libc_exponent(a));
+}
+pub func salivo_libc_ilogb(x: float) -> int {
+    let a = salivo_libc_absbits(x);
+    if (a == 0 || a > 9218868437227405312) { salivo_libc_set_errno(33); return 0 - 2147483648; }
+    if (a == 9218868437227405312) { salivo_libc_set_errno(33); return 2147483647; }
+    return salivo_libc_exponent(a);
+}
+pub func salivo_libc_copysign(x: float, y: float) -> float {
+    return salivo_libc_b2f((salivo_libc_f2b(x) & 9223372036854775807) | (salivo_libc_f2b(y) & (1 << 63)));
+}
+pub func salivo_libc_nextafter(x: float, y: float) -> float {
+    let b = salivo_libc_f2b(x);
+    let a = b & 9223372036854775807;
+    if (a > 9218868437227405312 || salivo_libc_absbits(y) > 9218868437227405312) { return x + y; }
+    if (x == y) { return y; }
+    let mut r = 0;
+    if (a == 0) { r = (salivo_libc_f2b(y) & (1 << 63)) | 1; }
+    else if ((x < y && b > 0) || (x > y && b < 0)) { r = b + 1; } else { r = b - 1; }
+    let m = r & 9223372036854775807;
+    if (a != 0 && (m >= 9218868437227405312 || m < 4503599627370496)) { salivo_libc_set_errno(34); }
+    return salivo_libc_b2f(r);
+}
+pub func salivo_libc_fdim(x: float, y: float) -> float {
+    if (salivo_libc_absbits(x) > 9218868437227405312 || salivo_libc_absbits(y) > 9218868437227405312) { return x + y; }
+    if (x <= y) { return 0.0; }
+    let r = x - y;
+    if (salivo_libc_absbits(r) == 9218868437227405312 && salivo_libc_absbits(x) != 9218868437227405312 && salivo_libc_absbits(y) != 9218868437227405312) { salivo_libc_set_errno(34); }
+    return r;
+}
+pub func salivo_libc_fmax(x: float, y: float) -> float {
+    if (salivo_libc_absbits(x) > 9218868437227405312) { return y; }
+    if (salivo_libc_absbits(y) > 9218868437227405312) { return x; }
+    if (x < y || (x == y && salivo_libc_f2b(x) < 0)) { return y; }
+    return x;
+}
+pub func salivo_libc_fmin(x: float, y: float) -> float {
+    if (salivo_libc_absbits(x) > 9218868437227405312) { return y; }
+    if (salivo_libc_absbits(y) > 9218868437227405312) { return x; }
+    if (y < x || (x == y && salivo_libc_f2b(y) < 0)) { return y; }
+    return x;
+}
+
+/// The mantissa of a finite x that is not 0, normal: 2^52 <= m < 2^53. Its exponent: x = m * 2^e
+func salivo_libc_mant(a: int) -> int {
+    if (a >= 4503599627370496) { return (a & 4503599627370495) | 4503599627370496; }
+    return a << (52 - salivo_libc_top(a));
+}
+func salivo_libc_mant_exp(a: int) -> int { return salivo_libc_exponent(a) - 52; }
+/// m * 2^e with a sign (0 or the top bit), m below 2^53 and the result exact
+func salivo_libc_make(m_in: int, e_in: int, sign: int) -> float {
+    if (m_in == 0) { return salivo_libc_b2f(sign); }
+    let up = 52 - salivo_libc_top(m_in);
+    let m = m_in << up;
+    let e = e_in - up + 1075;
+    if (e >= 1) { return salivo_libc_b2f(sign | (e << 52) | (m & 4503599627370495)); }
+    return salivo_libc_b2f(sign | (m >> (1 - e)));
+}
+/// |x| mod |y| as a mantissa for the exponent of y; how often y went into x at *quot, its last bits
+func salivo_libc_mod(mx_in: int, d: int, my: int, quot: int) -> int {
+    let mut m = mx_in;
+    let mut q = 0;
+    let mut n = d;
+    if (m >= my) { m = m - my; q = 1; }
+    while (n > 0) {
+        // up to 10 bits at a time: m < 2^53
+        let mut k = 10;
+        if (n < k) { k = n; }
+        m = m << k;
+        let c = m / my;
+        m = m - c * my;
+        q = (q << k) + c;
+        n = n - k;
+        if (m == 0) { q = q << 10; if (n > 0) { q = 0; } n = 0; }
+    }
+    rtmemwritei64(quot, 0, q);
+    return m;
+}
+pub func salivo_libc_fmod(x: float, y: float) -> float {
+    let bx = salivo_libc_f2b(x);
+    let sign = bx & (1 << 63);
+    let ax = bx ^ sign;
+    let ay = salivo_libc_absbits(y);
+    if (ax > 9218868437227405312 || ay > 9218868437227405312) { return x + y; }
+    if (ay == 0 || ax == 9218868437227405312) { return salivo_libc_edom(); }
+    if (ax < ay) { return x; }
+    if (ax == ay) { return salivo_libc_b2f(sign); }
+    let e = salivo_libc_mant_exp(ay);
+    return salivo_libc_make(salivo_libc_mod(salivo_libc_mant(ax), salivo_libc_mant_exp(ax) - e, salivo_libc_mant(ay), salivo_libc_ml), e, sign);
+}
+pub func salivo_libc_remainder(x: float, y: float) -> float {
+    let bx = salivo_libc_f2b(x);
+    let mut sign = bx & (1 << 63);
+    let ax = bx ^ sign;
+    let ay = salivo_libc_absbits(y);
+    if (ax > 9218868437227405312 || ay > 9218868437227405312) { return x + y; }
+    if (ay == 0 || ax == 9218868437227405312) { return salivo_libc_edom(); }
+    if (ay == 9218868437227405312 || ax == 0) { return x; }
+    let e = salivo_libc_mant_exp(ay);
+    let d = salivo_libc_mant_exp(ax) - e;
+    let my = salivo_libc_mant(ay);
+    let mut m = salivo_libc_mant(ax);
+    // below y/2 (not even by one binary place) x is the result
+    if (d < 0 - 1) { return x; }
+    if (d == 0 - 1) {
+        if (m <= my) { return x; }
+        // y/2 < x < y: x - y, in units of x
+        return salivo_libc_make(2 * my - m, e - 1, sign ^ (1 << 63));
+    }
+    m = salivo_libc_mod(m, d, my, salivo_libc_ml);
+    let odd = rtmemreadi64(salivo_libc_ml, 0) & 1;
+    if (2 * m > my || (2 * m == my && odd != 0)) { m = my - m; sign = sign ^ (1 << 63); }
+    return salivo_libc_make(m, e, sign);
+}
+
+/// The high half of the product of two numbers below 2^63 (the low half is a * b)
+func salivo_libc_mulhi(a: int, b: int) -> int {
+    let a0 = a & 4294967295;
+    let a1 = a >> 32;
+    let b0 = b & 4294967295;
+    let b1 = b >> 32;
+    let t = a0 * b1 + salivo_clibc_lshr(a0 * b0, 32);
+    let u = a1 * b0 + (t & 4294967295);
+    return a1 * b1 + salivo_clibc_lshr(t, 32) + salivo_clibc_lshr(u, 32);
+}
+func salivo_libc_below(a: int, b: int) -> bool { return (a ^ (1 << 63)) < (b ^ (1 << 63)); }
+/// x * y + z with one rounding
+pub func salivo_libc_fma(x: float, y: float, z: float) -> float {
+    let has = rtmemreadi64(salivo_libc_mq, 20504);
+    if (has == 2) { return salivo_libc_x_fma(x, y, z); }
+    if (has == 0) { atomicStore(salivo_libc_mq + 20504, salivo_libc_ready()); }
+    let ax = salivo_libc_absbits(x);
+    let ay = salivo_libc_absbits(y);
+    let az = salivo_libc_absbits(z);
+    let inf = 9218868437227405312;
+    if (ax >= inf || ay >= inf || az >= inf || ax == 0 || ay == 0) {
+        if (az >= inf && ax < inf && ay < inf) { return z + z; }
+        return x * y + z;
+    }
+    let sign = (salivo_libc_f2b(x) ^ salivo_libc_f2b(y)) & (1 << 63);
+    // the product: 106 bits in hi and lo (62 bits of it each side of a shift that keeps hi below 2^62)
+    let mx = salivo_libc_mant(ax) << 9;
+    let my = salivo_libc_mant(ay) << 9;
+    let mut hi = salivo_libc_mulhi(mx, my);
+    let mut lo = mx * my;
+    // value: (hi * 2^64 + lo) * 2^e, 2^58 <= hi < 2^60
+    let mut e = salivo_libc_mant_exp(ax) + salivo_libc_mant_exp(ay) - 18;
+    let mut s = sign;
+    if (az != 0) {
+        let sz = salivo_libc_f2b(z) & (1 << 63);
+        // z as zh * 2^64 with 2^58 <= zh < 2^59
+        let mut zh = salivo_libc_mant(az) << 6;
+        let mut zl = 0;
+        let ez = salivo_libc_mant_exp(az) - 70;
+        let mut d = e - ez;
+        // the one with the smaller exponent goes right by d; what falls off leaves a 1 behind
+        if (d < 0) {
+            d = 0 - d;
+            e = ez;
+            let mut lost = 0;
+            if (d > 127) { if ((hi | lo) != 0) { lost = 1; } hi = 0; lo = 0; }
+            else if (d >= 64) { if (lo != 0 || (hi & ((1 << (d - 64)) - 1)) != 0) { lost = 1; } lo = salivo_clibc_lshr(hi, d - 64); hi = 0; }
+            else { if ((lo & ((1 << d) - 1)) != 0) { lost = 1; } lo = salivo_clibc_lshr(lo, d) | (hi << (64 - d)); hi = hi >> d; }
+            lo = lo | lost;
+        } else if (d > 0) {
+            let mut lost = 0;
+            if (d > 127) { lost = 1; zh = 0; zl = 0; }
+            else if (d >= 64) { if ((zh & ((1 << (d - 64)) - 1)) != 0) { lost = 1; } zl = salivo_clibc_lshr(zh, d - 64); zh = 0; }
+            else { zl = zh << (64 - d); zh = zh >> d; }
+            zl = zl | lost;
+        }
+        if (sz == sign) {
+            let t = lo + zl;
+            hi = hi + zh;
+            if (salivo_libc_below(t, lo)) { hi = hi + 1; }
+            lo = t;
+        } else {
+            if (hi < zh || (hi == zh && salivo_libc_below(lo, zl))) {
+                let a = hi; hi = zh; zh = a;
+                let b = lo; lo = zl; zl = b;
+                s = sz;
+            }
+            hi = hi - zh;
+            if (salivo_libc_below(lo, zl)) { hi = hi - 1; }
+            lo = lo - zl;
+            if (hi == 0 && lo == 0) { return 0.0; }
+        }
+    }
+    // to 62 bits in hi, the rest as a last bit
+    if (hi == 0) {
+        // the top bit of lo may be set
+        hi = salivo_clibc_lshr(lo, 2);
+        lo = lo << 62;
+        e = e - 62;
+        if (hi == 0) { hi = salivo_clibc_lshr(lo, 2); lo = 0; e = e - 62; }
+    }
+    let up = 61 - salivo_libc_top(hi);
+    if (up > 0) { hi = (hi << up) | salivo_clibc_lshr(lo, 64 - up); lo = lo << up; e = e - up; }
+    else if (up < 0) { if ((hi & 1) != 0) { lo = lo | 1; } hi = hi >> 1; e = e + 1; }
+    if (lo != 0) { hi = hi | 1; }
+    e = e + 64;
+    // hi * 2^e, 2^61 <= hi < 2^62: exponent field of the result
+    let field = e + 61 + 1023;
+    if (field >= 2047) { return salivo_libc_erange(salivo_libc_b2f(s | 4607182418800017408)); }
+    let mut cut = 9;
+    if (field < 1) { cut = 9 + 1 - field; }
+    if (cut > 63) { cut = 63; }
+    let mut q = hi >> cut;
+    let rest = hi & ((1 << cut) - 1);
+    let half = 1 << (cut - 1);
+    if (rest > half || (rest == half && (q & 1) != 0)) { q = q + 1; }
+    if (field < 1) { return salivo_libc_b2f(s | q); }
+    let r = ((field - 1) << 52) + q;
+    if (r >= inf) { return salivo_libc_erange(salivo_libc_b2f(s | 4607182418800017408)); }
+    return salivo_libc_b2f(s | r);
+}

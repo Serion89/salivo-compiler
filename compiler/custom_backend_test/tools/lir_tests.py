@@ -13,6 +13,8 @@ import os
 import subprocess
 import sys
 
+import sandbox
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(HERE)))
 EXE = os.path.join(ROOT, "build", "custom_backend_test" + (".exe" if os.name == "nt" else ""))
@@ -63,9 +65,7 @@ def check_bad(path):
 
 def main():
     if "--no-build" not in sys.argv:
-        b = subprocess.run(["sf", "build", "compiler/custom_backend_test", "--compiler", "rust"], cwd=ROOT, capture_output=True, text=True)
-        if b.returncode != 0:
-            sys.exit("sandbox build failed:\n" + b.stdout + b.stderr)
+        sandbox.build()
     fails = 0
     good = sorted(glob.glob(os.path.join(HERE, "lir_tests", "*.lir")))
     bad = sorted(glob.glob(os.path.join(HERE, "lir_tests", "bad", "*.lir")))

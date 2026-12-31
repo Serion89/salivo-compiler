@@ -17,14 +17,14 @@ module compiler.stage3.native.kiln;
 ><compiler.stage3.native.lir_verify::{lirVerify};
 ><compiler.stage3.native.lir_opt::{loOptimize};
 ><compiler.stage3.native.ll_lift::{llLift};
-><compiler.stage3.native.isel_x64::{xiModule, xiModuleX, XI_FUNW, XI_SAVE};
+><compiler.stage3.native.isel_x64::{xiModuleX, XI_FUNW, XI_SAVE};
 ><compiler.stage3.native.ledger::{LedgerOut, ledgerBuild, ledgerFuncSig, ledgerCallSig};
 ><compiler.stage3.native.kiln_check::{kcCheckObject};
 ><compiler.stage3.native.lir::{LirModule, lirModuleFree, lirNumLaid, lirLaid, lirFirst, lirNext, lirOp, OP_CALLIND, lirNumFuncs, lirFunc, lirFuncName, lirNumParams, lirParamTy, lirIsFloat};
 ><compiler.stage3.native.coff_writer::{coffWrite};
 ><compiler.stage3.native.link_pe::{linkPe};
 ><compiler.stage3.native.link_elf::{linkElf, leIsMusl, leIsGlibc};
-><compiler.stage3.native.isel_a64::{aiModule, aiModuleMacos, AI_FUNW};
+><compiler.stage3.native.isel_a64::{AiOut, aiModule, aiModuleMacos, AI_FUNW};
 ><compiler.stage3.native.elf_writer::{elfWrite};
 ><compiler.stage3.native.macho_writer::{machoWrite};
 ><compiler.stage3.native.link_macho::{linkMacho};
@@ -84,29 +84,72 @@ func knLibDirs(obj: string) -> Vec<string> {
     return dirs;
 }
 
-/// Builds outPath from the IR at llPath plus the runtime objects; returns "" or an error.
-pub func kilnBuildExe(llPath: string, outPath: string, runtimeObjs: Vec<string>) -> string {
-    let read = readStr(llPath);
-    if (!read.is_ok) { return "cannot read " + llPath; }
-    let text = read.value;
-    let r = llLift(text);
-    if (r.err != "") { return "lowering: " + r.err; }
+/// Directories with the import libraries of Windows (ucrt.lib, kernel32.lib) for salivocc: SALIVO_SYSROOT, the LIB
+/// variable, or the newest Windows SDK. scratch: a file this may write.
+pub func kilnWindowsDirs(scratch: string) -> Vec<string> {
+    let mut dirs = vecNew<string>();
+    let sysroot = env("SALIVO_SYSROOT", "");
+    if (sysroot != "") { return push<string>(dirs, sysroot); }
+    if (env("LIB", "") != "") { return knLibDirs(scratch); }
+    let kits = env("ProgramFiles(x86)", "C:\\Program Files (x86)") + "\\Windows Kits\\10\\Lib";
+    if (env("SystemRoot", "") == "") { return dirs; }       // not Windows: a shell there would write a file called nul
+    system("dir /b /ad /on \"" + kits + "\" > \"" + scratch + "\" 2>nul");
+    let read = readStr(scratch);
+    removeFile(scratch);
+    if (!read.is_ok) { return dirs; }
+    let lines = nsSplit(read.value, "\n");
+    for (let mut i = veclen<string>(lines) - 1; i >= 0; i = i - 1) {
+        let mut v = get<string>(lines, i);
+        if (len(v) > 0 && rtcharat(v, len(v) - 1) == 13) { v = slice(v, 0, len(v) - 1); }
+        let at = kits + "\\" + v;
+        if (v != "" && pathExists(at + "\\ucrt\\x64\\ucrt.lib") && pathExists(at + "\\um\\x64\\kernel32.lib")) {
+            return push<string>(push<string>(dirs, at + "\\ucrt\\x64"), at + "\\um\\x64");
+        }
+    }
+    return dirs;
+}
+
+// What kilnBuildFromLir writes: an object for one target, or (KN_WIN_EXE) an executable linked by Kiln's PE linker
+pub const KN_WIN_EXE: int = 0;
+pub const KN_WIN_OBJ: int = 1;     // COFF x86-64
+pub const KN_ELF_X64: int = 2;
+pub const KN_ELF_A64: int = 3;
+pub const KN_MACHO_A64: int = 4;
+pub const KN_ELF_WIN64: int = 5;   // Win64 code in an x86-64 ELF object: runs its calls against clang's ms_abi functions on Linux (compiler/cc/tests/abi.py)
+
+func knX64(target: int) -> bool { return target <= KN_ELF_X64 || target == KN_ELF_WIN64; }
+
+/// Compiles the module m (freed here) to outPath: the one path behind every entry point, for a module lifted from LLVM
+/// text and for one a front end built in memory. opt false: no optimizer. runtimeObjs: what a KN_WIN_EXE links with.
+/// Returns "" or an error.
+pub func kilnBuildFromLir(m: LirModule, target: int, opt: bool, outPath: string, runtimeObjs: Vec<string>) -> string {
+    let x64 = knX64(target);
+    let win = target <= KN_WIN_OBJ;
     // The verifier runs once, after the optimizer, which also catches a bad lift; SALIVO_KILN_VERIFY=1
-    // checks the lifted LIR as well, to tell the two apart
-    let opt = env("SALIVO_KILN_OPT", "1") != "0";
+    // checks the module before it as well, to tell the two apart
     if (!opt || env("SALIVO_KILN_VERIFY", "") == "1") {
-        let verr = lirVerify(r.m);
+        let verr = lirVerify(m);
         if (verr != "") { return "LIR verifier: " + verr; }
     }
-    // lir_opt.sal (inlining, mem2reg, CSE, proof-based check removal); SALIVO_KILN_OPT=0 turns it off
+    // lir_opt.sal (inlining, mem2reg, CSE, proof-based check removal)
     if (opt) {
-        loOptimize(r.m, true);
-        let oerr = lirVerify(r.m);
+        loOptimize(m, x64);
+        let oerr = lirVerify(m);
         if (oerr != "") { return "LIR verifier after optimization: " + oerr; }
     }
-    let x = xiModuleX(r.m, false, true);
-    if (x.err != "") { return "code generation: " + x.err; }
-    let obj = outPath + ".kiln.obj";
+    let mut s = 0;
+    if (x64) {
+        let x = xiModuleX(m, target == KN_ELF_X64, target == KN_WIN_EXE);
+        if (x.err != "") { return "code generation: " + x.err; }
+        s = x.s;
+    } else {
+        let mut a = AiOut { s: 0, err: "" };
+        if (target == KN_MACHO_A64) { a = aiModuleMacos(m); } else { a = aiModule(m); }
+        if (a.err != "") { return "code generation: " + a.err; }
+        s = a.s;
+    }
+    let mut obj = outPath;
+    if (target == KN_WIN_EXE) { obj = outPath + ".kiln.obj"; }
     // SALIVO_BUDGET / SALIVO_CERTIFY: the Ledger (ledger.sal) and the machine-code check (kiln_check.sal)
     let want = knWanted();
     let mut led = LedgerOut { text: "", mainStack: -1, taskStack: -1, heap: -1 };
@@ -116,26 +159,34 @@ pub func kilnBuildExe(llPath: string, outPath: string, runtimeObjs: Vec<string>)
     let mut indS = vecNew<int>();
     let mut indC = vecNew<int>();
     if (want) {
-        let frames = knFrames(r.m, x.s, false);
-        led = ledgerBuild(r.m, frames, knAllowance(), "x86_64-windows");
+        let mut tgt = "x86_64-windows";
+        if (target == KN_ELF_X64) { tgt = "x86_64-linux"; }
+        if (target == KN_ELF_A64) { tgt = "aarch64-linux"; }
+        if (target == KN_MACHO_A64) { tgt = "arm64-macos"; }
+        let frames = knFrames(m, s, !x64);
+        led = ledgerBuild(m, frames, knAllowance(), tgt);
         rvFree(frames);
-        sigN = knSigNames(r.m);
-        sigA = knSigArgs(r.m, false);
-        sigF = knFnSigs(r.m);
-        indS = knIndSigs(r.m);
-        indC = knIndCounts(r.m);
+        sigN = knSigNames(m);
+        sigA = knSigArgs(m, !win);
+        sigF = knFnSigs(m);
+        indS = knIndSigs(m);
+        indC = knIndCounts(m);
     }
-    let werr = coffWrite(r.m, x.s, obj);
-    lirModuleFree(r.m);
+    let mut werr = "";
+    if (win) { werr = coffWrite(m, s, obj); } else if (target == KN_MACHO_A64) { werr = machoWrite(m, s, obj); } else { werr = elfWrite(m, s, obj, x64); }
+    lirModuleFree(m);
     if (werr != "") { return werr; }
     let mut cert = "";
     if (want) {
-        cert = knCertify(led, obj, true, true, sigN, sigA, sigF, indS, indC);
+        cert = knCertify(led, obj, win, x64, sigN, sigA, sigF, indS, indC);
         if (knIsErr(cert)) {
-            removeFile(obj);
+            if (target == KN_WIN_EXE) { removeFile(obj); }
             return slice(cert, 1, len(cert));
         }
+        // the linker embeds it (kilnLinkElf reads it back)
+        if (!win) { writeStr(obj + ".cert", cert); }
     }
+    if (target != KN_WIN_EXE) { return ""; }
     let mut objs = vecNew<string>();
     objs = push<string>(objs, obj);
     for (let mut i = 0; i < veclen<string>(runtimeObjs); i = i + 1) { objs = push<string>(objs, get<string>(runtimeObjs, i)); }
@@ -150,60 +201,31 @@ pub func kilnBuildExe(llPath: string, outPath: string, runtimeObjs: Vec<string>)
     return "";
 }
 
-/// Writes an ELF object for the IR at llPath to objPath (x86-64 System V when x64, else AArch64);
-/// returns "" or an error.
-pub func kilnBuildElfObject(llPath: string, objPath: string, x64: bool) -> string {
+/// kilnBuildFromLir for the IR text at llPath; SALIVO_KILN_OPT=0 turns the optimizer off.
+func knBuildFromText(llPath: string, target: int, outPath: string, runtimeObjs: Vec<string>) -> string {
     let read = readStr(llPath);
     if (!read.is_ok) { return "cannot read " + llPath; }
     let r = llLift(read.value);
     if (r.err != "") { return "lowering: " + r.err; }
-    let opt = env("SALIVO_KILN_OPT", "1") != "0";
-    if (!opt || env("SALIVO_KILN_VERIFY", "") == "1") {
-        let verr = lirVerify(r.m);
-        if (verr != "") { return "LIR verifier: " + verr; }
-    }
-    if (opt) {
-        loOptimize(r.m, x64);
-        let oerr = lirVerify(r.m);
-        if (oerr != "") { return "LIR verifier after optimization: " + oerr; }
-    }
-    let mut s = 0;
-    if (x64) {
-        let xx = xiModule(r.m, true);
-        if (xx.err != "") { return "code generation: " + xx.err; }
-        s = xx.s;
-    } else {
-        let xa = aiModule(r.m);
-        if (xa.err != "") { return "code generation: " + xa.err; }
-        s = xa.s;
-    }
-    let want = knWanted();
-    let mut led = LedgerOut { text: "", mainStack: -1, taskStack: -1, heap: -1 };
-    let mut sigN = vecNew<string>();
-    let mut sigA = vecNew<int>();
-    let mut sigF = vecNew<int>();
-    let mut indS = vecNew<int>();
-    let mut indC = vecNew<int>();
-    if (want) {
-        let frames = knFrames(r.m, s, !x64);
-        let mut tgt = "aarch64-linux";
-        if (x64) { tgt = "x86_64-linux"; }
-        led = ledgerBuild(r.m, frames, knAllowance(), tgt);
-        rvFree(frames);
-        sigN = knSigNames(r.m);
-        sigA = knSigArgs(r.m, true);
-        sigF = knFnSigs(r.m);
-        indS = knIndSigs(r.m);
-        indC = knIndCounts(r.m);
-    }
-    let werr = elfWrite(r.m, s, objPath, x64);
-    lirModuleFree(r.m);
-    if (werr != "" || !want) { return werr; }
-    let cert = knCertify(led, objPath, false, x64, sigN, sigA, sigF, indS, indC);
-    if (knIsErr(cert)) { return slice(cert, 1, len(cert)); }
-    // the linker embeds it (kilnLinkElf reads it back)
-    writeStr(objPath + ".cert", cert);
-    return "";
+    return kilnBuildFromLir(r.m, target, env("SALIVO_KILN_OPT", "1") != "0", outPath, runtimeObjs);
+}
+
+/// Builds outPath from the IR at llPath plus the runtime objects; returns "" or an error.
+pub func kilnBuildExe(llPath: string, outPath: string, runtimeObjs: Vec<string>) -> string {
+    return knBuildFromText(llPath, KN_WIN_EXE, outPath, runtimeObjs);
+}
+
+/// Writes an ELF object for the IR at llPath to objPath (x86-64 System V when x64, else AArch64);
+/// returns "" or an error.
+pub func kilnBuildElfObject(llPath: string, objPath: string, x64: bool) -> string {
+    let mut target = KN_ELF_A64;
+    if (x64) { target = KN_ELF_X64; }
+    return knBuildFromText(llPath, target, objPath, vecNew<string>());
+}
+
+/// Writes a COFF object (Windows x64) for the IR at llPath to objPath; returns "" or an error.
+pub func kilnBuildCoffObject(llPath: string, objPath: string) -> string {
+    return knBuildFromText(llPath, KN_WIN_OBJ, objPath, vecNew<string>());
 }
 
 /// Directories holding a musl toolchain's crt objects and archives: SALIVO_SYSROOT, or the ones the
@@ -304,46 +326,7 @@ pub func kilnLinkElf(obj: string, runtimeObjs: Vec<string>, dirs: Vec<string>, x
 
 /// Writes an Apple arm64 Mach-O object for the IR at llPath to objPath; returns "" or an error.
 pub func kilnBuildMachoObject(llPath: string, objPath: string) -> string {
-    let read = readStr(llPath);
-    if (!read.is_ok) { return "cannot read " + llPath; }
-    let r = llLift(read.value);
-    if (r.err != "") { return "lowering: " + r.err; }
-    let opt = env("SALIVO_KILN_OPT", "1") != "0";
-    if (!opt || env("SALIVO_KILN_VERIFY", "") == "1") {
-        let verr = lirVerify(r.m);
-        if (verr != "") { return "LIR verifier: " + verr; }
-    }
-    if (opt) {
-        loOptimize(r.m, false);
-        let oerr = lirVerify(r.m);
-        if (oerr != "") { return "LIR verifier after optimization: " + oerr; }
-    }
-    let xa = aiModuleMacos(r.m);
-    if (xa.err != "") { return "code generation: " + xa.err; }
-    let want = knWanted();
-    let mut led = LedgerOut { text: "", mainStack: -1, taskStack: -1, heap: -1 };
-    let mut sigN = vecNew<string>();
-    let mut sigA = vecNew<int>();
-    let mut sigF = vecNew<int>();
-    let mut indS = vecNew<int>();
-    let mut indC = vecNew<int>();
-    if (want) {
-        let frames = knFrames(r.m, xa.s, true);
-        led = ledgerBuild(r.m, frames, knAllowance(), "arm64-macos");
-        rvFree(frames);
-        sigN = knSigNames(r.m);
-        sigA = knSigArgs(r.m, true);
-        sigF = knFnSigs(r.m);
-        indS = knIndSigs(r.m);
-        indC = knIndCounts(r.m);
-    }
-    let werr = machoWrite(r.m, xa.s, objPath);
-    lirModuleFree(r.m);
-    if (werr != "" || !want) { return werr; }
-    let cert = knCertify(led, objPath, false, false, sigN, sigA, sigF, indS, indC);
-    if (knIsErr(cert)) { return slice(cert, 1, len(cert)); }
-    writeStr(objPath + ".cert", cert);
-    return "";
+    return knBuildFromText(llPath, KN_MACHO_A64, objPath, vecNew<string>());
 }
 
 /// SALIVO_TARGET_TRIPLE, or the host machine's name (uname -m) when no triple is set. scratch names a file next to the
@@ -555,12 +538,18 @@ func knCertify(led: LedgerOut, obj: string, coff: bool, x64: bool, sigN: Vec<str
         let sla = env("SALIVO_SLA_INSNS", "");
         if (sla != "") {
             if (kc.mainInsns < 0) { return "!instruction bound (--sla " + sla + "): main is unbounded: " + kc.insnWhy; }
-            if (kc.mainInsns > knParse(sla, 1000000000000)) { return "!instruction bound (--sla " + sla + "): main runs up to " + intstr(kc.mainInsns) + " instructions"; }
+            // (a cpuid is reported on its own, but it is an instruction that main runs)
+            if (kc.mainInsns + kc.mainCpuid > knParse(sla, 1000000000000)) {
+                let mut also = "";
+                if (kc.mainCpuid > 0) { also = " and " + intstr(kc.mainCpuid) + " cpuid"; }
+                return "!instruction bound (--sla " + sla + "): main runs up to " + intstr(kc.mainInsns) + " instructions" + also;
+            }
         }
         let mut ins = "{\"main\":" + knNum(kc.mainInsns) + ",\"cCalls\":" + knNum(kc.mainCcalls) + ",\"tasks\":" + knNum(kc.taskInsns) + ",\"taskCCalls\":" + knNum(kc.taskCcalls);
+        ins = ins + ",\"cpuid\":" + knNum(kc.mainCpuid) + ",\"taskCpuid\":" + knNum(kc.taskCpuid);
         if (kc.insnWhy != "") { ins = ins + ",\"why\":\"" + kc.insnWhy + "\""; }
         ins = ins + ",\"loops\":{\"proven\":" + intstr(kc.loopsOk) + ",\"unproven\":" + intstr(kc.loopsBad) + ",\"byReason\":" + kc.loopsBy + "}";
-        ins = ins + ",\"trusted\":\"instructions in C code are not counted; each C call is counted\"}";
+        ins = ins + ",\"trusted\":\"instructions in C code are not counted; each C call is counted; cpuid instructions take hundreds of cycles and are not in the bound but counted as cpuid\"}";
         safety = "{\"checked\":true,\"isa\":\"x86_64\",\"functions\":" + intstr(kc.functions) + ",\"stackAccesses\":" + intstr(kc.frameAcc) + ",\"globalAccesses\":" + intstr(kc.globalAcc) + ",\"tlsAccesses\":" + intstr(kc.tlsAcc) + ",\"pointerAccesses\":" + intstr(kc.ptrAcc) + ",\"stackBoundConfirmed\":true,\"instructions\":" + ins + ",\"trusted\":\"pointer accesses rely on Salivo's bounds checks and ownership; C code is not checked\"}";
     } else if (env("SALIVO_SLA_INSNS", "") != "") {
         return "!--sla needs the x86-64 machine-code checker";

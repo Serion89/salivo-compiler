@@ -180,7 +180,8 @@ def one(src, work):
         return name, "SLOW", "single-stepping took over 240 s (bound %d)" % ins["main"]
     msg = t.stdout.strip().splitlines()[-1] if t.stdout.strip() else t.stderr.strip()[-200:]
     mismatch = ""
-    if insns and insns[0] != "INSNS main %d ccalls %d" % (ins["main"], ins["cCalls"]):
+    also = " cpuid %d" % ins["cpuid"] if ins.get("cpuid") else ""
+    if insns and insns[0] != "INSNS main %d ccalls %d" % (ins["main"], ins["cCalls"]) + also:
         mismatch = " [check-obj says %s]" % insns[0]
     status = "OK" if t.returncode == 0 else ("TRACE" if t.returncode == 2 else "OVER")
     return name, status, msg + mismatch
