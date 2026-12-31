@@ -366,6 +366,7 @@ def main() -> int:
     ap.add_argument("--oracle", default=os.environ.get("SPM_ORACLE", str(Path.home() / ".salivo" / "bin" / "spm.exe")))
     ap.add_argument("--sut", default=os.environ.get("SPM_SUT", str(spm_root / "target/debug/spm.exe")))
     ap.add_argument("--cases", default=str(spm_root / "tests/cases.txt"))
+    ap.add_argument("--stderr", action=argparse.BooleanOptionalAction, default=False, help="compare normalized stderr text")
     args = ap.parse_args()
 
     oracle = Path(args.oracle)
@@ -465,6 +466,8 @@ def main() -> int:
                     diffs.append("stdout")
                 if bool(r_ref.stderr) and not r_sut.stderr:
                     diffs.append("stderr-empty")
+                elif args.stderr and norm_bytes(r_ref.stderr, [p_ref, t_ref]) != norm_bytes(r_sut.stderr, [p_sut, t_sut]):
+                    diffs.append("stderr")
                 if tree_snapshot(p_ref) != tree_snapshot(p_sut):
                     diffs.append("files")
                 if has_reg and len(cargs) > 0 and cargs[0] == "publish":

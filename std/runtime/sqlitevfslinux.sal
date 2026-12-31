@@ -1,0 +1,548 @@
+module runtime.sqlitevfslinux;
+// SPDX-License-Identifier: Apache-2.0
+
+// Linux OS layer for std/runtime/sqlitevfs.sal (matches SQLite os_unix.c locking,
+// shared inode records to avoid close() dropping POSIX fcntl locks, and WAL SHM).
+// struct flock (32 bytes on x86_64 & aarch64 glibc/musl):
+//   l_type i16 +0 (F_RDLCK=0, F_WRLCK=1, F_UNLCK=2), l_whence i16 +2 (SEEK_SET=0),
+//   l_start i64 +8, l_len i64 +16, l_pid i32 +24.
+// F_GETLK=5, F_SETLK=6 on Linux x86_64 and aarch64.
+// struct statx: stx_ino u64 +32, stx_size u64 +40, stx_dev_major u32 +136, stx_dev_minor u32 +140.
+
+extern "c" func salivo_sql_x_open(path: int, flags: i32, mode: i32) -> i32 = "open";
+extern "c" func salivo_sql_x_close(fd: i32) -> i32 = "close";
+extern "c" func salivo_sql_x_pread(fd: i32, buf: int, n: int, off: int) -> int = "pread";
+extern "c" func salivo_sql_x_pwrite(fd: i32, buf: int, n: int, off: int) -> int = "pwrite";
+extern "c" func salivo_sql_x_ftruncate(fd: i32, sz: int) -> i32 = "ftruncate";
+extern "c" func salivo_sql_x_fsync(fd: i32) -> i32 = "fsync";
+extern "c" func salivo_sql_x_fcntl(fd: i32, cmd: i32, arg: int) -> i32 = "fcntl";
+extern "c" func salivo_sql_x_statx(dirfd: i32, path: int, flags: i32, mask: i32, buf: int) -> i32 = "statx";
+extern "c" func salivo_sql_x_unlink(path: int) -> i32 = "unlink";
+extern "c" func salivo_sql_x_faccessat(dirfd: i32, path: int, mode: i32, flags: i32) -> i32 = "faccessat";
+extern "c" func salivo_sql_x_realpath(path: int, out: int) -> int = "realpath";
+extern "c" func salivo_sql_x_getcwd(buf: int, n: int) -> int = "getcwd";
+extern "c" func salivo_sql_x_getpid() -> i32 = "getpid";
+extern "c" func salivo_sql_x_usleep(us: i32) -> i32 = "usleep";
+extern "c" func salivo_sql_x_clock_gettime(id: i32, tp: int) -> i32 = "clock_gettime";
+extern "c" func salivo_sql_x_mmap(addr: int, len: int, prot: i32, flags: i32, fd: i32, off: int) -> int = "mmap";
+extern "c" func salivo_sql_x_munmap(addr: int, len: int) -> i32 = "munmap";
+extern "c" func salivo_sql_x_errno_location() -> int = "__errno_location";
+extern "c" func salivo_sql_x_pthread_mutex_init(m: int, a: int) -> i32 = "pthread_mutex_init";
+extern "c" func salivo_sql_x_pthread_mutex_destroy(m: int) -> i32 = "pthread_mutex_destroy";
+extern "c" func salivo_sql_x_pthread_mutex_lock(m: int) -> i32 = "pthread_mutex_lock";
+extern "c" func salivo_sql_x_pthread_mutex_unlock(m: int) -> i32 = "pthread_mutex_unlock";
+extern "c" func salivo_sql_x_pthread_mutex_trylock(m: int) -> i32 = "pthread_mutex_trylock";
+extern "c" func salivo_sql_x_pthread_mutexattr_init(a: int) -> i32 = "pthread_mutexattr_init";
+extern "c" func salivo_sql_x_pthread_mutexattr_settype(a: int, t: i32) -> i32 = "pthread_mutexattr_settype";
+extern "c" func salivo_sql_x_pthread_mutexattr_destroy(a: int) -> i32 = "pthread_mutexattr_destroy";
+extern "c" func salivo_sql_x_pthread_self() -> int = "pthread_self";
+extern "c" func salivo_sql_x_calloc(c: int, s: int) -> int = "calloc";
+extern "c" func salivo_sql_x_malloc(n: int) -> int = "malloc";
+extern "c" func salivo_sql_x_free(p: int) = "free";
+
+// SalivoInode (64 bytes):
+//   +0 next, +8 dev_key, +16 ino, +24 n_ref, +32 n_lock, +40 n_shared, +48 e_file_lock, +56 unused_fds
+// UnusedFd (16 bytes): +0 next, +8 fd
+shared let mut salivo_sql_inode_head: [int; 1];
+shared let mut salivo_sql_inode_spin: [int; 1];
+threadlocal let mut salivo_sql_buf: [int; 32]; // 256 bytes for statx / flock / timespec
+
+func salivo_sql_spin_lock() {
+    let sp = salivo_sql_inode_spin;
+    while (atomicXchg(sp, 1) != 0) {}
+}
+func salivo_sql_spin_unlock() {
+    atomicStore(salivo_sql_inode_spin, 0);
+}
+
+func salivo_sql_fcntl_lock(fd: int, ltype: int, start: int, length: int) -> int {
+    let fl = salivo_sql_buf;
+    rtmemwritei64(fl, 0, 0);
+    rtmemwritei64(fl, 8, start);
+    rtmemwritei64(fl, 16, length);
+    rtmemwritei64(fl, 24, 0);
+    rtmemwritei16(fl, 0, ltype); // F_RDLCK=0, F_WRLCK=1, F_UNLCK=2
+    rtmemwritei16(fl, 2, 0);     // SEEK_SET
+    let r: int = salivo_sql_x_fcntl(fd, 6, fl); // F_SETLK = 6
+    if (r == 0) { return 0; }
+    return 0 - 1;
+}
+
+func salivo_sql_fcntl_getlk(fd: int, ltype: int, start: int, length: int) -> int {
+    let fl = salivo_sql_buf;
+    rtmemwritei64(fl, 0, 0);
+    rtmemwritei64(fl, 8, start);
+    rtmemwritei64(fl, 16, length);
+    rtmemwritei64(fl, 24, 0);
+    rtmemwritei16(fl, 0, ltype);
+    rtmemwritei16(fl, 2, 0);
+    let r: int = salivo_sql_x_fcntl(fd, 5, fl); // F_GETLK = 5
+    if (r != 0) { return 0 - 1; }
+    return rtmemreadi16(fl, 0);
+}
+
+func salivo_sql_inode_acquire(fd: int) -> int {
+    let st = salivo_sql_buf;
+    if (salivo_sql_x_statx(fd, rtstrtoptr(""), 4096, 2047, st) != 0) { return 0; }
+    let dev = (rtmemreadu32(st, 136) << 32) | rtmemreadu32(st, 140);
+    let ino = rtmemreadi64(st, 32);
+    salivo_sql_spin_lock();
+    let mut cur = rtmemreadi64(salivo_sql_inode_head, 0);
+    while (cur != 0) {
+        if (rtmemreadi64(cur, 8) == dev && rtmemreadi64(cur, 16) == ino) {
+            rtmemwritei64(cur, 24, rtmemreadi64(cur, 24) + 1);
+            salivo_sql_spin_unlock();
+            return cur;
+        }
+        cur = rtmemreadi64(cur, 0);
+    }
+    let node = salivo_sql_x_calloc(1, 64);
+    if (node != 0) {
+        rtmemwritei64(node, 8, dev);
+        rtmemwritei64(node, 16, ino);
+        rtmemwritei64(node, 24, 1);
+        rtmemwritei64(node, 0, rtmemreadi64(salivo_sql_inode_head, 0));
+        rtmemwritei64(salivo_sql_inode_head, 0, node);
+    }
+    salivo_sql_spin_unlock();
+    return node;
+}
+
+func salivo_sql_flush_unused(node: int) {
+    let mut uf = rtmemreadi64(node, 56);
+    rtmemwritei64(node, 56, 0);
+    while (uf != 0) {
+        let nxt = rtmemreadi64(uf, 0);
+        salivo_sql_x_close(rtmemreadi64(uf, 8));
+        salivo_sql_x_free(uf);
+        uf = nxt;
+    }
+}
+
+func salivo_sql_inode_drop(node: int) {
+    let mut prev = 0;
+    let mut cur = rtmemreadi64(salivo_sql_inode_head, 0);
+    while (cur != 0) {
+        if (cur == node) {
+            let nxt = rtmemreadi64(cur, 0);
+            if (prev == 0) { rtmemwritei64(salivo_sql_inode_head, 0, nxt); }
+            else { rtmemwritei64(prev, 0, nxt); }
+            salivo_sql_x_free(node);
+            return;
+        }
+        prev = cur;
+        cur = rtmemreadi64(cur, 0);
+    }
+}
+
+// Mutex OS primitives (48 bytes covers both musl 40B and glibc 40B pthread_mutex_t)
+pub func salivo_sq_os_mutex_size() -> int { return 48; }
+pub func salivo_sq_os_mutex_init(m: int, recursive: int) {
+    if (recursive != 0) {
+        let attr = salivo_sql_x_calloc(1, 64);
+        if (attr != 0) {
+            salivo_sql_x_pthread_mutexattr_init(attr);
+            // PTHREAD_MUTEX_RECURSIVE = 1 on Linux (glibc & musl)
+            salivo_sql_x_pthread_mutexattr_settype(attr, 1);
+            salivo_sql_x_pthread_mutex_init(m, attr);
+            salivo_sql_x_pthread_mutexattr_destroy(attr);
+            salivo_sql_x_free(attr);
+            return;
+        }
+    }
+    salivo_sql_x_pthread_mutex_init(m, 0);
+}
+pub func salivo_sq_os_mutex_destroy(m: int) { salivo_sql_x_pthread_mutex_destroy(m); }
+pub func salivo_sq_os_mutex_enter(m: int) { salivo_sql_x_pthread_mutex_lock(m); }
+pub func salivo_sq_os_mutex_try(m: int) -> int {
+    if (salivo_sql_x_pthread_mutex_trylock(m) == 0) { return 1; }
+    return 0;
+}
+pub func salivo_sq_os_mutex_leave(m: int) { salivo_sql_x_pthread_mutex_unlock(m); }
+pub func salivo_sq_os_tid() -> int { return salivo_sql_x_pthread_self(); }
+
+pub func salivo_sq_os_open(path_ptr: int, flags: int, out_ro: int, out_inode: int) -> int {
+    // O_RDONLY=0, O_RDWR=2, O_CREAT=64, O_EXCL=128, O_CLOEXEC=524288
+    let mut oflags = 524288;
+    let mut ro = 0;
+    if ((flags & 1) != 0) {
+        oflags = oflags | 0;
+        ro = 1;
+    } else {
+        oflags = oflags | 2;
+    }
+    if ((flags & 4) != 0) { oflags = oflags | 64; }
+    if ((flags & 16) != 0) { oflags = oflags | 128; }
+    let mut mode = 420; // 0644
+    if ((flags & 8) != 0) { mode = 384; } // a temporary file is for this user only: 0600
+    let mut fd: int = salivo_sql_x_open(path_ptr, oflags, mode);
+    if (fd < 0 && (flags & 2) != 0 && (flags & 4) == 0) {
+        fd = salivo_sql_x_open(path_ptr, 524288, 420);
+        if (fd >= 0) { ro = 1; }
+    }
+    if (fd < 0) { return 0 - 1; }
+    if ((flags & 8) != 0) { salivo_sql_x_unlink(path_ptr); }
+    rtmemwritei32(out_ro, 0, ro);
+    rtmemwritei64(out_inode, 0, salivo_sql_inode_acquire(fd));
+    return fd;
+}
+
+pub func salivo_sq_os_temp_path(out_buf: int, cap: int) -> int {
+    let pid: int = salivo_sql_x_getpid();
+    let rnd = salivo_sql_x_malloc(8);
+    if (rnd == 0) { return 0 - 1; }
+    let ts = salivo_sql_buf;
+    salivo_sql_x_clock_gettime(0, ts);
+    // the thread is part of the name: two threads may ask within one tick of the clock
+    let seq = rtmemreadi64(ts, 8) ^ (pid << 16) ^ (salivo_sq_os_tid() >> 12);
+    salivo_sql_x_free(rnd);
+    let slots = salivo_sql_buf;
+    rtmemwritei64(slots, 0, pid);
+    rtmemwritei64(slots, 8, seq & 2147483647);
+    salivo_clibc_vsnprintf(out_buf, cap, rtstrtoptr("/tmp/salivo_sq_%lld_%lld.tmp"), slots);
+    return 0;
+}
+
+pub func salivo_sq_os_close(fd: int, inode_ptr: int) -> int {
+    if (fd < 0) { return 0; }
+    if (inode_ptr == 0) {
+        if (salivo_sql_x_close(fd) == 0) { return 0; }
+        return 0 - 1;
+    }
+    salivo_sql_spin_lock();
+    let n_ref = rtmemreadi64(inode_ptr, 24) - 1;
+    rtmemwritei64(inode_ptr, 24, n_ref);
+    let n_lock = rtmemreadi64(inode_ptr, 32);
+    if (n_lock > 0) {
+        // Defer close so POSIX fcntl locks held by other connections in this process survive!
+        let uf = salivo_sql_x_malloc(16);
+        if (uf != 0) {
+            rtmemwritei64(uf, 0, rtmemreadi64(inode_ptr, 56));
+            rtmemwritei64(uf, 8, fd);
+            rtmemwritei64(inode_ptr, 56, uf);
+        } else {
+            salivo_sql_x_close(fd);
+        }
+        salivo_sql_spin_unlock();
+        return 0;
+    }
+    salivo_sql_x_close(fd);
+    salivo_sql_flush_unused(inode_ptr);
+    if (n_ref <= 0) { salivo_sql_inode_drop(inode_ptr); }
+    salivo_sql_spin_unlock();
+    return 0;
+}
+
+pub func salivo_sq_os_read(fd: int, buf: int, amt: int, offset: int) -> int {
+    let mut got = 0;
+    while (got < amt) {
+        let r = salivo_sql_x_pread(fd, buf + got, amt - got, offset + got);
+        if (r < 0) {
+            let e = rtmemreadi32(salivo_sql_x_errno_location(), 0);
+            if (e == 4) { continue; } // EINTR
+            return 0 - 1;
+        }
+        if (r == 0) { break; }
+        got = got + r;
+    }
+    return got;
+}
+
+pub func salivo_sq_os_write(fd: int, buf: int, amt: int, offset: int) -> int {
+    let mut put = 0;
+    while (put < amt) {
+        let w = salivo_sql_x_pwrite(fd, buf + put, amt - put, offset + put);
+        if (w < 0) {
+            let e = rtmemreadi32(salivo_sql_x_errno_location(), 0);
+            if (e == 4) { continue; } // EINTR
+            return 0 - 1;
+        }
+        if (w == 0) { return 0 - 1; }
+        put = put + w;
+    }
+    return put;
+}
+
+pub func salivo_sq_os_truncate(fd: int, size: int) -> int {
+    if (salivo_sql_x_ftruncate(fd, size) == 0) { return 0; }
+    return 0 - 1;
+}
+
+pub func salivo_sq_os_sync(fd: int) -> int {
+    if (salivo_sql_x_fsync(fd) == 0) { return 0; }
+    return 0 - 1;
+}
+
+pub func salivo_sq_os_filesize(fd: int, out_sz: int) -> int {
+    let st = salivo_sql_buf;
+    if (salivo_sql_x_statx(fd, rtstrtoptr(""), 4096, 2047, st) != 0) { return 0 - 1; }
+    rtmemwritei64(out_sz, 0, rtmemreadi64(st, 40));
+    return 0;
+}
+
+// SQLite os_unix.c byte-range + intra-process inode lock protocol.
+// Updates *out_lock to the actual lock level held (even when returning SQLITE_BUSY after taking PENDING).
+pub func salivo_sq_os_lock(fd: int, inode_ptr: int, cur_lock: int, target: int, out_lock: int) -> int {
+    let PENDING = 1073741824;
+    let RESERVED = 1073741825;
+    let SHARED_FIRST = 1073741826;
+    let SHARED_SIZE = 510;
+
+    rtmemwritei32(out_lock, 0, cur_lock);
+    if (cur_lock >= target) { return 0; }
+    if (inode_ptr == 0) { return 15 | (1 << 8); }
+    salivo_sql_spin_lock();
+    let mut e_lock = rtmemreadi64(inode_ptr, 48);
+    let mut new_lock = cur_lock;
+
+    // Intra-process conflict check
+    if (cur_lock != e_lock && (e_lock >= 3 || target >= 2)) {
+        salivo_sql_spin_unlock();
+        return 5; // SQLITE_BUSY
+    }
+    if (cur_lock == 1 && e_lock != 1 && target >= 2) {
+        salivo_sql_spin_unlock();
+        return 5;
+    }
+
+    // Intra-process fast path for additional SHARED reader
+    if (cur_lock == 0 && e_lock >= 1 && target == 1 && e_lock < 3) {
+        rtmemwritei64(inode_ptr, 32, rtmemreadi64(inode_ptr, 32) + 1);
+        rtmemwritei64(inode_ptr, 40, rtmemreadi64(inode_ptr, 40) + 1);
+        rtmemwritei32(out_lock, 0, 1);
+        salivo_sql_spin_unlock();
+        return 0;
+    }
+
+    // NONE -> SHARED via OS fcntl
+    if (cur_lock == 0) {
+        // Test/acquire PENDING_BYTE (F_RDLCK = 0)
+        if (salivo_sql_fcntl_lock(fd, 0, PENDING, 1) != 0) {
+            salivo_sql_spin_unlock();
+            return 5;
+        }
+        // Acquire SHARED_FIRST..SHARED_SIZE (F_RDLCK = 0)
+        if (salivo_sql_fcntl_lock(fd, 0, SHARED_FIRST, SHARED_SIZE) != 0) {
+            salivo_sql_fcntl_lock(fd, 2, PENDING, 1);
+            salivo_sql_spin_unlock();
+            return 5;
+        }
+        // Release PENDING_BYTE
+        salivo_sql_fcntl_lock(fd, 2, PENDING, 1);
+        rtmemwritei64(inode_ptr, 32, rtmemreadi64(inode_ptr, 32) + 1);
+        rtmemwritei64(inode_ptr, 40, rtmemreadi64(inode_ptr, 40) + 1);
+        e_lock = 1;
+        new_lock = 1;
+        rtmemwritei64(inode_ptr, 48, 1);
+        rtmemwritei32(out_lock, 0, new_lock);
+        if (target == 1) {
+            salivo_sql_spin_unlock();
+            return 0;
+        }
+    }
+
+    if (target == 2) {
+        if (salivo_sql_fcntl_lock(fd, 1, RESERVED, 1) != 0) {
+            salivo_sql_spin_unlock();
+            return 5;
+        }
+        rtmemwritei64(inode_ptr, 48, 2);
+        rtmemwritei32(out_lock, 0, 2);
+        salivo_sql_spin_unlock();
+        return 0;
+    }
+
+    if (e_lock < 3) {
+        if (salivo_sql_fcntl_lock(fd, 1, PENDING, 1) != 0) {
+            salivo_sql_spin_unlock();
+            return 5;
+        }
+        e_lock = 3;
+        new_lock = 3;
+        rtmemwritei64(inode_ptr, 48, 3);
+        rtmemwritei32(out_lock, 0, new_lock);
+    }
+    if (target == 3) {
+        salivo_sql_spin_unlock();
+        return 0;
+    }
+
+    // If another connection in same process holds shared, cannot become EXCLUSIVE
+    if (rtmemreadi64(inode_ptr, 40) > 1) {
+        salivo_sql_spin_unlock();
+        return 5;
+    }
+    if (salivo_sql_fcntl_lock(fd, 1, SHARED_FIRST, SHARED_SIZE) != 0) {
+        salivo_sql_spin_unlock();
+        return 5;
+    }
+    rtmemwritei64(inode_ptr, 48, 4);
+    rtmemwritei32(out_lock, 0, 4);
+    salivo_sql_spin_unlock();
+    return 0;
+}
+
+pub func salivo_sq_os_unlock(fd: int, inode_ptr: int, cur_lock: int, target: int) -> int {
+    let PENDING = 1073741824;
+    let RESERVED = 1073741825;
+    let SHARED_FIRST = 1073741826;
+    let SHARED_SIZE = 510;
+
+    if (cur_lock <= target || inode_ptr == 0) { return 0; }
+    salivo_sql_spin_lock();
+    if (cur_lock >= 2) {
+        // Downgrade to SHARED first
+        if (cur_lock == 4) {
+            salivo_sql_fcntl_lock(fd, 0, SHARED_FIRST, SHARED_SIZE);
+        }
+        if (target == 1) {
+            salivo_sql_fcntl_lock(fd, 2, PENDING, 2); // PENDING + RESERVED
+            rtmemwritei64(inode_ptr, 48, 1);
+            salivo_sql_spin_unlock();
+            return 0;
+        }
+        rtmemwritei64(inode_ptr, 48, 1);
+    }
+    if (target == 0) {
+        let n_shared = rtmemreadi64(inode_ptr, 40) - 1;
+        rtmemwritei64(inode_ptr, 40, n_shared);
+        let n_lock = rtmemreadi64(inode_ptr, 32) - 1;
+        rtmemwritei64(inode_ptr, 32, n_lock);
+        if (n_lock <= 0) {
+            salivo_sql_fcntl_lock(fd, 2, PENDING, 2 + SHARED_SIZE);
+            rtmemwritei64(inode_ptr, 48, 0);
+            salivo_sql_flush_unused(inode_ptr);
+        } else if (cur_lock >= 2) {
+            salivo_sql_fcntl_lock(fd, 2, PENDING, 2);
+        }
+    }
+    salivo_sql_spin_unlock();
+    return 0;
+}
+
+pub func salivo_sq_os_check_reserved(fd: int, inode_ptr: int) -> int {
+    let RESERVED = 1073741825;
+    salivo_sql_spin_lock();
+    let e_lock = rtmemreadi64(inode_ptr, 48);
+    if (e_lock >= 2) {
+        salivo_sql_spin_unlock();
+        return 1;
+    }
+    let lt = salivo_sql_fcntl_getlk(fd, 1, RESERVED, 1);
+    salivo_sql_spin_unlock();
+    if (lt == 2 || lt < 0) { return 0; } // F_UNLCK = 2
+    return 1;
+}
+
+pub func salivo_sq_os_delete(path_ptr: int, sync_dir: int) -> int {
+    let _ = sync_dir;
+    if (salivo_sql_x_unlink(path_ptr) == 0) { return 0; }
+    let e = rtmemreadi32(salivo_sql_x_errno_location(), 0);
+    if (e == 2) { return 10 | (23 << 8); } // ENOENT -> SQLITE_IOERR_DELETE_NOENT
+    return 10 | (10 << 8);
+}
+
+pub func salivo_sq_os_access(path_ptr: int, flags: int) -> int {
+    // F_OK=0, R_OK=4, W_OK=2
+    let mut mode = 0;
+    if (flags == 1) { mode = 6; } // R_OK | W_OK
+    else if (flags == 2) { mode = 4; }
+    if (salivo_sql_x_faccessat(0 - 100, path_ptr, mode, 0) == 0) { return 1; }
+    return 0;
+}
+
+pub func salivo_sq_os_fullpath(z_name: int, n_out: int, z_out: int) -> int {
+    let rp = salivo_sql_x_realpath(z_name, 0);
+    if (rp != 0) {
+        let l = salivo_rtstr_len(rp);
+        let mut copy = l;
+        if (copy >= n_out) { copy = n_out - 1; }
+        rtmemcopy(rp, z_out, copy);
+        rtmemwritebyte(z_out, copy, 0);
+        salivo_sql_x_free(rp);
+        return 0;
+    }
+    if (rtmemreadbyte(z_name, 0) == 47) {
+        let l = salivo_rtstr_len(z_name);
+        let mut copy = l;
+        if (copy >= n_out) { copy = n_out - 1; }
+        rtmemcopy(z_name, z_out, copy);
+        rtmemwritebyte(z_out, copy, 0);
+        return 0;
+    }
+    let cwd = salivo_sql_x_malloc(n_out);
+    if (cwd == 0) { return 7; }
+    if (salivo_sql_x_getcwd(cwd, n_out) == 0) { salivo_sql_x_free(cwd); return 14; }
+    let cl = salivo_rtstr_len(cwd);
+    let zl = salivo_rtstr_len(z_name);
+    if (cl + 1 + zl >= n_out) { salivo_sql_x_free(cwd); return 14; }
+    rtmemcopy(cwd, z_out, cl);
+    rtmemwritebyte(z_out, cl, 47);
+    rtmemcopy(z_name, z_out + cl + 1, zl);
+    rtmemwritebyte(z_out, cl + 1 + zl, 0);
+    salivo_sql_x_free(cwd);
+    return 0;
+}
+
+pub func salivo_sq_os_randomness(n_byte: int, z_out: int) -> int {
+    let fd: int = salivo_sql_x_open(rtstrtoptr("/dev/urandom"), 524288, 0);
+    if (fd >= 0) {
+        let mut got = 0;
+        while (got < n_byte) {
+            let r = salivo_sql_x_pread(fd, z_out + got, n_byte - got, 0);
+            if (r <= 0) { break; }
+            got = got + r;
+        }
+        salivo_sql_x_close(fd);
+        return got;
+    }
+    return 0;
+}
+
+pub func salivo_sq_os_sleep(micros: int) -> int {
+    salivo_sql_x_usleep(micros);
+    return micros;
+}
+
+pub func salivo_sq_os_current_time_ms() -> int {
+    let ts = salivo_sql_buf;
+    salivo_sql_x_clock_gettime(0, ts);
+    let sec = rtmemreadi64(ts, 0);
+    let nsec = rtmemreadi64(ts, 8);
+    return sec * 1000 + nsec / 1000000 + 210866760000000;
+}
+
+// SHM OS primitives (Linux)
+pub func salivo_sq_os_shm_open(path_ptr: int) -> int {
+    let fd: int = salivo_sql_x_open(path_ptr, 2 | 64 | 524288, 420);
+    if (fd < 0) { return 0 - 1; }
+    // Deadman switch (UNIX_SHM_DMS = 128): if exclusive lock succeeds, truncate stale shm to 0
+    if (salivo_sql_fcntl_lock(fd, 1, 128, 1) == 0) {
+        salivo_sql_x_ftruncate(fd, 0);
+    }
+    salivo_sql_fcntl_lock(fd, 0, 128, 1);
+    return fd;
+}
+
+pub func salivo_sq_os_shm_lock(fd: int, offset: int, n: int, lock_op: int, excl: int) -> int {
+    let byte_off = 120 + offset; // UNIX_SHM_BASE
+    let mut ltype = 2; // F_UNLCK
+    if (lock_op != 0) {
+        if (excl != 0) { ltype = 1; } else { ltype = 0; }
+    }
+    if (salivo_sql_fcntl_lock(fd, ltype, byte_off, n) == 0) { return 0; }
+    return 5; // SQLITE_BUSY
+}
+
+pub func salivo_sq_os_shm_map(fd: int, offset: int, pgsz: int, out_map: int) -> int {
+    rtmemwritei64(out_map, 0, 0);
+    // PROT_READ|PROT_WRITE = 3, MAP_SHARED = 1
+    let addr = salivo_sql_x_mmap(0, pgsz, 3, 1, fd, offset);
+    if (addr == (0 - 1)) { return 0; }
+    return addr;
+}
+
+pub func salivo_sq_os_shm_unmap(addr: int, hm: int, pgsz: int) {
+    let _ = hm;
+    if (addr != 0) { salivo_sql_x_munmap(addr, pgsz); }
+}

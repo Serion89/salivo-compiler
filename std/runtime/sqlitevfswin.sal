@@ -1,0 +1,381 @@
+module runtime.sqlitevfswin;
+// SPDX-License-Identifier: Apache-2.0
+
+// Windows OS layer for std/runtime/sqlitevfs.sal (matches SQLite os_win.c locking & SHM semantics).
+// Byte-range locks: PENDING_BYTE = 0x40000000, RESERVED_BYTE = 0x40000001, SHARED_FIRST = 0x40000002, SHARED_SIZE = 510.
+// WIN_SHM_BASE = (22 + 8) * 4 = 120.
+
+extern "kernel32" func salivo_sqw_x_CreateFileW(path: int, access: u32, share: u32, sa: int, disp: u32, flags: u32, tmpl: int) -> int = "CreateFileW";
+extern "kernel32" func salivo_sqw_x_CloseHandle(h: int) -> i32 = "CloseHandle";
+extern "kernel32" func salivo_sqw_x_ReadFile(h: int, buf: int, n: u32, got: int, ov: int) -> i32 = "ReadFile";
+extern "kernel32" func salivo_sqw_x_WriteFile(h: int, buf: int, n: u32, put: int, ov: int) -> i32 = "WriteFile";
+extern "kernel32" func salivo_sqw_x_SetFilePointerEx(h: int, dist: int, newpos: int, method: u32) -> i32 = "SetFilePointerEx";
+extern "kernel32" func salivo_sqw_x_SetEndOfFile(h: int) -> i32 = "SetEndOfFile";
+extern "kernel32" func salivo_sqw_x_FlushFileBuffers(h: int) -> i32 = "FlushFileBuffers";
+extern "kernel32" func salivo_sqw_x_GetFileSizeEx(h: int, sz: int) -> i32 = "GetFileSizeEx";
+extern "kernel32" func salivo_sqw_x_LockFileEx(h: int, flags: u32, res: u32, lo: u32, hi: u32, ov: int) -> i32 = "LockFileEx";
+extern "kernel32" func salivo_sqw_x_UnlockFileEx(h: int, res: u32, lo: u32, hi: u32, ov: int) -> i32 = "UnlockFileEx";
+extern "kernel32" func salivo_sqw_x_DeleteFileW(path: int) -> i32 = "DeleteFileW";
+extern "kernel32" func salivo_sqw_x_GetFileAttributesW(path: int) -> u32 = "GetFileAttributesW";
+extern "kernel32" func salivo_sqw_x_GetFullPathNameW(path: int, n: u32, buf: int, part: int) -> u32 = "GetFullPathNameW";
+extern "kernel32" func salivo_sqw_x_MultiByteToWideChar(cp: u32, flags: u32, s: int, n: i32, w: int, cap: i32) -> i32 = "MultiByteToWideChar";
+extern "kernel32" func salivo_sqw_x_WideCharToMultiByte(cp: u32, flags: u32, w: int, n: i32, s: int, cap: i32, d: int, u: int) -> i32 = "WideCharToMultiByte";
+extern "kernel32" func salivo_sqw_x_GetTempPathW(n: u32, buf: int) -> u32 = "GetTempPathW";
+extern "kernel32" func salivo_sqw_x_GetTempFileNameW(dir: int, pfx: int, uniq: u32, out: int) -> u32 = "GetTempFileNameW";
+extern "kernel32" func salivo_sqw_x_GetLastError() -> u32 = "GetLastError";
+extern "kernel32" func salivo_sqw_x_Sleep(ms: u32) = "Sleep";
+extern "kernel32" func salivo_sqw_x_GetSystemTimeAsFileTime(ft: int) = "GetSystemTimeAsFileTime";
+extern "kernel32" func salivo_sqw_x_CreateFileMappingW(h: int, sa: int, prot: u32, hi: u32, lo: u32, name: int) -> int = "CreateFileMappingW";
+extern "kernel32" func salivo_sqw_x_MapViewOfFile(hm: int, access: u32, hi: u32, lo: u32, n: int) -> int = "MapViewOfFile";
+extern "kernel32" func salivo_sqw_x_UnmapViewOfFile(addr: int) -> i32 = "UnmapViewOfFile";
+extern "kernel32" func salivo_sqw_x_InitializeCriticalSection(cs: int) = "InitializeCriticalSection";
+extern "kernel32" func salivo_sqw_x_DeleteCriticalSection(cs: int) = "DeleteCriticalSection";
+extern "kernel32" func salivo_sqw_x_EnterCriticalSection(cs: int) = "EnterCriticalSection";
+extern "kernel32" func salivo_sqw_x_TryEnterCriticalSection(cs: int) -> i32 = "TryEnterCriticalSection";
+extern "kernel32" func salivo_sqw_x_LeaveCriticalSection(cs: int) = "LeaveCriticalSection";
+extern "kernel32" func salivo_sqw_x_GetCurrentThreadId() -> u32 = "GetCurrentThreadId";
+extern "bcrypt" func salivo_sqw_x_BCryptGenRandom(alg: int, buf: int, n: u32, flags: u32) -> i32 = "BCryptGenRandom";
+extern "c" func salivo_sqw_x_malloc(n: int) -> int = "malloc";
+extern "c" func salivo_sqw_x_calloc(c: int, s: int) -> int = "calloc";
+extern "c" func salivo_sqw_x_free(p: int) = "free";
+
+threadlocal let mut salivo_sqw_ov: [int; 4]; // 32 bytes for OVERLAPPED
+threadlocal let mut salivo_sqw_tmp: [int; 2];
+
+func salivo_sqw_utf8_to_w(s: int) -> int {
+    let n: int = salivo_sqw_x_MultiByteToWideChar(65001, 0, s, 0 - 1, 0, 0);
+    if (n <= 0) { return 0; }
+    let w = salivo_sqw_x_malloc(n * 2);
+    if (w == 0) { return 0; }
+    salivo_sqw_x_MultiByteToWideChar(65001, 0, s, 0 - 1, w, n);
+    return salivo_cfile_os_long(w);
+}
+
+func salivo_sqw_lock_range(h: int, offset: int, length: int, exclusive: int) -> int {
+    let ov = salivo_sqw_ov;
+    rtmemwritei64(ov, 0, 0);
+    rtmemwritei64(ov, 8, 0);
+    rtmemwritei64(ov, 16, offset); // Offset (low 32) + OffsetHigh (high 32)
+    rtmemwritei64(ov, 24, 0);
+    // LOCKFILE_FAIL_IMMEDIATELY = 1, LOCKFILE_EXCLUSIVE_LOCK = 2
+    let mut flags = 1;
+    if (exclusive != 0) { flags = 3; }
+    if (salivo_sqw_x_LockFileEx(h, flags, 0, length & 4294967295, 0, ov) != 0) { return 1; }
+    return 0;
+}
+
+func salivo_sqw_unlock_range(h: int, offset: int, length: int) -> int {
+    let ov = salivo_sqw_ov;
+    rtmemwritei64(ov, 0, 0);
+    rtmemwritei64(ov, 8, 0);
+    rtmemwritei64(ov, 16, offset);
+    rtmemwritei64(ov, 24, 0);
+    if (salivo_sqw_x_UnlockFileEx(h, 0, length & 4294967295, 0, ov) != 0) { return 1; }
+    return 0;
+}
+
+// Mutex OS primitives (Win32 CRITICAL_SECTION is recursive and 40 bytes on x64)
+pub func salivo_sq_os_mutex_size() -> int { return 40; }
+pub func salivo_sq_os_mutex_init(cs: int, recursive: int) {
+    let _ = recursive;
+    salivo_sqw_x_InitializeCriticalSection(cs);
+}
+pub func salivo_sq_os_mutex_destroy(cs: int) { salivo_sqw_x_DeleteCriticalSection(cs); }
+pub func salivo_sq_os_mutex_enter(cs: int) { salivo_sqw_x_EnterCriticalSection(cs); }
+pub func salivo_sq_os_mutex_try(cs: int) -> int {
+    if (salivo_sqw_x_TryEnterCriticalSection(cs) != 0) { return 1; }
+    return 0;
+}
+pub func salivo_sq_os_mutex_leave(cs: int) { salivo_sqw_x_LeaveCriticalSection(cs); }
+pub func salivo_sq_os_tid() -> int {
+    let t: int = salivo_sqw_x_GetCurrentThreadId();
+    return t & 4294967295;
+}
+
+pub func salivo_sq_os_open(path_ptr: int, flags: int, out_ro: int, out_inode: int) -> int {
+    rtmemwritei64(out_inode, 0, 0);
+    let w = salivo_sqw_utf8_to_w(path_ptr);
+    if (w == 0) { return 0 - 1; }
+    // GENERIC_READ=0x80000000, GENERIC_WRITE=0x40000000
+    let mut access = 2147483648;
+    if ((flags & 2) != 0) { access = 3221225472; } // READ | WRITE
+    // CREATE_NEW=1, OPEN_ALWAYS=4, OPEN_EXISTING=3
+    let mut disp = 3;
+    if ((flags & 16) != 0 && (flags & 4) != 0) { disp = 1; } // EXCLUSIVE | CREATE
+    else if ((flags & 4) != 0) { disp = 4; } // CREATE
+    // DELETEONCLOSE: a temporary file, which salivo_sq_os_temp_path has created already to keep its name. CREATE_ALWAYS=2
+    if ((flags & 8) != 0 && (flags & 4) != 0) { disp = 2; }
+    // FILE_ATTRIBUTE_NORMAL=128, FILE_ATTRIBUTE_TEMPORARY=256, FILE_FLAG_DELETE_ON_CLOSE=0x04000000
+    let mut attr = 128;
+    if ((flags & 8) != 0) { attr = 256 | 67108864; }
+    // FILE_SHARE_READ | FILE_SHARE_WRITE = 3
+    let mut h = salivo_sqw_x_CreateFileW(w, access, 3, 0, disp, attr, 0);
+    let mut ro = 0;
+    if ((flags & 1) != 0) { ro = 1; }
+    if (h == (0 - 1) && (flags & 2) != 0 && (flags & 4) == 0) {
+        // Retry read-only when caller allowed fallback
+        h = salivo_sqw_x_CreateFileW(w, 2147483648, 3, 0, 3, attr, 0);
+        if (h != (0 - 1)) { ro = 1; }
+    }
+    if (h == (0 - 1) && (flags & 8) != 0) { salivo_sqw_x_DeleteFileW(w); }
+    salivo_sqw_x_free(w);
+    rtmemwritei32(out_ro, 0, ro);
+    return h;
+}
+
+pub func salivo_sq_os_temp_path(out_buf: int, cap: int) -> int {
+    let wdir = salivo_sqw_x_malloc(522);
+    let wf = salivo_sqw_x_malloc(522);
+    if (wdir == 0 || wf == 0) {
+        if (wdir != 0) { salivo_sqw_x_free(wdir); }
+        if (wf != 0) { salivo_sqw_x_free(wf); }
+        return 0 - 1;
+    }
+    let dw: int = salivo_sqw_x_GetTempPathW(260, wdir);
+    if (dw <= 0 || dw > 260) {
+        salivo_sqw_x_free(wdir); salivo_sqw_x_free(wf);
+        return 0 - 1;
+    }
+    let pfx = salivo_sqw_utf8_to_w(rtstrtoptr("sq"));
+    let u: int = salivo_sqw_x_GetTempFileNameW(wdir, pfx, 0, wf);
+    if (pfx != 0) { salivo_sqw_x_free(pfx); }
+    salivo_sqw_x_free(wdir);
+    if (u == 0) { salivo_sqw_x_free(wf); return 0 - 1; }
+    let r: int = salivo_sqw_x_WideCharToMultiByte(65001, 0, wf, 0 - 1, out_buf, cap, 0, 0);
+    salivo_sqw_x_free(wf);
+    if (r <= 0) { return 0 - 1; }
+    return 0;
+}
+
+pub func salivo_sq_os_close(h: int, inode_ptr: int) -> int {
+    let _ = inode_ptr;
+    if (h == (0 - 1) || h == 0) { return 0; }
+    if (salivo_sqw_x_CloseHandle(h) != 0) { return 0; }
+    return 0 - 1;
+}
+
+pub func salivo_sq_os_read(h: int, buf: int, amt: int, offset: int) -> int {
+    let np = salivo_sqw_tmp;
+    if (salivo_sqw_x_SetFilePointerEx(h, offset, np, 0) == 0) { return 0 - 1; }
+    rtmemwritei32(np, 8, 0);
+    if (salivo_sqw_x_ReadFile(h, buf, amt, np + 8, 0) == 0) { return 0 - 1; }
+    return rtmemreadi32(np, 8) & 4294967295;
+}
+
+pub func salivo_sq_os_write(h: int, buf: int, amt: int, offset: int) -> int {
+    let np = salivo_sqw_tmp;
+    if (salivo_sqw_x_SetFilePointerEx(h, offset, np, 0) == 0) { return 0 - 1; }
+    let mut rem = amt;
+    let mut cur = buf;
+    while (rem > 0) {
+        rtmemwritei32(np, 8, 0);
+        if (salivo_sqw_x_WriteFile(h, cur, rem, np + 8, 0) == 0) { return 0 - 1; }
+        let put = rtmemreadi32(np, 8) & 4294967295;
+        if (put == 0) { return 0 - 1; }
+        cur = cur + put;
+        rem = rem - put;
+    }
+    return amt;
+}
+
+pub func salivo_sq_os_truncate(h: int, size: int) -> int {
+    let np = salivo_sqw_tmp;
+    if (salivo_sqw_x_SetFilePointerEx(h, size, np, 0) == 0) { return 0 - 1; }
+    if (salivo_sqw_x_SetEndOfFile(h) == 0) { return 0 - 1; }
+    return 0;
+}
+
+pub func salivo_sq_os_sync(h: int) -> int {
+    if (salivo_sqw_x_FlushFileBuffers(h) != 0) { return 0; }
+    return 0 - 1;
+}
+
+pub func salivo_sq_os_filesize(h: int, out_sz: int) -> int {
+    if (salivo_sqw_x_GetFileSizeEx(h, out_sz) != 0) { return 0; }
+    return 0 - 1;
+}
+
+// SQLite os_win.c byte-range lock protocol.
+// Updates *out_lock to the actual lock level held (even when returning SQLITE_BUSY after taking PENDING).
+// Returns 0 (SQLITE_OK), 5 (SQLITE_BUSY), or 3850 (SQLITE_IOERR_LOCK).
+pub func salivo_sq_os_lock(h: int, inode_ptr: int, cur_lock: int, target: int, out_lock: int) -> int {
+    let _ = inode_ptr;
+    let PENDING = 1073741824;
+    let RESERVED = 1073741825;
+    let SHARED_FIRST = 1073741826;
+    let SHARED_SIZE = 510;
+
+    rtmemwritei32(out_lock, 0, cur_lock);
+    if (cur_lock >= target) { return 0; }
+    let mut new_lock = cur_lock;
+
+    // NONE -> SHARED
+    if (cur_lock == 0) {
+        if (salivo_sqw_lock_range(h, PENDING, 1, 1) == 0) { return 5; }
+        let ok = salivo_sqw_lock_range(h, SHARED_FIRST, SHARED_SIZE, 0);
+        salivo_sqw_unlock_range(h, PENDING, 1);
+        if (ok == 0) { return 5; }
+        new_lock = 1;
+        rtmemwritei32(out_lock, 0, new_lock);
+        if (target == 1) { return 0; }
+    }
+
+    // Acquire RESERVED
+    if (target == 2) {
+        if (salivo_sqw_lock_range(h, RESERVED, 1, 1) == 0) { return 5; }
+        rtmemwritei32(out_lock, 0, 2);
+        return 0;
+    }
+
+    // Acquire PENDING (for target PENDING or EXCLUSIVE)
+    if (new_lock < 3) {
+        if (salivo_sqw_lock_range(h, PENDING, 1, 1) == 0) { return 5; }
+        new_lock = 3;
+        rtmemwritei32(out_lock, 0, new_lock);
+    }
+    if (target == 3) { return 0; }
+
+    // PENDING -> EXCLUSIVE: Win32 requires unlocking SHARED first before exclusive lock
+    salivo_sqw_unlock_range(h, SHARED_FIRST, SHARED_SIZE);
+    if (salivo_sqw_lock_range(h, SHARED_FIRST, SHARED_SIZE, 1) == 0) {
+        // Restore shared lock so connection stays safely at PENDING
+        salivo_sqw_lock_range(h, SHARED_FIRST, SHARED_SIZE, 0);
+        return 5;
+    }
+    rtmemwritei32(out_lock, 0, 4);
+    return 0;
+}
+
+pub func salivo_sq_os_unlock(h: int, inode_ptr: int, cur_lock: int, target: int) -> int {
+    let _ = inode_ptr;
+    let PENDING = 1073741824;
+    let RESERVED = 1073741825;
+    let SHARED_FIRST = 1073741826;
+    let SHARED_SIZE = 510;
+
+    if (cur_lock <= target) { return 0; }
+    if (cur_lock == 4) {
+        salivo_sqw_unlock_range(h, SHARED_FIRST, SHARED_SIZE);
+        if (target == 1) {
+            salivo_sqw_lock_range(h, SHARED_FIRST, SHARED_SIZE, 0);
+        }
+    }
+    if (target == 0 && cur_lock >= 1 && cur_lock < 4) {
+        salivo_sqw_unlock_range(h, SHARED_FIRST, SHARED_SIZE);
+    }
+    if (cur_lock >= 3) {
+        salivo_sqw_unlock_range(h, PENDING, 1);
+    }
+    if (cur_lock >= 2) {
+        salivo_sqw_unlock_range(h, RESERVED, 1);
+    }
+    return 0;
+}
+
+pub func salivo_sq_os_check_reserved(h: int, inode_ptr: int) -> int {
+    let _ = inode_ptr;
+    let RESERVED = 1073741825;
+    if (salivo_sqw_lock_range(h, RESERVED, 1, 1) != 0) {
+        salivo_sqw_unlock_range(h, RESERVED, 1);
+        return 0;
+    }
+    return 1;
+}
+
+pub func salivo_sq_os_delete(path_ptr: int, sync_dir: int) -> int {
+    let _ = sync_dir;
+    let w = salivo_sqw_utf8_to_w(path_ptr);
+    if (w == 0) { return 10 | (10 << 8); }
+    let ok = salivo_sqw_x_DeleteFileW(w);
+    let err: int = salivo_sqw_x_GetLastError();
+    salivo_sqw_x_free(w);
+    if (ok != 0) { return 0; }
+    // ERROR_FILE_NOT_FOUND = 2, ERROR_PATH_NOT_FOUND = 3
+    if (err == 2 || err == 3) { return 10 | (23 << 8); } // SQLITE_IOERR_DELETE_NOENT
+    return 10 | (10 << 8); // SQLITE_IOERR_DELETE
+}
+
+pub func salivo_sq_os_access(path_ptr: int, flags: int) -> int {
+    let w = salivo_sqw_utf8_to_w(path_ptr);
+    if (w == 0) { return 0; }
+    let attr: int = salivo_sqw_x_GetFileAttributesW(w);
+    salivo_sqw_x_free(w);
+    if (attr == 4294967295) { return 0; }
+    if (flags == 1 && (attr & 1) != 0) { return 0; } // READONLY attribute
+    return 1;
+}
+
+pub func salivo_sq_os_fullpath(z_name: int, n_out: int, z_out: int) -> int {
+    let w = salivo_sqw_utf8_to_w(z_name);
+    if (w == 0) { return 14; }
+    let need: int = salivo_sqw_x_GetFullPathNameW(w, 0, 0, 0);
+    if (need <= 0) { salivo_sqw_x_free(w); return 14; }
+    let full = salivo_sqw_x_malloc((need + 2) * 2);
+    if (full == 0) { salivo_sqw_x_free(w); return 7; }
+    salivo_sqw_x_GetFullPathNameW(w, need + 1, full, 0);
+    salivo_sqw_x_free(w);
+    let r: int = salivo_sqw_x_WideCharToMultiByte(65001, 0, full, 0 - 1, z_out, n_out, 0, 0);
+    salivo_sqw_x_free(full);
+    if (r <= 0) { return 14; }
+    return 0;
+}
+
+pub func salivo_sq_os_randomness(n_byte: int, z_out: int) -> int {
+    // BCRYPT_USE_SYSTEM_PREFERRED_RNG = 2
+    if (salivo_sqw_x_BCryptGenRandom(0, z_out, n_byte, 2) == 0) { return n_byte; }
+    return 0;
+}
+
+pub func salivo_sq_os_sleep(micros: int) -> int {
+    let mut ms = micros / 1000;
+    if (ms <= 0 && micros > 0) { ms = 1; }
+    salivo_sqw_x_Sleep(ms);
+    return ms * 1000;
+}
+
+pub func salivo_sq_os_current_time_ms() -> int {
+    let ft = salivo_sqw_tmp;
+    salivo_sqw_x_GetSystemTimeAsFileTime(ft);
+    let ticks = rtmemreadi64(ft, 0);
+    let unix_ms = (ticks - 116444736000000000) / 10000;
+    return unix_ms + 210866760000000;
+}
+
+// SHM OS primitives (Windows)
+pub func salivo_sq_os_shm_open(path_ptr: int) -> int {
+    let w = salivo_sqw_utf8_to_w(path_ptr);
+    if (w == 0) { return 0 - 1; }
+    // GENERIC_READ|WRITE, SHARE_READ|WRITE, OPEN_ALWAYS, NORMAL
+    let h = salivo_sqw_x_CreateFileW(w, 3221225472, 3, 0, 4, 128, 0);
+    salivo_sqw_x_free(w);
+    return h;
+}
+
+pub func salivo_sq_os_shm_lock(h: int, offset: int, n: int, lock_op: int, excl: int) -> int {
+    let byte_off = 120 + offset; // WIN_SHM_BASE
+    if (lock_op != 0) {
+        if (salivo_sqw_lock_range(h, byte_off, n, excl) != 0) { return 0; }
+        return 5; // SQLITE_BUSY
+    }
+    salivo_sqw_unlock_range(h, byte_off, n);
+    return 0;
+}
+
+pub func salivo_sq_os_shm_map(h: int, offset: int, pgsz: int, out_map: int) -> int {
+    // Ensure file is large enough (caller extended it)
+    let total = offset + pgsz;
+    // PAGE_READWRITE = 4
+    let hm = salivo_sqw_x_CreateFileMappingW(h, 0, 4, (total >> 32) & 4294967295, total & 4294967295, 0);
+    if (hm == 0) { return 0; }
+    // FILE_MAP_WRITE = 2 (includes read)
+    let addr = salivo_sqw_x_MapViewOfFile(hm, 2, (offset >> 32) & 4294967295, offset & 4294967295, pgsz);
+    if (addr == 0) { salivo_sqw_x_CloseHandle(hm); return 0; }
+    rtmemwritei64(out_map, 0, hm);
+    return addr;
+}
+
+pub func salivo_sq_os_shm_unmap(addr: int, hm: int, pgsz: int) {
+    let _ = pgsz;
+    if (addr != 0) { salivo_sqw_x_UnmapViewOfFile(addr); }
+    if (hm != 0) { salivo_sqw_x_CloseHandle(hm); }
+}

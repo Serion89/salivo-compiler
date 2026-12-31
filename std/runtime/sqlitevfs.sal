@@ -1,0 +1,760 @@
+module runtime.sqlitevfs;
+// SPDX-License-Identifier: Apache-2.0
+
+// Pure-Salivo SQLite VFS (v2, WAL shared memory) and APPDEF mutex layer
+// for -DSQLITE_OS_OTHER=1 -DSQLITE_MUTEX_APPDEF=1.
+// Exports: salivo_sqlitevfs_vfs(), salivo_sqlitevfs_mutex_methods(),
+//          salivo_sqlitevfs_noop_mutex_methods(), sqlite3_os_init(), sqlite3_os_end(),
+//          sqlite3DefaultMutex(), sqlite3NoopMutex().
+//
+// SalivoSqFile layout (128 bytes):
+//   +0  pMethods (ptr)
+//   +8  os_handle (i64)
+//   +16 lock_type (i32)
+//   +20 open_flags (i32)
+//   +24 delete_on_close (i32)
+//   +28 is_ro (i32)
+//   +32 path_ptr (ptr)
+//   +40 shm_ptr (ptr)
+//   +48 inode_ptr (ptr)
+//   +56 excl_shm_mask (i32)
+//   +60 shared_shm_mask (i32)
+//   +64 last_err (i32)
+//
+// SalivoShmNode layout (88 bytes + region arrays):
+//   +0  next (ptr)
+//   +8  path_ptr (ptr)
+//   +16 os_handle (i64)
+//   +24 n_ref (i32)
+//   +28 n_region (i32)
+//   +32 regions (ptr -> array of i64 mapped addresses)
+//   +40 hmaps (ptr -> array of i64 mapping handles for Windows)
+//   +48 pgsz (i32)
+//   +52 cap_region (i32)
+//   +56..+87 a_lock[8] (i32 each: 0=unlocked, >0=shared count, -1=exclusive)
+
+extern "c" func salivo_sq_x_calloc(c: int, s: int) -> int = "calloc";
+extern "c" func salivo_sq_x_realloc(p: int, n: int) -> int = "realloc";
+extern "c" func salivo_sq_x_free(p: int) = "free";
+extern "c" func salivo_sq_x_vfs_register(vfs: int, make_dflt: i32) -> i32 = "sqlite3_vfs_register";
+
+// Shared global state
+shared let mut salivo_sq_init_spin: [int; 1];
+shared let mut salivo_sq_vfs_ptr: [int; 1];
+shared let mut salivo_sq_io_ptr: [int; 1];
+shared let mut salivo_sq_mutex_methods_ptr: [int; 1];
+shared let mut salivo_sq_noop_methods_ptr: [int; 1];
+shared let mut salivo_sq_static_mutex_init: [int; 1];
+shared let mut salivo_sq_static_mutexes: [int; 16]; // ids 0..15 (SQLite uses 2..13)
+shared let mut salivo_sq_shm_head: [int; 1];
+shared let mut salivo_sq_shm_spin: [int; 1];
+shared let mut salivo_sq_barrier_cell: [int; 1];
+
+// -----------------------------------------------------------------------------
+// Mutex implementation (recursive CRITICAL_SECTION / PTHREAD_MUTEX_RECURSIVE)
+// SalivoMutex header: +0 owner_tid (i64), +8 n_ref (i32), +12 id (i32), +16 os_mutex[...]
+// -----------------------------------------------------------------------------
+
+func salivo_sq_mutex_alloc_obj(id: int) -> int {
+    let os_sz = salivo_sq_os_mutex_size();
+    let m = salivo_sq_x_calloc(1, 16 + os_sz);
+    if (m == 0) { return 0; }
+    rtmemwritei32(m, 12, id);
+    salivo_sq_os_mutex_init(m + 16, 1);
+    return m;
+}
+
+func salivo_sq_ensure_static_mutexes() {
+    let init_cell = salivo_sq_static_mutex_init;
+    if (atomicLoad(init_cell) == 1) { return; }
+    let sp = salivo_sq_init_spin;
+    while (atomicXchg(sp, 1) != 0) {}
+    if (atomicLoad(init_cell) == 0) {
+        let mut i = 2;
+        while (i <= 15) {
+            let m = salivo_sq_mutex_alloc_obj(i);
+            rtmemwritei64(salivo_sq_static_mutexes, i * 8, m);
+            i = i + 1;
+        }
+        atomicStore(init_cell, 1);
+    }
+    atomicStore(sp, 0);
+}
+
+func salivo_sq_m_init() -> int {
+    salivo_sq_ensure_static_mutexes();
+    return 0;
+}
+
+func salivo_sq_m_end() -> int {
+    return 0;
+}
+
+func salivo_sq_m_alloc(id_in: int) -> int {
+    let id = (id_in << 32) >> 32;
+    if (id == 0 || id == 1) {
+        return salivo_sq_mutex_alloc_obj(id);
+    }
+    if (id >= 2 && id <= 15) {
+        salivo_sq_ensure_static_mutexes();
+        return rtmemreadi64(salivo_sq_static_mutexes, id * 8);
+    }
+    return 0;
+}
+
+func salivo_sq_m_free(m: int) {
+    if (m == 0) { return; }
+    let id = rtmemreadi32(m, 12);
+    if (id == 0 || id == 1) {
+        salivo_sq_os_mutex_destroy(m + 16);
+        salivo_sq_x_free(m);
+    }
+}
+
+func salivo_sq_m_enter(m: int) {
+    if (m == 0) { return; }
+    salivo_sq_os_mutex_enter(m + 16);
+    rtmemwritei64(m, 0, salivo_sq_os_tid());
+    rtmemwritei32(m, 8, rtmemreadi32(m, 8) + 1);
+}
+
+func salivo_sq_m_try(m: int) -> int {
+    if (m == 0) { return 0; }
+    if (salivo_sq_os_mutex_try(m + 16) != 0) {
+        rtmemwritei64(m, 0, salivo_sq_os_tid());
+        rtmemwritei32(m, 8, rtmemreadi32(m, 8) + 1);
+        return 0; // SQLITE_OK
+    }
+    return 5; // SQLITE_BUSY
+}
+
+func salivo_sq_m_leave(m: int) {
+    if (m == 0) { return; }
+    let n = rtmemreadi32(m, 8) - 1;
+    rtmemwritei32(m, 8, n);
+    if (n <= 0) {
+        rtmemwritei32(m, 8, 0);
+        rtmemwritei64(m, 0, 0);
+    }
+    salivo_sq_os_mutex_leave(m + 16);
+}
+
+func salivo_sq_m_held(m: int) -> int {
+    if (m == 0) { return 1; }
+    if (rtmemreadi32(m, 8) > 0 && rtmemreadi64(m, 0) == salivo_sq_os_tid()) { return 1; }
+    return 0;
+}
+
+func salivo_sq_m_notheld(m: int) -> int {
+    if (m == 0) { return 1; }
+    if (rtmemreadi32(m, 8) > 0 && rtmemreadi64(m, 0) == salivo_sq_os_tid()) { return 0; }
+    return 1;
+}
+
+func salivo_sq_noop_ok() -> int { return 0; }
+func salivo_sq_noop_alloc(id: int) -> int { let _ = id; return 0; }
+func salivo_sq_noop_void(m: int) { let _ = m; }
+func salivo_sq_noop_held(m: int) -> int { let _ = m; return 1; }
+
+pub func salivo_sqlitevfs_mutex_methods() -> int {
+    let cur = atomicLoad(salivo_sq_mutex_methods_ptr);
+    if (cur != 0) { return cur; }
+    salivo_sq_ensure_static_mutexes();
+    let t = salivo_sq_x_calloc(1, 72);
+    if (t == 0) { return 0; }
+    rtmemwritei64(t, 0, fnaddr_salivo_sq_m_init());
+    rtmemwritei64(t, 8, fnaddr_salivo_sq_m_end());
+    rtmemwritei64(t, 16, fnaddr_salivo_sq_m_alloc());
+    rtmemwritei64(t, 24, fnaddr_salivo_sq_m_free());
+    rtmemwritei64(t, 32, fnaddr_salivo_sq_m_enter());
+    rtmemwritei64(t, 40, fnaddr_salivo_sq_m_try());
+    rtmemwritei64(t, 48, fnaddr_salivo_sq_m_leave());
+    rtmemwritei64(t, 56, fnaddr_salivo_sq_m_held());
+    rtmemwritei64(t, 64, fnaddr_salivo_sq_m_notheld());
+    let prev = atomicCas(salivo_sq_mutex_methods_ptr, 0, t);
+    if (prev != 0) { salivo_sq_x_free(t); return prev; }
+    return t;
+}
+
+pub func salivo_sqlitevfs_noop_mutex_methods() -> int {
+    let cur = atomicLoad(salivo_sq_noop_methods_ptr);
+    if (cur != 0) { return cur; }
+    let t = salivo_sq_x_calloc(1, 72);
+    if (t == 0) { return 0; }
+    rtmemwritei64(t, 0, fnaddr_salivo_sq_noop_ok());
+    rtmemwritei64(t, 8, fnaddr_salivo_sq_noop_ok());
+    rtmemwritei64(t, 16, fnaddr_salivo_sq_noop_alloc());
+    rtmemwritei64(t, 24, fnaddr_salivo_sq_noop_void());
+    rtmemwritei64(t, 32, fnaddr_salivo_sq_noop_void());
+    rtmemwritei64(t, 40, fnaddr_salivo_sq_noop_ok());
+    rtmemwritei64(t, 48, fnaddr_salivo_sq_noop_void());
+    rtmemwritei64(t, 56, fnaddr_salivo_sq_noop_held());
+    rtmemwritei64(t, 64, fnaddr_salivo_sq_noop_held());
+    let prev = atomicCas(salivo_sq_noop_methods_ptr, 0, t);
+    if (prev != 0) { salivo_sq_x_free(t); return prev; }
+    return t;
+}
+
+// -----------------------------------------------------------------------------
+// SHM helpers (WAL shared memory)
+// -----------------------------------------------------------------------------
+
+func salivo_sq_shm_lock_list() {
+    let sp = salivo_sq_shm_spin;
+    while (atomicXchg(sp, 1) != 0) {}
+}
+func salivo_sq_shm_unlock_list() {
+    atomicStore(salivo_sq_shm_spin, 0);
+}
+
+func salivo_sq_shm_acquire(file: int) -> int {
+    let existing = rtmemreadi64(file, 40);
+    if (existing != 0) { return 0; }
+    let path = rtmemreadi64(file, 32);
+    if (path == 0) { return 10 | (18 << 8); } // SQLITE_IOERR_SHMOPEN
+    let plen = salivo_rtstr_len(path);
+    let spath = salivo_sq_x_calloc(1, plen + 5);
+    if (spath == 0) { return 7; }
+    rtmemcopy(path, spath, plen);
+    rtmemwritebyte(spath, plen, 45);     // '-'
+    rtmemwritebyte(spath, plen + 1, 115); // 's'
+    rtmemwritebyte(spath, plen + 2, 104); // 'h'
+    rtmemwritebyte(spath, plen + 3, 109); // 'm'
+    rtmemwritebyte(spath, plen + 4, 0);
+
+    salivo_sq_shm_lock_list();
+    let mut node = rtmemreadi64(salivo_sq_shm_head, 0);
+    while (node != 0) {
+        if (salivo_clibc_strcmp(rtmemreadi64(node, 8), spath) == 0) {
+            rtmemwritei32(node, 24, rtmemreadi32(node, 24) + 1);
+            rtmemwritei64(file, 40, node);
+            salivo_sq_shm_unlock_list();
+            salivo_sq_x_free(spath);
+            return 0;
+        }
+        node = rtmemreadi64(node, 0);
+    }
+    let h = salivo_sq_os_shm_open(spath);
+    if (h == (0 - 1)) {
+        salivo_sq_shm_unlock_list();
+        salivo_sq_x_free(spath);
+        return 10 | (18 << 8); // SQLITE_IOERR_SHMOPEN
+    }
+    node = salivo_sq_x_calloc(1, 96);
+    if (node == 0) {
+        salivo_sq_os_close(h, 0);
+        salivo_sq_shm_unlock_list();
+        salivo_sq_x_free(spath);
+        return 7;
+    }
+    rtmemwritei64(node, 8, spath);
+    rtmemwritei64(node, 16, h);
+    rtmemwritei32(node, 24, 1);
+    rtmemwritei64(node, 0, rtmemreadi64(salivo_sq_shm_head, 0));
+    rtmemwritei64(salivo_sq_shm_head, 0, node);
+    rtmemwritei64(file, 40, node);
+    salivo_sq_shm_unlock_list();
+    return 0;
+}
+
+func salivo_sq_io_shm_map(file: int, i_pg_in: int, pgsz_in: int, b_extend_in: int, pp: int) -> int {
+    let i_pg = (i_pg_in << 32) >> 32;
+    let pgsz = (pgsz_in << 32) >> 32;
+    let b_extend = (b_extend_in << 32) >> 32;
+    rtmemwritei64(pp, 0, 0);
+    if (rtmemreadi64(file, 40) == 0) {
+        let rc = salivo_sq_shm_acquire(file);
+        if (rc != 0) { return rc; }
+    }
+    let node = rtmemreadi64(file, 40);
+    salivo_sq_shm_lock_list();
+    let n_reg = rtmemreadi32(node, 28);
+    if (i_pg < n_reg) {
+        let regs = rtmemreadi64(node, 32);
+        let addr = rtmemreadi64(regs, i_pg * 8);
+        if (addr != 0) {
+            rtmemwritei64(pp, 0, addr);
+            salivo_sq_shm_unlock_list();
+            return 0;
+        }
+    }
+    let h = rtmemreadi64(node, 16);
+    let sz_box = salivo_sq_x_calloc(1, 8);
+    if (sz_box == 0) { salivo_sq_shm_unlock_list(); return 7; }
+    if (salivo_sq_os_filesize(h, sz_box) != 0) {
+        salivo_sq_x_free(sz_box);
+        salivo_sq_shm_unlock_list();
+        return 10 | (19 << 8); // SQLITE_IOERR_SHMSIZE
+    }
+    let cur_sz = rtmemreadi64(sz_box, 0);
+    let req_sz = (i_pg + 1) * pgsz;
+    if (cur_sz < req_sz) {
+        if (b_extend == 0) {
+            salivo_sq_x_free(sz_box);
+            salivo_sq_shm_unlock_list();
+            return 0;
+        }
+        // Write a zero byte at the end to materialize backing storage
+        rtmemwritebyte(sz_box, 0, 0);
+        if (salivo_sq_os_write(h, sz_box, 1, req_sz - 1) != 1) {
+            salivo_sq_x_free(sz_box);
+            salivo_sq_shm_unlock_list();
+            return 10 | (19 << 8);
+        }
+    }
+    let mut cap = rtmemreadi32(node, 52);
+    if (i_pg >= cap) {
+        let mut ncap = cap * 2;
+        if (ncap < 8) { ncap = 8; }
+        while (ncap <= i_pg) { ncap = ncap * 2; }
+        let nr = salivo_sq_x_realloc(rtmemreadi64(node, 32), ncap * 8);
+        let nh = salivo_sq_x_realloc(rtmemreadi64(node, 40), ncap * 8);
+        if (nr == 0 || nh == 0) {
+            salivo_sq_x_free(sz_box);
+            salivo_sq_shm_unlock_list();
+            return 7;
+        }
+        let mut k = cap;
+        while (k < ncap) {
+            rtmemwritei64(nr, k * 8, 0);
+            rtmemwritei64(nh, k * 8, 0);
+            k = k + 1;
+        }
+        rtmemwritei64(node, 32, nr);
+        rtmemwritei64(node, 40, nh);
+        rtmemwritei32(node, 52, ncap);
+    }
+    rtmemwritei32(node, 48, pgsz);
+    let addr = salivo_sq_os_shm_map(h, i_pg * pgsz, pgsz, sz_box);
+    let hm = rtmemreadi64(sz_box, 0);
+    salivo_sq_x_free(sz_box);
+    if (addr == 0) {
+        salivo_sq_shm_unlock_list();
+        return 10 | (21 << 8); // SQLITE_IOERR_SHMMAP
+    }
+    rtmemwritei64(rtmemreadi64(node, 32), i_pg * 8, addr);
+    rtmemwritei64(rtmemreadi64(node, 40), i_pg * 8, hm);
+    if (i_pg + 1 > n_reg) { rtmemwritei32(node, 28, i_pg + 1); }
+    rtmemwritei64(pp, 0, addr);
+    salivo_sq_shm_unlock_list();
+    return 0;
+}
+
+func salivo_sq_io_shm_lock(file: int, off_in: int, n_in: int, flags_in: int) -> int {
+    let off = (off_in << 32) >> 32;
+    let n = (n_in << 32) >> 32;
+    let flags = (flags_in << 32) >> 32;
+    let node = rtmemreadi64(file, 40);
+    if (node == 0) { return 10 | (20 << 8); }
+    let is_lock = flags & 2;   // SQLITE_SHM_LOCK
+    let is_excl = flags & 8;   // SQLITE_SHM_EXCLUSIVE
+    let mask = ((1 << n) - 1) << off;
+    let h = rtmemreadi64(node, 16);
+
+    salivo_sq_shm_lock_list();
+    let mut excl_mask = rtmemreadi32(file, 56);
+    let mut sh_mask = rtmemreadi32(file, 60);
+    let mut i = off;
+    if (is_lock != 0) {
+        // Check intra-process conflicts first
+        while (i < off + n) {
+            let st = rtmemreadi32(node, 56 + i * 4);
+            if (is_excl != 0 && st != 0) {
+                salivo_sq_shm_unlock_list();
+                return 5; // SQLITE_BUSY
+            }
+            if (is_excl == 0 && st < 0) {
+                salivo_sq_shm_unlock_list();
+                return 5;
+            }
+            i = i + 1;
+        }
+        // Acquire OS lock if needed (for excl, or for shared when count == 0)
+        if (is_excl != 0) {
+            let rc = salivo_sq_os_shm_lock(h, off, n, 1, 1);
+            if (rc != 0) { salivo_sq_shm_unlock_list(); return rc; }
+            i = off;
+            while (i < off + n) { rtmemwritei32(node, 56 + i * 4, 0 - 1); i = i + 1; }
+            rtmemwritei32(file, 56, excl_mask | mask);
+        } else {
+            i = off;
+            while (i < off + n) {
+                if (rtmemreadi32(node, 56 + i * 4) == 0) {
+                    let rc = salivo_sq_os_shm_lock(h, i, 1, 1, 0);
+                    if (rc != 0) {
+                        // Rollback slots we locked in this call
+                        let mut j = off;
+                        while (j < i) {
+                            let stj = rtmemreadi32(node, 56 + j * 4) - 1;
+                            rtmemwritei32(node, 56 + j * 4, stj);
+                            if (stj == 0) { salivo_sq_os_shm_lock(h, j, 1, 0, 0); }
+                            j = j + 1;
+                        }
+                        salivo_sq_shm_unlock_list();
+                        return rc;
+                    }
+                }
+                rtmemwritei32(node, 56 + i * 4, rtmemreadi32(node, 56 + i * 4) + 1);
+                i = i + 1;
+            }
+            rtmemwritei32(file, 60, sh_mask | mask);
+        }
+    } else {
+        // UNLOCK
+        if (is_excl != 0) {
+            salivo_sq_os_shm_lock(h, off, n, 0, 1);
+            i = off;
+            while (i < off + n) { rtmemwritei32(node, 56 + i * 4, 0); i = i + 1; }
+            rtmemwritei32(file, 56, excl_mask & (~mask));
+        } else {
+            i = off;
+            while (i < off + n) {
+                let st = rtmemreadi32(node, 56 + i * 4) - 1;
+                if (st <= 0) {
+                    rtmemwritei32(node, 56 + i * 4, 0);
+                    salivo_sq_os_shm_lock(h, i, 1, 0, 0);
+                } else {
+                    rtmemwritei32(node, 56 + i * 4, st);
+                }
+                i = i + 1;
+            }
+            rtmemwritei32(file, 60, sh_mask & (~mask));
+        }
+    }
+    salivo_sq_shm_unlock_list();
+    return 0;
+}
+
+func salivo_sq_io_shm_barrier(file: int) {
+    let _ = file;
+    atomicXchg(salivo_sq_barrier_cell, 0);
+}
+
+func salivo_sq_io_shm_unmap(file: int, delete_flag_in: int) -> int {
+    let delete_flag = (delete_flag_in << 32) >> 32;
+    let node = rtmemreadi64(file, 40);
+    if (node == 0) { return 0; }
+    rtmemwritei64(file, 40, 0);
+    rtmemwritei32(file, 56, 0);
+    rtmemwritei32(file, 60, 0);
+
+    salivo_sq_shm_lock_list();
+    let refs = rtmemreadi32(node, 24) - 1;
+    rtmemwritei32(node, 24, refs);
+    if (refs <= 0) {
+        let regs = rtmemreadi64(node, 32);
+        let hmaps = rtmemreadi64(node, 40);
+        let n_reg = rtmemreadi32(node, 28);
+        let pgsz = rtmemreadi32(node, 48);
+        let mut i = 0;
+        while (i < n_reg) {
+            let addr = rtmemreadi64(regs, i * 8);
+            let hm = rtmemreadi64(hmaps, i * 8);
+            if (addr != 0) { salivo_sq_os_shm_unmap(addr, hm, pgsz); }
+            i = i + 1;
+        }
+        if (regs != 0) { salivo_sq_x_free(regs); }
+        if (hmaps != 0) { salivo_sq_x_free(hmaps); }
+        salivo_sq_os_close(rtmemreadi64(node, 16), 0);
+        let spath = rtmemreadi64(node, 8);
+        if (delete_flag != 0 && spath != 0) { salivo_sq_os_delete(spath, 0); }
+        // Remove from linked list
+        let mut prev = 0;
+        let mut cur = rtmemreadi64(salivo_sq_shm_head, 0);
+        while (cur != 0) {
+            if (cur == node) {
+                let nxt = rtmemreadi64(cur, 0);
+                if (prev == 0) { rtmemwritei64(salivo_sq_shm_head, 0, nxt); }
+                else { rtmemwritei64(prev, 0, nxt); }
+                break;
+            }
+            prev = cur;
+            cur = rtmemreadi64(cur, 0);
+        }
+        if (spath != 0) { salivo_sq_x_free(spath); }
+        salivo_sq_x_free(node);
+    }
+    salivo_sq_shm_unlock_list();
+    return 0;
+}
+
+// -----------------------------------------------------------------------------
+// sqlite3_io_methods
+// -----------------------------------------------------------------------------
+
+func salivo_sq_io_close(file: int) -> int {
+    salivo_sq_io_shm_unmap(file, 0);
+    let cur_lock = rtmemreadi32(file, 16);
+    if (cur_lock > 0) {
+        salivo_sq_os_unlock(rtmemreadi64(file, 8), rtmemreadi64(file, 48), cur_lock, 0);
+        rtmemwritei32(file, 16, 0);
+    }
+    let rc = salivo_sq_os_close(rtmemreadi64(file, 8), rtmemreadi64(file, 48));
+    rtmemwritei64(file, 8, 0 - 1);
+    rtmemwritei64(file, 48, 0);
+    let path = rtmemreadi64(file, 32);
+    if (path != 0) {
+        if (rtmemreadi32(file, 24) != 0) { salivo_sq_os_delete(path, 0); }
+        salivo_sq_x_free(path);
+        rtmemwritei64(file, 32, 0);
+    }
+    if (rc != 0) { return 10 | (16 << 8); } // SQLITE_IOERR_CLOSE
+    return 0;
+}
+
+func salivo_sq_io_read(file: int, buf: int, amt_in: int, offset: int) -> int {
+    let amt = (amt_in << 32) >> 32;
+    let got = salivo_sq_os_read(rtmemreadi64(file, 8), buf, amt, offset);
+    if (got == amt) { return 0; }
+    if (got < 0) { return 10 | (1 << 8); } // SQLITE_IOERR_READ
+    // Short read: zero-fill the remainder and return SQLITE_IOERR_SHORT_READ (522)
+    rtmemfill(buf + got, 0, amt - got);
+    return 10 | (2 << 8);
+}
+
+func salivo_sq_io_write(file: int, buf: int, amt_in: int, offset: int) -> int {
+    let amt = (amt_in << 32) >> 32;
+    let put = salivo_sq_os_write(rtmemreadi64(file, 8), buf, amt, offset);
+    if (put == amt) { return 0; }
+    return 10 | (3 << 8); // SQLITE_IOERR_WRITE
+}
+
+func salivo_sq_io_truncate(file: int, size: int) -> int {
+    if (salivo_sq_os_truncate(rtmemreadi64(file, 8), size) == 0) { return 0; }
+    return 10 | (6 << 8); // SQLITE_IOERR_TRUNCATE
+}
+
+func salivo_sq_io_sync(file: int, flags: int) -> int {
+    let _ = flags;
+    if (salivo_sq_os_sync(rtmemreadi64(file, 8)) == 0) { return 0; }
+    return 10 | (4 << 8); // SQLITE_IOERR_FSYNC
+}
+
+func salivo_sq_io_filesize(file: int, p_size: int) -> int {
+    if (salivo_sq_os_filesize(rtmemreadi64(file, 8), p_size) == 0) { return 0; }
+    return 10 | (7 << 8); // SQLITE_IOERR_FSTAT
+}
+
+func salivo_sq_io_lock(file: int, target_in: int) -> int {
+    let target = (target_in << 32) >> 32;
+    let cur = rtmemreadi32(file, 16);
+    if (cur >= target) { return 0; }
+    let rc = salivo_sq_os_lock(rtmemreadi64(file, 8), rtmemreadi64(file, 48), cur, target, file + 16);
+    return rc;
+}
+
+func salivo_sq_io_unlock(file: int, target_in: int) -> int {
+    let target = (target_in << 32) >> 32;
+    let cur = rtmemreadi32(file, 16);
+    if (cur <= target) { return 0; }
+    let rc = salivo_sq_os_unlock(rtmemreadi64(file, 8), rtmemreadi64(file, 48), cur, target);
+    if (rc == 0) { rtmemwritei32(file, 16, target); }
+    return rc;
+}
+
+func salivo_sq_io_check_reserved(file: int, p_out: int) -> int {
+    if (rtmemreadi32(file, 16) >= 2) {
+        rtmemwritei32(p_out, 0, 1);
+        return 0;
+    }
+    let r = salivo_sq_os_check_reserved(rtmemreadi64(file, 8), rtmemreadi64(file, 48));
+    rtmemwritei32(p_out, 0, r);
+    return 0;
+}
+
+func salivo_sq_io_file_control(file: int, op_in: int, p_arg: int) -> int {
+    let op = (op_in << 32) >> 32;
+    if (op == 1) { // SQLITE_FCNTL_LOCKSTATE
+        rtmemwritei32(p_arg, 0, rtmemreadi32(file, 16));
+        return 0;
+    }
+    if (op == 5 || op == 6 || op == 11) { // SIZE_HINT, CHUNK_SIZE, SYNC
+        return 0;
+    }
+    if (op == 20) { // HAS_MOVED
+        rtmemwritei32(p_arg, 0, 0);
+        return 0;
+    }
+    return 12; // SQLITE_NOTFOUND
+}
+
+func salivo_sq_io_sector_size(file: int) -> int { let _ = file; return 4096; }
+func salivo_sq_io_dev_chars(file: int) -> int { let _ = file; return 0; }
+
+func salivo_sq_io_methods() -> int {
+    let cur = atomicLoad(salivo_sq_io_ptr);
+    if (cur != 0) { return cur; }
+    let t = salivo_sq_x_calloc(1, 136);
+    if (t == 0) { return 0; }
+    rtmemwritei32(t, 0, 2); // iVersion = 2 (WAL SHM support)
+    rtmemwritei64(t, 8, fnaddr_salivo_sq_io_close());
+    rtmemwritei64(t, 16, fnaddr_salivo_sq_io_read());
+    rtmemwritei64(t, 24, fnaddr_salivo_sq_io_write());
+    rtmemwritei64(t, 32, fnaddr_salivo_sq_io_truncate());
+    rtmemwritei64(t, 40, fnaddr_salivo_sq_io_sync());
+    rtmemwritei64(t, 48, fnaddr_salivo_sq_io_filesize());
+    rtmemwritei64(t, 56, fnaddr_salivo_sq_io_lock());
+    rtmemwritei64(t, 64, fnaddr_salivo_sq_io_unlock());
+    rtmemwritei64(t, 72, fnaddr_salivo_sq_io_check_reserved());
+    rtmemwritei64(t, 80, fnaddr_salivo_sq_io_file_control());
+    rtmemwritei64(t, 88, fnaddr_salivo_sq_io_sector_size());
+    rtmemwritei64(t, 96, fnaddr_salivo_sq_io_dev_chars());
+    rtmemwritei64(t, 104, fnaddr_salivo_sq_io_shm_map());
+    rtmemwritei64(t, 112, fnaddr_salivo_sq_io_shm_lock());
+    rtmemwritei64(t, 120, fnaddr_salivo_sq_io_shm_barrier());
+    rtmemwritei64(t, 128, fnaddr_salivo_sq_io_shm_unmap());
+    let prev = atomicCas(salivo_sq_io_ptr, 0, t);
+    if (prev != 0) { salivo_sq_x_free(t); return prev; }
+    return t;
+}
+
+// -----------------------------------------------------------------------------
+// sqlite3_vfs methods
+// -----------------------------------------------------------------------------
+
+func salivo_sq_vfs_open(vfs: int, z_name: int, file: int, flags_in: int, p_out_flags: int) -> int {
+    let _ = vfs;
+    let flags = (flags_in << 32) >> 32;
+    rtmemfill(file, 0, 128);
+    let mut path_copy = 0;
+    if (z_name == 0) {
+        path_copy = salivo_sq_x_calloc(1, 512);
+        if (path_copy == 0) { return 7; }
+        if (salivo_sq_os_temp_path(path_copy, 512) != 0) {
+            salivo_sq_x_free(path_copy);
+            return 14; // SQLITE_CANTOPEN
+        }
+    } else {
+        let l = salivo_rtstr_len(z_name);
+        path_copy = salivo_sq_x_calloc(1, l + 1);
+        if (path_copy == 0) { return 7; }
+        rtmemcopy(z_name, path_copy, l);
+    }
+    let ro_box = salivo_sq_x_calloc(1, 16);
+    if (ro_box == 0) { salivo_sq_x_free(path_copy); return 7; }
+    let h = salivo_sq_os_open(path_copy, flags, ro_box, ro_box + 8);
+    let ro = rtmemreadi32(ro_box, 0);
+    let inode = rtmemreadi64(ro_box, 8);
+    salivo_sq_x_free(ro_box);
+    if (h == (0 - 1)) {
+        salivo_sq_x_free(path_copy);
+        return 14; // SQLITE_CANTOPEN
+    }
+    rtmemwritei64(file, 0, salivo_sq_io_methods());
+    rtmemwritei64(file, 8, h);
+    rtmemwritei32(file, 16, 0);
+    rtmemwritei32(file, 20, flags);
+    if ((flags & 8) != 0) { rtmemwritei32(file, 24, 1); }
+    rtmemwritei32(file, 28, ro);
+    rtmemwritei64(file, 32, path_copy);
+    rtmemwritei64(file, 48, inode);
+    if (p_out_flags != 0) {
+        if (ro != 0) {
+            rtmemwritei32(p_out_flags, 0, (flags & (~2)) | 1);
+        } else {
+            rtmemwritei32(p_out_flags, 0, flags);
+        }
+    }
+    return 0;
+}
+
+func salivo_sq_vfs_delete(vfs: int, z_name: int, sync_dir_in: int) -> int {
+    let _ = vfs;
+    let sync_dir = (sync_dir_in << 32) >> 32;
+    return salivo_sq_os_delete(z_name, sync_dir);
+}
+
+func salivo_sq_vfs_access(vfs: int, z_name: int, flags_in: int, p_res_out: int) -> int {
+    let _ = vfs;
+    let flags = (flags_in << 32) >> 32;
+    rtmemwritei32(p_res_out, 0, salivo_sq_os_access(z_name, flags));
+    return 0;
+}
+
+func salivo_sq_vfs_fullpath(vfs: int, z_name: int, n_out_in: int, z_out: int) -> int {
+    let _ = vfs;
+    let n_out = (n_out_in << 32) >> 32;
+    return salivo_sq_os_fullpath(z_name, n_out, z_out);
+}
+
+func salivo_sq_vfs_dlopen(vfs: int, z: int) -> int { let _ = vfs; let _ = z; return 0; }
+func salivo_sq_vfs_dlerr(vfs: int, n: int, z: int) { let _ = vfs; let _ = n; let _ = z; }
+func salivo_sq_vfs_dlsym(vfs: int, h: int, z: int) -> int { let _ = vfs; let _ = h; let _ = z; return 0; }
+func salivo_sq_vfs_dlclose(vfs: int, h: int) { let _ = vfs; let _ = h; }
+
+func salivo_sq_vfs_randomness(vfs: int, n_in: int, z_out: int) -> int {
+    let _ = vfs;
+    let n = (n_in << 32) >> 32;
+    return salivo_sq_os_randomness(n, z_out);
+}
+
+func salivo_sq_vfs_sleep(vfs: int, us_in: int) -> int {
+    let _ = vfs;
+    let us = (us_in << 32) >> 32;
+    return salivo_sq_os_sleep(us);
+}
+
+func salivo_sq_vfs_current_time(vfs: int, p_time: int) -> int {
+    let _ = vfs;
+    let ms = salivo_sq_os_current_time_ms();
+    let d = rtinttofloat(ms) / rtinttofloat(86400000);
+    rtmemwritevalfloat(p_time, 0, d);
+    return 0;
+}
+
+func salivo_sq_vfs_last_error(vfs: int, n: int, z: int) -> int {
+    let _ = vfs; let _ = n; let _ = z; return 0;
+}
+
+func salivo_sq_vfs_current_time_i64(vfs: int, p_time: int) -> int {
+    let _ = vfs;
+    rtmemwritei64(p_time, 0, salivo_sq_os_current_time_ms());
+    return 0;
+}
+
+pub func salivo_sqlitevfs_vfs() -> int {
+    let cur = atomicLoad(salivo_sq_vfs_ptr);
+    if (cur != 0) { return cur; }
+    let v = salivo_sq_x_calloc(1, 168);
+    if (v == 0) { return 0; }
+    rtmemwritei32(v, 0, 2);   // iVersion = 2
+    rtmemwritei32(v, 4, 128); // szOsFile
+    rtmemwritei32(v, 8, 512); // mxPathname
+    rtmemwritei64(v, 24, rtstrtoptr("salivo"));
+    rtmemwritei64(v, 40, fnaddr_salivo_sq_vfs_open());
+    rtmemwritei64(v, 48, fnaddr_salivo_sq_vfs_delete());
+    rtmemwritei64(v, 56, fnaddr_salivo_sq_vfs_access());
+    rtmemwritei64(v, 64, fnaddr_salivo_sq_vfs_fullpath());
+    rtmemwritei64(v, 72, fnaddr_salivo_sq_vfs_dlopen());
+    rtmemwritei64(v, 80, fnaddr_salivo_sq_vfs_dlerr());
+    rtmemwritei64(v, 88, fnaddr_salivo_sq_vfs_dlsym());
+    rtmemwritei64(v, 96, fnaddr_salivo_sq_vfs_dlclose());
+    rtmemwritei64(v, 104, fnaddr_salivo_sq_vfs_randomness());
+    rtmemwritei64(v, 112, fnaddr_salivo_sq_vfs_sleep());
+    rtmemwritei64(v, 120, fnaddr_salivo_sq_vfs_current_time());
+    rtmemwritei64(v, 128, fnaddr_salivo_sq_vfs_last_error());
+    rtmemwritei64(v, 136, fnaddr_salivo_sq_vfs_current_time_i64());
+    let prev = atomicCas(salivo_sq_vfs_ptr, 0, v);
+    if (prev != 0) { salivo_sq_x_free(v); return prev; }
+    return v;
+}
+
+// SQLite integration entry points (for -DSQLITE_OS_OTHER=1 -DSQLITE_MUTEX_APPDEF=1)
+pub func sqlite3_os_init() -> int {
+    salivo_sq_ensure_static_mutexes();
+    let v = salivo_sqlitevfs_vfs();
+    if (v == 0) { return 7; }
+    return salivo_sq_x_vfs_register(v, 1);
+}
+
+pub func sqlite3_os_end() -> int {
+    return 0;
+}
+
+pub func sqlite3DefaultMutex() -> int {
+    return salivo_sqlitevfs_mutex_methods();
+}
+
+pub func sqlite3NoopMutex() -> int {
+    return salivo_sqlitevfs_noop_mutex_methods();
+}

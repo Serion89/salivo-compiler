@@ -1,0 +1,351 @@
+module spm.cap_audit;
+
+// spm audit --caps [--accept-caps]: what each package of a program can reach in the operating system (net, fs, process,
+// env, ...). It builds the program with Kiln and reads the call graph of the finished executable, so it sees what really
+// runs, through the standard library too; nothing is guessed from names in the source.
+//
+// The program is built into a temporary folder (SALIVO_CAP_GRAPH, tools/sf/src/package.sal), as a debug build: there every
+// call stays a call. Two files come back for each binary:
+//   .graph  "f SECTION NAME" for each live function or table ("s" when the name is only local to its object), then its
+//           lines "e SECTION" (refers to it) and "c CATEGORY NAME" (an operating system call of that category)
+//   .fn     "NAME<tab>FILE<tab>KIND" for each function of the packages; KIND "i": it has an address
+//           called that is not the name of a function, "w": it writes memory by address (tools/sf/src/cap_funcs.sal)
+// A package has a capability when one of its functions reaches it, also through another package. The accepted sets are
+// in salivo.lock, table [capabilities], one line for each dependency.
+
+><salivo.std.core::{Result, ok, err};
+><salivo.std.collections::{Vec, Map, vecNew, push, get, set, veclen, mapNew, put, has, lookupOr};
+><salivo.std.fs::{pathExists, tempDirNew, absolute};
+><salivo.std.io::{readStr, writeStr, dirlist, errOutln};
+><salivo.std.process::{exec, envSet, envUnset, cwd};
+><salivo.std.text::{split, findFrom, toIntOr};
+><salivo.std.json::{jsonString, jsonPretty};
+><spm.lockfile::{lockCapsText};
+><spm.templates::{projNativeJoin, projSortStrings, projRmDirAll, projIsWindows};
+><spm.project::{ResolvedNode, WorkspaceRes, projResolveWorkspace, projFindSfBin};
+
+/// A capability of one package and how it gets there ("runNet -> dial -> connect")
+pub struct CapUse {
+    string cap;
+    string chain;
+}
+
+/// The call graph of one binary. Node i is a function or a table; its references are to[edge[i], edge[i + 1]), its own
+/// operating system calls cat[calls[i], calls[i + 1]).
+pub struct CapGraph {
+    Vec<string> names;
+    Vec<bool> isLocal;
+    Vec<int> edge;
+    Vec<int> to;
+    Vec<int> calls;
+    Vec<string> cat;
+}
+
+pub func caParseGraph(text: string) -> CapGraph {
+    let mut g = CapGraph { names: vecNew<string>(), isLocal: vecNew<bool>(), edge: vecNew<int>(), to: vecNew<int>(), calls: vecNew<int>(), cat: vecNew<string>() };
+    let lines = split(text, "\n");
+    let n = veclen<string>(lines);
+    // section number -> node
+    let mut index = vecNew<int>();
+    for (let mut i = 0; i < n; i = i + 1) {
+        let p = split(get<string>(lines, i), " ");
+        if (veclen<string>(p) < 3 || (get<string>(p, 0) != "f" && get<string>(p, 0) != "s")) { continue; }
+        let sec = toIntOr(get<string>(p, 1), 0);
+        while (veclen<int>(index) <= sec) { index = push<int>(index, 0 - 1); }
+        set<int>(index, sec, veclen<string>(g.names));
+        g.names = push<string>(g.names, trim(get<string>(p, 2)));
+        g.isLocal = push<bool>(g.isLocal, get<string>(p, 0) == "s");
+    }
+    for (let mut i = 0; i < n; i = i + 1) {
+        let p = split(trim(get<string>(lines, i)), " ");
+        let kind = get<string>(p, 0);
+        if (kind == "f" || kind == "s") {
+            g.edge = push<int>(g.edge, veclen<int>(g.to));
+            g.calls = push<int>(g.calls, veclen<string>(g.cat));
+        } else if (kind == "e") {
+            let sec = toIntOr(get<string>(p, 1), 0 - 1);
+            if (sec >= 0 && sec < veclen<int>(index) && get<int>(index, sec) >= 0) { g.to = push<int>(g.to, get<int>(index, sec)); }
+        } else if (kind == "c") {
+            g.cat = push<string>(g.cat, get<string>(p, 1));
+        }
+    }
+    g.edge = push<int>(g.edge, veclen<int>(g.to));
+    g.calls = push<int>(g.calls, veclen<string>(g.cat));
+    return g;
+}
+
+/// A path as it is compared here: absolute, with "/", in lower case on Windows
+func caPath(p: string) -> string {
+    let mut s = replace(absolute(p), "\\", "/");
+    if (projIsWindows()) { s = lower(s); }
+    while (len(s) > 1 && endsWith(s, "/")) { s = slice(s, 0, len(s) - 1); }
+    return s;
+}
+
+/// The package (index into dirs) whose folder holds file: the innermost one, as a package may lie inside another. -1: none
+func caOwner(dirs: Vec<string>, file: string) -> int {
+    let f = caPath(file);
+    let mut best = 0 - 1;
+    let mut bestLen = 0;
+    for (let mut i = 0; i < veclen<string>(dirs); i = i + 1) {
+        let d = caPath(get<string>(dirs, i)) + "/";
+        if (len(d) > bestLen && startsWith(f, d)) { best = i; bestLen = len(d); }
+    }
+    return best;
+}
+
+/// What a function can reach that runs a computed address or writes any memory: nobody can say
+const CA_UNKNOWN: string = "unknown";
+
+/// The capabilities of package `pkg`, sorted, each with the shortest way to it. funcs is the text of the .fn file.
+pub func caPackageCaps(g: CapGraph, funcs: string, dirs: Vec<string>, pkg: int) -> Vec<CapUse> {
+    let n = veclen<string>(g.names);
+    let mut mine = mapNew<string, int>();       // functions of the packages: 1 of this package, 0 of another one
+    let mut given = mapNew<string, int>();
+    let lines = split(funcs, "\n");
+    for (let mut i = 0; i < veclen<string>(lines); i = i + 1) {
+        let p = split(get<string>(lines, i), "\t");
+        if (veclen<string>(p) < 3) { continue; }
+        let mut own = 0;
+        if (caOwner(dirs, get<string>(p, 1)) == pkg) { own = 1; }
+        mine = put<string, int>(mine, get<string>(p, 0), own);
+        if (startsWith(get<string>(p, 2), "i")) { given = put<string, int>(given, get<string>(p, 0), 1); }
+        if (startsWith(get<string>(p, 2), "w")) { given = put<string, int>(given, get<string>(p, 0), 2); }
+    }
+    let mut parent = vecNew<int>();             // -2: not reached, -1: a function of the package
+    let mut queue = vecNew<int>();
+    for (let mut i = 0; i < n; i = i + 1) {
+        if (!get<bool>(g.isLocal, i) && lookupOr<string, int>(mine, get<string>(g.names, i), 0) == 1) {
+            parent = push<int>(parent, 0 - 1);
+            queue = push<int>(queue, i);
+        } else { parent = push<int>(parent, 0 - 2); }
+    }
+    let mut seen = mapNew<string, string>();
+    let mut caps = vecNew<string>();
+    let mut head = 0;
+    while (head < veclen<int>(queue)) {
+        let at = get<int>(queue, head);
+        head = head + 1;
+        let name = get<string>(g.names, at);
+        let isGiven = !get<bool>(g.isLocal, at) && has<string, int>(given, name);
+        let last = get<int>(g.calls, at + 1);
+        for (let mut c = get<int>(g.calls, at); c < last + 1; c = c + 1) {
+            let mut cap = CA_UNKNOWN;
+            if (c < last) { cap = get<string>(g.cat, c); } else if (!isGiven) { continue; }
+            // code loaded at run time, and an operating system function known only by its number, can be anything
+            if (cap == "dynload" || cap == "unnamed") { cap = CA_UNKNOWN; }
+            if (has<string, string>(seen, cap)) { continue; }
+            // the way back to the package: its own and other packages' functions, and the public names of the library
+            let mut chain = "";
+            let mut k = at;
+            while (k >= 0) {
+                let nm = get<string>(g.names, k);
+                if (!get<bool>(g.isLocal, k) && (has<string, int>(mine, nm) || caPublicName(nm))) {
+                    if (chain == "") { chain = caShownName(nm); } else { chain = caShownName(nm) + " -> " + chain; }
+                }
+                k = get<int>(parent, k);
+            }
+            if (c == last && lookupOr<string, int>(given, name, 0) == 2) { chain = chain + " (writes memory by address)"; }
+            else if (c == last) { chain = chain + " (calls a computed address)"; }
+            else if (get<string>(g.cat, c) == "dynload") { chain = chain + " (loads code at run time)"; }
+            seen = put<string, string>(seen, cap, chain);
+            caps = push<string>(caps, cap);
+        }
+        for (let mut e = get<int>(g.edge, at); e < get<int>(g.edge, at + 1); e = e + 1) {
+            let t = get<int>(g.to, e);
+            if (get<int>(parent, t) == 0 - 2) {
+                set<int>(parent, t, at);
+                queue = push<int>(queue, t);
+            }
+        }
+    }
+    let sorted = projSortStrings(caps);
+    let mut out = vecNew<CapUse>();
+    for (let mut i = 0; i < veclen<string>(sorted); i = i + 1) {
+        let c = get<string>(sorted, i);
+        out = push<CapUse>(out, CapUse { cap: c, chain: lookupOr<string, string>(seen, c, "") });
+    }
+    return out;
+}
+
+/// False for the names of the runtime and of compiled C code, which say nothing to the reader of a report
+func caPublicName(nm: string) -> bool {
+    if (nm == "" || startsWith(nm, "_") || startsWith(nm, "salivo_") || startsWith(nm, "sal_") || startsWith(nm, "crt_") ||
+        startsWith(nm, "shim_") || startsWith(nm, "rt") || nm == "panic" || startsWith(nm, "stage3_")) { return false; }
+    return findFrom(nm, "?", 0) < 0 && findFrom(nm, "$", 0) < 0 && findFrom(nm, "__", 0) < 0 && !startsWith(nm, ".");
+}
+
+/// A name as the user wrote it: the compiler calls a library function std_NAME, and the program's own function of such a
+/// name user_NAME, when both are in one program (user_m2_NAME when several modules have one)
+func caShownName(nm: string) -> string {
+    if (startsWith(nm, "std_")) { return slice(nm, 4, len(nm)); }
+    if (!startsWith(nm, "user_")) { return nm; }
+    let mut i = 6;
+    while (i < len(nm) && toIntOr(slice(nm, i, i + 1), 0 - 1) >= 0) { i = i + 1; }
+    if (slice(nm, 5, 6) == "m" && i > 6 && i < len(nm) && slice(nm, i, i + 1) == "_") { return slice(nm, i + 1, len(nm)); }
+    return slice(nm, 5, len(nm));
+}
+
+/// True when the lock file has an accepted set for package pkg
+pub func caIsAccepted(caps: string, pkg: string) -> bool {
+    return findFrom("\n" + caps, "\n\"" + pkg + "\" = [", 0) >= 0;
+}
+
+/// True when the lock file accepts capability cap of package pkg
+pub func caAccepts(caps: string, pkg: string, cap: string) -> bool {
+    let key = "\n\"" + pkg + "\" = [";
+    let at = findFrom("\n" + caps, key, 0);
+    if (at < 0) { return false; }
+    let end = findFrom("\n" + caps, "]", at);
+    if (end < 0) { return false; }
+    return findFrom(slice("\n" + caps, at + len(key), end), "\"" + cap + "\"", 0) >= 0;
+}
+
+/// Replaces the [capabilities] table of a lock file (or adds one) by these lines
+pub func caSaveAccepted(lockPath: string, rows: Vec<string>) -> Result<bool, string> {
+    let mut base = "";
+    if (pathExists(lockPath)) {
+        let rf = readStr(lockPath);
+        // never write over a lock file that cannot be read
+        if (!rf.is_ok) { return err<bool, string>("Failed to read " + lockPath); }
+        let lines = split(rf.value, "\n");
+        let mut skip = false;
+        for (let mut i = 0; i < veclen<string>(lines); i = i + 1) {
+            let l = get<string>(lines, i);
+            if (startsWith(trim(l), "[")) { skip = trim(l) == "[capabilities]"; }
+            if (!skip) { base = base + l + "\n"; }
+        }
+    }
+    let mut text = trim(base);
+    if (text != "") { text = text + "\n\n"; }
+    text = text + "[capabilities]\n";
+    for (let mut i = 0; i < veclen<string>(rows); i = i + 1) { text = text + get<string>(rows, i) + "\n"; }
+    let wr = writeStr(lockPath, text);
+    if (!wr.is_ok) { return err<bool, string>("Failed to write " + lockPath + ": " + wr.error.message); }
+    return ok<bool, string>(true);
+}
+
+/// Builds the program in dir with its call graph into the folder tmp
+func caBuild(dir: string, tmp: string) -> Result<bool, string> {
+    let mut argv = vecNew<string>();
+    argv = push<string>(argv, projFindSfBin());
+    argv = push<string>(argv, "build");
+    argv = push<string>(argv, dir);
+    argv = push<string>(argv, "--debug");
+    argv = push<string>(argv, "--caps");
+    argv = push<string>(argv, projNativeJoin(tmp, "caps.txt"));
+    let e1 = envSet("SALIVO_CAP_GRAPH", projNativeJoin(tmp, "audit"));
+    let r = exec(argv);
+    let e2 = envUnset("SALIVO_CAP_GRAPH");
+    if (!r.started) { return err<bool, string>("could not start sf"); }
+    if (r.code != 0) { return err<bool, string>("the program does not build (exit code " + r.code:str + "):\n" + trim(r.stdout + r.stderr)); }
+    return ok<bool, string>(true);
+}
+
+/// Adds the uses in more whose capability is not in all yet
+func caMerge(all: Vec<CapUse>, more: Vec<CapUse>) -> Vec<CapUse> {
+    let mut out = all;
+    for (let mut i = 0; i < veclen<CapUse>(more); i = i + 1) {
+        let u = get<CapUse>(more, i);
+        let mut known = false;
+        for (let mut k = 0; k < veclen<CapUse>(out); k = k + 1) {
+            if (get<CapUse>(out, k).cap == u.cap) { known = true; }
+        }
+        if (!known) { out = push<CapUse>(out, u); }
+    }
+    return out;
+}
+
+/// True when the project in the current folder has accepted capabilities: then a plain `spm audit` checks them, too
+pub func caHasAccepted() -> bool { return lockCapsText(projNativeJoin(cwd(), "salivo.lock")) != ""; }
+
+/// quiet: prints nothing, only the result counts (the check inside a plain `spm audit`)
+pub func cmdAuditCaps(jsonOutput: bool, acceptCaps: bool, quiet: bool) -> Result<bool, string> {
+    let cur = cwd();
+    let ws = projResolveWorkspace(cur, false, vecNew<string>(), false, false);
+    if (!ws.okFlag) { return err<bool, string>(ws.errMsg); }
+    let lockPath = projNativeJoin(cur, "salivo.lock");
+    let accepted = lockCapsText(lockPath);
+
+    let tmp = tempDirNew("spm_audit_");
+    if (tmp == "") { return err<bool, string>("cannot create a temporary folder"); }
+    let br = caBuild(cur, tmp);
+    if (!br.is_ok) {
+        let _rm = projRmDirAll(tmp);
+        return err<bool, string>(br.error);
+    }
+    let mut graphs = vecNew<CapGraph>();
+    let mut funcs = vecNew<string>();
+    let dl = dirlist(tmp);
+    if (dl.is_ok) {
+        let files = split(dl.value, "\n");
+        for (let mut i = 0; i < veclen<string>(files); i = i + 1) {
+            let nm = trim(get<string>(files, i));
+            if (!endsWith(nm, ".graph")) { continue; }
+            let gt = readStr(projNativeJoin(tmp, nm));
+            let ft = readStr(projNativeJoin(tmp, slice(nm, 0, len(nm) - 6) + ".fn"));
+            if (gt.is_ok && ft.is_ok) {
+                graphs = push<CapGraph>(graphs, caParseGraph(gt.value));
+                funcs = push<string>(funcs, ft.value);
+            }
+        }
+    }
+    let _rm = projRmDirAll(tmp);
+    if (veclen<string>(funcs) == 0) {
+        return err<bool, string>("nothing to audit: this package has no program. A library's capabilities depend on what a program calls: run the audit in a program that uses it");
+    }
+
+    let nn = veclen<ResolvedNode>(ws.nodes);
+    let mut dirs = vecNew<string>();
+    for (let mut i = 0; i < nn; i = i + 1) { dirs = push<string>(dirs, get<ResolvedNode>(ws.nodes, i).path); }
+
+    let mut rows = vecNew<string>();
+    let mut json = "";
+    let mut failures = vecNew<string>();
+    let mut anyUnknown = false;
+    for (let mut i = 0; i < nn; i = i + 1) {
+        let nd = get<ResolvedNode>(ws.nodes, i);
+        let mut uses = vecNew<CapUse>();
+        for (let mut b = 0; b < veclen<string>(funcs); b = b + 1) {
+            uses = caMerge(uses, caPackageCaps(get<CapGraph>(graphs, b), get<string>(funcs, b), dirs, i));
+        }
+        let nu = veclen<CapUse>(uses);
+        let mut list = "";
+        let mut ways = "";
+        if (!jsonOutput && !quiet) {
+            if (nu == 0) { outln("  " + nd.name + " v" + nd.version + ": none"); } else { outln("  " + nd.name + " v" + nd.version + ":"); }
+        }
+        for (let mut k = 0; k < nu; k = k + 1) {
+            let u = get<CapUse>(uses, k);
+            if (k > 0) { list = list + ", "; ways = ways + ","; }
+            list = list + "\"" + u.cap + "\"";
+            ways = ways + "{\"capability\":" + jsonString(u.cap) + ",\"via\":" + jsonString(u.chain) + "}";
+            if (u.cap == CA_UNKNOWN) { anyUnknown = true; }
+            if (!jsonOutput && !quiet) { outln("    " + u.cap + ": " + u.chain); }
+            // the program itself may do what it likes: only its dependencies are held to what was accepted
+            if (nd.name != ws.rootName && accepted != "" && !acceptCaps && !caAccepts(accepted, nd.name, u.cap)) {
+                let mut what = " gained the capability ";
+                if (!caIsAccepted(accepted, nd.name)) { what = " is new and has the capability "; }
+                failures = push<string>(failures, nd.name + what + u.cap + ": " + u.chain);
+            }
+        }
+        if (nd.name != ws.rootName) { rows = push<string>(rows, "\"" + nd.name + "\" = [" + list + "]"); }
+        if (json != "") { json = json + ","; }
+        json = json + "{\"package\":" + jsonString(nd.name) + ",\"version\":" + jsonString(nd.version) + ",\"capabilities\":[" + ways + "]}";
+    }
+    if (jsonOutput) { outln(jsonPretty("[" + json + "]", 2)); }
+    else if (anyUnknown && !quiet) { outln("  unknown: this code calls something that only exists when the program runs, or writes memory by address, so it can do anything"); }
+
+    if (acceptCaps) {
+        let saved = caSaveAccepted(lockPath, rows)?;
+        if (!jsonOutput) { outln("Accepted: saved in salivo.lock"); }
+    } else if (accepted == "" && !jsonOutput && !quiet && nn > 1) {
+        outln("  Nothing is accepted yet: `spm audit --accept-caps` saves this list, and later audits fail when a dependency gains something");
+    }
+    if (veclen<string>(failures) > 0) {
+        let mut msg = "";
+        for (let mut i = 0; i < veclen<string>(failures); i = i + 1) { msg = msg + "\n  " + get<string>(failures, i); }
+        return err<bool, string>("a dependency can do more than what was accepted:" + msg + "\n  Look at the change, then accept it with `spm audit --accept-caps`");
+    }
+    return ok<bool, string>(true);
+}
