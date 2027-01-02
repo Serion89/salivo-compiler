@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: FSL-1.1-ALv2
 //! Drives the self-hosted Stage 3 compiler for `sf build` and `sf run`.
 //!
 //! Stage 3 is the default compiler. Its own front end reads, checks and compiles the program, and
@@ -360,8 +359,14 @@ pub fn diagnose(text: &str, map: &Joined) -> (bool, String) {
 
 /// The warnings of a build that succeeded, on stderr, with their positions in the user's files
 fn show_warnings(stdout: &str, map: &Joined) {
-    for l in stdout.lines().filter(|l| l.starts_with("[Stage 3 Warning]")) {
-        eprintln!("{}", map.rewrite(l).replacen("[Stage 3 Warning]", "warning:", 1));
+    for l in stdout
+        .lines()
+        .filter(|l| l.starts_with("[Stage 3 Warning]"))
+    {
+        eprintln!(
+            "{}",
+            map.rewrite(l).replacen("[Stage 3 Warning]", "warning:", 1)
+        );
     }
 }
 
