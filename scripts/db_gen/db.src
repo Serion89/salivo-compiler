@@ -105,7 +105,10 @@ func d_out_str(s: int, n: int) -> int {
 
 /// Runs fn(call) on the blocking pool when called from an async task, else on this thread. The call block holds the
 /// arguments (a, b, c, s1, s2); a task may suspend and move threads meanwhile, so it gets a malloc'd block.
-func d_call(fn: int, a: int, b: int, c: int, s1: int, s2: int) -> int {
+func d_call(fn: int, a: int, b: int, c: int, s1: int, s2: int) -> int { return d_call_ex(fn, a, b, c, s1, s2, 0); }
+
+/// must = 1: a call that gives something back (a lease, a result). It runs even when the calling task has been cancelled.
+func d_call_ex(fn: int, a: int, b: int, c: int, s1: int, s2: int, must: int) -> int {
     let hook = e_get_offload_hook();
     let mut blk = 0;
     if (hook == 0) { blk = rtcallptr0(fnaddr_d_tls_impl()); } else { blk = e_malloc(@CALL.SIZE); }
@@ -115,7 +118,7 @@ func d_call(fn: int, a: int, b: int, c: int, s1: int, s2: int) -> int {
     $w(blk, CALL.c, c);
     $w(blk, CALL.s1, s1);
     $w(blk, CALL.s2, s2);
-    $w(blk, CALL.r, 0);
+    rtmemwritei64(blk, 40, must);
     let mut res = 0;
     let mut done = 0;
     if (hook != 0) {
@@ -234,6 +237,105 @@ func d_pool_unlock(p: int) {
         $w(p, POOL.used, 0);
         atomicStore(g, 0);
     }
+}
+
+// ---- tasks waiting for a pool -------------------------------------------------------------------------------------------------
+// A task never waits for a connection on a blocking thread: the tasks that hold the connections need those threads for their
+// statements. It leaves a wait block in the pool's list (head +4016, tail +4024; under the pool's mutex), suspends, and tries
+// again when it is woken. Threads wait on the condition variable as before.
+// Wait block WT (216 bytes, owned by the task): +0 waiter of the async runtime (64 bytes: +16 fired, +40 previous, +48 next),
+// +64 timer and +112 waiter of the time limit, +176 deadline, +184 1 while it counts as a user of the pool, +192 the pool,
+// +200 1 while in the list, +208 the handle of the task.
+
+/// The operations of the async runtime's hook: 1 set up the waiter at a (0 outside a task), 2 wait for a at most b ms (1 woken, 2
+/// time over, else the task was cancelled), 3 wake a
+func d_hook_op(op: int, a: int, b: int) -> int {
+    let hook = e_get_offload_hook();
+    if (hook == 0) { return 0; }
+    return rtcallptr3(hook, op, a, b) & @M32;
+}
+
+func d_wait_unlink(p: int, wt: int) {
+    if ($r(wt, WT.linked) == 0) { return; }
+    let prev = $r(wt, WT.prev);
+    let next = $r(wt, WT.next);
+    if (prev != 0) { rtmemwritei64(prev, 48, next); } else { $w(p, POOL.wait_head, next); }
+    if (next != 0) { rtmemwritei64(next, 40, prev); } else { $w(p, POOL.wait_tail, prev); }
+    $w(wt, WT.linked, 0);
+}
+
+/// Puts the wait block at the end of the list, or at its head when it has waited before (the pool's mutex held)
+func d_wait_link(p: int, wt: int, first: bool) {
+    atomicStore(wt + 16, 0);
+    let head = $r(p, POOL.wait_head);
+    let tail = $r(p, POOL.wait_tail);
+    $w(wt, WT.prev, 0);
+    $w(wt, WT.next, 0);
+    if (head == 0) {
+        $w(p, POOL.wait_head, wt);
+        $w(p, POOL.wait_tail, wt);
+    } else if (first) {
+        $w(wt, WT.next, head);
+        rtmemwritei64(head, 40, wt);
+        $w(p, POOL.wait_head, wt);
+    } else {
+        $w(wt, WT.prev, tail);
+        rtmemwritei64(tail, 48, wt);
+        $w(p, POOL.wait_tail, wt);
+    }
+    $w(wt, WT.linked, 1);
+}
+
+/// Wakes who can go on: every thread, and the first waiting task when a connection is free or may be opened, or all of them when the
+/// pool is closing (the pool's mutex held)
+func d_pool_wake(p: int) {
+    o_cv_broadcast($p(p, POOL.cv));
+    while ($r(p, POOL.wait_head) != 0) {
+        let closing = $r(p, POOL.closing) != 0;
+        if (!closing && $r(p, POOL.nidle) == 0 && $r(p, POOL.open) >= $r(p, POOL.max)) { break; }
+        let wt = $r(p, POOL.wait_head);
+        d_wait_unlink(p, wt);
+        d_hook_op(3, wt, 0);
+        if (!closing) { break; }
+    }
+}
+
+/// Runs fn(a, b, wait block), an acquire or a closing wait, for the calling task until it has an answer; -100 is "not yet"
+func d_call_waiting(fn: int, a: int, b: int) -> int {
+    let wt = e_calloc(1, @WT.SIZE);
+    if (wt == 0) { return 0 - 11; }
+    if (d_hook_op(1, wt, fnaddr_salivo_dbx_give_back()) == 0) {
+        e_free(wt);
+        return d_call(fn, a, b, 0, 0, 0);
+    }
+    d_hook_op(4, wt + @WT.owner, 0);
+    let mut r = d_call(fn, a, b, wt, 0, 0);
+    while (r == 0 - 100) {
+        let left = $r(wt, WT.deadline) - o_now_ms();
+        let mut ms = left;
+        if (b != 0 && fn == fnaddr_d_tramp_acquire() && left > 50) { ms = 50; } // a token is checked every 50 ms
+        let mut woken = 2;
+        if (ms > 0) { woken = d_hook_op(2, wt, ms); }
+        if (woken == 3) { r = 0 - 5; break; }
+        if (woken == 2 && ms < left) {
+            let tg = d_tok_resolve(b);
+            if (tg > 0) {
+                if (d_tok_cancelled(d_tok_ptr(atomicLoad(d_cell), b), tg) == 0) { continue; }
+            }
+        }
+        r = d_call(fn, a, b, wt, 0, 0);
+    }
+    if ($r(wt, WT.entered) != 0) {
+        // the task was cancelled before its next try ran: another one may be able to use what woke it
+        let p = $r(wt, WT.p);
+        o_mx_lock($p(p, POOL.mu));
+        d_wait_unlink(p, wt);
+        $w(p, POOL.busy, $r(p, POOL.busy) - 1);
+        d_pool_wake(p);
+        d_pool_unlock(p);
+    }
+    e_free(wt);
+    return r;
 }
 
 func d_conn_expired(p: int, c: int, now: int) -> bool {
@@ -359,7 +461,7 @@ func d_pool_open_impl(url: int, max_conns: int, timeout_ms: int) -> int {
 
 /// Returns a lease handle (> 0) or a negative error: -4 timeout, -8 connect failure, -10 bad handle, -12 pool closed, -14
 /// cancelled through the token
-func d_acquire_impl(pool: int, tok: int) -> int {
+func d_acquire_impl(pool: int, tok: int, wt: int) -> int {
     let tg = d_tok_resolve(tok);
     if (tg < 0) { return 0 - 10; }
     let mut g = atomicLoad(d_cell);
@@ -367,14 +469,28 @@ func d_acquire_impl(pool: int, tok: int) -> int {
     let mut t = 0;
     let mut gen = 0;
     if (tok != 0) { t = d_tok_ptr(g, tok); gen = tg; }
-    let p = d_pool_lock(pool);
+    let mut waited = 0;
+    if (wt != 0) { waited = $r(wt, WT.entered); }
+    let mut p = 0;
+    if (waited != 0) {
+        // another try of a waiting task: it still counts as a user, so the slot is the same pool
+        p = $r(wt, WT.p);
+        o_mx_lock($p(p, POOL.mu));
+        d_wait_unlink(p, wt);
+    } else {
+        p = d_pool_lock(pool);
+    }
     if (p == 0) { return 0 - 10; }
     let mu = $p(p, POOL.mu);
-    if ($r(p, POOL.closing) != 0) { o_mx_unlock(mu); return 0 - 12; }
-    $w(p, POOL.busy, $r(p, POOL.busy) + 1);
-    let deadline = o_now_ms() + $r(p, POOL.timeout_ms);
+    let mut deadline = 0;
+    if (waited != 0) {
+        deadline = $r(wt, WT.deadline);
+    } else {
+        if ($r(p, POOL.closing) != 0) { o_mx_unlock(mu); return 0 - 12; }
+        $w(p, POOL.busy, $r(p, POOL.busy) + 1);
+        deadline = o_now_ms() + $r(p, POOL.timeout_ms);
+    }
     let mut rc = 0;
-    let mut waited = 0;
     let mut c = 0;
     while (true) {
         if ($r(p, POOL.closing) != 0) { rc = 0 - 12; break; } // dbClose ran while this checkout waited
@@ -416,7 +532,6 @@ func d_acquire_impl(pool: int, tok: int) -> int {
             if (c == 0) {
                 $w(p, POOL.open, $r(p, POOL.open) - 1);
                 d_cpy($p(p, POOL.err), 512, err);
-                o_cv_broadcast($p(p, POOL.cv));
                 if (d_tok_cancelled(t, gen) != 0) { rc = 0 - 14; } else { rc = 0 - 8; }
                 e_free(err);
                 break;
@@ -438,7 +553,16 @@ func d_acquire_impl(pool: int, tok: int) -> int {
             rc = 0 - 4;
             break;
         }
-        if (waited == 0) { $w(p, POOL.stat_waits, $r(p, POOL.stat_waits) + 1); waited = 1; }
+        if (waited == 0) { $w(p, POOL.stat_waits, $r(p, POOL.stat_waits) + 1); }
+        if (wt != 0) {
+            $w(wt, WT.deadline, deadline);
+            $w(wt, WT.entered, 1);
+            $w(wt, WT.p, p);
+            d_wait_link(p, wt, waited != 0);
+            o_mx_unlock(mu);
+            return 0 - 100;
+        }
+        waited = 1;
         let mut w = left;
         if (t != 0 && left > 50) { w = 50; } // a token is checked every 50 ms
         o_cv_wait_ms($p(p, POOL.cv), mu, w);
@@ -446,6 +570,8 @@ func d_acquire_impl(pool: int, tok: int) -> int {
     if (rc == 0 - 12) { d_cpys($p(p, POOL.err), 512, "pool is closed"); }
     if (rc == 0 - 14) { d_cpys($p(p, POOL.err), 512, "checkout cancelled"); }
     $w(p, POOL.busy, $r(p, POOL.busy) - 1);
+    if (wt != 0) { $w(wt, WT.entered, 0); }
+    if (c == 0) { d_pool_wake(p); } // this checkout failed: what it was woken for may serve the next one
     if (c != 0) {
         $w(p, POOL.in_use, $r(p, POOL.in_use) + 1);
         $w(p, POOL.stat_checkouts, $r(p, POOL.stat_checkouts) + 1);
@@ -464,6 +590,8 @@ func d_acquire_impl(pool: int, tok: int) -> int {
         $w(l, LEASE.stream, 0);
         $w(l, LEASE.c, c);
         $w(l, LEASE.pool, pool);
+        $w(l, LEASE.owner, 0);
+        if (wt != 0) { $w(l, LEASE.owner, $r(wt, WT.owner)); }
         h = i;
     }
     atomicStore(g, 0);
@@ -508,7 +636,8 @@ func d_res_at(g: int, h: int) -> int {
 }
 
 /// Stores a result in the handle table (the table mutex held)
-func d_res_put(g: int, r: int) -> int {
+func d_res_put(g: int, r: int, owner: int) -> int {
+    $w(r, RES.owner, owner);
     let n = $r(g, G.free_res_n);
     if (n <= 0) { return 0 - 11; }
     $w(g, G.free_res_n, n - 1);
@@ -595,7 +724,7 @@ func d_release_impl(lease: int) -> int {
         rtmemwritei64($p(p, POOL.idle), 8 * n, c);
         $w(p, POOL.nidle, n + 1);
     }
-    o_cv_broadcast($p(p, POOL.cv));
+    d_pool_wake(p);
     d_pool_unlock(p);
     if (drop) { d_conn_close(c); }
     if (atomicCas(g, 0, 1) != 0) { d_spin_wait(g); }
@@ -637,7 +766,7 @@ func d_query_impl(lease: int, sql: int, params: int, nparams: int, tok: int) -> 
     }
     if (atomicCas(g, 0, 1) != 0) { d_spin_wait(g); }
     $w(l, LEASE.busy, 0);
-    if (r != 0) { h = d_res_put(g, r); }
+    if (r != 0) { h = d_res_put(g, r, $r(l, LEASE.owner)); }
     atomicStore(g, 0);
     if (h < 0) { d_result_free(r); }
     return h;
@@ -687,7 +816,7 @@ func d_stream_impl(lease: int, sql: int, params: int, nparams: int, tok: int) ->
         $w(r, RES.cells, e_calloc(n, 8));
         $w(r, RES.cap_rows, 1);
         if (atomicCas(g, 0, 1) != 0) { d_spin_wait(g); }
-        rc = d_res_put(g, r);
+        rc = d_res_put(g, r, $r(l, LEASE.owner));
         if (rc > 0) {
             if ($r(s, STR.done) == 0) { $w(l, LEASE.stream, r); }
             $w(l, LEASE.busy, 0);
@@ -795,15 +924,24 @@ func d_pool_close_impl(pool: int) -> int {
         d_conn_close(rtmemreadi64($p(p, POOL.idle), 8 * n));
         $w(p, POOL.open, $r(p, POOL.open) - 1);
     }
-    o_cv_broadcast($p(p, POOL.cv));
+    d_pool_wake(p);
     d_pool_unlock(p);
     return 0;
 }
 
 /// Closes the pool and waits up to ms for every lease to come back: 0 drained, -4 leases still out (their running statements
 /// are cancelled, new ones refused, and they close when released)
-func d_pool_close_wait_impl(pool: int, ms: int) -> int {
-    let p = d_pool_lock(pool);
+func d_pool_close_wait_impl(pool: int, ms: int, wt: int) -> int {
+    let mut waited = 0;
+    if (wt != 0) { waited = $r(wt, WT.entered); }
+    let mut p = 0;
+    if (waited != 0) {
+        p = $r(wt, WT.p);
+        o_mx_lock($p(p, POOL.mu));
+        d_wait_unlink(p, wt);
+    } else {
+        p = d_pool_lock(pool);
+    }
     if (p == 0) { return 0 - 10; }
     let mu = $p(p, POOL.mu);
     if ($r(p, POOL.closing) == 0) {
@@ -814,16 +952,24 @@ func d_pool_close_wait_impl(pool: int, ms: int) -> int {
             d_conn_close(rtmemreadi64($p(p, POOL.idle), 8 * n));
             $w(p, POOL.open, $r(p, POOL.open) - 1);
         }
-        o_cv_broadcast($p(p, POOL.cv));
+        d_pool_wake(p);
     }
-    $w(p, POOL.busy, $r(p, POOL.busy) + 1);
     let mut wait = ms;
     if (wait < 0) { wait = 0; }
-    let deadline = o_now_ms() + wait;
+    let mut deadline = o_now_ms() + wait;
+    if (waited != 0) { deadline = $r(wt, WT.deadline); } else { $w(p, POOL.busy, $r(p, POOL.busy) + 1); }
     let mut rc = 0;
     while ($r(p, POOL.in_use) > 0) {
         let left = deadline - o_now_ms();
         if (left <= 0) { rc = 0 - 4; break; }
+        if (wt != 0) {
+            $w(wt, WT.deadline, deadline);
+            $w(wt, WT.entered, 1);
+            $w(wt, WT.p, p);
+            d_wait_link(p, wt, false);
+            o_mx_unlock(mu);
+            return 0 - 100;
+        }
         o_cv_wait_ms($p(p, POOL.cv), mu, left);
     }
     o_mx_unlock(mu);
@@ -842,34 +988,62 @@ func d_pool_close_wait_impl(pool: int, ms: int) -> int {
     }
     o_mx_lock(mu);
     $w(p, POOL.busy, $r(p, POOL.busy) - 1);
+    if (wt != 0) { $w(wt, WT.entered, 0); }
     d_pool_unlock(p);
     return rc;
+}
+
+/// Gives back what a task that panicked holds: the results it got and the connections it checked out (a transaction is rolled back)
+func d_give_back(owner: int) -> int {
+    let mut g = atomicLoad(salivo_dbx_cell);
+    if (g == 0 || owner == 0) { return 0; }
+    let mut i = 1;
+    while (i <= @MAX_RESULTS) {
+        if (atomicCas(g, 0, 1) != 0) { d_spin_wait(g); }
+        let r = d_res_at(g, i);
+        let mut mine = false;
+        if (r != 0) { mine = $r(r, RES.owner) == owner; }
+        atomicStore(g, 0);
+        if (mine) { salivo_db_result_free(i); }
+        i = i + 1;
+    }
+    i = 1;
+    while (i <= @MAX_LEASES) {
+        if (atomicCas(g, 0, 1) != 0) { d_spin_wait(g); }
+        let l = d_lease_at(g, i);
+        let mut mine = false;
+        if (l != 0) { mine = $r(l, LEASE.owner) == owner; }
+        atomicStore(g, 0);
+        if (mine) { salivo_db_release(i); }
+        i = i + 1;
+    }
+    return 0;
 }
 
 // ---- trampolines and the public entry points: inline on ordinary threads, on the blocking pool inside async tasks -----------
 
 func d_tramp_pool_open(p: int) -> int { return d_pool_open_impl($r(p, CALL.s1), $r(p, CALL.a), $r(p, CALL.b)); }
-func d_tramp_acquire(p: int) -> int { return d_acquire_impl($r(p, CALL.a), $r(p, CALL.b)); }
+func d_tramp_acquire(p: int) -> int { return d_acquire_impl(rtmemreadi64(p, 0), $r(p, POOL.closing), $r(p, POOL.busy)); }
 func d_tramp_release(p: int) -> int { return d_release_impl($r(p, CALL.a)); }
 func d_tramp_query(p: int) -> int { return d_query_impl($r(p, CALL.a), $r(p, CALL.s1), $r(p, CALL.s2), $r(p, CALL.b), $r(p, CALL.c)); }
 func d_tramp_stream(p: int) -> int { return d_stream_impl($r(p, CALL.a), $r(p, CALL.s1), $r(p, CALL.s2), $r(p, CALL.b), $r(p, CALL.c)); }
 func d_tramp_next(p: int) -> int { return d_next_impl($r(p, CALL.a)); }
 func d_tramp_result_free(p: int) -> int { return d_result_free_impl($r(p, CALL.a)); }
 func d_tramp_pool_close(p: int) -> int { return d_pool_close_impl($r(p, CALL.a)); }
-func d_tramp_pool_close_wait(p: int) -> int { return d_pool_close_wait_impl($r(p, CALL.a), $r(p, CALL.b)); }
+func d_tramp_pool_close_wait(p: int) -> int { return d_pool_close_wait_impl(rtmemreadi64(p, 0), $r(p, POOL.closing), $r(p, POOL.busy)); }
 
 pub func salivo_db_pool_open(url: int, max_conns: int, timeout_ms: int) -> int { return d_call(fnaddr_d_tramp_pool_open(), max_conns, timeout_ms, 0, url, 0); }
 pub func salivo_db_acquire(pool: int) -> int {
-    if (e_get_offload_hook() == 0) { return d_acquire_impl(pool, 0); }
-    return d_call(fnaddr_d_tramp_acquire(), pool, 0, 0, 0, 0);
+    if (e_get_offload_hook() == 0) { return d_acquire_impl(pool, 0, 0); }
+    return d_call_waiting(fnaddr_d_tramp_acquire(), pool, 0);
 }
 pub func salivo_db_acquire_with(pool: int, tok: int) -> int {
-    if (e_get_offload_hook() == 0) { return d_acquire_impl(pool, tok); }
-    return d_call(fnaddr_d_tramp_acquire(), pool, tok, 0, 0, 0);
+    if (e_get_offload_hook() == 0) { return d_acquire_impl(pool, tok, 0); }
+    return d_call_waiting(fnaddr_d_tramp_acquire(), pool, tok);
 }
 pub func salivo_db_release(lease: int) -> int {
     if (e_get_offload_hook() == 0) { return d_release_impl(lease); }
-    return d_call(fnaddr_d_tramp_release(), lease, 0, 0, 0, 0);
+    return d_call_ex(fnaddr_d_tramp_release(), lease, 0, 0, 0, 0, 1);
 }
 pub func salivo_db_query(lease: int, sql: int, params: int, nparams: int) -> int {
     if (e_get_offload_hook() == 0) { return d_query_impl(lease, sql, params, nparams, 0); }
@@ -886,10 +1060,10 @@ pub func salivo_db_next(h: int) -> int {
 }
 pub func salivo_db_result_free(h: int) -> int {
     if (e_get_offload_hook() == 0) { return d_result_free_impl(h); }
-    return d_call(fnaddr_d_tramp_result_free(), h, 0, 0, 0, 0);
+    return d_call_ex(fnaddr_d_tramp_result_free(), h, 0, 0, 0, 0, 1);
 }
-pub func salivo_db_pool_close(pool: int) -> int { return d_call(fnaddr_d_tramp_pool_close(), pool, 0, 0, 0, 0); }
-pub func salivo_db_pool_close_wait(pool: int, ms: int) -> int { return d_call(fnaddr_d_tramp_pool_close_wait(), pool, ms, 0, 0, 0); }
+pub func salivo_db_pool_close(pool: int) -> int { return d_call_ex(fnaddr_d_tramp_pool_close(), pool, 0, 0, 0, 0, 1); }
+pub func salivo_db_pool_close_wait(pool: int, ms: int) -> int { return d_call_waiting(fnaddr_d_tramp_pool_close_wait(), pool, ms); }
 
 // ---- result readers (never block) -------------------------------------------------------------------------------------------
 // Limit: one global lock guards every handle read against a concurrent free; per-handle refcounts if it contends

@@ -111,11 +111,13 @@ static void db_trace(const char* what) { if (getenv("SALIVO_DB_TRACE")) fprintf(
  * task suspends instead of stalling its worker thread (salivo_task_runtime.c / salivo_aio_runtime.c) */
 extern int (*salivo_aio_offload_hook)(long long (*fn)(long long), long long arg, long long* out);
 typedef struct { long long a, b, c; const char *s1, *s2; long long r; } DbCall;
-static long long run_offloaded(long long (*fn)(long long), DbCall* call) {
-    long long out;
+/* must: a call that gives something back (a lease, a result); it runs even when the calling task has been cancelled */
+static long long run_offloaded_ex(long long (*fn)(long long), DbCall* call, int must) {
+    long long out = must;
     if (salivo_aio_offload_hook && salivo_aio_offload_hook(fn, (long long)(intptr_t)call, &out)) return out;
     return fn((long long)(intptr_t)call);
 }
+static long long run_offloaded(long long (*fn)(long long), DbCall* call) { return run_offloaded_ex(fn, call, 0); }
 
 /* ---- byte buffer ------------------------------------------------------------------------------ */
 typedef struct { uint8_t* p; size_t n, cap; } Buf;
@@ -374,6 +376,7 @@ typedef struct {
     char** cells; /* rows * cols, NULL = SQL NULL */
     long long affected, last_id;
     Stream* s; /* row streams only: rows is 1 while a current row is visible */
+    long long owner; /* the task (handle) that got it, 0 for a thread */
 } Result;
 static void free_row(char** row, int n) { for (int i = 0; row && i < n; i++) { free(row[i]); row[i] = NULL; } }
 static void result_free(Result* r) {
@@ -405,7 +408,7 @@ typedef struct {
     int driver;
     db_sock sock;
     sqlite3* lite;
-    int broken, in_txn, std_strings, no_backslash;
+    int broken, in_txn, std_strings, no_backslash, my_eof;
     long long last_used, created;
     char err[512];
     uint8_t seq; /* mysql packet sequence */
@@ -508,6 +511,9 @@ static int tcp_connect(Conn* c, const char* host, int port) {
     for (struct addrinfo* a = res; a && c->sock == DB_BAD_SOCK; a = a->ai_next) {
         db_sock s = socket(a->ai_family, a->ai_socktype, a->ai_protocol);
         if (s == DB_BAD_SOCK) continue;
+#ifndef _WIN32
+        fcntl(s, F_SETFD, FD_CLOEXEC); /* a program that this one starts does not keep the connection open */
+#endif
         sock_blocking(s, 0);
         int r = connect(s, a->ai_addr, (int)a->ai_addrlen);
         c->sock = s;
@@ -671,6 +677,13 @@ out:
     return rc;
 }
 static void md5_hex(const uint8_t* p, size_t n, char out[33]);
+/* A ParameterStatus message: how strings are quoted now. It comes at the start and after every SET that changes the setting. */
+static void pg_setting(Conn* c, const Buf* in) {
+    if (!in->n) return;
+    const char* k = (const char*)in->p;
+    const char* v = strlen(k) + 1 < in->n ? k + strlen(k) + 1 : "";
+    if (!strcmp(k, "standard_conforming_strings")) c->std_strings = !strcmp(v, "on");
+}
 static int pg_connect(Conn* c, const DbUrl* u) {
     if (tcp_connect(c, u->host, u->port)) return -1;
     Buf m = {0}, in = {0};
@@ -707,12 +720,7 @@ static int pg_connect(Conn* c, const DbUrl* u) {
             if (code == 10) { db_trace("postgres auth: scram-sha-256"); memmove(in.p, in.p + 4, in.n - 4); in.n -= 4; in.p[in.n] = 0; if (pg_scram(c, u, &in)) goto out; continue; }
             set_err(c, "unsupported PostgreSQL authentication method%s", ""); goto out;
         }
-        if (t == 'S' && in.n) {
-            const char* k = (const char*)in.p;
-            const char* v = strlen(k) + 1 < in.n ? k + strlen(k) + 1 : "";
-            if (!strcmp(k, "standard_conforming_strings")) c->std_strings = !strcmp(v, "on");
-            continue;
-        }
+        if (t == 'S') { pg_setting(c, &in); continue; }
         if (t == 'K' && in.n >= 8) { c->pg_pid = be32(in.p); c->pg_secret = be32(in.p + 4); continue; } /* for cancel requests */
         if (t == 'Z') { c->in_txn = in.n && in.p[0] != 'I'; rc = 0; break; }
         /* N (notice) and others are not needed */
@@ -772,6 +780,14 @@ static int pg_step(Conn* c, Buf* in, Result* r, char** stream_row, int* failed) 
     } else if (t == 'E') {
         if (!*failed) pg_error(c, in);
         *failed = 1;
+    } else if (t == 'S') {
+        pg_setting(c, in);
+    } else if (t == 'G') { /* COPY ... FROM STDIN: no caller can give the data the server waits for; it answers CopyFail with an error */
+        Buf m = {0};
+        buf_str0(&m, "COPY FROM STDIN is not supported");
+        int e = pg_send(c, 'f', &m);
+        buf_free(&m);
+        if (e) return -1;
     } else if (t == 'Z') {
         c->in_txn = in->n && in->p[0] != 'I';
         return 2;
@@ -871,13 +887,13 @@ static void my_err(Conn* c, const Buf* b) {
     const char* msg = b->n > 9 && b->p[3] == '#' ? (const char*)b->p + 9 : b->n > 3 ? (const char*)b->p + 3 : "";
     snprintf(c->err, sizeof c->err, "%s (MySQL error %d)", msg, code);
 }
+static void my_status(Conn* c, int status) { c->in_txn = status & 1; c->no_backslash = (status & 0x200) != 0; }
 static void my_ok(Conn* c, const Buf* b, Result* r) {
     const uint8_t *p = b->p + 1, *end = b->p + b->n;
     int nul;
     uint64_t aff = my_lenenc(&p, end, &nul), id = my_lenenc(&p, end, &nul);
     uint16_t status = p + 2 <= end ? (uint16_t)(p[0] | p[1] << 8) : 0;
-    c->in_txn = status & 1;
-    c->no_backslash = (status & 0x200) != 0;
+    my_status(c, status);
     if (r) { r->affected = (long long)aff; r->last_id = (long long)id; }
 }
 static void xor_bytes(uint8_t* a, const uint8_t* b, size_t n) { for (size_t i = 0; i < n; i++) a[i] ^= b[i]; }
@@ -909,6 +925,7 @@ static int my_connect(Conn* c, const DbUrl* u) {
     int rc = -1;
     uint8_t salt[20];
     char plugin[64] = "mysql_native_password";
+    uint32_t caps = 0;
     c->seq = 0;
     if (my_read(c, &in)) goto out;
     if (in.n && in.p[0] == 0xff) { my_err(c, &in); goto out; }
@@ -920,7 +937,7 @@ static int my_connect(Conn* c, const DbUrl* u) {
         p = z + 1; /* server version */
         c->my_thread = (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24; p += 4; /* for KILL QUERY */
         memcpy(salt, p, 8); p += 8 + 1;
-        uint32_t caps = p[0] | p[1] << 8; p += 2;
+        caps = p[0] | p[1] << 8; p += 2;
         p += 1 + 2; /* charset, status */
         caps |= (uint32_t)(p[0] | p[1] << 8) << 16; p += 2;
         int auth_len = *p++;
@@ -934,6 +951,9 @@ static int my_connect(Conn* c, const DbUrl* u) {
     }
     {
         uint32_t flags = 0x1 | 0x4 | 0x200 | 0x2000 | 0x8000 | 0x80000 | 0x200000 | 0x1000000 /* long pwd, long flag, 4.1, transactions, secure conn, plugin auth, lenenc auth, deprecate EOF */;
+        /* the last three only where the server has them: without the last one it ends the columns and the rows with EOF packets */
+        flags &= caps | 0x1 | 0x4 | 0x200 | 0x2000 | 0x8000;
+        c->my_eof = !(flags & 0x1000000);
         if (u->db[0]) flags |= 0x8;
         uint8_t hdr[32] = {0};
         hdr[0] = (uint8_t)flags; hdr[1] = (uint8_t)(flags >> 8); hdr[2] = (uint8_t)(flags >> 16); hdr[3] = (uint8_t)(flags >> 24);
@@ -1010,6 +1030,10 @@ static int my_columns(Conn* c, Buf* in, Result* r) {
         }
         r->names[i] = dup_n((const char*)q, (size_t)l);
     }
+    if (c->my_eof) {
+        if (my_read(c, in)) return -1;
+        if (!in->n || in->p[0] != 0xfe) goto bad;
+    }
     return 0;
 bad:
     set_err(c, "protocol error%s", "");
@@ -1072,6 +1096,9 @@ static int lite_progress(void* p) {
     if (why && !c->stop) c->stop = why;
     return why != 0;
 }
+/* The rows the statement that just ended changed; before is the connection's total when it began. sqlite3_changes alone still holds
+ * the count of an earlier INSERT, UPDATE or DELETE after any other statement. */
+static int lite_changed(sqlite3* db, int before) { return sqlite3_total_changes(db) == before ? 0 : sqlite3_changes(db); }
 static Result* lite_query(Conn* c, const char* sql) {
     Result* r = (Result*)calloc(1, sizeof(Result));
     r->affected = -1;
@@ -1089,13 +1116,13 @@ static Result* lite_query(Conn* c, const char* sql) {
             r->cols = n;
             r->names = lite_names(st, n);
         }
-        int s;
+        int s, before = sqlite3_total_changes(c->lite);
         while ((s = sqlite3_step(st)) == SQLITE_ROW) {
             if (result_add_row(r)) break;
             lite_row(st, n, &r->cells[(long)(r->rows - 1) * r->cols]);
         }
         if (s != SQLITE_DONE) { set_err(c, "%s", sqlite3_errmsg(c->lite)); sqlite3_finalize(st); result_free(r); c->in_txn = !sqlite3_get_autocommit(c->lite); return NULL; }
-        if (!n) { r->affected = sqlite3_changes(c->lite); r->last_id = sqlite3_last_insert_rowid(c->lite); }
+        if (!n || sqlite3_total_changes(c->lite) != before) { r->affected = lite_changed(c->lite, before); r->last_id = sqlite3_last_insert_rowid(c->lite); }
         sqlite3_finalize(st);
     }
     c->in_txn = !sqlite3_get_autocommit(c->lite);
@@ -1211,9 +1238,10 @@ static int stream_open(Conn* c, const char* sql, Result* r) {
         r->cols = sqlite3_column_count(s->st);
         r->names = lite_names(s->st, r->cols);
         if (!r->cols) { /* nothing to stream: run it now */
+            int before = sqlite3_total_changes(c->lite);
             int k = sqlite3_step(s->st);
             if (k != SQLITE_DONE) set_err(c, "%s", sqlite3_errmsg(c->lite));
-            else { r->affected = sqlite3_changes(c->lite); r->last_id = sqlite3_last_insert_rowid(c->lite); }
+            else { r->affected = lite_changed(c->lite, before); r->last_id = sqlite3_last_insert_rowid(c->lite); }
             sqlite3_finalize(s->st); s->st = NULL; s->done = 1;
             c->in_txn = !sqlite3_get_autocommit(c->lite);
             return k == SQLITE_DONE ? 0 : -1;
@@ -1330,7 +1358,7 @@ static char* bind_params(Conn* c, const char* sql, const char* params, int npara
     if (nparams == 0) return dup_n(sql, strlen(sql));
     if (c->driver == DRV_PG && !c->std_strings) { set_err(c, "parameters need standard_conforming_strings=on%s", ""); return NULL; }
     Buf o = {0};
-    const char* p = params;
+    const char *p = params, *pend = params + strlen(params);
     int used = 0;
     for (const char* s = sql; *s;) {
         size_t skip = sql_skip(c, sql, s);
@@ -1340,7 +1368,7 @@ static char* bind_params(Conn* c, const char* sql, const char* params, int npara
         if (used == nparams) { buf_free(&o); set_err(c, "more ? placeholders than parameters%s", ""); return NULL; }
         char* colon = NULL;
         long long n = strtoll(p, &colon, 10);
-        if (!colon || *colon != ':' || n < 0 || (size_t)n > strlen(colon + 1)) { buf_free(&o); set_err(c, "malformed parameter list%s", ""); return NULL; }
+        if (!colon || *colon != ':' || n < 0 || (size_t)n > (size_t)(pend - colon - 1)) { buf_free(&o); set_err(c, "malformed parameter list%s", ""); return NULL; }
         p = colon + 1;
         {
             buf_byte(&o, '\'');
@@ -1378,9 +1406,22 @@ typedef struct {
     db_cond cv;
     long long stat_created, stat_waits, stat_timeouts, stat_broken, stat_rollbacks, stat_checkouts, stat_expired;
     char err[512];
+    struct WaitBlock *wait_head, *wait_tail; /* tasks waiting for this pool (under mu) */
 } Pool;
+/* A task never waits for a connection on a blocking thread: the tasks that hold the connections need those threads for their
+ * statements. It leaves a WaitBlock in the pool's list, suspends, and tries again when it is woken. */
+typedef struct WaitBlock {
+    struct { long long a, b, fired_w, d, e; struct WaitBlock *prev, *next; long long pad; } w; /* SaWaiter */
+    long long timer[6];  /* SaTimer */
+    long long tw[8];     /* the timer's SaWaiter */
+    long long deadline;
+    int entered;         /* counts in Pool.busy */
+    int linked;
+    Pool* p;
+    long long owner;     /* the waiting task's handle */
+} WaitBlock;
 /* busy: a statement or stream read is running on the lease; stream: its open row stream */
-typedef struct { Conn* c; int pool; int used, busy; Result* stream; } Lease;
+typedef struct { Conn* c; int pool; int used, busy; Result* stream; long long owner; } Lease;
 static Pool g_pools[MAX_POOLS + 1];
 static Lease g_leases[MAX_POOLS * MAX_CONNS_PER_POOL + 1];
 static Result* g_results[MAX_RESULTS + 1];
@@ -1488,6 +1529,41 @@ static void* reaper_main(void* x)
     }
     return 0; /* not reached */
 }
+/* Operations of the async runtime's hook: 1 set up the waiter (0 outside a task), 2 wait at most ms (1 woken, 2 time over, 3 the
+ * task was cancelled), 3 wake, 4 the calling task's handle into the block */
+static int wait_op(long long op, WaitBlock* wt, long long ms) {
+    if (!salivo_aio_offload_hook) return 0;
+    return salivo_aio_offload_hook((long long (*)(long long))(intptr_t)op, (long long)(intptr_t)wt, (long long*)(intptr_t)ms);
+}
+static void wait_unlink(Pool* p, WaitBlock* wt) {
+    if (!wt->linked) return;
+    if (wt->w.prev) wt->w.prev->w.next = wt->w.next; else p->wait_head = wt->w.next;
+    if (wt->w.next) wt->w.next->w.prev = wt->w.prev; else p->wait_tail = wt->w.prev;
+    wt->linked = 0;
+}
+/* At the end of the list, or at its head when it has waited before */
+static void wait_link(Pool* p, WaitBlock* wt, long long deadline, int first) {
+    wt->w.fired_w = 0;
+    wt->w.prev = wt->w.next = NULL;
+    if (!p->wait_head) p->wait_head = p->wait_tail = wt;
+    else if (first) { wt->w.next = p->wait_head; p->wait_head->w.prev = wt; p->wait_head = wt; }
+    else { wt->w.prev = p->wait_tail; p->wait_tail->w.next = wt; p->wait_tail = wt; }
+    wt->linked = 1;
+    wt->entered = 1;
+    wt->deadline = deadline;
+    wt->p = p;
+}
+/* Wakes every waiting thread, and the first waiting task when a connection is free or may be opened, or all of them when the pool
+ * is closing (mu held) */
+static void pool_wake(Pool* p) {
+    cond_broadcast(&p->cv);
+    while (p->wait_head && (p->closing || p->nidle > 0 || p->open < p->max)) {
+        WaitBlock* wt = p->wait_head;
+        wait_unlink(p, wt);
+        wait_op(3, wt, 0);
+        if (!p->closing) break;
+    }
+}
 static void reaper_start(void) {
     tab_lock();
     int start = !g_reaper;
@@ -1531,16 +1607,25 @@ static long long db_pool_open_impl(const char* url, long long max_conns, long lo
 
 /* Returns a lease handle (> 0) or a negative error: -4 timeout, -8 connect failure, -10 bad handle,
  * -12 pool closed, -14 cancelled through the token */
-static long long db_acquire_impl(long long pool, long long tok) {
+static long long db_acquire_impl(long long pool, long long tok, WaitBlock* wt) {
     Token* t;
     int gen;
     if (tok_resolve(tok, &t, &gen)) return -10;
-    Pool* p = pool_lock(pool);
-    if (!p) return -10;
-    if (p->closing) { mtx_unlock(&p->mu); return -12; }
-    p->busy++;
-    long long deadline = now_ms() + p->timeout_ms, rc = 0;
-    int waited = 0;
+    int waited = wt && wt->entered;
+    Pool* p;
+    long long deadline, rc = 0;
+    if (waited) { /* another try of a waiting task: it still counts as busy, so the slot is the same pool */
+        p = wt->p;
+        mtx_lock(&p->mu);
+        wait_unlink(p, wt);
+        deadline = wt->deadline;
+    } else {
+        p = pool_lock(pool);
+        if (!p) return -10;
+        if (p->closing) { mtx_unlock(&p->mu); return -12; }
+        p->busy++;
+        deadline = now_ms() + p->timeout_ms;
+    }
     Conn* c = NULL;
     for (;;) {
         if (p->closing) { rc = -12; break; } /* dbClose ran while this checkout waited */
@@ -1568,26 +1653,30 @@ static long long db_acquire_impl(long long pool, long long tok) {
             char err[512];
             c = conn_open(&p->url, cms, t, gen, err, sizeof err);
             mtx_lock(&p->mu);
-            if (!c) { p->open--; snprintf(p->err, sizeof p->err, "%s", err); cond_broadcast(&p->cv); rc = tok_cancelled(t, gen) ? -14 : -8; break; }
+            if (!c) { p->open--; snprintf(p->err, sizeof p->err, "%s", err); rc = tok_cancelled(t, gen) ? -14 : -8; break; }
             p->stat_created++;
             if (p->closing) { conn_close(c); c = NULL; p->open--; rc = -12; }
             break;
         }
         long long left = deadline - now_ms();
         if (left <= 0) { p->stat_timeouts++; snprintf(p->err, sizeof p->err, "timed out waiting for a pooled connection"); rc = -4; break; }
-        if (!waited) { p->stat_waits++; waited = 1; }
+        if (!waited) p->stat_waits++;
+        if (wt) { wait_link(p, wt, deadline, waited); mtx_unlock(&p->mu); return -100; }
+        waited = 1;
         cond_wait_ms(&p->cv, &p->mu, t && left > 50 ? 50 : left); /* a token is checked every 50 ms */
     }
     if (rc == -12) snprintf(p->err, sizeof p->err, "pool is closed");
     if (rc == -14) snprintf(p->err, sizeof p->err, "checkout cancelled");
     p->busy--;
+    if (wt) wt->entered = 0;
+    if (!c) pool_wake(p); /* this checkout failed: what it was woken for may serve the next one */
     if (c) { p->in_use++; p->stat_checkouts++; }
     pool_unlock(p);
     if (!c) return rc;
     tab_lock();
     long long h = -11;
     free_stacks_init();
-    if (g_free_lease_n > 0) { int i = g_free_lease[--g_free_lease_n]; Lease* l = &g_leases[i]; l->used = 1; l->busy = 0; l->stream = NULL; l->c = c; l->pool = (int)pool; h = i; }
+    if (g_free_lease_n > 0) { int i = g_free_lease[--g_free_lease_n]; Lease* l = &g_leases[i]; l->used = 1; l->busy = 0; l->owner = wt ? wt->owner : 0; l->stream = NULL; l->c = c; l->pool = (int)pool; h = i; }
     mtx_unlock(&g_tab_mu);
     return h;
 }
@@ -1605,8 +1694,9 @@ static long long lease_enter(long long lease, Lease** out) {
 static void lease_exit(Lease* l) { tab_lock(); l->busy = 0; mtx_unlock(&g_tab_mu); }
 static Result* res_get(long long h) { return h >= 1 && h <= MAX_RESULTS ? g_results[h] : NULL; }
 /* Stores a result in the handle table (g_tab_mu held) */
-static long long res_put(Result* r) {
+static long long res_put(Result* r, long long owner) {
     free_stacks_init();
+    r->owner = owner;
     if (g_free_res_n <= 0) return -11;
     int i = g_free_res[--g_free_res_n];
     g_results[i] = r;
@@ -1654,7 +1744,7 @@ static long long db_release_impl(long long lease) {
     int drop = c->broken || c->kill || p->closing || expired;
     if (drop) { p->open--; if (c->broken) p->stat_broken++; if (expired) p->stat_expired++; }
     else p->idle[p->nidle++] = c;
-    cond_broadcast(&p->cv);
+    pool_wake(p);
     pool_unlock(p);
     if (drop) conn_close(c);
     tab_lock();
@@ -1685,7 +1775,7 @@ static long long db_query_impl(long long lease, const char* sql, const char* par
     }
     tab_lock();
     l->busy = 0;
-    if (r) h = res_put(r);
+    if (r) h = res_put(r, l->owner);
     mtx_unlock(&g_tab_mu);
     if (h < 0) result_free(r);
     return h;
@@ -1721,7 +1811,7 @@ static long long db_stream_impl(long long lease, const char* sql, const char* pa
         r->cells = (char**)calloc((size_t)n, sizeof(char*));
         r->cap_rows = 1;
         tab_lock();
-        rc = res_put(r);
+        rc = res_put(r, l->owner);
         if (rc > 0) { if (!s->done) l->stream = r; l->busy = 0; }
         mtx_unlock(&g_tab_mu);
     }
@@ -1853,21 +1943,25 @@ static long long db_pool_close_impl(long long pool) {
     if (p->closing) { mtx_unlock(&p->mu); return -12; }
     p->closing = 1; /* new checkouts and waiters fail with -12; leases still out close on release */
     while (p->nidle) { conn_close(p->idle[--p->nidle]); p->open--; }
-    cond_broadcast(&p->cv);
+    pool_wake(p);
     pool_unlock(p);
     return 0;
 }
 /* Closes the pool and waits up to ms for every lease to come back: 0 drained, -4 leases still out
  * (their running statements are cancelled, new ones refused, and they close when released) */
-static long long db_pool_close_wait_impl(long long pool, long long ms) {
-    Pool* p = pool_lock(pool);
+static long long db_pool_close_wait_impl(long long pool, long long ms, WaitBlock* wt) {
+    int waited = wt && wt->entered;
+    Pool* p;
+    if (waited) { p = wt->p; mtx_lock(&p->mu); wait_unlink(p, wt); }
+    else p = pool_lock(pool);
     if (!p) return -10;
-    if (!p->closing) { p->closing = 1; while (p->nidle) { conn_close(p->idle[--p->nidle]); p->open--; } cond_broadcast(&p->cv); }
-    p->busy++;
-    long long deadline = now_ms() + (ms > 0 ? ms : 0), rc = 0;
+    if (!p->closing) { p->closing = 1; while (p->nidle) { conn_close(p->idle[--p->nidle]); p->open--; } pool_wake(p); }
+    if (!waited) p->busy++;
+    long long deadline = waited ? wt->deadline : now_ms() + (ms > 0 ? ms : 0), rc = 0;
     while (p->in_use > 0) {
         long long left = deadline - now_ms();
         if (left <= 0) { rc = -4; break; }
+        if (wt) { wait_link(p, wt, deadline, 0); mtx_unlock(&p->mu); return -100; }
         cond_wait_ms(&p->cv, &p->mu, left);
     }
     mtx_unlock(&p->mu);
@@ -1879,31 +1973,81 @@ static long long db_pool_close_wait_impl(long long pool, long long ms) {
     }
     mtx_lock(&p->mu);
     p->busy--;
+    if (wt) wt->entered = 0;
     pool_unlock(p);
     return rc;
 }
 
 /* Public entry points: inline on ordinary threads, on the blocking pool inside async tasks */
 static long long tramp_pool_open(long long p) { DbCall* c = (DbCall*)(intptr_t)p; return db_pool_open_impl(c->s1, c->a, c->b); }
-static long long tramp_acquire(long long p) { DbCall* c = (DbCall*)(intptr_t)p; return db_acquire_impl(c->a, c->b); }
+static long long tramp_acquire(long long p) { DbCall* c = (DbCall*)(intptr_t)p; return db_acquire_impl(c->a, c->b, (WaitBlock*)(intptr_t)c->c); }
 static long long tramp_release(long long p) { DbCall* c = (DbCall*)(intptr_t)p; return db_release_impl(c->a); }
 static long long tramp_query(long long p) { DbCall* c = (DbCall*)(intptr_t)p; return db_query_impl(c->a, c->s1, c->s2, c->b, c->c); }
 static long long tramp_stream(long long p) { DbCall* c = (DbCall*)(intptr_t)p; return db_stream_impl(c->a, c->s1, c->s2, c->b, c->c); }
 static long long tramp_next(long long p) { DbCall* c = (DbCall*)(intptr_t)p; return db_next_impl(c->a); }
 static long long tramp_result_free(long long p) { DbCall* c = (DbCall*)(intptr_t)p; return db_result_free_impl(c->a); }
 static long long tramp_pool_close(long long p) { DbCall* c = (DbCall*)(intptr_t)p; return db_pool_close_impl(c->a); }
-static long long tramp_pool_close_wait(long long p) { DbCall* c = (DbCall*)(intptr_t)p; return db_pool_close_wait_impl(c->a, c->b); }
+static long long tramp_pool_close_wait(long long p) { DbCall* c = (DbCall*)(intptr_t)p; return db_pool_close_wait_impl(c->a, c->b, (WaitBlock*)(intptr_t)c->c); }
+/* Gives back what a task that panicked holds: the results it got and the connections it checked out (a transaction is rolled back) */
+long long salivo_db_result_free(long long h);
+long long salivo_db_release(long long lease);
+static long long db_give_back(long long owner) {
+    if (!owner) return 0;
+    for (int i = 1; i <= MAX_RESULTS; i++) {
+        tab_lock();
+        int mine = g_results[i] && g_results[i]->owner == owner;
+        mtx_unlock(&g_tab_mu);
+        if (mine) salivo_db_result_free(i);
+    }
+    for (int i = 1; i <= MAX_LEASES; i++) {
+        tab_lock();
+        int mine = g_leases[i].used && g_leases[i].owner == owner;
+        mtx_unlock(&g_tab_mu);
+        if (mine) salivo_db_release(i);
+    }
+    return 0;
+}
+/* Runs fn(a, b, wait block), an acquire or a closing wait, for the calling task until it has an answer; -100 is "not yet" */
+static long long run_waiting(long long (*fn)(long long), long long a, long long b) {
+    WaitBlock* wt = salivo_aio_offload_hook ? (WaitBlock*)calloc(1, sizeof *wt) : NULL;
+    DbCall c = { a, b, 0, NULL, NULL, 0 };
+    if (!wt || !wait_op(1, wt, (long long)(intptr_t)db_give_back)) { free(wt); return run_offloaded(fn, &c); }
+    wait_op(4, (WaitBlock*)&wt->owner, 0);
+    c.c = (long long)(intptr_t)wt;
+    long long r = run_offloaded(fn, &c);
+    while (r == -100) {
+        long long left = wt->deadline - now_ms(), ms = b && fn == tramp_acquire && left > 50 ? 50 : left; /* a token is checked every 50 ms */
+        int woken = ms > 0 ? wait_op(2, wt, ms) : 2;
+        if (woken == 3) { r = -5; break; }
+        if (woken == 2 && ms < left) {
+            Token* t;
+            int gen;
+            if (!tok_resolve(b, &t, &gen) && !tok_cancelled(t, gen)) continue;
+        }
+        r = run_offloaded(fn, &c);
+    }
+    if (wt->entered) { /* the task was cancelled before its next try ran: another one may be able to use what woke it */
+        Pool* p = wt->p;
+        mtx_lock(&p->mu);
+        wait_unlink(p, wt);
+        p->busy--;
+        pool_wake(p);
+        pool_unlock(p);
+    }
+    free(wt);
+    return r;
+}
 long long salivo_db_pool_open(const char* url, long long max_conns, long long timeout_ms) { DbCall c = { max_conns, timeout_ms, 0, url, NULL, 0 }; return run_offloaded(tramp_pool_open, &c); }
-long long salivo_db_acquire(long long pool) { DbCall c = { pool, 0, 0, NULL, NULL, 0 }; return run_offloaded(tramp_acquire, &c); }
-long long salivo_db_acquire_with(long long pool, long long tok) { DbCall c = { pool, tok, 0, NULL, NULL, 0 }; return run_offloaded(tramp_acquire, &c); }
-long long salivo_db_release(long long lease) { DbCall c = { lease, 0, 0, NULL, NULL, 0 }; return run_offloaded(tramp_release, &c); }
+long long salivo_db_acquire(long long pool) { return run_waiting(tramp_acquire, pool, 0); }
+long long salivo_db_acquire_with(long long pool, long long tok) { return run_waiting(tramp_acquire, pool, tok); }
+long long salivo_db_release(long long lease) { DbCall c = { lease, 0, 0, NULL, NULL, 0 }; return run_offloaded_ex(tramp_release, &c, 1); }
 long long salivo_db_query(long long lease, const char* sql, const char* params, long long nparams) { DbCall c = { lease, nparams, 0, sql, params, 0 }; return run_offloaded(tramp_query, &c); }
 long long salivo_db_query_with(long long lease, const char* sql, const char* params, long long nparams, long long tok) { DbCall c = { lease, nparams, tok, sql, params, 0 }; return run_offloaded(tramp_query, &c); }
 long long salivo_db_stream(long long lease, const char* sql, const char* params, long long nparams, long long tok) { DbCall c = { lease, nparams, tok, sql, params, 0 }; return run_offloaded(tramp_stream, &c); }
 long long salivo_db_next(long long h) { DbCall c = { h, 0, 0, NULL, NULL, 0 }; return run_offloaded(tramp_next, &c); }
-long long salivo_db_result_free(long long h) { DbCall c = { h, 0, 0, NULL, NULL, 0 }; return run_offloaded(tramp_result_free, &c); }
-long long salivo_db_pool_close(long long pool) { DbCall c = { pool, 0, 0, NULL, NULL, 0 }; return run_offloaded(tramp_pool_close, &c); }
-long long salivo_db_pool_close_wait(long long pool, long long ms) { DbCall c = { pool, ms, 0, NULL, NULL, 0 }; return run_offloaded(tramp_pool_close_wait, &c); }
+long long salivo_db_result_free(long long h) { DbCall c = { h, 0, 0, NULL, NULL, 0 }; return run_offloaded_ex(tramp_result_free, &c, 1); }
+long long salivo_db_pool_close(long long pool) { DbCall c = { pool, 0, 0, NULL, NULL, 0 }; return run_offloaded_ex(tramp_pool_close, &c, 1); }
+long long salivo_db_pool_close_wait(long long pool, long long ms) { return run_waiting(tramp_pool_close_wait, pool, ms); }
 
 /* ==== MongoDB (OP_MSG wire protocol, std/mongo.sal) ============================================
  * One connection per handle (no pool, no TLS, no replica-set discovery: the first host of the
@@ -2010,6 +2154,50 @@ static int iso_ms(const char* s, long long* out) {
 static int bson_doc(Js* j, Buf* b, int array);
 static int bson_elem(Js* j, Buf* b, const uint8_t* k, size_t kn);
 
+/* The text of a decimal number ("1.50", "-2E+5", "NaN", "Infinity") as decimal128: four 32-bit words, lowest first. -1 when it is no
+ * number, or has more digits or a larger exponent than the type holds. */
+static int dec128_parse(const char* p, uint32_t w[4]) {
+    uint32_t sign = *p == '-' ? 0x80000000u : 0;
+    if (*p == '-' || *p == '+') p++;
+    memset(w, 0, 16);
+    if (!strcmp(p, "NaN")) { w[3] = 0x7C000000u; return 0; }
+    if (!strcmp(p, "Infinity") || !strcmp(p, "Inf")) { w[3] = sign | 0x78000000u; return 0; }
+    uint8_t digits[40];
+    int nd = 0, seen = 0, dot = 0, bad = 0;
+    long long exp = 0;
+    for (;; p++) { /* the digits after leading zeros: at most 34, then only zeros, which move into the exponent */
+        if (*p == '.' && !dot) { dot = 1; continue; }
+        if (*p < '0' || *p > '9') break;
+        seen = 1;
+        if (nd < 34) {
+            if (nd > 0 || *p != '0') digits[nd++] = (uint8_t)(*p - '0');
+            if (dot) exp--;
+        } else {
+            if (*p != '0') bad = 1;
+            if (!dot) exp++;
+        }
+    }
+    if (seen && (*p == 'e' || *p == 'E')) {
+        p++;
+        char es = *p;
+        if (es == '-' || es == '+') p++;
+        if (*p < '0' || *p > '9') bad = 1;
+        long long ev = 0;
+        for (; *p >= '0' && *p <= '9'; p++) if (ev < 100000000) ev = ev * 10 + (*p - '0');
+        exp += es == '-' ? -ev : ev;
+    }
+    if (!seen || *p) bad = 1;
+    if (!nd) exp = exp > 6111 ? 6111 : exp < -6176 ? -6176 : exp;
+    while (exp > 6111 && nd < 34) { digits[nd++] = 0; exp--; }
+    while (exp < -6176 && nd > 0 && digits[nd - 1] == 0) { nd--; exp++; }
+    if (bad || exp > 6111 || exp < -6176) return -1;
+    for (int i = 0; i < nd; i++) {
+        uint64_t carry = digits[i];
+        for (int k = 0; k < 4; k++) { uint64_t v = (uint64_t)w[k] * 10 + carry; w[k] = (uint32_t)v; carry = v >> 32; }
+    }
+    w[3] |= (uint32_t)(exp + 6176) << 17 | sign;
+    return 0;
+}
 /* {"$x": ...} special forms; returns 1 when handled, 0 when the object is a plain document, -1 on error */
 static int bson_special(Js* j, Buf* b, const uint8_t* k, size_t kn) {
     size_t save = j->i;
@@ -2070,6 +2258,17 @@ static int bson_special(Js* j, Buf* b, const uint8_t* k, size_t kn) {
                 put_key(b, 0x01, k, kn, j); le64(b, bits);
             }
         }
+    } else if (!strcmp(name, "$numberDecimal")) {
+        uint32_t w[4];
+        if (js_string(j, &v)) rc = -1;
+        else {
+            buf_byte(&v, 0);
+            if (dec128_parse((const char*)v.p, w)) { j->err = "$numberDecimal needs a number of at most 34 digits"; rc = -1; }
+            else { put_key(b, 0x13, k, kn, j); for (int i = 0; i < 4; i++) le32(b, w[i]); }
+        }
+    } else if (!strcmp(name, "$code")) {
+        if (js_string(j, &v)) rc = -1;
+        else { put_key(b, 0x0D, k, kn, j); le32(b, (uint32_t)v.n + 1); buf_put(b, v.p, v.n); buf_byte(b, 0); }
     } else if (!strcmp(name, "$binary") || !strcmp(name, "$regularExpression") || !strcmp(name, "$timestamp")) {
         /* {"$binary": {"base64": "...", "subType": "hh"}} and friends: read the inner object's members */
         char f1[16] = "", f2[16] = "";
@@ -2124,7 +2323,7 @@ static int bson_special(Js* j, Buf* b, const uint8_t* k, size_t kn) {
     }
     buf_free(&key);
     buf_free(&v);
-    if (rc < 0) return -1;
+    if (rc < 0 || j->err) return -1; /* a key with a NUL byte has written nothing */
     js_ws(j);
     if (j->i >= j->n || j->s[j->i] != '}') { j->err = "extended JSON object must have one member"; return -1; }
     j->i++;
@@ -2246,7 +2445,7 @@ static void json_fmt(Buf* o, const char* fmt, long long v) { char t[48]; int l =
 static void dec128_str(const uint8_t* p, Buf* o) {
     uint64_t lo = rd64(p), hi = rd64(p + 8);
     int neg = (int)(hi >> 63);
-    if ((hi >> 58 & 31) == 31) { buf_put(o, (hi >> 57 & 1) ? "NaN" : neg ? "-Infinity" : "Infinity", (hi >> 57 & 1) ? 3 : neg ? 9 : 8); return; }
+    if ((hi >> 58 & 31) >= 30) { const char* s = (hi >> 58 & 31) == 31 ? "NaN" : neg ? "-Infinity" : "Infinity"; buf_put(o, s, strlen(s)); return; }
     int exp;
     uint32_t w[4];
     if ((hi >> 61 & 3) == 3) { exp = (int)((hi >> 47) & 0x3FFF) - 6176; w[0] = w[1] = w[2] = w[3] = 0; } /* non-canonical: zero */

@@ -26,7 +26,7 @@ OUT = os.path.join(ROOT, "build", "runtime_feat")
 os.makedirs(OUT, exist_ok=True)
 windows = os.name == "nt"
 
-POSITIVE = ["owner_literals", "value_calls", "view_lives", "lea_args", "absent_payload", "global_store", "modules", "decl_order", "void_ok", "global_types", "nested_set", "type_names", "builtin_names", "runtime_names", "borrow_copy", "borrow_view", "local_names", "first_value", "env_own", "second_name", "param_values", "code_after_return", "field_from_call", "owner_names", "text_strings", "text_types", "text_of", "number_of", "enum_type_params", "none_types", "match_patterns", "library_names", "function_names", "std_edges", "enum_nested", "payload_types", "math_accuracy", "own_std_names", "total_ranges", "bool_compare", "shared_read", "map_text_value", "loop_first", "shared_binding", "member_types", "string_free", "u3_misc", "rtstr_diff", "rtstr_dead", "alloc_diff", "cfile_diff", "task_diff", "thread_diff", "aio_diff", "http_diff", "fnvalue_scope", "str_leak", "db_diff", "db_leak", "db_stress", "wrap", "atomic", "tls", "os_layer", "net", "mem", "fmt", "fs", "fs_durable", "fs_unicode", "fs_long", "env", "process", "sysinfo", "ident", "time", "sync", "compress", "crypto", "rsa", "shims", "immut_ok", "edge_a", "edge_b", "edge_c", "text_scale", "fs_copymode", "fs_dirread", "fs_kind", "fs_clean", "io_stdout", "clibc_diff"] + (["extern_win", "callback", "gfx", "gfx_diff", "gfx_f32"] if windows else ["extern_posix", "read_proc"])
+POSITIVE = ["owner_literals", "value_calls", "view_lives", "lea_args", "absent_payload", "global_store", "modules", "decl_order", "void_ok", "global_types", "nested_set", "type_names", "builtin_names", "runtime_names", "borrow_copy", "borrow_view", "local_names", "first_value", "issue36", "try_get", "letter_case", "std_small", "regex_forms", "path_parts", "generic_std_name", "sync_waits", "thread_memory", "thread_handover", "arena_threads", "db_changed", "text_build", "db_wire", "mongo_decimal", "enum_args_known", "web_h2_table", "thread_blocks", "blocking_values", "lock_slice", "net_handles", "net_close", "web_client_cut", "jwt_lists", "web_error_page", "io_handles", "lent_fields", "env_own", "second_name", "param_values", "code_after_return", "field_from_call", "owner_names", "text_strings", "text_types", "text_of", "number_of", "enum_type_params", "none_types", "match_patterns", "library_names", "function_names", "std_edges", "enum_nested", "payload_types", "math_accuracy", "own_std_names", "total_ranges", "bool_compare", "shared_read", "map_text_value", "loop_first", "shared_binding", "member_types", "string_free", "u3_misc", "rtstr_diff", "rtstr_dead", "alloc_diff", "cfile_diff", "task_diff", "thread_diff", "aio_diff", "http_diff", "fnvalue_scope", "str_leak", "db_diff", "db_leak", "db_stress", "wrap", "atomic", "tls", "os_layer", "net", "mem", "fmt", "fs", "fs_durable", "fs_unicode", "fs_long", "env", "process", "sysinfo", "ident", "time", "sync", "compress", "crypto", "rsa", "shims", "immut_ok", "edge_a", "edge_b", "edge_c", "text_scale", "fs_copymode", "fs_dirread", "fs_kind", "fs_clean", "io_stdout", "clibc_diff", "view_updated", "stored_then_left", "push_viewed", "drop_then", "global_grow", "drop_field", "drop_value", "const_names", "own_print", "shared_set", "no_memory", "tensor_shape", "find_far", "debug_text", "regex_long", "physics_rays", "many_entities", "kept_through", "checked_bounds", "box_arc", "stored_then_read", "generic_impl", "drop_in_loop", "port_taken"] + (["extern_win", "callback", "gfx", "gfx_diff", "gfx_f32"] if windows else ["extern_posix", "read_proc", "child_handles", "child_sigpipe", "process_count", "read_kinds", "disk_full"])
 # name: (SALIVO_OVERFLOW_CHECKS on, text the output must contain)
 TRAPS = {
     "wrap_checked": (True, ""),
@@ -36,6 +36,14 @@ TRAPS = {
 }
 
 NEGATIVE = {
+    "neg_drop_option": "cannot drop borrowed binding 'b'",
+    "neg_drop_field_view": "cannot drop field 'v' of 'q': 'a' borrows it and is used afterwards",
+    "neg_drop_field_read": "field 'q.v' is used after it was dropped",
+    "neg_drop_shared": "cannot drop 'b': 'a' is the same value and is used afterwards",
+    "neg_drop_read": "'v' is used after it was moved or dropped",
+    "neg_bool_to_int": "SEM083: 'strint' converts a string, found bool",
+    "neg_bit_not_float": "bit operator '~' requires an int operand",
+    "neg_field_comma": "expected ',' after field 'a' in struct 'Pair'",
     "neg_call_variable": "'f' is not callable: it is a variable",
     "neg_void_let": "'nothing' returns nothing: its result cannot be used as a value",
     "neg_void_arg": "'nothing' returns nothing: its result cannot be used as a value",
@@ -82,6 +90,7 @@ NEGATIVE = {
     "neg_argument_comma": "expected ',' or ')' after an argument of 'add', found '2'",
     "neg_for_update": "expected ')' after the update of the for loop, found 'i'",
     "neg_left_operand": "expected expression, found '&&'",
+    "neg_const_pattern": "SEM058: non-exhaustive match: no arm for Some with other values",
     "neg_global_type": "SEM052: global 'g' is declared string, found int",
     "neg_global_assign": "expected int, found string",
     "neg_global_float": "SEM052: global 'g' is declared float, found int: write it with a decimal point",
@@ -222,6 +231,15 @@ for name, text in NEGATIVE.items():
         continue
     exe, rc, log = compile_one(name, "llvm", False)
     check("%s rejected" % name, rc != 0 and text in log, log)
+
+# Kiln with its optimizer switched off (SALIVO_KILN_OPT=0, for debugging and for half of scripts/fuzz_sal.py)
+if "kiln" in backends and (not names or "kiln_noopt" in names):
+    os.environ["SALIVO_KILN_OPT"] = "0"
+    for name in ["try_get", "owner_literals", "value_calls"]:
+        exe, rc, log = compile_one(name, "kiln", True)
+        r = subprocess.run([exe], capture_output=True, text=True, errors="replace", timeout=120) if rc == 0 and os.path.exists(exe) else None
+        check("%s [kiln, no optimizer]" % name, r is not None and r.returncode == 0 and ("OK " + name.split("_")[0]) in r.stdout, r.stdout + r.stderr if r else log)
+    del os.environ["SALIVO_KILN_OPT"]
 
 # macOS code generation on any host: the small program must get as far as the missing library of the Mac. macOS keeps the C
 # runtime, so a function that only the Salivo runtime modules define is undefined in this target alone.

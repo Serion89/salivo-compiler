@@ -1,0 +1,129 @@
+// PostgreSQL and MySQL against a server that is played by a thread: COPY FROM STDIN waited for ever, parameters were quoted wrongly
+// after SET standard_conforming_strings = off, and a MySQL server without CLIENT_DEPRECATE_EOF gave empty results
+module db_wire;
+><salivo.std.core::{outln, assert, asserteq};
+><salivo.std.net::{TcpListener, TcpStream, tcplisten, tcpaccept, tcprecvstr, tcpsendbuf, shutdown, lastRecv};
+><salivo.std.mem::{allocate, deallocate};
+><salivo.std.encoding::{hexEncode};
+><salivo.std.text::{byteAt};
+><salivo.std.collections::{Vec, vecNew, push};
+><salivo.std.thread::{spawnwith, join};
+><salivo.std.db::{DbPool, DbConn, dbOpen, poolOk, dbOpenError, dbAcquire, dbExec, dbExecArgs, dbQuery, dbQueryArgs, dbError, dbInTxn, setQueryTimeout, rowsOk, rowCount, cellText, cellIsNull, colName, dbClose};
+
+let mut port: int = 0;
+let mut ready: int = 0;
+
+func nibble(c: int) -> int { if (c > 57) { return c - 87; } return c - 48; }
+
+func sendHex(s: TcpStream, hex: string) {
+    let n = len(hex) / 2;
+    let b = allocate(n, 1);
+    for (let mut i = 0; i < n; i = i + 1) { rtmemwritebyte(b, i, nibble(byteAt(hex, 2 * i)) * 16 + nibble(byteAt(hex, 2 * i + 1))); }
+    asserteq(tcpsendbuf(s, b, n).value, n, "sent");
+    deallocate(b, n, 1);
+}
+
+/// Waits for n bytes: false when the client went away
+func read(s: TcpStream, n: int) -> bool {
+    let mut left = n;
+    while (left > 0) {
+        let t = tcprecvstr(s, left);
+        if (lastRecv() <= 0) { return false; }
+        left = left - lastRecv();
+    }
+    return true;
+}
+
+func byteHex(n: int) -> string { let d = "0123456789abcdef"; return slice(d, n / 16, n / 16 + 1) + slice(d, n % 16, n % 16 + 1); }
+func z(s: string) -> string { return hexEncode(s) + "00"; }
+func pg(kind: string, body: string) -> string { return hexEncode(kind) + "0000" + byteHex((len(body) / 2 + 4) / 256) + byteHex((len(body) / 2 + 4) % 256) + body; }
+func done(tag: string) -> string { return pg("C", z(tag)) + pg("Z", "49"); }
+
+func postgres(l: TcpListener) {
+    let s = tcpaccept(l).value;
+    if (!read(s, 48)) { return; }
+    sendHex(s, pg("R", "00000000") + pg("S", z("standard_conforming_strings") + z("on")) + pg("K", "0000000100000002") + pg("Z", "49"));
+    if (!read(s, 6 + len("COPY t FROM STDIN"))) { return; }
+    sendHex(s, pg("G", "000000"));
+    if (!read(s, 6 + len("COPY FROM STDIN is not supported"))) { return; }
+    sendHex(s, pg("E", hexEncode("C") + z("57014") + hexEncode("M") + z("no copy") + "00") + pg("Z", "49"));
+    if (!read(s, 6 + len("select 'it''s'"))) { return; }
+    sendHex(s, pg("T", "0001" + z("a") + repeat("00", 18)) + pg("D", "000100000004" + hexEncode("it's")) + done("SELECT 1"));
+    if (!read(s, 6 + len("set standard_conforming_strings = off"))) { return; }
+    sendHex(s, pg("C", z("SET")) + pg("S", z("standard_conforming_strings") + z("off")) + pg("Z", "49"));
+    // nothing but the goodbye comes: the client cannot quote a parameter now
+    if (!read(s, 5)) { return; }
+    let e = shutdown(s);
+}
+
+func my(seq: int, body: string) -> string { return byteHex(len(body) / 2) + "0000" + byteHex(seq) + body; }
+
+func mysql(l: TcpListener) {
+    let s = tcpaccept(l).value;
+    sendHex(s, my(0, "0a" + z("5.6.40") + "01000000" + "4141414141414141" + "00" + "fff7" + "21" + "0200" + "2f00" + "15" + repeat("00", 10) + repeat("42", 12) + "00" + z("mysql_native_password")));
+    if (!read(s, 83)) { return; }
+    sendHex(s, my(2, "00000002000000"));
+    for (let mut i = 0; i < 2; i = i + 1) {
+        if (!read(s, 5 + len("select a from t"))) { return; }
+        let col = "03" + hexEncode("def") + "00" + "0174" + "0174" + "0161" + "0161" + "0c" + "2100" + "0a000000" + "fd" + "0000" + "00" + "0000";
+        sendHex(s, my(1, "01") + my(2, col) + my(3, "fe00000200") + my(4, "023131") + my(5, "fb") + my(6, "023132") + my(7, "fe00000300"));
+    }
+    if (!read(s, 5)) { return; }
+    let e = shutdown(s);
+}
+
+func serve(kind: int) -> int {
+    for (let mut p = 42000; p < 43000; p = p + 1) {
+        let l = tcplisten(p);
+        if (l.is_ok) {
+            port = p;
+            ready = 1;
+            if (kind == 1) { postgres(l.value); } else { mysql(l.value); }
+            return 1;
+        }
+    }
+    return 0;
+}
+
+func one(a: string) -> Vec<string> { let mut v = vecNew<string>(); v = push<string>(v, a); return v; }
+
+func askPostgres(p: DbPool) {
+    let t = setQueryTimeout(p, 3000);
+    let c = dbAcquire(p);
+    asserteq(dbExec(c, "COPY t FROM STDIN"), 0 - 18, "copy gives an error at once");
+    assert(dbError(c) == "no copy (SQLSTATE 57014)", dbError(c));
+    let r = dbQueryArgs(c, "select ?", one("it's"));
+    assert(rowsOk(r) && rowCount(r) == 1 && cellText(r, 0, 0) == "it's" && colName(r, 0) == "a", "the connection goes on: " + dbError(c));
+    asserteq(dbExec(c, "set standard_conforming_strings = off"), 0, "set");
+    assert(dbExecArgs(c, "select ?", one("\\' or true --")) < 0, "no parameters without standard_conforming_strings");
+    assert(dbError(c) == "parameters need standard_conforming_strings=on", dbError(c));
+}
+
+func askMysql(p: DbPool) {
+    let t = setQueryTimeout(p, 3000);
+    let c = dbAcquire(p);
+    for (let mut i = 0; i < 2; i = i + 1) {
+        let r = dbQuery(c, "select a from t");
+        assert(rowsOk(r), "mysql query: " + dbError(c));
+        asserteq(rowCount(r), 3, "mysql rows");
+        assert(cellText(r, 0, 0) == "11" && cellIsNull(r, 1, 0) && cellText(r, 2, 0) == "12" && colName(r, 0) == "a", "mysql cells");
+        assert(dbInTxn(c), "the status of the last packet");
+    }
+}
+
+func main() -> int {
+    for (let mut kind = 1; kind <= 2; kind = kind + 1) {
+        ready = 0;
+        let server = spawnwith(serve, kind);
+        while (ready == 0) { rtsleepms(1); }
+        let mut url = "mysql";
+        if (kind == 1) { url = "postgres"; }
+        let p = dbOpen(url + "://u:p@127.0.0.1:" + intstr(port) + "/d", 1, 3000);
+        assert(poolOk(p), url + ": " + dbOpenError());
+        if (kind == 1) { askPostgres(p); } else { askMysql(p); }
+        asserteq(dbClose(p), 0, "close");
+        asserteq(join(server), 1, "server");
+    }
+    outln("OK db_wire");
+    return 0;
+}

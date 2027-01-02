@@ -1489,7 +1489,15 @@ long long salivo_sys_mem(long long f) {
     case 4: return lx_meminfo("CommitLimit:");
     case 5: return lx_meminfo("Cached:");
     case 6: case 7: case 8: return 0;
-    case 9: case 10: {
+    case 9: { /* the folders of /proc named by a number: loadavg counts threads */
+        DIR* d = opendir("/proc");
+        long long n = 0;
+        if (!d) return 0;
+        for (struct dirent* e; (e = readdir(d));) n += e->d_name[0] >= '0' && e->d_name[0] <= '9';
+        closedir(d);
+        return n;
+    }
+    case 10: {
         char buf[128];
         if (!lx_slurp("/proc/loadavg", buf, sizeof buf)) return 0;
         char* slash = strchr(buf, '/');
@@ -1857,6 +1865,7 @@ long long salivo_sys_spawn(const char* path, const char* args, const char* tty) 
                 if (fd > 2) close(fd);
             }
         }
+        signal(SIGPIPE, SIG_DFL);
         execv(path, argv);
         _exit(127);
     }
@@ -1963,6 +1972,7 @@ long long salivo_sys_x_pty_open(const char* path, const char* args, long long co
         dup2(sfd, 0); dup2(sfd, 1); dup2(sfd, 2);
         if (sfd > 2) close(sfd);
         setenv("TERM", "xterm-256color", 1);
+        signal(SIGPIPE, SIG_DFL);
         execv(path, argv);
         _exit(127);
     }
@@ -2472,6 +2482,12 @@ static long long run_captured(const char* cmd, char** argv, const char* input) {
     FILE* ferr = tmpfile();
     long long code = SYS_OS;
     if (!fin || !fout || !ferr) goto done;
+#ifndef _WIN32
+    /* the started program gets them as 0, 1 and 2 and not a second time */
+    fcntl(fileno(fin), F_SETFD, FD_CLOEXEC);
+    fcntl(fileno(fout), F_SETFD, FD_CLOEXEC);
+    fcntl(fileno(ferr), F_SETFD, FD_CLOEXEC);
+#endif
     if (input && *input) { fputs(input, fin); fflush(fin); }
     rewind(fin);
 #ifdef _WIN32
@@ -2514,9 +2530,11 @@ static long long run_captured(const char* cmd, char** argv, const char* input) {
         fflush(NULL);
         pid_t pid = argv ? posix_argv_spawn(argv, fileno(fin), fileno(fout), fileno(ferr)) : fork();
         if (pid == 0) {
-            dup2(fileno(fin), 0);
-            dup2(fileno(fout), 1);
-            dup2(fileno(ferr), 2);
+            int in = posix_above_std(fileno(fin)), out = posix_above_std(fileno(fout)), err = posix_above_std(fileno(ferr));
+            dup2(in, 0);
+            dup2(out, 1);
+            dup2(err, 2);
+            signal(SIGPIPE, SIG_DFL);
             execl("/bin/sh", "sh", "-c", cmd, (char*)NULL);
             _exit(127);
         }

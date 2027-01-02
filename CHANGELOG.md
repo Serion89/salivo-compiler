@@ -1,5 +1,94 @@
 # Changelog
 
+## 1.3.35
+
+### Fixed
+- **The database pool locked up when more tasks waited for a connection than the runtime has blocking threads** (4 by default). A waiting task is now suspended and uses no thread. A task that is cancelled while it returns a connection no longer loses that connection.
+- **Memory corruption in web handlers:** a blocking job (`rtaioblocking`) that stored a new struct or string in its argument gave wrong answers and crashed the server. The job now works in the heap of the request that waits for it.
+- **A panic in a web handler ended the whole server.** It now ends that request with status 500. Its memory is freed and its database connections go back to the pool. See `docs/STAGE_36_3_WEB.md`, section 11, for what is not cleaned up.
+- **Changes to a global struct or to a struct inside another struct were lost** when a function made them (`bump(g)`, `bump(o.part)`). The function now gets the struct itself, as it does for a local variable. It still gets a copy when it may replace the struct while it works on it, or when it returns such a struct.
+- **`memforget` ran `drop` anyway.**
+- **A program function with the name of a built-in one (`find`, `replace`, ...) broke the standard library's own calls.**
+- **A string was never freed when its address (`rtstrtoptr`) was passed to a function that only reads it.** When the address is stored in a struct, the string is still kept for ever.
+- **Windows: a server could stop accepting connections** after clients had reset theirs.
+- **`rtaiobufstr` could crash for an address at the start of a mapped file.** It returns `""` for every address that does not come from `rtaiobufnew`.
+- **A generic type with an `impl` never freed what it held** (`struct Hold<T> { v: T }` with `impl Hold`): one block per text, list or struct. Each set of type arguments now has its own methods. Such a method is checked for every type it is used with, so `let s: string = self.v;` is refused when the program also uses `Hold<int>`.
+- **A generic struct named with and without its type arguments gave wrong values:** with `func f(h: Hold) -> int { return h.n; }`, `f(Hold<string> { ... })` returned 0. Missing type arguments are now worked out (`Hold { v: 5 }` is a `Hold<int>`). Where a type is written without them (`h: Hold`), all its values have one common form: they are read correctly, but texts, lists and structs in fields of the type parameter are not freed. Write `Hold<string>` to avoid that.
+- **A value with its own `Drop`, taken out of an `Option` in a loop, could crash the program** when the `Option` came from the caller and was set again later in the loop.
+- **Windows: `tcplisten` opened a port that another listener was already using.** It now returns an error.
+- **`:int` and `:float` on a `bool` field or list element crashed the program.** They are now refused (SEM083), as for a `bool` variable.
+
+### Fixed: security
+- **PostgreSQL:** after a program ran `SET standard_conforming_strings = off`, parameters were still quoted the old way, and a value could end its own quotes.
+- **Web tokens:** a line feed inside a role or an audience made two of it. A token with the role `"guest\nadmin"` passed `requireRole("admin")`.
+- **`spm install` and `spm build` accepted a package by name and version alone** when it was already in `packages/` or in a folder beside the project. Content that differs from the lock file is now refused. A cached package with a broken manifest no longer counts as valid.
+
+### Fixed: memory and ownership
+- **Programs that read freed memory are fixed or refused:** `use(push(v, x)); use(v);`, `let b = a; drop(b); veclen(a)`, `drop(v); veclen(v)`, a struct read after `set`, `put`, `remove` or `clear` had ended its entry in a container, and a value stored in a struct in a loop with `break` or `continue`.
+- **Dropping one field (`drop(q.v)`) or the value of an `Option`** in a branch or a loop could free it twice or never.
+- **Leaks closed:** `push` on the result of a function that returns one of its arguments, a global list, queue or map that is updated by a function which changes another global, `set(w, i, get(v, i))`, `sortBy` on structs with texts, results that are ignored, and values held in `Box` and `Arc`.
+- **`LOG.lines = push(LOG.lines, line(i))` lost the new element** when `line` changed another global. Such a push also copied the whole list: 100,000 pushes took a minute and now take 0.1 seconds.
+- **Threads:** each thread that ended kept its heap, and texts made by one thread and freed by another were never used again. Memory grew without end in both cases.
+- **Out of memory in a list, map, set, queue or `String`** crashed. It is now the panic `out of memory`.
+
+### Fixed: compiler
+- **A parameter, loop variable or `match` name with the name of a constant meant the constant.** With `std.math` imported, `func f(E: float)` computed with 2.718.
+- **Own functions named `print`, `println` or `out`** got their argument turned into a text, and an own `init` did not link.
+- **Correct programs that were refused now compile:** a generic function over a generic struct when something else has the name of the function; an enum value beside an argument with a comparison, `!x`, a shift or a call of a built-in function; two modules with a private struct of the same name; an own function `iter`; `b.value + "!"` on a `Box`; `tryGet` on an enum; packages that use a package that uses a third one; and a comment that contains `/*` above the imports.
+- **Wrong programs that were accepted are now errors:** a missing comma between struct fields (the second field was lost) and `~` on a float.
+- **Large programs compile faster.** 1,000 variables that own something in one function took 47 seconds and now take 0.3; a chain of 2,000 `else if` took 30 seconds and now takes 1; a text literal of 1.6 MB took 38 seconds and now takes 1.
+- **Kiln:** `SALIVO_KILN_OPT=0` failed for every program. A function with 1,000 loops took 29.5 seconds to compile and now takes 5.
+- **WebAssembly:** `contains`, `find`, `replace`, `startswith`, `endswith`, `trim`, `padstart`, `debug`, `floatstr` and `intstr`, and some sums in loops, did not link.
+
+### Fixed: standard library
+- **collections:** `tryGet` on a `Vec` of structs or bools read memory outside the element and gave wrong values.
+- **text:** `upper` and `lower` damaged some letters (`ł`, `Ń`, `ς`) and text that is not UTF-8. `findFrom` with a start below 0 found nothing, and with a very large start it crashed.
+- **regex:** loops over a group that can be empty, such as `(?:.??)*`, matched too much or were refused. Large and nested patterns no longer take quadratic time.
+- **csv:** a row with one empty field was written as an empty line and lost when it was read again.
+- **files:** `parent("notes.txt")` gave `/`, so a program could write to the root of the disk. `ext` and `relative` were wrong for some paths. `readStr` crashed on a directory and gave nothing for a pipe. `seek` always gave 0. Writing to a full disk was reported as done.
+- **iter:** `rangeiter` with a negative step gave nothing, and with the step 0 it never ended.
+- **ini and .env:** a comment after an empty value became the value. **datetime:** years before 0. **math in `std.mem`:** `checkedAdd` and `checkedMul` stopped when the result was the smallest int.
+- **tensor:** dimensions whose product overflows gave a tensor without memory behind it.
+- **Linux: `systemProcesses()`** counted threads.
+- **Faster:** `replace`, `debug` and the printing of containers took quadratic time (`replace` on 450 kB: 9 seconds, now milliseconds).
+- **physics2d and tilemap:** ray casts on long lines missed small bodies or hit the wrong one, circles very far apart overlapped, and adding bodies or game entities and reading large maps took quadratic time.
+
+### Fixed: processes, threads and the async runtime
+- **A started program got every open file, socket and database connection of its parent.** A server that restarted found its port taken while such a child ran.
+- **Linux and macOS: a program started after `childStart` or with the async runtime running ignored closed pipes**, so `while true; do echo x; done | head -1` never ended.
+- **Two threads that called `thread.spawn` at the same moment** could get the same place: one never ran, or `join` gave the wrong result.
+- **Condition variables:** `trylock` was refused while another thread waited. **Channels:** a channel opened just after another was closed could take its receivers, and `tryrecv` with two receivers could wait for ever.
+- **A task that was made to yield while it held a mutex** could stop the whole runtime. `std.web` holds such locks.
+- **`blocking`:** a job that returned -5 or -9 counted as cancelled or shut down.
+
+### Fixed: network and web
+- **`webRequest`** returned an answer that the connection had cut short as complete, and crashed on a negative `maxBody`.
+- **A panic in the program's error page (`onError`) ended the server.**
+- **HTTP/2:** clients that lower the header table size (nghttp2, hyper-h2) got a connection error on every answer.
+- **`std.net`:** two threads that opened a socket at the same moment could get the same handle, and `close` imported from `std.net` crashed.
+
+### Fixed: databases
+- **PostgreSQL:** `COPY ... FROM STDIN` waited for ever. It is now an error. **MySQL 5.6 and older:** results were empty and the next statement read the rows of the one before.
+- **SQLite:** `dbExec` gave an old count for `CREATE`, `BEGIN` and `COMMIT`, and -1 for `INSERT ... RETURNING`.
+- **MongoDB:** decimal and code values changed their type when a document was read and written back, and decimal NaN and Infinity were read wrongly.
+- **Statements with many parameters, and `insertMany`,** took quadratic time: 100,000 parameters took 18 seconds.
+
+### Fixed: tools
+- **`spm add`** could write a dependency into the wrong table of `salivo.toml`; **`spm remove lib`** deleted every line that begins with `lib`; **`spm update`** lost the capabilities accepted with `spm audit --accept-caps`.
+- **`spm clean` and installing a package again followed links** and could delete the files of a linked working copy.
+- **`sf run` and `sf build`** could use an old program after a change of the runtime sources or of some `SALIVO_` settings.
+- **`salivofmt`, `salivodoc` and the API snapshots of `spm`** took quadratic time: formatting 120,000 lines took 27 seconds and now takes 0.4.
+
+### New
+- **`compressAt` and `decompressAt`** in `salivo.std.compress` work on an address and a length. Packing 32 MB takes 69 MB of memory instead of 382 MB with `compress`.
+- **`memTrim`** in `salivo.std.mem` gives freed memory back to the system; **`memLean`** keeps a program small from the start, at some cost in speed.
+- **A warning when a change is lost:** `bump(get<B>(v, 0))`, where `bump` changes its parameter, changes only a copy of the element.
+
+### Changed
+- **`heapPush`, `btreePut`, `btSetAdd` and pushing to a list, queue or stack no longer copy the whole container.** 80,000 pushes on a heap took 11 seconds and now take less than a millisecond.
+- **`repeat`, `padstart` and `padend`** take time in proportion to the result: 100,000 characters took 720 ms, now less than 1 ms.
+- **Linux: a server gives memory back after a burst of connections.** glibc kept it, which looked like a leak.
+
 ## 1.3.34
 
 ### Fixed

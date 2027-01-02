@@ -12,8 +12,10 @@ T = os.path.join(ROOT, "tests", "stage36_4")
 BUILD = os.path.join(T, "build")
 SF = os.path.join(ROOT, "target", "release", "sf" + EXE)
 C2 = os.path.join(ROOT, "target", "bootstrap", "salivoc_gen2" + EXE)
-PG = "postgres://salivo:pg_s3cret@127.0.0.1:55432/salivo"
-MY = "mysql://salivo:my_s3cret@127.0.0.1:53306/salivo"
+# Windows reserves changing port ranges (netsh int ipv4 show excludedportrange tcp); pick others when a container cannot start
+PG_PORT, MY_PORT = os.environ.get("SALIVO_TEST_PG_PORT", "55432"), os.environ.get("SALIVO_TEST_MY_PORT", "53306")
+PG = "postgres://salivo:pg_s3cret@127.0.0.1:%s/salivo" % PG_PORT
+MY = "mysql://salivo:my_s3cret@127.0.0.1:%s/salivo" % MY_PORT
 os.environ.setdefault("SALIVO_MEM_LIMIT_GB", "8")
 
 
@@ -64,9 +66,9 @@ def start_servers():
         return False, "docker engine not running"
     docker("rm", "-f", "salivo-pg", "salivo-mysql")
     docker("run", "-d", "--name", "salivo-pg", "-e", "POSTGRES_PASSWORD=pg_s3cret", "-e", "POSTGRES_USER=salivo",
-           "-e", "POSTGRES_DB=salivo", "-p", "55432:5432", "postgres:16-alpine")
+           "-e", "POSTGRES_DB=salivo", "-p", PG_PORT + ":5432", "postgres:16-alpine")
     docker("run", "-d", "--name", "salivo-mysql", "-e", "MYSQL_ROOT_PASSWORD=root_s3cret", "-e", "MYSQL_DATABASE=salivo",
-           "-e", "MYSQL_USER=salivo", "-e", "MYSQL_PASSWORD=my_s3cret", "-p", "53306:3306", "mysql:8.4", "--mysql-native-password=ON")
+           "-e", "MYSQL_USER=salivo", "-e", "MYSQL_PASSWORD=my_s3cret", "-p", MY_PORT + ":3306", "mysql:8.4", "--mysql-native-password=ON")
     # Ready over TCP only: each image first runs a temporary init server on the local socket with
     # networking off, so a socket ping can succeed before the real server starts (setup made then is lost)
     for _ in range(90):
@@ -173,11 +175,11 @@ def main():
     auth = {}
     if servers and bins["db_auth"]:
         cases = [("postgres_scram", PG, "postgres auth: scram-sha-256"),
-                 ("postgres_md5", "postgres://md5user:md5pw@127.0.0.1:55432/salivo", "postgres auth: md5"),
-                 ("postgres_cleartext", "postgres://clearuser:clearpw@127.0.0.1:55432/salivo", "postgres auth: cleartext"),
+                 ("postgres_md5", PG.replace("salivo:pg_s3cret", "md5user:md5pw"), "postgres auth: md5"),
+                 ("postgres_cleartext", PG.replace("salivo:pg_s3cret", "clearuser:clearpw"), "postgres auth: cleartext"),
                  ("mysql_caching_sha2_full", MY, "mysql auth: caching_sha2 full (RSA-OAEP)"),
                  ("mysql_caching_sha2_fast", MY, "mysql auth: caching_sha2 fast"),
-                 ("mysql_native", "mysql://nativeuser:nativepw@127.0.0.1:53306/salivo", "mysql auth: native")]
+                 ("mysql_native", MY.replace("salivo:my_s3cret", "nativeuser:nativepw"), "mysql auth: native")]
         docker("exec", "salivo-mysql", "mysql", "-uroot", "-proot_s3cret", "-e", "FLUSH PRIVILEGES;")
         for name, url, trace in cases:
             rc, out, err = exe(bins["db_auth"], {"SALIVO_DB_URL": url, "SALIVO_DB_TRACE": "1"})

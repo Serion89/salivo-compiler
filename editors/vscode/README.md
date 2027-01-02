@@ -1,6 +1,6 @@
 # Salivo Programming Language for Visual Studio Code
 
-Salivo is a compiled, general-purpose programming language for native programs. The current version is 1.3.34. Salivo runs on Windows x64, Linux x64, Linux arm64 and macOS arm64 (Apple Silicon). Intel Macs are not supported. The compiler is self-hosted: it is written in Salivo and compiles itself, and so are the command-line tools. Salivo has its own native backend, Kiln, which builds executables without LLVM. Kiln is opt-in; LLVM is the default backend. Salivo is released under the Functional Source License (FSL-1.1-ALv2). Install it from [salivo.pages.dev](https://salivo.pages.dev).
+Salivo is a compiled, general-purpose programming language for native programs. The current version is 1.3.35. Salivo runs on Windows x64, Linux x64, Linux arm64 and macOS arm64 (Apple Silicon). Intel Macs are not supported. The compiler is self-hosted: it is written in Salivo and compiles itself, and so are the command-line tools. Salivo has its own native backend, Kiln, which builds executables without LLVM. Kiln is opt-in; LLVM is the default backend. Salivo is released under the Functional Source License (FSL-1.1-ALv2). Install it from [salivo.pages.dev](https://salivo.pages.dev).
 
 This extension adds editor support for Salivo `.sal` files: language server diagnostics, one-key run, build, check, format, lint and test, syntax highlighting and snippets.
 
@@ -252,15 +252,15 @@ These work on every Kiln target.
 
 ---
 
-## What is new in 1.3.34
+## What is new in 1.3.35
 
-The extension version matches the SDK version. This version fixes memory errors and adds rules that a project can set for its own code.
+The extension version matches the SDK version. This version fixes about 100 errors in the compiler, the standard library and the tools.
 
-- **Fixed: memory.** Swapping two text parameters could read freed text. Some structs, maps and fields that a function changed were never freed. **Update if you use 1.2.33 or older.**
-- **Fixed: building.** Code behind the last `return` of a function compiles, and `let o: Option<string> = None;` is accepted.
-- **New: `[policy]` in `salivo.toml`.** `deny = ["net", "process"]` refuses every build of a program that can reach the network or start other programs. The error shows the calls that lead there.
-- **New:** `sf check --strict` also runs the linter and treats its warnings as errors. `spm audit --caps` lists what each dependency can reach in the operating system.
-- **New:** enums with type parameters, such as `enum Either<L, R> { Left(L), Right(R) }`, work with payloads.
+- **Fixed: security.** Parameters in PostgreSQL after `standard_conforming_strings = off`, roles in web tokens, and packages that `spm` accepted without comparing them with the lock file. **Please update if you use one of these.**
+- **Fixed: memory.** Programs that could read freed memory, and many leaks, for example in generic types with an `impl`, in threads and in global lists.
+- **Fixed: servers.** A panic in a web handler ends that request with status 500 and no longer the whole server. The database pool no longer locks up when many tasks wait for a connection.
+- **Faster.** Large functions compile many times faster, and pushing to a heap, queue or stack no longer copies it.
+- **New:** `compressAt` and `decompressAt`, `memTrim` and `memLean`.
 
 The full list is in the [changelog](https://github.com/Serion89/Salivo/releases).
 

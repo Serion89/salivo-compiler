@@ -2293,6 +2293,16 @@ impl<'a> SemanticAnalyzer<'a> {
             },
         );
         self.symbol_table.declare(
+            "salivo_channel_try_recv_i64".to_string(),
+            Symbol::Function {
+                name: "salivo_channel_try_recv_i64".to_string(),
+                type_parameters: Vec::new(),
+                params: vec![SemanticType::Int, SemanticType::Int],
+                return_type: SemanticType::Int,
+                is_pub: true,
+            },
+        );
+        self.symbol_table.declare(
             "rtchannelrecv".to_string(),
             Symbol::Function {
                 name: "rtchannelrecv".to_string(),
@@ -2456,6 +2466,26 @@ impl<'a> SemanticAnalyzer<'a> {
                 type_parameters: Vec::new(),
                 params: vec![SemanticType::Int, SemanticType::Int],
                 return_type: SemanticType::Int,
+                is_pub: true,
+            },
+        );
+        self.symbol_table.declare(
+            "rtmemtrim".to_string(),
+            Symbol::Function {
+                name: "rtmemtrim".to_string(),
+                type_parameters: Vec::new(),
+                params: Vec::new(),
+                return_type: SemanticType::Void,
+                is_pub: true,
+            },
+        );
+        self.symbol_table.declare(
+            "rtmemlean".to_string(),
+            Symbol::Function {
+                name: "rtmemlean".to_string(),
+                type_parameters: Vec::new(),
+                params: Vec::new(),
+                return_type: SemanticType::Void,
                 is_pub: true,
             },
         );

@@ -39,8 +39,8 @@ func salivo_dbx_ginit() -> int {
     let cell = salivo_dbx_cell;
     let fresh = salivo_db_x_calloc(1, 1192 /*G.SIZE*/);
     if (fresh == 0) { salivo_db_x_abort(); }
-    let pools = salivo_db_x_calloc(64 /*MAX_POOLS*/ + 1, 4016 /*POOL.SIZE*/);
-    let leases = salivo_db_x_calloc(16384 /*MAX_LEASES*/ + 1, 40 /*LEASE.SIZE*/);
+    let pools = salivo_db_x_calloc(64 /*MAX_POOLS*/ + 1, 4032 /*POOL.SIZE*/);
+    let leases = salivo_db_x_calloc(16384 /*MAX_LEASES*/ + 1, 48 /*LEASE.SIZE*/);
     let results = salivo_db_x_calloc(4096 /*MAX_RESULTS*/ + 1, 8);
     let tokens = salivo_db_x_calloc(4096 /*MAX_TOKENS*/ + 1, 24 /*TOK.SIZE*/);
     let fl = salivo_db_x_malloc(16384 /*MAX_LEASES*/ * 8);
@@ -106,7 +106,10 @@ func salivo_dbx_out_str(s: int, n: int) -> int {
 
 /// Runs fn(call) on the blocking pool when called from an async task, else on this thread. The call block holds the
 /// arguments (a, b, c, s1, s2); a task may suspend and move threads meanwhile, so it gets a malloc'd block.
-func salivo_dbx_call(fn: int, a: int, b: int, c: int, s1: int, s2: int) -> int {
+func salivo_dbx_call(fn: int, a: int, b: int, c: int, s1: int, s2: int) -> int { return salivo_dbx_call_ex(fn, a, b, c, s1, s2, 0); }
+
+/// must = 1: a call that gives something back (a lease, a result). It runs even when the calling task has been cancelled.
+func salivo_dbx_call_ex(fn: int, a: int, b: int, c: int, s1: int, s2: int, must: int) -> int {
     let hook = salivo_db_x_get_offload_hook();
     let mut blk = 0;
     if (hook == 0) { blk = rtcallptr0(fnaddr_salivo_dbx_tls_impl()); } else { blk = salivo_db_x_malloc(48 /*CALL.SIZE*/); }
@@ -116,7 +119,7 @@ func salivo_dbx_call(fn: int, a: int, b: int, c: int, s1: int, s2: int) -> int {
     rtmemwritei64(blk, 16, c);
     rtmemwritei64(blk, 24, s1);
     rtmemwritei64(blk, 32, s2);
-    rtmemwritei64(blk, 40, 0);
+    rtmemwritei64(blk, 40, must);
     let mut res = 0;
     let mut done = 0;
     if (hook != 0) {
@@ -215,7 +218,7 @@ func salivo_dbx_pool_lock(h: int) -> int {
     if (atomicCas(g, 0, 1) != 0) { salivo_dbx_spin_wait(g); }
     let mut p = 0;
     if (h >= 1 && h <= 64 /*MAX_POOLS*/) {
-        let q = rtmemreadi64(g, 64) + h * 4016 /*POOL.SIZE*/;
+        let q = rtmemreadi64(g, 64) + h * 4032 /*POOL.SIZE*/;
         if (rtmemreadi64(q, 0) != 0) { p = q; }
     }
     if (p != 0) { salivo_dbos_mx_lock((p + 3320)); }
@@ -235,6 +238,105 @@ func salivo_dbx_pool_unlock(p: int) {
         rtmemwritei64(p, 0, 0);
         atomicStore(g, 0);
     }
+}
+
+// ---- tasks waiting for a pool -------------------------------------------------------------------------------------------------
+// A task never waits for a connection on a blocking thread: the tasks that hold the connections need those threads for their
+// statements. It leaves a wait block in the pool's list (head +4016, tail +4024; under the pool's mutex), suspends, and tries
+// again when it is woken. Threads wait on the condition variable as before.
+// Wait block WT (216 bytes, owned by the task): +0 waiter of the async runtime (64 bytes: +16 fired, +40 previous, +48 next),
+// +64 timer and +112 waiter of the time limit, +176 deadline, +184 1 while it counts as a user of the pool, +192 the pool,
+// +200 1 while in the list, +208 the handle of the task.
+
+/// The operations of the async runtime's hook: 1 set up the waiter at a (0 outside a task), 2 wait for a at most b ms (1 woken, 2
+/// time over, else the task was cancelled), 3 wake a
+func salivo_dbx_hook_op(op: int, a: int, b: int) -> int {
+    let hook = salivo_db_x_get_offload_hook();
+    if (hook == 0) { return 0; }
+    return rtcallptr3(hook, op, a, b) & 4294967295 /*M32*/;
+}
+
+func salivo_dbx_wait_unlink(p: int, wt: int) {
+    if (rtmemreadi64(wt, 200) == 0) { return; }
+    let prev = rtmemreadi64(wt, 40);
+    let next = rtmemreadi64(wt, 48);
+    if (prev != 0) { rtmemwritei64(prev, 48, next); } else { rtmemwritei64(p, 4016, next); }
+    if (next != 0) { rtmemwritei64(next, 40, prev); } else { rtmemwritei64(p, 4024, prev); }
+    rtmemwritei64(wt, 200, 0);
+}
+
+/// Puts the wait block at the end of the list, or at its head when it has waited before (the pool's mutex held)
+func salivo_dbx_wait_link(p: int, wt: int, first: bool) {
+    atomicStore(wt + 16, 0);
+    let head = rtmemreadi64(p, 4016);
+    let tail = rtmemreadi64(p, 4024);
+    rtmemwritei64(wt, 40, 0);
+    rtmemwritei64(wt, 48, 0);
+    if (head == 0) {
+        rtmemwritei64(p, 4016, wt);
+        rtmemwritei64(p, 4024, wt);
+    } else if (first) {
+        rtmemwritei64(wt, 48, head);
+        rtmemwritei64(head, 40, wt);
+        rtmemwritei64(p, 4016, wt);
+    } else {
+        rtmemwritei64(wt, 40, tail);
+        rtmemwritei64(tail, 48, wt);
+        rtmemwritei64(p, 4024, wt);
+    }
+    rtmemwritei64(wt, 200, 1);
+}
+
+/// Wakes who can go on: every thread, and the first waiting task when a connection is free or may be opened, or all of them when the
+/// pool is closing (the pool's mutex held)
+func salivo_dbx_pool_wake(p: int) {
+    salivo_dbos_cv_broadcast((p + 3384));
+    while (rtmemreadi64(p, 4016) != 0) {
+        let closing = rtmemreadi64(p, 8) != 0;
+        if (!closing && rtmemreadi64(p, 3312) == 0 && rtmemreadi64(p, 1200) >= rtmemreadi64(p, 1192)) { break; }
+        let wt = rtmemreadi64(p, 4016);
+        salivo_dbx_wait_unlink(p, wt);
+        salivo_dbx_hook_op(3, wt, 0);
+        if (!closing) { break; }
+    }
+}
+
+/// Runs fn(a, b, wait block), an acquire or a closing wait, for the calling task until it has an answer; -100 is "not yet"
+func salivo_dbx_call_waiting(fn: int, a: int, b: int) -> int {
+    let wt = salivo_db_x_calloc(1, 216 /*WT.SIZE*/);
+    if (wt == 0) { return 0 - 11; }
+    if (salivo_dbx_hook_op(1, wt, fnaddr_salivo_dbx_give_back()) == 0) {
+        salivo_db_x_free(wt);
+        return salivo_dbx_call(fn, a, b, 0, 0, 0);
+    }
+    salivo_dbx_hook_op(4, wt + 208 /*WT.owner*/, 0);
+    let mut r = salivo_dbx_call(fn, a, b, wt, 0, 0);
+    while (r == 0 - 100) {
+        let left = rtmemreadi64(wt, 176) - salivo_dbos_now_ms();
+        let mut ms = left;
+        if (b != 0 && fn == fnaddr_salivo_dbx_tramp_acquire() && left > 50) { ms = 50; } // a token is checked every 50 ms
+        let mut woken = 2;
+        if (ms > 0) { woken = salivo_dbx_hook_op(2, wt, ms); }
+        if (woken == 3) { r = 0 - 5; break; }
+        if (woken == 2 && ms < left) {
+            let tg = salivo_dbx_tok_resolve(b);
+            if (tg > 0) {
+                if (salivo_dbx_tok_cancelled(salivo_dbx_tok_ptr(atomicLoad(salivo_dbx_cell), b), tg) == 0) { continue; }
+            }
+        }
+        r = salivo_dbx_call(fn, a, b, wt, 0, 0);
+    }
+    if (rtmemreadi64(wt, 184) != 0) {
+        // the task was cancelled before its next try ran: another one may be able to use what woke it
+        let p = rtmemreadi64(wt, 192);
+        salivo_dbos_mx_lock((p + 3320));
+        salivo_dbx_wait_unlink(p, wt);
+        rtmemwritei64(p, 16, rtmemreadi64(p, 16) - 1);
+        salivo_dbx_pool_wake(p);
+        salivo_dbx_pool_unlock(p);
+    }
+    salivo_db_x_free(wt);
+    return r;
 }
 
 func salivo_dbx_conn_expired(p: int, c: int, now: int) -> bool {
@@ -308,14 +410,14 @@ func salivo_dbx_pool_open_impl(url: int, max_conns: int, timeout_ms: int) -> int
     let mut h = 0 - 11;
     let mut i = 1;
     while (i <= 64 /*MAX_POOLS*/) {
-        let q = rtmemreadi64(g, 64) + i * 4016 /*POOL.SIZE*/;
+        let q = rtmemreadi64(g, 64) + i * 4032 /*POOL.SIZE*/;
         if (rtmemreadi64(q, 0) == 0) { h = i; rtmemwritei64(q, 0, 1); break; }
         i = i + 1;
     }
     let mut p = 0;
     if (h > 0) {
-        p = rtmemreadi64(g, 64) + h * 4016 /*POOL.SIZE*/;
-        rtmemfill(p, 0, 4016 /*POOL.SIZE*/);
+        p = rtmemreadi64(g, 64) + h * 4032 /*POOL.SIZE*/;
+        rtmemfill(p, 0, 4032 /*POOL.SIZE*/);
         rtmemwritei64(p, 0, 1);
         rtmemcopy(u, (p + 24), 1168 /*URL.SIZE*/);
         rtmemwritei64(p, 1192, max_conns);
@@ -360,7 +462,7 @@ func salivo_dbx_pool_open_impl(url: int, max_conns: int, timeout_ms: int) -> int
 
 /// Returns a lease handle (> 0) or a negative error: -4 timeout, -8 connect failure, -10 bad handle, -12 pool closed, -14
 /// cancelled through the token
-func salivo_dbx_acquire_impl(pool: int, tok: int) -> int {
+func salivo_dbx_acquire_impl(pool: int, tok: int, wt: int) -> int {
     let tg = salivo_dbx_tok_resolve(tok);
     if (tg < 0) { return 0 - 10; }
     let mut g = atomicLoad(salivo_dbx_cell);
@@ -368,14 +470,28 @@ func salivo_dbx_acquire_impl(pool: int, tok: int) -> int {
     let mut t = 0;
     let mut gen = 0;
     if (tok != 0) { t = salivo_dbx_tok_ptr(g, tok); gen = tg; }
-    let p = salivo_dbx_pool_lock(pool);
+    let mut waited = 0;
+    if (wt != 0) { waited = rtmemreadi64(wt, 184); }
+    let mut p = 0;
+    if (waited != 0) {
+        // another try of a waiting task: it still counts as a user, so the slot is the same pool
+        p = rtmemreadi64(wt, 192);
+        salivo_dbos_mx_lock((p + 3320));
+        salivo_dbx_wait_unlink(p, wt);
+    } else {
+        p = salivo_dbx_pool_lock(pool);
+    }
     if (p == 0) { return 0 - 10; }
     let mu = (p + 3320);
-    if (rtmemreadi64(p, 8) != 0) { salivo_dbos_mx_unlock(mu); return 0 - 12; }
-    rtmemwritei64(p, 16, rtmemreadi64(p, 16) + 1);
-    let deadline = salivo_dbos_now_ms() + rtmemreadi64(p, 1216);
+    let mut deadline = 0;
+    if (waited != 0) {
+        deadline = rtmemreadi64(wt, 176);
+    } else {
+        if (rtmemreadi64(p, 8) != 0) { salivo_dbos_mx_unlock(mu); return 0 - 12; }
+        rtmemwritei64(p, 16, rtmemreadi64(p, 16) + 1);
+        deadline = salivo_dbos_now_ms() + rtmemreadi64(p, 1216);
+    }
     let mut rc = 0;
-    let mut waited = 0;
     let mut c = 0;
     while (true) {
         if (rtmemreadi64(p, 8) != 0) { rc = 0 - 12; break; } // dbClose ran while this checkout waited
@@ -417,7 +533,6 @@ func salivo_dbx_acquire_impl(pool: int, tok: int) -> int {
             if (c == 0) {
                 rtmemwritei64(p, 1200, rtmemreadi64(p, 1200) - 1);
                 salivo_dbx_cpy((p + 3504), 512, err);
-                salivo_dbos_cv_broadcast((p + 3384));
                 if (salivo_dbx_tok_cancelled(t, gen) != 0) { rc = 0 - 14; } else { rc = 0 - 8; }
                 salivo_db_x_free(err);
                 break;
@@ -439,7 +554,16 @@ func salivo_dbx_acquire_impl(pool: int, tok: int) -> int {
             rc = 0 - 4;
             break;
         }
-        if (waited == 0) { rtmemwritei64(p, 3456, rtmemreadi64(p, 3456) + 1); waited = 1; }
+        if (waited == 0) { rtmemwritei64(p, 3456, rtmemreadi64(p, 3456) + 1); }
+        if (wt != 0) {
+            rtmemwritei64(wt, 176, deadline);
+            rtmemwritei64(wt, 184, 1);
+            rtmemwritei64(wt, 192, p);
+            salivo_dbx_wait_link(p, wt, waited != 0);
+            salivo_dbos_mx_unlock(mu);
+            return 0 - 100;
+        }
+        waited = 1;
         let mut w = left;
         if (t != 0 && left > 50) { w = 50; } // a token is checked every 50 ms
         salivo_dbos_cv_wait_ms((p + 3384), mu, w);
@@ -447,6 +571,8 @@ func salivo_dbx_acquire_impl(pool: int, tok: int) -> int {
     if (rc == 0 - 12) { salivo_dbx_cpys((p + 3504), 512, "pool is closed"); }
     if (rc == 0 - 14) { salivo_dbx_cpys((p + 3504), 512, "checkout cancelled"); }
     rtmemwritei64(p, 16, rtmemreadi64(p, 16) - 1);
+    if (wt != 0) { rtmemwritei64(wt, 184, 0); }
+    if (c == 0) { salivo_dbx_pool_wake(p); } // this checkout failed: what it was woken for may serve the next one
     if (c != 0) {
         rtmemwritei64(p, 1208, rtmemreadi64(p, 1208) + 1);
         rtmemwritei64(p, 3488, rtmemreadi64(p, 3488) + 1);
@@ -459,12 +585,14 @@ func salivo_dbx_acquire_impl(pool: int, tok: int) -> int {
     if (n > 0) {
         rtmemwritei64(g, 104, n - 1);
         let i = rtmemreadi64(rtmemreadi64(g, 96), 8 * (n - 1));
-        let l = rtmemreadi64(g, 72) + i * 40 /*LEASE.SIZE*/;
+        let l = rtmemreadi64(g, 72) + i * 48 /*LEASE.SIZE*/;
         rtmemwritei64(l, 16, 1);
         rtmemwritei64(l, 24, 0);
         rtmemwritei64(l, 32, 0);
         rtmemwritei64(l, 0, c);
         rtmemwritei64(l, 8, pool);
+        rtmemwritei64(l, 40, 0);
+        if (wt != 0) { rtmemwritei64(l, 40, rtmemreadi64(wt, 208)); }
         h = i;
     }
     atomicStore(g, 0);
@@ -476,7 +604,7 @@ func salivo_dbx_acquire_impl(pool: int, tok: int) -> int {
 /// The lease block of an in-use handle, else 0
 func salivo_dbx_lease_at(g: int, h: int) -> int {
     if (h >= 1 && h <= 16384 /*MAX_LEASES*/) {
-        let l = rtmemreadi64(g, 72) + h * 40 /*LEASE.SIZE*/;
+        let l = rtmemreadi64(g, 72) + h * 48 /*LEASE.SIZE*/;
         if (rtmemreadi64(l, 16) != 0) { return l; }
     }
     return 0;
@@ -509,7 +637,8 @@ func salivo_dbx_res_at(g: int, h: int) -> int {
 }
 
 /// Stores a result in the handle table (the table mutex held)
-func salivo_dbx_res_put(g: int, r: int) -> int {
+func salivo_dbx_res_put(g: int, r: int, owner: int) -> int {
+    rtmemwritei64(r, 64, owner);
     let n = rtmemreadi64(g, 120);
     if (n <= 0) { return 0 - 11; }
     rtmemwritei64(g, 120, n - 1);
@@ -578,7 +707,7 @@ func salivo_dbx_release_impl(lease: int) -> int {
         rolled = 1;
         if (rtmemreadi64(c, 32) != 0) { rtmemwritei64(c, 24, 1); }
     }
-    let p = rtmemreadi64(g, 64) + cpool * 4016 /*POOL.SIZE*/; // the lease keeps the slot alive (in_use > 0)
+    let p = rtmemreadi64(g, 64) + cpool * 4032 /*POOL.SIZE*/; // the lease keeps the slot alive (in_use > 0)
     salivo_dbos_mx_lock((p + 3320));
     rtmemwritei64(p, 1208, rtmemreadi64(p, 1208) - 1);
     if (rolled != 0) { rtmemwritei64(p, 3480, rtmemreadi64(p, 3480) + 1); }
@@ -596,7 +725,7 @@ func salivo_dbx_release_impl(lease: int) -> int {
         rtmemwritei64((p + 1264), 8 * n, c);
         rtmemwritei64(p, 3312, n + 1);
     }
-    salivo_dbos_cv_broadcast((p + 3384));
+    salivo_dbx_pool_wake(p);
     salivo_dbx_pool_unlock(p);
     if (drop) { salivo_dbx_conn_close(c); }
     if (atomicCas(g, 0, 1) != 0) { salivo_dbx_spin_wait(g); }
@@ -619,7 +748,7 @@ func salivo_dbx_query_impl(lease: int, sql: int, params: int, nparams: int, tok:
     let mut t = 0;
     let mut gen = 0;
     if (tok != 0) { t = salivo_dbx_tok_ptr(g, tok); gen = tg; }
-    let l = rtmemreadi64(g, 72) + lease * 40 /*LEASE.SIZE*/;
+    let l = rtmemreadi64(g, 72) + lease * 48 /*LEASE.SIZE*/;
     let c = rtmemreadi64(l, 0);
     let mut s = sql;
     if (s == 0) { s = rtstrtoptr(""); }
@@ -629,7 +758,7 @@ func salivo_dbx_query_impl(lease: int, sql: int, params: int, nparams: int, tok:
     let mut r = 0;
     let mut h = 0 - 7;
     if (bound != 0) {
-        let pool = rtmemreadi64(g, 64) + rtmemreadi64(l, 8) * 4016 /*POOL.SIZE*/;
+        let pool = rtmemreadi64(g, 64) + rtmemreadi64(l, 8) * 4032 /*POOL.SIZE*/;
         salivo_dbx_conn_begin(c, t, gen, rtmemreadi64(pool, 1240));
         r = salivo_dbx_conn_query(c, bound);
         salivo_dbx_conn_end(c);
@@ -638,7 +767,7 @@ func salivo_dbx_query_impl(lease: int, sql: int, params: int, nparams: int, tok:
     }
     if (atomicCas(g, 0, 1) != 0) { salivo_dbx_spin_wait(g); }
     rtmemwritei64(l, 24, 0);
-    if (r != 0) { h = salivo_dbx_res_put(g, r); }
+    if (r != 0) { h = salivo_dbx_res_put(g, r, rtmemreadi64(l, 40)); }
     atomicStore(g, 0);
     if (h < 0) { salivo_dbx_result_free(r); }
     return h;
@@ -656,7 +785,7 @@ func salivo_dbx_stream_impl(lease: int, sql: int, params: int, nparams: int, tok
     let mut t = 0;
     let mut gen = 0;
     if (tok != 0) { t = salivo_dbx_tok_ptr(g, tok); gen = tg; }
-    let l = rtmemreadi64(g, 72) + lease * 40 /*LEASE.SIZE*/;
+    let l = rtmemreadi64(g, 72) + lease * 48 /*LEASE.SIZE*/;
     let c = rtmemreadi64(l, 0);
     let mut sq = sql;
     if (sq == 0) { sq = rtstrtoptr(""); }
@@ -664,14 +793,14 @@ func salivo_dbx_stream_impl(lease: int, sql: int, params: int, nparams: int, tok
     if (pr == 0) { pr = rtstrtoptr(""); }
     let bound = salivo_dbx_bind_params(c, sq, pr, nparams);
     if (bound == 0) { salivo_dbx_lease_exit(l); return 0 - 7; }
-    let r = salivo_db_x_calloc(1, 64 /*RES.SIZE*/);
+    let r = salivo_db_x_calloc(1, 72 /*RES.SIZE*/);
     let s = salivo_db_x_calloc(1, 80 /*STR.SIZE*/);
     rtmemwritei64(r, 56, s);
     rtmemwritei64(r, 40, 0 - 1);
     rtmemwritei64(s, 0, lease);
     rtmemwritei64(s, 32, t);
     rtmemwritei64(s, 24, gen);
-    let pool = rtmemreadi64(g, 64) + rtmemreadi64(l, 8) * 4016 /*POOL.SIZE*/;
+    let pool = rtmemreadi64(g, 64) + rtmemreadi64(l, 8) * 4032 /*POOL.SIZE*/;
     salivo_dbx_conn_begin(c, t, gen, rtmemreadi64(pool, 1240));
     let mut k = 0 - 1;
     if (salivo_dbx_conn_ready(c) == 0) { k = salivo_dbx_stream_open(c, bound, r); }
@@ -688,7 +817,7 @@ func salivo_dbx_stream_impl(lease: int, sql: int, params: int, nparams: int, tok
         rtmemwritei64(r, 32, salivo_db_x_calloc(n, 8));
         rtmemwritei64(r, 16, 1);
         if (atomicCas(g, 0, 1) != 0) { salivo_dbx_spin_wait(g); }
-        rc = salivo_dbx_res_put(g, r);
+        rc = salivo_dbx_res_put(g, r, rtmemreadi64(l, 40));
         if (rc > 0) {
             if (rtmemreadi64(s, 8) == 0) { rtmemwritei64(l, 32, r); }
             rtmemwritei64(l, 24, 0);
@@ -712,14 +841,14 @@ func salivo_dbx_next_impl(h: int) -> int {
     let mut s = 0;
     if (r != 0) { s = rtmemreadi64(r, 56); }
     let mut l = 0;
-    if (s != 0 && rtmemreadi64(s, 8) == 0) { l = rtmemreadi64(g, 72) + rtmemreadi64(s, 0) * 40 /*LEASE.SIZE*/; }
+    if (s != 0 && rtmemreadi64(s, 8) == 0) { l = rtmemreadi64(g, 72) + rtmemreadi64(s, 0) * 48 /*LEASE.SIZE*/; }
     let mut rc = 0;
     if (r == 0) { rc = 0 - 10; } else if (s == 0) { rc = 0 - 7; } else if (l != 0 && rtmemreadi64(l, 24) != 0) { rc = 0 - 13; }
     if (rc == 0 && l != 0) { rtmemwritei64(l, 24, 1); } // also keeps r alive: freeing a stream waits for its lease
     atomicStore(g, 0);
     if (rc != 0 || l == 0) { return rc; }
     let c = rtmemreadi64(l, 0);
-    let pool = rtmemreadi64(g, 64) + rtmemreadi64(l, 8) * 4016 /*POOL.SIZE*/;
+    let pool = rtmemreadi64(g, 64) + rtmemreadi64(l, 8) * 4032 /*POOL.SIZE*/;
     salivo_dbx_conn_begin(c, rtmemreadi64(s, 32), rtmemreadi64(s, 24), rtmemreadi64(pool, 1240));
     let mut k = 0 - 1;
     if (salivo_dbx_conn_ready(c) == 0) { k = salivo_dbx_stream_next(c, r); }
@@ -753,9 +882,9 @@ func salivo_dbx_stream_close(r: int) {
         if (atomicCas(g, 0, 1) != 0) { salivo_dbx_spin_wait(g); }
         let open = rtmemreadi64(s, 8) == 0;
         let mut busy = 0;
-        if (open && rtmemreadi64(rtmemreadi64(g, 72) + rtmemreadi64(s, 0) * 40 /*LEASE.SIZE*/, 24) != 0) { busy = 1; }
+        if (open && rtmemreadi64(rtmemreadi64(g, 72) + rtmemreadi64(s, 0) * 48 /*LEASE.SIZE*/, 24) != 0) { busy = 1; }
         if (open && busy == 0) {
-            l = rtmemreadi64(g, 72) + rtmemreadi64(s, 0) * 40 /*LEASE.SIZE*/;
+            l = rtmemreadi64(g, 72) + rtmemreadi64(s, 0) * 48 /*LEASE.SIZE*/;
             rtmemwritei64(l, 24, 1);
         }
         atomicStore(g, 0);
@@ -796,15 +925,24 @@ func salivo_dbx_pool_close_impl(pool: int) -> int {
         salivo_dbx_conn_close(rtmemreadi64((p + 1264), 8 * n));
         rtmemwritei64(p, 1200, rtmemreadi64(p, 1200) - 1);
     }
-    salivo_dbos_cv_broadcast((p + 3384));
+    salivo_dbx_pool_wake(p);
     salivo_dbx_pool_unlock(p);
     return 0;
 }
 
 /// Closes the pool and waits up to ms for every lease to come back: 0 drained, -4 leases still out (their running statements
 /// are cancelled, new ones refused, and they close when released)
-func salivo_dbx_pool_close_wait_impl(pool: int, ms: int) -> int {
-    let p = salivo_dbx_pool_lock(pool);
+func salivo_dbx_pool_close_wait_impl(pool: int, ms: int, wt: int) -> int {
+    let mut waited = 0;
+    if (wt != 0) { waited = rtmemreadi64(wt, 184); }
+    let mut p = 0;
+    if (waited != 0) {
+        p = rtmemreadi64(wt, 192);
+        salivo_dbos_mx_lock((p + 3320));
+        salivo_dbx_wait_unlink(p, wt);
+    } else {
+        p = salivo_dbx_pool_lock(pool);
+    }
     if (p == 0) { return 0 - 10; }
     let mu = (p + 3320);
     if (rtmemreadi64(p, 8) == 0) {
@@ -815,16 +953,24 @@ func salivo_dbx_pool_close_wait_impl(pool: int, ms: int) -> int {
             salivo_dbx_conn_close(rtmemreadi64((p + 1264), 8 * n));
             rtmemwritei64(p, 1200, rtmemreadi64(p, 1200) - 1);
         }
-        salivo_dbos_cv_broadcast((p + 3384));
+        salivo_dbx_pool_wake(p);
     }
-    rtmemwritei64(p, 16, rtmemreadi64(p, 16) + 1);
     let mut wait = ms;
     if (wait < 0) { wait = 0; }
-    let deadline = salivo_dbos_now_ms() + wait;
+    let mut deadline = salivo_dbos_now_ms() + wait;
+    if (waited != 0) { deadline = rtmemreadi64(wt, 176); } else { rtmemwritei64(p, 16, rtmemreadi64(p, 16) + 1); }
     let mut rc = 0;
     while (rtmemreadi64(p, 1208) > 0) {
         let left = deadline - salivo_dbos_now_ms();
         if (left <= 0) { rc = 0 - 4; break; }
+        if (wt != 0) {
+            rtmemwritei64(wt, 176, deadline);
+            rtmemwritei64(wt, 184, 1);
+            rtmemwritei64(wt, 192, p);
+            salivo_dbx_wait_link(p, wt, false);
+            salivo_dbos_mx_unlock(mu);
+            return 0 - 100;
+        }
         salivo_dbos_cv_wait_ms((p + 3384), mu, left);
     }
     salivo_dbos_mx_unlock(mu);
@@ -834,7 +980,7 @@ func salivo_dbx_pool_close_wait_impl(pool: int, ms: int) -> int {
         if (atomicCas(g, 0, 1) != 0) { salivo_dbx_spin_wait(g); }
         let mut i = 1;
         while (i <= 16384 /*MAX_LEASES*/) {
-            let l = rtmemreadi64(g, 72) + i * 40 /*LEASE.SIZE*/;
+            let l = rtmemreadi64(g, 72) + i * 48 /*LEASE.SIZE*/;
             if (rtmemreadi64(l, 16) != 0 && rtmemreadi64(l, 8) == pool) { atomicStore(rtmemreadi64(l, 0) + 1840 /*CONN.kill*/, 1); }
             i = i + 1;
         }
@@ -843,34 +989,62 @@ func salivo_dbx_pool_close_wait_impl(pool: int, ms: int) -> int {
     }
     salivo_dbos_mx_lock(mu);
     rtmemwritei64(p, 16, rtmemreadi64(p, 16) - 1);
+    if (wt != 0) { rtmemwritei64(wt, 184, 0); }
     salivo_dbx_pool_unlock(p);
     return rc;
+}
+
+/// Gives back what a task that panicked holds: the results it got and the connections it checked out (a transaction is rolled back)
+func salivo_dbx_give_back(owner: int) -> int {
+    let mut g = atomicLoad(salivo_dbx_cell);
+    if (g == 0 || owner == 0) { return 0; }
+    let mut i = 1;
+    while (i <= 4096 /*MAX_RESULTS*/) {
+        if (atomicCas(g, 0, 1) != 0) { salivo_dbx_spin_wait(g); }
+        let r = salivo_dbx_res_at(g, i);
+        let mut mine = false;
+        if (r != 0) { mine = rtmemreadi64(r, 64) == owner; }
+        atomicStore(g, 0);
+        if (mine) { salivo_db_result_free(i); }
+        i = i + 1;
+    }
+    i = 1;
+    while (i <= 16384 /*MAX_LEASES*/) {
+        if (atomicCas(g, 0, 1) != 0) { salivo_dbx_spin_wait(g); }
+        let l = salivo_dbx_lease_at(g, i);
+        let mut mine = false;
+        if (l != 0) { mine = rtmemreadi64(l, 40) == owner; }
+        atomicStore(g, 0);
+        if (mine) { salivo_db_release(i); }
+        i = i + 1;
+    }
+    return 0;
 }
 
 // ---- trampolines and the public entry points: inline on ordinary threads, on the blocking pool inside async tasks -----------
 
 func salivo_dbx_tramp_pool_open(p: int) -> int { return salivo_dbx_pool_open_impl(rtmemreadi64(p, 24), rtmemreadi64(p, 0), rtmemreadi64(p, 8)); }
-func salivo_dbx_tramp_acquire(p: int) -> int { return salivo_dbx_acquire_impl(rtmemreadi64(p, 0), rtmemreadi64(p, 8)); }
+func salivo_dbx_tramp_acquire(p: int) -> int { return salivo_dbx_acquire_impl(rtmemreadi64(p, 0), rtmemreadi64(p, 8), rtmemreadi64(p, 16)); }
 func salivo_dbx_tramp_release(p: int) -> int { return salivo_dbx_release_impl(rtmemreadi64(p, 0)); }
 func salivo_dbx_tramp_query(p: int) -> int { return salivo_dbx_query_impl(rtmemreadi64(p, 0), rtmemreadi64(p, 24), rtmemreadi64(p, 32), rtmemreadi64(p, 8), rtmemreadi64(p, 16)); }
 func salivo_dbx_tramp_stream(p: int) -> int { return salivo_dbx_stream_impl(rtmemreadi64(p, 0), rtmemreadi64(p, 24), rtmemreadi64(p, 32), rtmemreadi64(p, 8), rtmemreadi64(p, 16)); }
 func salivo_dbx_tramp_next(p: int) -> int { return salivo_dbx_next_impl(rtmemreadi64(p, 0)); }
 func salivo_dbx_tramp_result_free(p: int) -> int { return salivo_dbx_result_free_impl(rtmemreadi64(p, 0)); }
 func salivo_dbx_tramp_pool_close(p: int) -> int { return salivo_dbx_pool_close_impl(rtmemreadi64(p, 0)); }
-func salivo_dbx_tramp_pool_close_wait(p: int) -> int { return salivo_dbx_pool_close_wait_impl(rtmemreadi64(p, 0), rtmemreadi64(p, 8)); }
+func salivo_dbx_tramp_pool_close_wait(p: int) -> int { return salivo_dbx_pool_close_wait_impl(rtmemreadi64(p, 0), rtmemreadi64(p, 8), rtmemreadi64(p, 16)); }
 
 pub func salivo_db_pool_open(url: int, max_conns: int, timeout_ms: int) -> int { return salivo_dbx_call(fnaddr_salivo_dbx_tramp_pool_open(), max_conns, timeout_ms, 0, url, 0); }
 pub func salivo_db_acquire(pool: int) -> int {
-    if (salivo_db_x_get_offload_hook() == 0) { return salivo_dbx_acquire_impl(pool, 0); }
-    return salivo_dbx_call(fnaddr_salivo_dbx_tramp_acquire(), pool, 0, 0, 0, 0);
+    if (salivo_db_x_get_offload_hook() == 0) { return salivo_dbx_acquire_impl(pool, 0, 0); }
+    return salivo_dbx_call_waiting(fnaddr_salivo_dbx_tramp_acquire(), pool, 0);
 }
 pub func salivo_db_acquire_with(pool: int, tok: int) -> int {
-    if (salivo_db_x_get_offload_hook() == 0) { return salivo_dbx_acquire_impl(pool, tok); }
-    return salivo_dbx_call(fnaddr_salivo_dbx_tramp_acquire(), pool, tok, 0, 0, 0);
+    if (salivo_db_x_get_offload_hook() == 0) { return salivo_dbx_acquire_impl(pool, tok, 0); }
+    return salivo_dbx_call_waiting(fnaddr_salivo_dbx_tramp_acquire(), pool, tok);
 }
 pub func salivo_db_release(lease: int) -> int {
     if (salivo_db_x_get_offload_hook() == 0) { return salivo_dbx_release_impl(lease); }
-    return salivo_dbx_call(fnaddr_salivo_dbx_tramp_release(), lease, 0, 0, 0, 0);
+    return salivo_dbx_call_ex(fnaddr_salivo_dbx_tramp_release(), lease, 0, 0, 0, 0, 1);
 }
 pub func salivo_db_query(lease: int, sql: int, params: int, nparams: int) -> int {
     if (salivo_db_x_get_offload_hook() == 0) { return salivo_dbx_query_impl(lease, sql, params, nparams, 0); }
@@ -887,10 +1061,10 @@ pub func salivo_db_next(h: int) -> int {
 }
 pub func salivo_db_result_free(h: int) -> int {
     if (salivo_db_x_get_offload_hook() == 0) { return salivo_dbx_result_free_impl(h); }
-    return salivo_dbx_call(fnaddr_salivo_dbx_tramp_result_free(), h, 0, 0, 0, 0);
+    return salivo_dbx_call_ex(fnaddr_salivo_dbx_tramp_result_free(), h, 0, 0, 0, 0, 1);
 }
-pub func salivo_db_pool_close(pool: int) -> int { return salivo_dbx_call(fnaddr_salivo_dbx_tramp_pool_close(), pool, 0, 0, 0, 0); }
-pub func salivo_db_pool_close_wait(pool: int, ms: int) -> int { return salivo_dbx_call(fnaddr_salivo_dbx_tramp_pool_close_wait(), pool, ms, 0, 0, 0); }
+pub func salivo_db_pool_close(pool: int) -> int { return salivo_dbx_call_ex(fnaddr_salivo_dbx_tramp_pool_close(), pool, 0, 0, 0, 0, 1); }
+pub func salivo_db_pool_close_wait(pool: int, ms: int) -> int { return salivo_dbx_call_waiting(fnaddr_salivo_dbx_tramp_pool_close_wait(), pool, ms); }
 
 // ---- result readers (never block) -------------------------------------------------------------------------------------------
 // Limit: one global lock guards every handle read against a concurrent free; per-handle refcounts if it contends

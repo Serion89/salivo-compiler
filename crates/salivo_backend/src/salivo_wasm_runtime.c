@@ -576,10 +576,55 @@ int putchar(int c) {
     return c & 0xff;
 }
 
-/* ---- text from bytes: what salivo.std.text (sliceUnchecked, joinParts), json, csv and encoding build strings with.
- * A buffer has its capacity in a 16-byte header, as in std/runtime/aiolife.sal. */
+/* The product of two 128-bit ints: clang turns a loop that adds up its counter into a formula that needs one, and wasm has no
+ * instruction for it. */
+__int128 __multi3(__int128 x, __int128 y) {
+    unsigned long long a = (unsigned long long)x, b = (unsigned long long)y;
+    unsigned long long al = a & 0xFFFFFFFFull, ah = a >> 32, bl = b & 0xFFFFFFFFull, bh = b >> 32;
+    unsigned long long low = al * bl, m1 = ah * bl, m2 = al * bh;
+    unsigned long long mid = (low >> 32) + (m1 & 0xFFFFFFFFull) + (m2 & 0xFFFFFFFFull);
+    unsigned long long high = ah * bh + (m1 >> 32) + (m2 >> 32) + (mid >> 32);
+    high += (unsigned long long)(x >> 64) * b + a * (unsigned long long)(y >> 64);
+    return (__int128)(((unsigned __int128)high << 64) | (mid << 32) | (low & 0xFFFFFFFFull));
+}
+
+/* ---- what the text functions of std/prelude.sal (find, contains, replace, startswith, trim, ...) are made of; a string is an i64 handle */
 extern char* salivo_str_alloc(long long n);
 
+static long long text_of(const char* s, long long n) {
+    char* r = salivo_str_alloc(n + 1);
+    memcpy(r, s, (uptr)n);
+    r[n] = 0;
+    return (long long)(uptr)r;
+}
+long long rtstrlen(long long h) { return h ? strlen((const char*)(uptr)h) : 0; }
+long long rtsubstr(long long h, long long start, long long len) {
+    long long n = rtstrlen(h);
+    if (start < 0) start = 0;
+    if (start >= n || len <= 0) return text_of("", 0);
+    return text_of((const char*)(uptr)h + start, len > n - start ? n - start : len);
+}
+static int blank(char c) { return c == ' ' || c == '\t' || c == '\n' || c == '\r'; }
+long long rttrim(long long h) {
+    const char* s = h ? (const char*)(uptr)h : "";
+    while (blank(*s)) s++;
+    long long n = strlen(s);
+    while (n > 0 && blank(s[n - 1])) n--;
+    return text_of(s, n);
+}
+long long rtintstr(long long v) {
+    char b[32];
+    return text_of(b, snprintf(b, sizeof b, "%lld", v));
+}
+long long rtfloatstr(double v) {
+    char b[64]; /* as long as a native text */
+    if (v != v) return text_of("nan", 3);
+    int n = snprintf(b, sizeof b, "%f", v);
+    return text_of(b, n < (int)sizeof b ? n : (int)sizeof b - 1);
+}
+
+/* ---- text from bytes: what salivo.std.text (sliceUnchecked, joinParts), json, csv and encoding build strings with.
+ * A buffer has its capacity in a 16-byte header, as in std/runtime/aiolife.sal. */
 void rtmemcopy(long long src, long long dst, long long n) {
     if (n > 0) memcpy((void*)(uptr)dst, (const void*)(uptr)src, (uptr)n);
 }

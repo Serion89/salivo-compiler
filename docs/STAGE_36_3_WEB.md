@@ -261,8 +261,15 @@ reason phrases unless the application passes its own; no stack traces, keys, pat
 verification details are included. A handler that returns without answering gets **500**
 (never an empty success). `onError(srv, f)` installs a renderer that sees `errorStatus` and
 `errorMessage`; if it does not answer, the default body is sent. Transport errors (a client that
-went away) end the request without corrupting the connection. There is no panic recovery: a
-`panic` terminates the process (Salivo has no unwinding).
+went away) end the request without corrupting the connection.
+
+**A panic in a handler or middleware** (`panic`, a failed `assert`, an index out of bounds, a division
+by zero) ends that request with **500**; the message and the call stack go to the server's log, and all
+other requests go on. The request's memory is freed, and its database connections go back to the pool
+(an open transaction is rolled back). Salivo has no unwinding, so `drop` functions do not run:
+a mutex the handler held stays locked, and files or sockets it opened stay open. A panic in
+a task that the handler started ends only that task, and `join` reports it as failed. A panic in a
+blocking job (`rtaioblocking`), in a thread, or in a task that no handler started ends the process.
 
 Statuses produced by the framework: 400, 401, 403, 404, 405, 413, 414, 415 (via `readJson`),
 429, 431, 500, 501, 503 (handler timeout, concurrency limit); 408 is produced by the transport
@@ -324,7 +331,10 @@ Rules for handlers:
 * Server state the framework shares between requests (rate-limit table, task registry) is
   allocated before `listen` and never grows during requests.
 * Allocations above 64 KiB (for example `readText` of a large body) come from the general heap
-  and are not reclaimed per request; stream large bodies instead.
+  and are freed by their owner, not when the request ends (after a panic they are freed with the
+  request); stream large bodies instead.
+* A blocking job a handler waits for (`rtaioblocking(job, arg)`) works in the request's heap, so it may
+  store new structs and strings in its argument.
 
 ## 17. Concurrency
 
@@ -336,6 +346,6 @@ by mutexes; metrics and request-ID counters are atomics; configuration is read-o
 ## 18. Known limitations
 
 * HS256 only (see §9); no token bucket; no static file serving (a `*path` parameter is
-  traversal-checked, but serving files is left to the application); no panic recovery.
+  traversal-checked, but serving files is left to the application).
 * `readText` rejects bodies containing NUL bytes (strings are NUL-terminated); use the stream
   API for binary data.

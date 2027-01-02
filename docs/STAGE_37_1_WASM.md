@@ -81,7 +81,8 @@ the host as `wasm trap` and status 134.
   while every call site passes `i64`, which is a call-type mismatch on 32-bit pointers).
 - `salivo.std.mem` `allocate` / `alloczero` / `deallocate` / `reallocate` with `readi64` /
   `writei64` (blocks are 16-byte aligned; a larger alignment is fatal).
-- Strings: concatenation, `len`, `slice`, interpolation, `:int` and `:float`.
+- Strings: concatenation, `len`, `slice`, interpolation, `:int` and `:float`, and the prelude's text functions except `upper` and
+  `lower`.
 - `Vec` and `HashMap` (the map index comes from `runtime_shims.c`, compiled for wasm32).
 - Structs, and `Drop` at scope exit.
 - `outln` and `out`, `assert*`, and `panic`.

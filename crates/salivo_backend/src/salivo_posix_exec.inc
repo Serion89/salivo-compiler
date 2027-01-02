@@ -6,6 +6,7 @@
  */
 #include <errno.h>
 #include <fcntl.h>
+#include <signal.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/types.h>
@@ -43,6 +44,9 @@ static char** posix_argv_decode(const char* enc) {
     return argv;
 }
 
+/* fd, or a close-on-exec copy of it above 2 when it is 0, 1 or 2 (a program that was started with one of those closed) */
+static int posix_above_std(int fd) { return fd >= 0 && fd < 3 ? fcntl(fd, F_DUPFD_CLOEXEC, 3) : fd; }
+
 /* Forks and runs argv[0] (searched on PATH) with fin, fout and ferr as stdin, stdout and stderr; its pid, or -1. A failed
  * exec is reported through a close-on-exec pipe, so the caller sees -1 and not a child that exits with 127. */
 static pid_t posix_argv_spawn(char** argv, int fin, int fout, int ferr) {
@@ -52,9 +56,14 @@ static pid_t posix_argv_spawn(char** argv, int fin, int fout, int ferr) {
     fcntl(probe[1], F_SETFD, FD_CLOEXEC);
     pid_t pid = fork();
     if (pid == 0) {
+        fin = posix_above_std(fin);
+        fout = posix_above_std(fout);
+        ferr = posix_above_std(ferr);
+        probe[1] = posix_above_std(probe[1]);
         dup2(fin, 0);
         dup2(fout, 1);
         dup2(ferr, 2);
+        signal(SIGPIPE, SIG_DFL); /* ignored here, and exec would hand that on: see std/runtime/processlinux.sal */
         execvp(argv[0], argv);
         ssize_t told = write(probe[1], "x", 1);
         (void)told;

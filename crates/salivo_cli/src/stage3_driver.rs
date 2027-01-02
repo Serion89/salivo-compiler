@@ -358,6 +358,13 @@ pub fn diagnose(text: &str, map: &Joined) -> (bool, String) {
     (user, map.rewrite(&text))
 }
 
+/// The warnings of a build that succeeded, on stderr, with their positions in the user's files
+fn show_warnings(stdout: &str, map: &Joined) {
+    for l in stdout.lines().filter(|l| l.starts_with("[Stage 3 Warning]")) {
+        eprintln!("{}", map.rewrite(l).replacen("[Stage 3 Warning]", "warning:", 1));
+    }
+}
+
 fn absolute(p: &Path) -> PathBuf {
     if p.is_absolute() {
         p.to_path_buf()
@@ -511,6 +518,9 @@ pub fn run_tool(
         let _ = std::fs::remove_file(p);
     }
     if output.status.success() {
+        if matches!(tool, Stage3Tool::Check) {
+            show_warnings(&stdout, map);
+        }
         return Ok(ir.unwrap_or(stdout));
     }
     if matches!(tool, Stage3Tool::Check) && text.contains("Output path required") {
@@ -585,6 +595,7 @@ pub fn compile(
         let _ = std::fs::remove_file(&ll);
     }
     if output.status.success() && out_abs.is_file() {
+        show_warnings(&String::from_utf8_lossy(&output.stdout), map);
         // SALIVO_KILN_REPORT=1: Kiln's per-loop report lines (folded loops) go to stderr
         if std::env::var("SALIVO_KILN_REPORT").as_deref() == Ok("1") {
             for l in String::from_utf8_lossy(&output.stdout)

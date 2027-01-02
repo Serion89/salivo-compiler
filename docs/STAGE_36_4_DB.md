@@ -55,8 +55,9 @@ query error.
 
 ### Pool behaviour
 
-- **Connections open lazily**, up to `maxConns`. A checkout waits on a condition variable until a
-  connection is free or the timeout passes.
+- **Connections open lazily**, up to `maxConns`. A checkout waits until a connection is free or the
+  timeout passes. A task that waits is suspended and uses no thread, so any number of tasks may wait
+  for a small pool.
 - **A connection idle longer than the idle-check interval (1 s by default) is pinged before reuse.**
   PostgreSQL gets `SELECT 1`, MySQL gets `COM_PING`. A dead connection is closed and replaced, which
   covers server restarts and killed backends.

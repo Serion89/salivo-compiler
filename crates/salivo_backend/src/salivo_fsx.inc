@@ -1327,9 +1327,11 @@ win_fail:
     if (pid < 0) goto posix_fail;
     if (pid == 0) {
         /* dup2 clears close-on-exec on 0, 1 and 2; every other pipe end closes at exec */
-        dup2(pin[0], 0);
-        dup2(pout[1], 1);
-        dup2(perr[1], 2);
+        int in = posix_above_std(pin[0]), out = posix_above_std(pout[1]), err = posix_above_std(perr[1]);
+        dup2(in, 0);
+        dup2(out, 1);
+        dup2(err, 2);
+        signal(SIGPIPE, SIG_DFL);
         execl("/bin/sh", "sh", "-c", cmd, (char *)NULL);
         _exit(127);
     }

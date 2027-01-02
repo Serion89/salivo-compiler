@@ -227,6 +227,11 @@ impl<'a> Parser<'a> {
 
         let mut stmt = if self.match_token(TokenKind::Func) {
             self.parse_function(is_async)
+        } else if self.peek().kind == TokenKind::Identifier
+            && self.peek().lexeme == "extern"
+            && self.peek_next().map(|t| t.kind) == Some(TokenKind::StringLiteral)
+        {
+            self.parse_extern_function()
         } else if self.match_token(TokenKind::Let) {
             self.parse_variable_declaration(true, false)
         } else if self.match_token(TokenKind::Global) {
@@ -502,6 +507,70 @@ impl<'a> Parser<'a> {
                 span,
             })
         }
+    }
+
+    /// `extern "c" func name(params) -> T = "symbol";` as a function that calls `symbol`. The standard library
+    /// declares runtime functions this way; only symbols the analyzer knows as built-in functions are accepted.
+    fn parse_extern_function(&mut self) -> Result<Statement<'a>, ParseError> {
+        let start_span = self.peek().span;
+        self.advance(); // extern
+        self.advance(); // "c"
+        self.consume(TokenKind::Func, "Expected 'func' after extern \"c\"")?;
+        let name = self
+            .consume(TokenKind::Identifier, "Expected function name")?
+            .lexeme;
+        self.consume(TokenKind::LParen, "Expected '(' after function name")?;
+        let mut parameters = Vec::new();
+        if !self.check(TokenKind::RParen) {
+            loop {
+                parameters.push(self.parse_parameter()?);
+                if !self.match_token(TokenKind::Comma) {
+                    break;
+                }
+            }
+        }
+        self.consume(TokenKind::RParen, "Expected ')' after parameters")?;
+        let mut return_type = None;
+        if self.match_token(TokenKind::Arrow) {
+            return_type = Some(self.parse_type()?);
+        }
+        self.consume(
+            TokenKind::Equal,
+            "Expected '=' and the symbol of the extern function",
+        )?;
+        let symbol = self.consume(TokenKind::StringLiteral, "Expected the symbol as a string")?;
+        let (symbol, span) = (symbol.lexeme.trim_matches('"'), symbol.span);
+        self.consume(TokenKind::Semicolon, "Expected ';' after extern function")?;
+        let call = Expression::FunctionCall(FunctionCall {
+            callee: Box::new(Expression::Identifier(Identifier { name: symbol, span })),
+            type_arguments: Vec::new(),
+            arguments: parameters
+                .iter()
+                .map(|p| Expression::Identifier(Identifier { name: p.name, span }))
+                .collect(),
+            span,
+        });
+        let statement = if return_type.is_some() {
+            Statement::Return(ReturnStatement {
+                value: Some(call),
+                span,
+            })
+        } else {
+            Statement::Expression(call)
+        };
+        Ok(Statement::Function(Function {
+            pub_span: None,
+            is_async: false,
+            name,
+            type_parameters: Vec::new(),
+            parameters,
+            return_type,
+            span: start_span.merge(span),
+            body: Block {
+                statements: vec![statement],
+                span,
+            },
+        }))
     }
 
     fn parse_function(&mut self, is_async: bool) -> Result<Statement<'a>, ParseError> {

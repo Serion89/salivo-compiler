@@ -2247,6 +2247,32 @@ func main() -> int {
 }
 
 #[test]
+fn test_70b_rust_channel_try_receive() {
+    // std.sync declares the runtime function with `extern "c"`; an empty channel gives none and never waits
+    let src = r#"
+module main;
+><salivo.std.core::{outln, Option};
+><salivo.std.convert::{intstr};
+><salivo.std.sync::{Channel, Sender, Receiver, channel, sender, receiver, send, tryrecv};
+
+func main() -> int {
+    let ch = channel();
+    let s = sender(ch);
+    let r = receiver(ch);
+    let a = tryrecv(r);
+    if (a.is_some) { outln("full"); } else { outln("empty"); }
+    send(s, 0 - 7);
+    let b = tryrecv(r);
+    if (b.is_some) { outln(intstr(b.value)); }
+    let c = tryrecv(r);
+    if (c.is_some) { outln("full"); } else { outln("empty"); }
+    return 0;
+}
+"#;
+    run_test("rust_channel_try_receive", src, "empty\n-7\nempty\n", 0);
+}
+
+#[test]
 fn test_71_rust_global_string_initializer() {
     // `global let g = "init"` keeps its text: the literal is wrapped into the String the readers load
     let src = r#"

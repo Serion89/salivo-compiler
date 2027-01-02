@@ -488,6 +488,8 @@ pub struct JsonDoc {
     string text;
     Vec<string> items;
     bool itemsAllStrings;
+    Vec<string> listItems; // the strings of every member that is an array of strings, one member after the other
+    Vec<int> listEnds; // for each member, where its strings end in listItems
 }
 
 func jsonWs(d: JsonDoc) {
@@ -668,6 +670,10 @@ func jsonValue(d: JsonDoc, depth: int, collect: bool) -> int {
                 if (k == 6) { d.values = push<string>(d.values, joinList(d.items, "\n")); }
                 else if (k == 1 || k == 2) { d.values = push<string>(d.values, d.text); }
                 else { d.values = push<string>(d.values, ""); }
+                if (k == 6) {
+                    for (let mut j = 0; j < veclen<string>(d.items); j = j + 1) { d.listItems = push<string>(d.listItems, get<string>(d.items, j)); }
+                }
+                d.listEnds = push<int>(d.listEnds, veclen<string>(d.listItems));
             }
             jsonWs(d);
             if (d.pos >= d.n) { return 0; }
@@ -683,7 +689,8 @@ func jsonValue(d: JsonDoc, depth: int, collect: bool) -> int {
 func jsonDoc(s: string, maxDepth: int) -> JsonDoc {
     return JsonDoc {
         s: s, n: len(s), pos: 0, maxDepth: maxDepth, valid: false, keys: vecNew<string>(), kinds: vecNew<int>(),
-        values: vecNew<string>(), text: "", items: vecNew<string>(), itemsAllStrings: true
+        values: vecNew<string>(), text: "", items: vecNew<string>(), itemsAllStrings: true,
+        listItems: vecNew<string>(), listEnds: vecNew<int>()
     };
 }
 
@@ -726,6 +733,17 @@ pub func jsonText(d: JsonDoc, key: string) -> string {
     let i = jsonMember(d, key);
     if (i < 0) { return ""; }
     return get<string>(d.values, i);
+}
+
+/// The strings of member key, an array of strings (jsonText joins them with line feeds, which a string may contain itself)
+func jsonList(d: JsonDoc, key: string) -> Vec<string> {
+    let mut out = vecNew<string>();
+    let i = jsonMember(d, key);
+    if (i < 0) { return out; }
+    let mut from = 0;
+    if (i > 0) { from = get<int>(d.listEnds, i - 1); }
+    for (let mut j = from; j < get<int>(d.listEnds, i); j = j + 1) { out = push<string>(out, get<string>(d.listItems, j)); }
+    return out;
 }
 
 // NumericDate (RFC 7519 2) as accepted here: non-negative integer seconds; fractions and exponents are rejected.
@@ -994,7 +1012,7 @@ pub func jwtVerify(v: JwtVerifier, token: string, now: int) -> Result<JwtClaims,
     let ak = jsonKind(p, "aud");
     if (ak != 0 && ak != 1 && ak != 6) { return jwtErr(JwtError::InvalidClaim); }
     if (ak == 1) { cl.aud = push<string>(cl.aud, jsonText(p, "aud")); }
-    if (ak == 6) { cl.aud = splitLines(jsonText(p, "aud")); }
+    if (ak == 6) { cl.aud = jsonList(p, "aud"); }
     if (v.audience != "" && !vecHasStr(cl.aud, v.audience)) { return jwtErr(JwtError::AudienceMismatch); }
     let sk = jsonKind(p, "sub");
     let jk = jsonKind(p, "jti");
@@ -1007,7 +1025,7 @@ pub func jwtVerify(v: JwtVerifier, token: string, now: int) -> Result<JwtClaims,
     let rk = jsonKind(p, "roles");
     if (rk != 0 && rk != 1 && rk != 6) { return jwtErr(JwtError::InvalidClaim); }
     if (rk == 1) { cl.roles = push<string>(cl.roles, jsonText(p, "roles")); }
-    if (rk == 6) { cl.roles = splitLines(jsonText(p, "roles")); }
+    if (rk == 6) { cl.roles = jsonList(p, "roles"); }
     for (let mut i = 0; i < veclen<string>(p.keys); i = i + 1) {
         if (get<int>(p.kinds, i) == 1) {
             cl.names = push<string>(cl.names, get<string>(p.keys, i));
@@ -1929,6 +1947,14 @@ pub func sendError(ctx: WebCtx, status: int, message: string) -> int {
         let r = rtaiocall(ctx.srv.errorFn, ctx);
         if (ctx.done) { return r; }
     }
+    return sendBuiltinError(ctx, st, ctx.errMsg);
+}
+
+/// The error response of a server without a renderer of its own
+func sendBuiltinError(ctx: WebCtx, st: int, message: string) -> int {
+    ctx.status = st;
+    ctx.errMsg = message;
+    if (message == "") { ctx.errMsg = reasonPhrase(st); }
     let x = setHeader(ctx, "content-type", "application/json");
     let y = setHeader(ctx, "cache-control", "no-store");
     let body = "{\"error\":{\"status\":" + str(st) + ",\"message\":\"" + jsonEscape(ctx.errMsg) +
@@ -2339,8 +2365,17 @@ func precheck(ctx: WebCtx) -> int {
     return 0;
 }
 
+/// Renders the error ctx.status with the program's own error page, in a task like the handler's: a panic in it must not end the server
+func runErrorPage(ctx: WebCtx) -> int {
+    let g = rtaioheap(5, 0);
+    if (ctx.heap > 0) { let a = rtaioheap(2, ctx.heap); }
+    return sendError(ctx, ctx.status, "");
+}
+
 /// Runs the middleware chain and handler for ctx (the handler task body).
+/// A panic here (an index out of bounds, `panic`, a failed assert) ends this task, not the server: serveRequest answers 500
 func runChain(ctx: WebCtx) -> int {
+    let g = rtaioheap(5, 0);
     if (ctx.heap > 0) { let a = rtaioheap(2, ctx.heap); }
     ctx.mwIndex = 0;
     return next(ctx);
@@ -2426,8 +2461,19 @@ func serveRequest(ctx: WebCtx) -> int {
         // A handler that returns without answering is a server error, never an empty success
         if (st < 400 || st > 599) { st = 500; }
         if (ctx.expired) { let x = setHeader(ctx, "connection", "close"); }
-        let e = sendError(ctx, st, "");
-    } else if (ctx.streaming) {
+        if (srv.errorFn != 0) {
+            ctx.status = st;
+            let dh = rtaioheap(1, 0);
+            let t = rtaiospawn(runErrorPage, ctx);
+            if (t >= 0) {
+                let w = rtaioawait(t);
+                let rel = rtaiorelease(t);
+            }
+            if (ctx.heap > 0) { let ah = rtaioheap(2, ctx.heap); }
+        }
+        if (!ctx.done) { let e = sendBuiltinError(ctx, st, ""); }
+    }
+    if (ctx.done && ctx.streaming) {
         // Handler ended (or was cancelled) mid-stream: the response is incomplete, so reset it
         let x = rtaiohttpreset(ctx.sh, 2);
     }
@@ -2618,7 +2664,10 @@ func acceptLoop(srv: WebServer) -> int {
     let mut running = true;
     while (running) {
         let s = rtaiotcpaccept(srv.listener);
-        if (s < 0) {
+        if (s == 0 - 8) {
+            // The system refused for now (no free socket or memory): open connections will end, so try again
+            if (webAtomicLoad(srv.draining) == 1 || rtaiosleep(20) < 0) { running = false; }
+        } else if (s < 0) {
             running = false;
         } else if (webAtomicLoad(srv.draining) == 1) {
             let x = rtaioclose(s);
@@ -2797,13 +2846,20 @@ pub func webRequest(host: string, port: int, proto: int, method: string, target:
         }
         let a = rtaiobufnew(maxBody + 1);
         let mut total = 0;
-        let mut open = true;
-        while (open && total <= maxBody) {
-            let k = rtaiohttpread(h, a + total, maxBody + 1 - total);
-            if (k < 0) { open = false; } else { total = total + k; }
+        let mut open = a > 0;
+        if (!open) { resp.status = a; }
+        while (open && total < maxBody) {
+            let k = rtaiohttpread(h, a + total, maxBody - total);
+            if (k >= 0) {
+                total = total + k;
+            } else {
+                open = false;
+                // -2 is the end of the body; anything else cut it short
+                if (k != 0 - 2) { resp.status = k; total = 0; }
+            }
         }
         if (total > 0) { resp.body = rtaiobufstr(a, total); }
-        let f = rtaiobuffree(a);
+        if (a > 0) { let f = rtaiobuffree(a); }
     }
     let fs = rtaiohttpfree(h);
     let q = rtaiohttpclose(hc);

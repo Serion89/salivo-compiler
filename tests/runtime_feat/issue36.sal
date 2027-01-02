@@ -1,0 +1,149 @@
+module main;
+
+// Issue #36: each point, as far as a program can check it by itself (a request is a task with a heap of its own).
+// Run by tests/runtime_feat/run.py, both backends.
+
+><salivo.std.core::{assert, assertEq, assertStrEq, outln, panic, Drop, Result};
+><salivo.std.collections::{Vec, vecNew, push, get, veclen, heapNew, heapPush, heapPop};
+><salivo.std.compress::{ByteBlock, compressAt, decompressAt};
+><salivo.std.mem::{memforget, memTrim, memLean, allocate, writebyte, readbyte};
+><salivo.std.db::{DbPool, dbOpen, dbAcquire, dbQuery, dbBegin, connOk, rowsOk};
+><salivo.std.runtime::{Task, runtimeCreate, runtimeRun, spawn, join};
+
+struct Part { n: int, name: string }
+struct Outer { part: Part, k: int }
+struct Work { n: int, part: Part }
+struct Guard { id: int }
+
+global let g_part: Part = Part { n: 0, name: "g" };
+global let g_drops = 0;
+
+impl Drop for Guard { func drop(self) { g_drops = g_drops + 1; } }
+
+func bump(p: Part) { p.n = p.n + 1; p.name = p.name + "x"; }
+func forgetIt() { let g = Guard { id: 1 }; memforget<Guard>(g); }
+func dropIt() { let g = Guard { id: 2 }; }
+func first(p: int) -> int { return rtmemreadbyte(p, 0); }
+func address(i: int) -> int { let s = repeat("abcdef", 20000) + str(i); return first(rtstrtoptr(s)); }
+
+func job(w: Work) -> int {
+    w.part = Part { n: w.n + 1, name: "from the job" };
+    let mut v = vecNew<Part>();
+    for (let mut k = 0; k < 20; k = k + 1) { v = push<Part>(v, Part { n: k, name: "p" }); }
+    w.n = veclen<Part>(v);
+    return 0;
+}
+
+/// A request in small: a heap of its own, a blocking job that changes its struct
+func request(x: int) -> int {
+    let heap = rtaioheap(0, 0);
+    let w = Work { n: x, part: Part { n: 0, name: "before" } };
+    let r = rtaioblocking(job, w);
+    let mut good = 0;
+    if (w.n == 20 && w.part.n == x + 1 && w.part.name == "from the job") { good = 1; }
+    let e = rtaioheap(3, heap);
+    return good;
+}
+
+func failing(x: int) -> int {
+    let guarded = rtaioheap(5, 0);
+    let heap = rtaioheap(0, 0);
+    let big = repeat("y", 200000) + str(x);
+    if (len(big) > 10) { panic("expected by the test"); }
+    return 0;
+}
+
+/// A short query on a pool with fewer connections than there are tasks
+func query(pool: int) -> int {
+    let c = dbAcquire(DbPool { handle: pool });
+    if (!connOk(c)) { return 0; }
+    for (let mut i = 0; i < 20; i = i + 1) { if (!rowsOk(dbQuery(c, "SELECT 1"))) { return 0; } }
+    return 1;
+}
+
+/// Ends with a connection and a transaction in its hands
+func failingQuery(pool: int) -> int {
+    let guarded = rtaioheap(5, 0);
+    let c = dbAcquire(DbPool { handle: pool });
+    let b = dbBegin(c);
+    if (connOk(c)) { panic("expected by the test"); }
+    return 0;
+}
+
+func root(x: int) -> int {
+    let pool = dbOpen("sqlite::memory:", 4, 3000);
+    for (let mut i = 0; i < 12; i = i + 1) {
+        let r = join(Task { handle: spawn(failingQuery, pool.handle).value.handle });
+        assert(!r.is_ok, "it panicked with a connection");
+    }
+    let mut tasks = vecNew<int>();
+    for (let mut i = 0; i < 32; i = i + 1) { tasks = push<int>(tasks, spawn(query, pool.handle).value.handle); }
+    let mut good = 0;
+    for (let mut i = 0; i < 32; i = i + 1) { good = good + join(Task { handle: get<int>(tasks, i) }).value; }
+    assertEq(good, 32, "32 tasks share 4 connections, and the panics lost none");
+
+    let mut done = 0;
+    for (let mut i = 0; i < 300; i = i + 1) {
+        let a = spawn(request, i).value.handle;
+        let b = spawn(request, i).value.handle;
+        let ja = join(Task { handle: a });
+        let jb = join(Task { handle: b });
+        done = done + ja.value + jb.value;
+    }
+    assertEq(done, 600, "a blocking job may replace a struct in its argument");
+    for (let mut i = 0; i < 20; i = i + 1) {
+        let r = join(Task { handle: spawn(failing, i).value.handle });
+        assert(!r.is_ok, "a guarded task that panics has failed, and the process goes on");
+    }
+    return 0;
+}
+
+func main() -> int {
+    // 5 and 6: a function changes the global struct and the field it is given
+    bump(g_part);
+    assertEq(g_part.n, 1, "global struct");
+    assertStrEq(g_part.name, "gx", "global struct, text");
+    let o = Outer { part: Part { n: 0, name: "f" }, k: 1 };
+    bump(o.part);
+    bump(o.part);
+    assertEq(o.part.n, 2, "struct in a struct");
+    assertStrEq(o.part.name, "fxx", "struct in a struct, text");
+    // 7
+    forgetIt();
+    assertEq(g_drops, 0, "memforget: no drop");
+    dropIt();
+    assertEq(g_drops, 1, "drop without memforget");
+    // 3: the heap keeps its order; 200,000 pushes took minutes when each one copied the vector
+    let mut h = heapNew<int>();
+    for (let mut i = 0; i < 200000; i = i + 1) { h = heapPush<int>(h, (i * 7919) % 200003); }
+    let a = heapPop<int>(h);
+    let b = heapPop<int>(h);
+    assert(a.value != b.value, "two different values");
+    // 9
+    let src = allocate(100000, 8);
+    for (let mut i = 0; i < 100000; i = i + 1) { writebyte(src, i, i % 7); }
+    let packed = compressAt(src, 100000, 2, 6);
+    assert(packed.length > 0 && packed.length < 5000, "compressAt");
+    let back = decompressAt(packed.address, packed.length, 2, 200000).value;
+    assertEq(back.length, 100000, "decompressAt");
+    assertEq(readbyte(back.address, 99999), 99999 % 7, "decompressAt, last byte");
+    // 11
+    let live = rtactiveallocations();
+    let mut sum = 0;
+    for (let mut i = 0; i < 50; i = i + 1) { sum = sum + address(i); }
+    assertEq(sum, 50 * 97, "the text is read through its address");
+    assert(rtactiveallocations() - live < 10, "a text whose address went to another function is freed");
+    // repeat and the pads build their result by doubling
+    assertStrEq(repeat("abc", 5) + repeat("x", 0) + repeat("x", 1), "abcabcabcabcabcx", "repeat");
+    assertStrEq(padstart("7", 6, "abc") + padend("7", 6, "abc"), "abcab77abcab", "pads");
+    // 13
+    assertStrEq(rtaiobufstr(src, 2), "", "memory that is not a buffer");
+    assertStrEq(rtaiobufstr((src + 8192) & -4096, 2), "", "the start of a page is never a buffer");
+    // 15
+    memTrim();
+    memLean();
+    memTrim();
+    let r = runtimeRun(runtimeCreate(2).value, root, 0);
+    outln("OK issue36");
+    return 0;
+}

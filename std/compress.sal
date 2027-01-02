@@ -12,17 +12,55 @@ pub const GZIP = 2;
 /// decompress only: recognise gzip, zlib or raw DEFLATE from the first bytes
 pub const AUTO = 3;
 
-/// Bytes (each element 0..255) compressed into format (RAW, ZLIB or GZIP); level 0 stores, 1-9 compress
+/// A block of bytes in memory: the result of compressAt and decompressAt. It is freed when the value goes out of scope, so read it
+/// (readbyte, fs.write, rtmemcopy) while you hold the value.
+pub struct ByteBlock { address: int, length: int, size: int }
+
+impl Drop for ByteBlock {
+    func drop(self) {
+        if (self.address != 0) { rtdeallocate(self.address, self.size, 8); }
+    }
+}
+
+/// The length bytes at address compressed into format (RAW, ZLIB or GZIP); level 0 stores, 1-9 compress. Needs memory for the
+/// result only: use it for large data, where `compress` needs 8 bytes for each byte
+pub func compressAt(address: int, length: int, format: int, level: int) -> ByteBlock {
+    let cap = rtdeflatebound(length) + 32;
+    let dst = rtalloc(cap, 8);
+    let m = rtdeflate(address, length, dst, cap, format, level);
+    return ByteBlock { address: dst, length: m, size: cap };
+}
+
+/// The length bytes at address decompressed from format (RAW, ZLIB, GZIP or AUTO); Err for malformed or corrupted data (checksums
+/// are verified) or output beyond maxBytes. One byte after the result is 0
+pub func decompressAt(address: int, length: int, format: int, maxBytes: int) -> Result<ByteBlock, string> {
+    // grow the output buffer until it fits (the format does not record the size up front)
+    let mut size = length * 4 + 1024;
+    if (size > maxBytes) { size = maxBytes; }
+    while (true) {
+        let dst = rtalloc(size + 1, 8);
+        let m = rtinflate(address, length, dst, size, format);
+        if (m >= 0) {
+            rtmemwritebyte(dst, m, 0);
+            return ok<ByteBlock, string>(ByteBlock { address: dst, length: m, size: size + 1 });
+        }
+        rtdeallocate(dst, size + 1, 8);
+        if (m != 0 - 2) { return err<ByteBlock, string>("malformed or corrupted compressed data"); }
+        if (size >= maxBytes) { break; }
+        size = size * 2;
+        if (size > maxBytes) { size = maxBytes; }
+    }
+    return err<ByteBlock, string>("decompressed data larger than the limit");
+}
+
+/// Bytes (each element 0..255) compressed into format (RAW, ZLIB or GZIP); level 0 stores, 1-9 compress. A Vec<int> takes 8 bytes
+/// for each byte; compressAt works on the bytes themselves
 pub func compress(data: Vec<int>, format: int, level: int) -> Vec<int> {
     let n = veclen<int>(data);
     let src = czToBuffer(data);
-    let cap = rtdeflatebound(n) + 32;
-    let dst = rtalloc(cap, 8);
-    let m = rtdeflate(src, n, dst, cap, format, level);
-    let out = czFromBuffer(dst, m);
+    let packed = compressAt(src, n, format, level);
     rtdeallocate(src, n + 1, 8);
-    rtdeallocate(dst, cap, 8);
-    return out;
+    return czFromBuffer(packed.address, packed.length);
 }
 
 /// Decompresses format (RAW, ZLIB, GZIP or AUTO); Err for malformed or corrupted data (checksums are verified)
@@ -30,54 +68,29 @@ pub func compress(data: Vec<int>, format: int, level: int) -> Vec<int> {
 pub func decompress(data: Vec<int>, format: int, maxBytes: int) -> Result<Vec<int>, string> {
     let n = veclen<int>(data);
     let src = czToBuffer(data);
-    // grow the output buffer until it fits (the format does not record the size up front)
-    let mut cap = n * 4 + 1024;
-    if (cap > maxBytes) { cap = maxBytes; }
-    let mut result = err<Vec<int>, string>("decompressed data larger than the limit");
-    let mut done = false;
-    while (!done) {
-        let size = cap;
-        let dst = rtalloc(size + 1, 8);
-        let m = rtinflate(src, n, dst, size, format);
-        if (m >= 0) {
-            result = ok<Vec<int>, string>(czFromBuffer(dst, m));
-            done = true;
-        } else if (m == 0 - 2 && size < maxBytes) {
-            cap = size * 2;
-            if (cap > maxBytes) { cap = maxBytes; }
-        } else {
-            if (m == 0 - 1) { result = err<Vec<int>, string>("malformed or corrupted compressed data"); }
-            done = true;
-        }
-        rtdeallocate(dst, size + 1, 8);
-    }
+    let r = decompressAt(src, n, format, maxBytes);
     rtdeallocate(src, n + 1, 8);
-    return result;
+    if (!r.is_ok) { return err<Vec<int>, string>(r.error); }
+    return ok<Vec<int>, string>(czFromBuffer(r.value.address, r.value.length));
 }
 
 /// gzip of a text's bytes
 pub func gzipText(s: string, level: int) -> Vec<int> {
-    return compress(textBytes(s), GZIP, level);
+    let packed = compressAt(rtstrtoptr(s), len(s), GZIP, level);
+    return czFromBuffer(packed.address, packed.length);
 }
 
 /// Text from gzip (or zlib / raw, detected) data; Err when it does not decode or holds a 0 byte
 pub func gunzipText(data: Vec<int>, maxBytes: int) -> Result<string, string> {
-    let r = decompress(data, AUTO, maxBytes);
+    let n = veclen<int>(data);
+    let src = czToBuffer(data);
+    let r = decompressAt(src, n, AUTO, maxBytes);
+    rtdeallocate(src, n + 1, 8);
     if (!r.is_ok) { return err<string, string>(r.error); }
-    let v = r.value;
-    let n = veclen<int>(v);
-    let buf = rtalloc(n + 1, 8);
-    for (let mut i = 0; i < n; i = i + 1) {
-        let b = get<int>(v, i);
-        if (b == 0) {
-            rtdeallocate(buf, n + 1, 8);
-            return err<string, string>("decompressed data contains a 0 byte (not text)");
-        }
-        rtmemwritebyte(buf, i, b);
+    for (let mut i = 0; i < r.value.length; i = i + 1) {
+        if (rtmemreadbyte(r.value.address, i) == 0) { return err<string, string>("decompressed data contains a 0 byte (not text)"); }
     }
-    let s = rtbufstr(buf, n);
-    rtdeallocate(buf, n + 1, 8);
-    return ok<string, string>(s);
+    return ok<string, string>(rtbufstr(r.value.address, r.value.length));
 }
 
 /// The bytes of a text

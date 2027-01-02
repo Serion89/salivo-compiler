@@ -188,6 +188,10 @@ impl GlobalCache {
     /// Records a package access timestamp for LRU eviction ordering.
     /// Returns Result to propagate I/O failures.
     pub fn record_access(&self, name: &str, version: &str) -> Result<(), CompilerError> {
+        // One update at a time: threads that read, change and replace the log together lose
+        // entries, and on Windows the rename fails while another thread reads the file.
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut map = self.load_access_map()?;
         let key = format!("{}@{}", name, version);
         let now_unix = std::time::SystemTime::now()

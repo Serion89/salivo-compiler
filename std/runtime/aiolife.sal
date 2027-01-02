@@ -138,7 +138,7 @@ func salivo_aio_chan_send_c(c: int, v: int, wait: int) -> int {
         if (self != 0) {
             let b = rtmemreadi64(self, 112) - 1;
             rtmemwritei64(self, 112, b);
-            if (b <= 0) { salivo_aio_yield(); }
+            if (b <= 0) { salivo_aio_forced_yield(); }
         }
         return 0;
     }
@@ -160,7 +160,7 @@ func salivo_aio_chan_send_c(c: int, v: int, wait: int) -> int {
         if (self != 0) {
             let b = rtmemreadi64(self, 112) - 1;
             rtmemwritei64(self, 112, b);
-            if (b <= 0) { salivo_aio_yield(); }
+            if (b <= 0) { salivo_aio_forced_yield(); }
         }
         return 0;
     }
@@ -229,7 +229,7 @@ func salivo_aio_chan_recv_c(c: int, wait: int, text: int) -> int {
         if (self != 0) {
             let b = rtmemreadi64(self, 112) - 1;
             rtmemwritei64(self, 112, b);
-            if (b <= 0) { salivo_aio_yield(); }
+            if (b <= 0) { salivo_aio_forced_yield(); }
         }
         return 0;
     }
@@ -387,13 +387,52 @@ pub func salivo_aio_chan_len(h: int) -> int {
 
 /// Stage 36.4: blocking C work (database I/O) issued by a task runs on the blocking pool. Installed in the C data symbol
 /// salivo_aio_offload_hook (salivo_db_runtime.c reads it); returns 1 with the result in *out when it ran on the pool.
+/// *out is 1 on entry for a call that gives something back: it runs even when the task has been cancelled. An fn below 16 is no
+/// function but one of the operations of salivo_aio_offload_op.
 func salivo_aio_offload_hook_fn(fn: int, arg: int, outp: int) -> int {
+    if (fn < 16) { return salivo_aio_offload_op(fn, arg, outp); }
     let w = salivo_aio_cur_worker();
     if (w == 0) { return 0; }
     if (rtmemreadi64(w, 32) == 0) { return 0; }
+    if (rtmemreadi64(outp, 0) == 1) {
+        let j = salivo_aio_frame(144);
+        rtmemwritei64(j, 0, fnaddr_salivo_aio_job_user_fn());
+        rtmemwritei64(j, 8, fn);
+        rtmemwritei64(j, 16, arg);
+        let v = salivo_aio_pool_run_user(rtmemreadi64(w, 0), j, 0);
+        salivo_aio_frame_free(j, 144);
+        if (v == 0 - 9) { return 0; } // the blocking pool has stopped: the caller runs it itself
+        rtmemwritei64(outp, 0, v);
+        return 1;
+    }
     let r = salivo_aio_blocking(fn, arg);
     if (r == 0) { rtmemwritei64(outp, 0, salivo_aio_last_value()); } else { rtmemwritei64(outp, 0, r); }
     return 1;
+}
+
+/// How the database pool lets a task wait without a thread. a: a block of the caller with a waiter (64 bytes), a timer (48) and the
+/// timer's waiter (64). op 1: sets the waiter up for the calling task, 0 outside a task; ms is the function that gives back what a task
+/// that panicked holds (its argument: the task's handle). op 4: the calling task's handle into *a, 0 outside a task. op 2: waits until it fires, at most ms:
+/// 1 fired, 2 time over, 3 the task was cancelled. op 3: fires it (from any thread; the caller holds the lock that protects it).
+func salivo_aio_offload_op(op: int, a: int, ms: int) -> int {
+    if (op == 3) { salivo_aio_waiter_fire(a); return 1; }
+    let t = salivo_aio_cur_task();
+    if (t == 0) { return 0; }
+    if (op == 1) {
+        salivo_aio_waiter_init(a);
+        rtmemwritei64(salivo_aio_g(), 88, ms);
+        return 1;
+    }
+    if (op == 4) { rtmemwritei64(a, 0, rtmemreadi64(t, 32)); return 1; }
+    let rt = rtmemreadi64(t, 16);
+    salivo_aio_waiter_init(a + 112);
+    if (salivo_aio_timer_arm(rt, a + 64, a + 112, ms) == 0) { salivo_aio_yield_task(t); return 2; }
+    salivo_aio_wait2(a, a + 112, 2, 1);
+    salivo_aio_timer_disarm(rt, a + 64);
+    if (atomicLoad(a + 16) != 0) { return 1; }
+    if (atomicLoad(a + 128) != 0) { return 2; }
+    salivo_aio_cancelled_here();
+    return 3;
 }
 
 /// Called (through salivo_rt_blocking) by the legacy blocking primitives: counts a blocking call made from a worker
@@ -422,17 +461,40 @@ func salivo_aio_mon_kick(rt: int) {
     }
 }
 
+/// It also gives memory back after a burst of work: glibc keeps what was freed in many small pieces (a server that had served
+/// thousands of short connections stayed at 60 MB with 3 MB in use). Once per burst, when a second has passed with hardly any task
+/// switches, so a busy runtime never pays for it.
 func salivo_aio_mon_main(rt: int) -> int {
     salivo_aio_inc(rt, 544);
     salivo_thread_run_enter();
     let mut tick = rtmemreadi64(rt, 440) / 2;
     if (rtmemreadi64(rt, 432) > 0) { tick = rtmemreadi64(rt, 432) / 2; }
     if (tick < 1) { tick = 1; }
+    let mut trimmed = 0; // task switches at the last trim
+    let mut seen = 0; // and at the last look, which was at seen_at
+    let mut seen_at = salivo_aio_os_now_ns();
     salivo_aio_lock(rt + 1600);
     while (atomicLoad(rt + 416) == 0) {
+        let switches = atomicLoad(rt + 472);
+        let burst = switches - trimmed >= 4096;
+        if (burst) {
+            let at = salivo_aio_os_now_ns();
+            if (at - seen_at >= 1000000000) {
+                let quiet = switches - seen < 256;
+                seen = switches;
+                seen_at = at;
+                if (quiet) {
+                    trimmed = switches;
+                    salivo_aio_unlock(rt + 1600);
+                    salivo_aio_x_heap_trim();
+                    salivo_aio_lock(rt + 1600);
+                    continue;
+                }
+            }
+        }
         atomicStore(rt + 424, 1);
         if (atomicLoad(rt + 504) == 0) {
-            salivo_aio_os_cv_wait(rt + 1664, rt + 1600);
+            if (burst) { salivo_aio_os_cv_wait_ms(rt + 1664, rt + 1600, 1000); } else { salivo_aio_os_cv_wait(rt + 1664, rt + 1600); }
             atomicStore(rt + 424, 0);
             continue;
         }
@@ -671,9 +733,13 @@ func salivo_aio_hook_ref(delta: int) {
     if (n > 0) {
         salivo_thread_set_blocking(fnaddr_salivo_aio_blocking_hook_fn());
         salivo_aio_x_set_offload_hook(fnaddr_salivo_aio_offload_hook_fn());
+        salivo_aio_x_set_panic_hook(fnaddr_salivo_aio_panic_hook_fn());
+        salivo_sync_set_hold(fnaddr_salivo_aio_hold_fn());
     } else {
         salivo_thread_set_blocking(0);
         salivo_aio_x_set_offload_hook(0);
+        salivo_aio_x_set_panic_hook(0);
+        salivo_sync_set_hold(0);
     }
     salivo_aio_unlock(g + 192);
 }
@@ -935,14 +1001,27 @@ pub func salivo_aio_worker_id() -> int {
 
 /// The capacity of buffer buf, or -1 when it is not one (magic 0x53414C4956304246 at buf - 16)
 func salivo_aio_buf_cap(buf: int) -> int {
-    if (buf <= 16) { return 0 - 1; }
+    // the start of a page is never a buffer (salivo_aio_buf_new), and nothing may be mapped in front of it
+    if (buf <= 16 || (buf & 4095) < 16) { return 0 - 1; }
     if (rtmemreadi64(buf - 16, 0) == 5999160056496538182) { return rtmemreadi64(buf - 16, 8); }
     return 0 - 1;
 }
 
 pub func salivo_aio_buf_new(cap: int) -> int {
     if (cap <= 0 || cap > 1073741824) { return 0 - 7; }
-    let hdr = salivo_aio_x_calloc(1, cap + 16);
+    let mut hdr = salivo_aio_x_calloc(1, cap + 16);
+    let mut held = 0;
+    while (hdr != 0 && ((hdr + 16) & 4095) == 0) {
+        // not at the start of a page: another block, while this one is held
+        rtmemwritei64(hdr, 0, held);
+        held = hdr;
+        hdr = salivo_aio_x_calloc(1, cap + 16);
+    }
+    while (held != 0) {
+        let next = rtmemreadi64(held, 0);
+        salivo_aio_x_free(held);
+        held = next;
+    }
     if (hdr == 0) { return 0 - 8; }
     rtmemwritei64(hdr, 0, 5999160056496538182);
     rtmemwritei64(hdr, 8, cap);

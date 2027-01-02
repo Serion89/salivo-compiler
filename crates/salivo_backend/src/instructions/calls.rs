@@ -4815,6 +4815,8 @@ pub(crate) fn map_runtime_name(name: &str) -> &str {
         "rtchannelunlock" => "salivo_channel_unlock",
         "rtscopejoinall" => "salivo_scope_join_all",
         "rtmemwritebyte" => "salivo_mem_write_byte",
+        "rtmemtrim" => "salivo_c_heap_trim",
+        "rtmemlean" => "salivo_c_heap_lean",
         "rtguipollinput" => "salivo_gui_poll_input",
         "rtcfileisopen" => "salivo_c_file_is_open",
         "rttaskspawnval" => "salivo_task_spawn_val",
@@ -10059,6 +10061,31 @@ pub fn lower_call<'ctx>(
             send_fn,
             &[handle.into(), val_arg.into()],
             "chan_send_i64_res",
+        )?;
+        let val = res_call.try_as_basic_value().left().unwrap();
+        if let Some(target_id) = target {
+            codegen_ctx.value_cache.insert(target_id, val);
+        }
+        return Ok(Some(val));
+    }
+
+    if callee == "salivo_channel_try_recv_i64" || callee.ends_with(".salivo_channel_try_recv_i64") {
+        let handle = to_i64(codegen_ctx, args[0])?;
+        let out = to_i64(codegen_ctx, args[1])?;
+        let try_fn = codegen_ctx
+            .module
+            .get_function("salivo_channel_try_recv_i64")
+            .unwrap_or_else(|| {
+                let i64_type = codegen_ctx.context.i64_type();
+                let fn_type = i64_type.fn_type(&[i64_type.into(), i64_type.into()], false);
+                codegen_ctx
+                    .module
+                    .add_function("salivo_channel_try_recv_i64", fn_type, None)
+            });
+        let res_call = codegen_ctx.builder.build_call(
+            try_fn,
+            &[handle.into(), out.into()],
+            "chan_try_recv_i64_res",
         )?;
         let val = res_call.try_as_basic_value().left().unwrap();
         if let Some(target_id) = target {

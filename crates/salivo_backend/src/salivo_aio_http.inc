@@ -1553,7 +1553,7 @@ static uint32_t hp_enc_str(unsigned char* p, const unsigned char* s, uint32_t n,
 }
 
 /* Literal without indexing (or a static-table index): the encoder keeps no dynamic state, so
- * frames may be encoded in any order and the peer's table size never matters. */
+ * frames may be encoded in any order. The block says so in front (h2_encode). */
 static uint32_t hp_enc_field(unsigned char* p, const unsigned char* n, uint32_t nl, const unsigned char* v, uint32_t vl) {
     uint32_t si = 0;
     for (uint32_t i = 0; i < 61; i++)
@@ -2464,7 +2464,10 @@ static int64_t h2_encode(HConn* c, HEx* e, int64_t status, int64_t len, uint32_t
         c->wb2cap = (uint32_t)cap;
     }
     unsigned char* p = c->wb2;
-    uint32_t o = 0;
+    /* every block begins with a size update to 0, the table this encoder keeps: a peer that has lowered its table size expects one
+     * (RFC 7541 4.2) */
+    p[0] = 0x20;
+    uint32_t o = 1;
     const unsigned char* authority = (const unsigned char*)c->authority; /* a "host" field overrides */
     uint32_t alen = c->authority ? (uint32_t)strlen(c->authority) : 0;
     for (uint32_t i = 0; i < e->ohn;) {

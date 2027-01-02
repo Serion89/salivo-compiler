@@ -16,7 +16,8 @@ module runtime.aio;
 //               +88 started, +96 fail_set, +104 running_on, +112 budget, +120 owns_arg, +128 fn, +136 arg, +144 result,
 //               +152 fail_code, +160 last_value, +168 last_os_error, +176 last_text, +184 fiber, +192 heap, +200 heap_own,
 //               +208 joiners, +216 qnext, +224 all_prev, +232 all_next, +240 last_peer (64 bytes), +304 frame stack
-//               pointer, +320 lock (64), +384 frame stack (1024 bytes)                                      (1408 bytes)
+//               pointer, +312 guarded (a panic ends this task only), +320 lock (64), +384 frame stack (1024 bytes), +1408 std.sync
+//               locks it holds                                                                               (1416 bytes)
 //   waiter      +0 task, +8 parker, +16 fired, +24 value, +32 status, +40 prev, +48 next                       (64 bytes)
 //   timer       +0 deadline_ns, +8 seq, +16 heap index, +24 waiter, +32 callback                               (48 bytes)
 //   job         +0 run, +8 a, +16 b, +24 c, +32 p, +40 q, +48 result, +56 os_error, +64 state, +72 next, +80 waiter  (144 bytes)
@@ -37,7 +38,8 @@ module runtime.aio;
 //               st_preemptions: +448 + 8 * index), locks: gq +1024, idle +1088, idle cond +1152, tasks +1216, tasks cond +1280,
 //               tab rwlock +1344, timers +1408, pool +1472, pool cond +1536, mon +1600, mon cond +1664      (1728 bytes)
 // Process state, one zeroed block (salivo_aio_g): +0 TLS accessor, +8 heap_swap, +16 heap_release, +24 str_alloc, +32 block_free,
-// +40 heap_pool, +48 heap_pool_n, +56 started_runtimes, +64 buffers_live, +72 last_destroy_leaks, +128 heap pool lock,
+// +40 heap_pool, +48 heap_pool_n, +56 started_runtimes, +64 buffers_live, +72 last_destroy_leaks, +80 clock frequency (Windows), +88 what
+// gives back the database handles of a task that panicked, +128 heap pool lock,
 // +192 registry lock, +256 g_rts (32), +512 g_rt_inc (32), +768 on: the OS file's words.
 // Per-thread state: a threadlocal block of 32 words, reached only through an indirect call (salivo_aio_tb): a fiber may resume
 // on another thread, and a compiler may keep a thread-local address across a call (the C marks its accessors noinline).
@@ -55,6 +57,8 @@ extern "c" func salivo_aio_x_strlen(p: int) -> int = "strlen";
 extern "c" func salivo_aio_x_getenv(p: int) -> int = "getenv";
 extern "c" func salivo_aio_x_strtoll(p: int, e: int, b: i32) -> int = "strtoll";
 extern "c" func salivo_aio_x_set_offload_hook(p: int) = "salivo_c_set_offload_hook";
+extern "c" func salivo_aio_x_set_panic_hook(p: int) = "salivo_c_set_panic_hook";
+extern "c" func salivo_aio_x_heap_trim() = "salivo_c_heap_trim";
 
 shared let mut salivo_aio_cell: [int; 1];
 threadlocal let mut salivo_aio_tls: [int; 32];
@@ -665,9 +669,33 @@ func salivo_aio_run_task(rt: int, w: int, t: int) {
         let mut fin = 4;
         if (rtmemreadi64(t, 96) != 0) { fin = 6; } else if (rtmemreadi64(t, 64) != 0) { fin = 5; }
         salivo_aio_task_finalize(rt, t, fin);
+    } else if (why == 4) {
+        // it panicked: its stack was left as it was, so the fiber cannot serve another task
+        salivo_aio_os_fiber_free(rtmemreadi64(t, 184));
+        salivo_aio_dec(rt, 496);
+        rtmemwritei64(t, 184, 0);
+        // when the heap it worked in ends (its own, or a request's that it attached), its big blocks are given back too
+        if (rtmemreadi64(t, 192) != 0) { rtmemwritei64(rtmemreadi64(t, 192), 296, 1); }
+        if (rtmemreadi64(t, 200) != 0) { rtmemwritei64(rtmemreadi64(t, 200), 296, 1); }
+        salivo_aio_task_finalize(rt, t, 6);
     } else {
         salivo_aio_violation(rt, "task switched out without an exit reason");
     }
+}
+
+/// The panic hook (salivo_panic_trace): a guarded task (salivo_aio_heap op 5) ends here as failed and the process goes on; any other
+/// panic returns and ends the process. What the task owns by handle is given back; a lock it holds stays locked.
+func salivo_aio_panic_hook_fn() {
+    let t = salivo_aio_cur_task();
+    if (t == 0) { return; }
+    if (rtmemreadi64(t, 312) == 0) { return; }
+    rtmemwritei64(t, 312, 0); // a second panic on the way out ends the process
+    let give_back = rtmemreadi64(salivo_aio_g(), 88);
+    if (give_back != 0) { rtcallptr1(give_back, rtmemreadi64(t, 32)); }
+    rtmemwritei64(t, 96, 1);
+    rtmemwritei64(t, 152, 0 - 17);
+    rtmemwritei64(t, 72, 4);
+    salivo_aio_switch_to_scheduler();
 }
 
 /// Parks the calling task until something wakes it. Must be called on the task's fiber.
@@ -769,12 +797,26 @@ func salivo_aio_cancelled_here() -> int {
 /// Cooperative budget: a task that keeps completing ready operations yields periodically
 func salivo_aio_coop() { salivo_aio_coop_t(salivo_aio_cur_task()); }
 
+/// A yield the task did not ask for. Not while it holds a lock of std.sync: the others would wait for the lock on their workers, and
+/// no worker would be left to run the one that holds it
+func salivo_aio_forced_yield() {
+    let t = salivo_aio_cur_task();
+    if (t != 0 && rtmemreadi64(t, 1408) > 0) { return; }
+    salivo_aio_yield();
+}
+
+/// Installed in std/runtime/sync.sal by a started runtime: the calling task took (d = 1) or gave back (d = -1) a lock
+func salivo_aio_hold_fn(d: int) {
+    let t = salivo_aio_cur_task();
+    if (t != 0) { rtmemwritei64(t, 1408, rtmemreadi64(t, 1408) + d); }
+}
+
 /// coop for a caller that already holds the current task t (0 on an OS thread)
 func salivo_aio_coop_t(t: int) {
     if (t != 0) {
         let b = rtmemreadi64(t, 112) - 1;
         rtmemwritei64(t, 112, b);
-        if (b <= 0) { salivo_aio_yield(); }
+        if (b <= 0) { salivo_aio_forced_yield(); }
     }
 }
 
@@ -1022,8 +1064,36 @@ func salivo_aio_pool_run_ex(rt: int, j: int, cancellable: int) -> int {
 
 func salivo_aio_pool_run(rt: int, j: int) -> int { return salivo_aio_pool_run_ex(rt, j, 1); }
 
+/// The allocator state of a pool thread while it works in a task's heap
+threadlocal let mut salivo_aio_pool_heap: [int; 36];
+
+/// Runs the function of job j. It works in the heap of the task that waits for it (+32, 0 for none): what it frees or stores in its
+/// argument belongs to that heap, and would end up in the free lists of this thread, or the other way round.
 func salivo_aio_job_user_fn(j: int) -> int {
-    return rtcallptr1(rtmemreadi64(j, 8), rtmemreadi64(j, 16));
+    let h = rtmemreadi64(j, 32);
+    if (h == 0) { return rtcallptr1(rtmemreadi64(j, 8), rtmemreadi64(j, 16)); }
+    let swap = rtmemreadi64(salivo_aio_g(), 8);
+    rtcallptr2(swap, salivo_aio_pool_heap, h);
+    let r = rtcallptr1(rtmemreadi64(j, 8), rtmemreadi64(j, 16));
+    rtcallptr2(swap, h, salivo_aio_pool_heap);
+    return r;
+}
+
+/// Runs the user function of job j on the pool. The calling task hands its heap over and takes it back: it waits until a job that
+/// runs has ended, and a job that is withdrawn never ran, so one thread at a time works in the heap.
+func salivo_aio_pool_run_user(rt: int, j: int, cancellable: int) -> int {
+    let t = salivo_aio_cur_task();
+    let mut h = 0;
+    if (t != 0) { h = rtmemreadi64(t, 192); }
+    rtmemwritei64(j, 32, h);
+    if (h == 0) { return salivo_aio_pool_run_ex(rt, j, cancellable); }
+    let swap = rtmemreadi64(salivo_aio_g(), 8);
+    rtcallptr2(swap, h, salivo_aio_cur_worker() + 40);
+    rtmemwritei64(t, 192, 0);
+    let r = salivo_aio_pool_run_ex(rt, j, cancellable);
+    rtcallptr2(swap, salivo_aio_cur_worker() + 40, h); // perhaps another worker than before
+    rtmemwritei64(t, 192, h);
+    return r;
 }
 
 func salivo_aio_chan_send_locked_slow(c: int, v: int, self: int) -> int {
@@ -1042,7 +1112,7 @@ func salivo_aio_chan_send_locked_slow(c: int, v: int, self: int) -> int {
         if (self != 0) {
             let b = rtmemreadi64(self, 112) - 1;
             rtmemwritei64(self, 112, b);
-            if (b <= 0) { salivo_aio_yield(); }
+            if (b <= 0) { salivo_aio_forced_yield(); }
         }
         return 0;
     }
@@ -1055,7 +1125,7 @@ func salivo_aio_chan_send_locked_slow(c: int, v: int, self: int) -> int {
         if (self != 0) {
             let b = rtmemreadi64(self, 112) - 1;
             rtmemwritei64(self, 112, b);
-            if (b <= 0) { salivo_aio_yield(); }
+            if (b <= 0) { salivo_aio_forced_yield(); }
         }
         return 0;
     }
@@ -1095,7 +1165,7 @@ func salivo_aio_chan_recv_locked_slow(c: int, text: int, self: int) -> int {
         if (self != 0) {
             let b = rtmemreadi64(self, 112) - 1;
             rtmemwritei64(self, 112, b);
-            if (b <= 0) { salivo_aio_yield(); }
+            if (b <= 0) { salivo_aio_forced_yield(); }
         }
         return 0;
     }
@@ -1150,7 +1220,7 @@ pub func salivo_aio_chan_send(h: int, v: int) -> int {
         if (self != 0) {
             let b = rtmemreadi64(self, 112) - 1;
             rtmemwritei64(self, 112, b);
-            if (b <= 0) { salivo_aio_yield(); }
+            if (b <= 0) { salivo_aio_forced_yield(); }
         }
     } else {
         r = salivo_aio_chan_send_locked_slow(c, v, self);
@@ -1200,7 +1270,7 @@ pub func salivo_aio_chan_recv(h: int) -> int {
         rtmemwritei64(self, 160, v);
         let b = rtmemreadi64(self, 112) - 1;
         rtmemwritei64(self, 112, b);
-        if (b <= 0) { salivo_aio_yield(); }
+        if (b <= 0) { salivo_aio_forced_yield(); }
     } else {
         r = salivo_aio_chan_recv_locked_slow(c, 0, self);
     }
@@ -1256,7 +1326,7 @@ pub func salivo_aio_chan_send_text(h: int, s: int) -> int {
         if (self != 0) {
             let b = rtmemreadi64(self, 112) - 1;
             rtmemwritei64(self, 112, b);
-            if (b <= 0) { salivo_aio_yield(); }
+            if (b <= 0) { salivo_aio_forced_yield(); }
         }
     } else {
         r = salivo_aio_chan_send_locked_slow(c, copy, self);
@@ -1309,7 +1379,7 @@ pub func salivo_aio_chan_recv_text(h: int) -> int {
         rtmemwritei64(self, 176, v);
         let b = rtmemreadi64(self, 112) - 1;
         rtmemwritei64(self, 112, b);
-        if (b <= 0) { salivo_aio_yield(); }
+        if (b <= 0) { salivo_aio_forced_yield(); }
     } else {
         r = salivo_aio_chan_recv_locked_slow(c, 1, self);
     }

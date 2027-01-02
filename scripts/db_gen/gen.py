@@ -22,12 +22,13 @@ def layout(fields):
 L = {}
 L['BUF'] = layout('p n cap')
 L['URL'] = layout('driver port host:256 user:128 pass:128 db:128 path:512')
-L['CONN'] = layout('driver sock lite broken in_txn std_strings no_backslash last_used created err:512 seq url:%d pg_pid pg_secret my_thread connect_ms deadline grace tok tok_gen in_query stop kill scr:32 cell:16 psc:64' % layout('driver port host:256 user:128 pass:128 db:128 path:512')['SIZE'])
+L['CONN'] = layout('driver sock lite broken in_txn std_strings no_backslash last_used created err:512 seq url:%d pg_pid pg_secret my_thread connect_ms deadline grace tok tok_gen in_query stop kill scr:32 cell:16 psc:64 my_eof' % layout('driver port host:256 user:128 pass:128 db:128 path:512')['SIZE'])
 L['MG'] = layout('used busy req')   # offsets relative to the end of the CONN block: see MGBASE
-L['RES'] = layout('cols rows cap_rows names cells affected last_id s')
+L['RES'] = layout('cols rows cap_rows names cells affected last_id s owner')
 L['STR'] = layout('lease done failed tok_gen tok st row in:24')
-L['POOL'] = layout('used closing busy url:%d max open in_use timeout_ms idle_check_ms connect_ms query_ms idle_ms life_ms idle:2048 nidle mu:64 cv:64 stat_created stat_waits stat_timeouts stat_broken stat_rollbacks stat_checkouts stat_expired err:512' % L['URL']['SIZE'])
-L['LEASE'] = layout('c pool used busy stream')
+L['POOL'] = layout('used closing busy url:%d max open in_use timeout_ms idle_check_ms connect_ms query_ms idle_ms life_ms idle:2048 nidle mu:64 cv:64 stat_created stat_waits stat_timeouts stat_broken stat_rollbacks stat_checkouts stat_expired err:512 wait_head wait_tail' % L['URL']['SIZE'])
+L['LEASE'] = layout('c pool used busy stream owner')
+L['WT'] = layout('task parker fired value status prev next pad timer:48 tw:64 deadline entered p linked owner')
 L['TOK'] = layout('cancelled gen used')
 L['CALL'] = layout('a b c s1 s2 r')
 L['G'] = layout('lock:64 pools leases results tokens free_lease free_lease_n free_res free_res_n free_tok free_tok_n tok_gen last_err:512 reaper mg mg_open_err:512')

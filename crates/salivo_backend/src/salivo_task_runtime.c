@@ -37,6 +37,9 @@
 #include <netdb.h>
 #include <arpa/inet.h>
 #include <dirent.h>
+#include <fcntl.h>
+#include <signal.h>
+#include <sys/wait.h>
 #include <errno.h>
 #endif
 
@@ -70,6 +73,8 @@ long long salivo_channel_recv_i64(long long channel_handle);
 /* Set by the Stage 36.1 async runtime while it runs: legacy blocking primitives report themselves
  * so a blocking call made from an async worker is detected (see salivo_aio_runtime.c). */
 void (*salivo_aio_blocking_hook)(const char* what) = 0;
+/* Set with it: the calling task took (1) or gave back (-1) a mutex or rwlock. */
+void (*salivo_aio_hold_hook)(int d) = 0;
 /* Set by Stage 3 programs: every runtime thread that can run Salivo code calls these at start and end
  * (they register the thread's allocation counter). Null in the Rust pipeline. */
 void (*salivo_thread_enter_hook)(void) = 0;
@@ -84,9 +89,16 @@ void salivo_c_set_thread_hooks(long long enter, long long exit_fn) {
 long long salivo_c_get_blocking_hook(void) { return (long long)(intptr_t)salivo_aio_blocking_hook; }
 #endif
 #if !defined(SALIVO_RT_MODULES) || (!defined(_WIN32) && !defined(__linux__)) /* ported to std/runtime/thread.sal */
+static void (*g_thread_end)(void) = 0;
+static void salivo_tcache_end(void);
+static void salivo_thread_end(void) {
+    if (g_thread_end) g_thread_end();
+    salivo_tcache_end();
+}
 void salivo_thread_hooks(void* enter, void* exit_fn) {
     salivo_thread_enter_hook = (void (*)(void))enter;
-    salivo_thread_exit_hook = (void (*)(void))exit_fn;
+    g_thread_end = (void (*)(void))exit_fn;
+    salivo_thread_exit_hook = salivo_thread_end;
 }
 #define SALIVO_THREAD_ENTER() do { if (salivo_thread_enter_hook) salivo_thread_enter_hook(); } while (0)
 #define SALIVO_THREAD_EXIT() do { if (salivo_thread_exit_hook) salivo_thread_exit_hook(); } while (0)
@@ -101,6 +113,17 @@ void salivo_rt_blocking(const char* what) {
 int (*salivo_aio_offload_hook)(long long (*fn)(long long), long long arg, long long* out) = 0;
 void salivo_c_set_offload_hook(long long p) { salivo_aio_offload_hook = (int (*)(long long (*)(long long), long long, long long*))(intptr_t)p; }
 long long salivo_c_get_offload_hook(void) { return (long long)(intptr_t)salivo_aio_offload_hook; }
+/* Gives freed memory back to the system. Only glibc keeps it; the other C libraries return it themselves. */
+#if defined(__GLIBC__)
+#include <malloc.h>
+void salivo_c_heap_trim(void) { malloc_trim(0); }
+/* Keeps as little freed memory as it can: glibc raises the size from which a block has its own pages up to 32 MB as such blocks
+ * are freed, and keeps a heap for each of many threads. */
+void salivo_c_heap_lean(void) { mallopt(M_MMAP_THRESHOLD, 131072); mallopt(M_TRIM_THRESHOLD, 131072); mallopt(M_ARENA_MAX, 2); }
+#else
+void salivo_c_heap_trim(void) {}
+void salivo_c_heap_lean(void) {}
+#endif
 /* Allocation counters are updated from several async workers at once. This file is also built
  * with MSVC (cl) for the JIT, which lacks the GCC __atomic builtins. */
 #if defined(_MSC_VER) && !defined(__clang__)
@@ -111,9 +134,15 @@ long long salivo_c_get_offload_hook(void) { return (long long)(intptr_t)salivo_a
 #endif
 
 #if !defined(SALIVO_RT_MODULES) || (!defined(_WIN32) && !defined(__linux__)) /* ported to std/runtime/alloc.sal */
+#if defined(SALIVO_RT_MODULES)
+extern void salivo_panic_trace(void);
+#endif
 void rtpanic(const char* msg) {
     printf("panic: %s\n", msg ? msg : "Assertion failed");
     fflush(NULL);
+#if defined(SALIVO_RT_MODULES)
+    salivo_panic_trace(); /* does not return when only the calling task ends */
+#endif
     /* _Exit, not exit: async worker threads may still be running; CRT teardown would race them */
     _Exit(1);
 }
@@ -285,17 +314,20 @@ static long long salivo_unicode_toupper(long long cp) {
     if (cp >= 0xF8 && cp <= 0xFE) return cp - 32; // ø-þ -> Ø-Þ
     if (cp == 0xFF) return 0x0178; // ÿ -> Ÿ
     // Latin Extended-A
-    if (cp >= 0x0100 && cp <= 0x0177) {
+    // pairs, the capital first at an even number up to 0x0137 and from 0x014A, at an odd one between
+    if (cp == 0x0131) return 'I';
+    if ((cp >= 0x0100 && cp <= 0x0137) || (cp >= 0x014A && cp <= 0x0177)) {
         if ((cp % 2) == 1) return cp - 1;
         return cp;
     }
-    if (cp >= 0x0179 && cp <= 0x017E) {
+    if (cp == 0x017F) return 'S';
+    if ((cp >= 0x0139 && cp <= 0x0148) || (cp >= 0x0179 && cp <= 0x017E)) {
         if ((cp % 2) == 0) return cp - 1;
         return cp;
     }
     // Greek (α-ω -> Α-Ω)
-    if (cp >= 0x03B1 && cp <= 0x03C9) return cp - 32;
     if (cp == 0x03C2) return 0x03A3; // final sigma ς -> Σ
+    if (cp >= 0x03B1 && cp <= 0x03C9) return cp - 32;
     if (cp == 0x03AC) return 0x0386;
     if (cp == 0x03AD) return 0x0388;
     if (cp == 0x03AE) return 0x0389;
@@ -319,11 +351,12 @@ static long long salivo_unicode_tolower(long long cp) {
     if (cp >= 0xD8 && cp <= 0xDE) return cp + 32; // Ø-Þ -> ø-þ
     if (cp == 0x0178) return 0xFF; // Ÿ -> ÿ
     // Latin Extended-A
-    if (cp >= 0x0100 && cp <= 0x0177) {
+    if (cp == 0x0130) return 'i';
+    if ((cp >= 0x0100 && cp <= 0x0137) || (cp >= 0x014A && cp <= 0x0177)) {
         if ((cp % 2) == 0) return cp + 1;
         return cp;
     }
-    if (cp >= 0x0179 && cp <= 0x017E) {
+    if ((cp >= 0x0139 && cp <= 0x0148) || (cp >= 0x0179 && cp <= 0x017E)) {
         if ((cp % 2) == 1) return cp + 1;
         return cp;
     }
@@ -369,6 +402,21 @@ static int salivo_utf8_encode_cp(long long cp, char* out) {
 }
 
 #if !defined(SALIVO_RT_MODULES) || (!defined(_WIN32) && !defined(__linux__)) /* ported to std/runtime/rtstr.sal */
+/* Bytes of the well-formed UTF-8 sequence at p; 0 when there is none (salivo_rtstr_sequence in rtstr.sal) */
+static int salivo_utf8_sequence(const unsigned char* p, const unsigned char* end) {
+    unsigned char c = p[0], low = 0x80, high = 0xBF;
+    int n = c <= 0x7F ? 1 : (c >= 0xC2 && c <= 0xDF) ? 2 : (c >= 0xE0 && c <= 0xEF) ? 3 : (c >= 0xF0 && c <= 0xF4) ? 4 : 0;
+    if (n < 2) return n;
+    if (end - p < n) return 0;
+    if (c == 0xE0) low = 0xA0;
+    if (c == 0xED) high = 0x9F;
+    if (c == 0xF0) low = 0x90;
+    if (c == 0xF4) high = 0x8F;
+    if (p[1] < low || p[1] > high) return 0;
+    for (int i = 2; i < n; i++) if ((p[i] & 0xC0) != 0x80) return 0;
+    return n;
+}
+
 char* rtupper(const char* s) {
     if (!s) return rt_out_cstr("");
     long long slen = (long long)strlen(s);
@@ -382,26 +430,11 @@ char* rtupper(const char* s) {
         const unsigned char* end = (const unsigned char*)s + slen;
         unsigned char c = *p;
         long long cp = 0;
-        int seq_len = 0;
-        if (c <= 0x7F) {
-            cp = c;
-            seq_len = 1;
-        } else if (c >= 0xC2 && c <= 0xDF) {
-            if (p + 1 < end) {
-                cp = ((c & 0x1F) << 6) | (p[1] & 0x3F);
-                seq_len = 2;
-            }
-        } else if (c >= 0xE0 && c <= 0xEF) {
-            if (p + 2 < end) {
-                cp = ((c & 0x0F) << 12) | ((p[1] & 0x3F) << 6) | (p[2] & 0x3F);
-                seq_len = 3;
-            }
-        } else if (c >= 0xF0 && c <= 0xF4) {
-            if (p + 3 < end) {
-                cp = ((c & 0x07) << 18) | ((p[1] & 0x3F) << 12) | ((p[2] & 0x3F) << 6) | (p[3] & 0x3F);
-                seq_len = 4;
-            }
-        }
+        int seq_len = salivo_utf8_sequence(p, end);
+        if (seq_len == 1) cp = c;
+        if (seq_len == 2) cp = ((c & 0x1F) << 6) | (p[1] & 0x3F);
+        if (seq_len == 3) cp = ((c & 0x0F) << 12) | ((p[1] & 0x3F) << 6) | (p[2] & 0x3F);
+        if (seq_len == 4) cp = ((c & 0x07) << 18) | ((p[1] & 0x3F) << 12) | ((p[2] & 0x3F) << 6) | (p[3] & 0x3F);
         if (seq_len == 0) {
             res[out_len++] = s[prev];
             offset = prev + 1;
@@ -428,26 +461,11 @@ char* rtlower(const char* s) {
         const unsigned char* end = (const unsigned char*)s + slen;
         unsigned char c = *p;
         long long cp = 0;
-        int seq_len = 0;
-        if (c <= 0x7F) {
-            cp = c;
-            seq_len = 1;
-        } else if (c >= 0xC2 && c <= 0xDF) {
-            if (p + 1 < end) {
-                cp = ((c & 0x1F) << 6) | (p[1] & 0x3F);
-                seq_len = 2;
-            }
-        } else if (c >= 0xE0 && c <= 0xEF) {
-            if (p + 2 < end) {
-                cp = ((c & 0x0F) << 12) | ((p[1] & 0x3F) << 6) | (p[2] & 0x3F);
-                seq_len = 3;
-            }
-        } else if (c >= 0xF0 && c <= 0xF4) {
-            if (p + 3 < end) {
-                cp = ((c & 0x07) << 18) | ((p[1] & 0x3F) << 12) | ((p[2] & 0x3F) << 6) | (p[3] & 0x3F);
-                seq_len = 4;
-            }
-        }
+        int seq_len = salivo_utf8_sequence(p, end);
+        if (seq_len == 1) cp = c;
+        if (seq_len == 2) cp = ((c & 0x1F) << 6) | (p[1] & 0x3F);
+        if (seq_len == 3) cp = ((c & 0x0F) << 12) | ((p[1] & 0x3F) << 6) | (p[2] & 0x3F);
+        if (seq_len == 4) cp = ((c & 0x07) << 18) | ((p[1] & 0x3F) << 12) | ((p[2] & 0x3F) << 6) | (p[3] & 0x3F);
         if (seq_len == 0) {
             res[out_len++] = s[prev];
             offset = prev + 1;
@@ -1918,10 +1936,19 @@ typedef struct {
     int head;
     int tail;
     int count;
-    int is_active;
+    int is_active; /* 0 closed, else the number of its use + 1 (salivo_channel_open) */
+    int uses;
 } SalivoChannelSlot;
 
 static SalivoChannelSlot g_channel_table[MAX_CHANNELS + 1];
+
+/* The open channel of a handle, or NULL. A handle is ((use << 8) | (slot - 1)) + 1, so the
+   handle of a closed channel stays closed when its slot is taken again */
+static inline SalivoChannelSlot* salivo_channel_open(long long handle) {
+    if (handle < 1) return NULL;
+    SalivoChannelSlot* chan = &g_channel_table[((handle - 1) & 255) + 1];
+    return chan->is_active == (int)((handle - 1) >> 8) + 1 ? chan : NULL;
+}
 
 #if !defined(SALIVO_RT_MODULES) || (!defined(_WIN32) && !defined(__linux__)) /* ported to std/runtime/task.sal, chan.sal */
 long long salivo_channel_create(void) {
@@ -1931,10 +1958,12 @@ long long salivo_channel_create(void) {
             g_channel_table[i].head = 0;
             g_channel_table[i].tail = 0;
             g_channel_table[i].count = 0;
-            g_channel_table[i].is_active = 1;
+            long long use = g_channel_table[i].uses;
+            g_channel_table[i].uses = use == 0x7ffffffe ? 0 : (int)use + 1;
+            g_channel_table[i].is_active = (int)use + 1;
             salivo_channel_unlock();
             SALIVO_LOG("[CHANNEL_RT] Created channel_handle=%d\n", i);
-            return (long long)i;
+            return ((use << 8) | (i - 1)) + 1;
         }
     }
     salivo_channel_unlock();
@@ -1943,14 +1972,14 @@ long long salivo_channel_create(void) {
 
 long long salivo_channel_send(long long channel_handle, const char* msg) {
     salivo_channel_lock();
-    if (channel_handle < 1 || channel_handle > MAX_CHANNELS || !g_channel_table[channel_handle].is_active) {
+    SalivoChannelSlot* chan = salivo_channel_open(channel_handle);
+    if (!chan) {
         salivo_channel_unlock();
         return -1;
     }
-    SalivoChannelSlot* chan = &g_channel_table[channel_handle];
     /* a full channel blocks the sender until a receiver makes room (or the channel closes) */
-    while (chan->is_active && chan->count >= CHANNEL_CAP) salivo_channel_wait();
-    if (!chan->is_active) {
+    while ((chan = salivo_channel_open(channel_handle)) && chan->count >= CHANNEL_CAP) salivo_channel_wait();
+    if (!chan) {
         salivo_channel_unlock();
         return -1;
     }
@@ -1977,14 +2006,14 @@ long long salivo_channel_send(long long channel_handle, const char* msg) {
 
 long long salivo_channel_send_i64(long long channel_handle, long long val) {
     salivo_channel_lock();
-    if (channel_handle < 1 || channel_handle > MAX_CHANNELS || !g_channel_table[channel_handle].is_active) {
+    SalivoChannelSlot* chan = salivo_channel_open(channel_handle);
+    if (!chan) {
         salivo_channel_unlock();
         return -1;
     }
-    SalivoChannelSlot* chan = &g_channel_table[channel_handle];
     /* a full channel blocks the sender until a receiver makes room (or the channel closes) */
-    while (chan->is_active && chan->count >= CHANNEL_CAP) salivo_channel_wait();
-    if (!chan->is_active) {
+    while ((chan = salivo_channel_open(channel_handle)) && chan->count >= CHANNEL_CAP) salivo_channel_wait();
+    if (!chan) {
         salivo_channel_unlock();
         return -1;
     }
@@ -2020,6 +2049,22 @@ static char* salivo_channel_pop_str(SalivoChannelSlot* chan) {
     return msg;
 }
 
+/* Takes the head message as an int64. Called with the channel lock held and count > 0 */
+static long long salivo_channel_pop_i64(SalivoChannelSlot* chan) {
+    long long val = 0;
+    if (chan->msg_types[chan->head] == 1) {
+        val = chan->int_msgs[chan->head];
+    } else if (chan->msgs[chan->head]) {
+        val = atoll(chan->msgs[chan->head]);
+        free(chan->msgs[chan->head]);
+        chan->msgs[chan->head] = NULL;
+    }
+    chan->head = (chan->head + 1) % CHANNEL_CAP;
+    chan->count--;
+    salivo_channel_wake();
+    return val;
+}
+
 /* Hands a popped message to the program as a program string (frees the malloc'd copy) */
 static char* salivo_channel_out(char* msg) {
     if (!msg) return rt_out_cstr("");
@@ -2033,13 +2078,9 @@ static char* salivo_channel_out(char* msg) {
 char* salivo_channel_recv(long long channel_handle) {
     SALIVO_BLOCKING("channel_recv");
     salivo_channel_lock();
-    if (channel_handle < 1 || channel_handle > MAX_CHANNELS) {
-        salivo_channel_unlock();
-        return rt_out_cstr("");
-    }
-    SalivoChannelSlot* chan = &g_channel_table[channel_handle];
-    while (chan->is_active && chan->count <= 0) salivo_channel_wait();
-    if (!chan->is_active) {
+    SalivoChannelSlot* chan;
+    while ((chan = salivo_channel_open(channel_handle)) && chan->count <= 0) salivo_channel_wait();
+    if (!chan) {
         salivo_channel_unlock();
         return rt_out_cstr("");
     }
@@ -2054,27 +2095,13 @@ char* salivo_channel_recv(long long channel_handle) {
 long long salivo_channel_recv_i64(long long channel_handle) {
     SALIVO_BLOCKING("channel_recv");
     salivo_channel_lock();
-    if (channel_handle < 1 || channel_handle > MAX_CHANNELS) {
+    SalivoChannelSlot* chan;
+    while ((chan = salivo_channel_open(channel_handle)) && chan->count <= 0) salivo_channel_wait();
+    if (!chan) {
         salivo_channel_unlock();
         return 0;
     }
-    SalivoChannelSlot* chan = &g_channel_table[channel_handle];
-    while (chan->is_active && chan->count <= 0) salivo_channel_wait();
-    if (!chan->is_active) {
-        salivo_channel_unlock();
-        return 0;
-    }
-    long long val = 0;
-    if (chan->msg_types[chan->head] == 1) {
-        val = chan->int_msgs[chan->head];
-    } else if (chan->msgs[chan->head]) {
-        val = atoll(chan->msgs[chan->head]);
-        free(chan->msgs[chan->head]);
-        chan->msgs[chan->head] = NULL;
-    }
-    chan->head = (chan->head + 1) % CHANNEL_CAP;
-    chan->count--;
-    salivo_channel_wake();
+    long long val = salivo_channel_pop_i64(chan);
     salivo_channel_unlock();
     SALIVO_LOG("[CHANNEL_RT] Channel %lld recv i64: %lld\n", channel_handle, val);
     return val;
@@ -2086,12 +2113,11 @@ long long salivo_channel_recv_i64(long long channel_handle) {
 #if !defined(SALIVO_RT_MODULES) || (!defined(_WIN32) && !defined(__linux__)) /* ported to std/runtime/task.sal, chan.sal */
 char* salivo_channel_peek(long long channel_handle) {
     salivo_channel_lock();
-    if (channel_handle < 1 || channel_handle > MAX_CHANNELS || !g_channel_table[channel_handle].is_active ||
-        g_channel_table[channel_handle].count <= 0) {
+    SalivoChannelSlot* chan = salivo_channel_open(channel_handle);
+    if (!chan || chan->count <= 0) {
         salivo_channel_unlock();
         return rt_out_cstr("");
     }
-    SalivoChannelSlot* chan = &g_channel_table[channel_handle];
     char* copy;
     if (chan->msg_types[chan->head] == 1) {
         char buf[32];
@@ -2106,22 +2132,19 @@ char* salivo_channel_peek(long long channel_handle) {
 
 long long salivo_channel_size(long long channel_handle) {
     salivo_channel_lock();
-    if (channel_handle < 1 || channel_handle > MAX_CHANNELS || !g_channel_table[channel_handle].is_active) {
-        salivo_channel_unlock();
-        return 0;
-    }
-    long long res = (long long)g_channel_table[channel_handle].count;
+    SalivoChannelSlot* chan = salivo_channel_open(channel_handle);
+    long long res = chan ? (long long)chan->count : 0;
     salivo_channel_unlock();
     return res;
 }
 
 long long salivo_channel_close(long long channel_handle) {
     salivo_channel_lock();
-    if (channel_handle < 1 || channel_handle > MAX_CHANNELS || !g_channel_table[channel_handle].is_active) {
+    SalivoChannelSlot* chan = salivo_channel_open(channel_handle);
+    if (!chan) {
         salivo_channel_unlock();
         return -1;
     }
-    SalivoChannelSlot* chan = &g_channel_table[channel_handle];
     while (chan->count > 0) {
         if (chan->msg_types[chan->head] == 0 && chan->msgs[chan->head]) {
             free(chan->msgs[chan->head]);
@@ -2317,6 +2340,9 @@ long long salivo_c_file_open(const char* path, const char* mode) {
     if (!mode) mode = "rb";
     FILE* f = fopen(path, mode);
     if (!f) return -1;
+#ifndef _WIN32
+    fcntl(fileno(f), F_SETFD, FD_CLOEXEC); /* a program that this one starts does not get the file */
+#endif
     /* Slots are claimed under the lock and handed out round-robin, delaying handle reuse */
     long long handle = -1;
     salivo_spin_lock(&g_file_lock);
@@ -2350,8 +2376,8 @@ long long salivo_c_file_close(long long handle) {
     g_file_table[handle].is_active = 0;
     salivo_spin_unlock(&g_file_lock);
     if (!was_active) return -1;
-    if (fp) fclose(fp);
-    return 0;
+    /* a write that only now reaches the disk can fail here */
+    return fp && fclose(fp) != 0 ? -1 : 0;
 }
 
 long long salivo_c_file_is_open(long long handle) {
@@ -2503,6 +2529,30 @@ long long salivo_c_file_copy(const char* src_path, const char* dest_path) {
 long long salivo_system(const char* cmd) {
     salivo_flush_dirty_files();
     if (!cmd) return -1;
+#ifndef _WIN32
+    /* an ignored SIGPIPE would be handed on to the shell: see salivo_cfile_os_system in std/runtime/cfilelinux.sal */
+    void (*on_pipe)(int) = signal(SIGPIPE, SIG_IGN);
+    if (on_pipe == SIG_IGN) {
+        void (*on_int)(int) = signal(SIGINT, SIG_IGN);
+        void (*on_quit)(int) = signal(SIGQUIT, SIG_IGN);
+        int st = -1;
+        pid_t pid = fork();
+        if (pid == 0) {
+            signal(SIGINT, on_int);
+            signal(SIGQUIT, on_quit);
+            signal(SIGPIPE, SIG_DFL);
+            execl("/bin/sh", "sh", "-c", cmd, (char*)NULL);
+            _exit(127);
+        }
+        while (pid > 0 && waitpid(pid, &st, 0) < 0) {
+            if (errno != EINTR) { st = -1; break; }
+        }
+        signal(SIGINT, on_int);
+        signal(SIGQUIT, on_quit);
+        return st;
+    }
+    signal(SIGPIPE, on_pipe);
+#endif
     return (long long)system(cmd);
 }
 #endif
@@ -3172,10 +3222,7 @@ char* salivo_c_dir_list_string(const char* path) {
 
 #if !defined(SALIVO_RT_MODULES) || (!defined(_WIN32) && !defined(__linux__)) /* ported to std/runtime/task.sal, chan.sal */
 long long salivo_channel_is_closed(long long channel_handle) {
-    if (channel_handle < 1 || channel_handle > MAX_CHANNELS || !g_channel_table[channel_handle].is_active) {
-        return 1;
-    }
-    return 0;
+    return salivo_channel_open(channel_handle) ? 0 : 1; /* no lock: one read of is_active */
 }
 #endif
 // --- REAL MEMORY ALLOCATOR & MEMORY RUNTIME (WITH BOUNDS VALIDATION) ---
@@ -3224,6 +3271,16 @@ static __thread SalivoTCache g_tcache;
 #endif
 
 #if !defined(SALIVO_RT_MODULES) || (!defined(_WIN32) && !defined(__linux__)) /* ported to std/runtime/alloc.sal */
+/* A thread ends: the blocks that wait in its cache go back to malloc */
+static void salivo_tcache_end(void) {
+    for (int i = 0; i < SALIVO_TC_CLASSES; i++) {
+        void* p = g_tcache.head[i];
+        g_tcache.head[i] = NULL;
+        g_tcache.count[i] = 0;
+        while (p) { void* next = *(void**)p; free(p); p = next; }
+    }
+}
+
 long long salivo_alloc(long long size_bytes, long long alignment) {
     salivo_stat(3, size_bytes);
     if (size_bytes <= 0) {
@@ -4065,6 +4122,8 @@ long long salivo_mutex_create(void) {
     return -1;
 }
 
+#define SALIVO_HOLD(d) do { if (salivo_aio_hold_hook) salivo_aio_hold_hook(d); } while (0)
+
 long long salivo_mutex_lock(long long handle) {
     SALIVO_BLOCKING("mutex_lock");
     if (handle < 1 || handle > MAX_MUTEXES || !(*g_mutex_slot(handle)).is_active) return -1;
@@ -4077,6 +4136,7 @@ long long salivo_mutex_lock(long long handle) {
     (*g_mutex_slot(handle)).is_locked = 1;
     (*g_mutex_slot(handle)).owner_thread_id = (long long)pthread_self();
 #endif
+    SALIVO_HOLD(1);
     return 0;
 }
 
@@ -4087,6 +4147,7 @@ long long salivo_mutex_try_lock(long long handle) {
     if (TryEnterCriticalSection(&(*g_mutex_slot(handle)).handle)) {
         (*g_mutex_slot(handle)).is_locked = 1;
         (*g_mutex_slot(handle)).owner_thread_id = (long long)GetCurrentThreadId();
+        SALIVO_HOLD(1);
         return 1;
     }
     return 0;
@@ -4094,6 +4155,7 @@ long long salivo_mutex_try_lock(long long handle) {
     if (pthread_mutex_trylock(&(*g_mutex_slot(handle)).handle) == 0) {
         (*g_mutex_slot(handle)).is_locked = 1;
         (*g_mutex_slot(handle)).owner_thread_id = (long long)pthread_self();
+        SALIVO_HOLD(1);
         return 1;
     }
     return 0;
@@ -4109,6 +4171,7 @@ long long salivo_mutex_unlock(long long handle) {
 #else
     pthread_mutex_unlock(&(*g_mutex_slot(handle)).handle);
 #endif
+    SALIVO_HOLD(-1);
     return 0;
 }
 
@@ -4221,14 +4284,27 @@ long long salivo_atomic_bool_swap(long long handle, long long val) {
 #if !defined(SALIVO_RT_MODULES) || (!defined(_WIN32) && !defined(__linux__)) /* ported to std/runtime/task.sal, chan.sal */
 char* salivo_channel_try_recv(long long channel_handle) {
     salivo_channel_lock();
-    if (channel_handle < 1 || channel_handle > MAX_CHANNELS || !g_channel_table[channel_handle].is_active ||
-        g_channel_table[channel_handle].count <= 0) {
+    SalivoChannelSlot* chan = salivo_channel_open(channel_handle);
+    if (!chan || chan->count <= 0) {
         salivo_channel_unlock();
         return rt_out_cstr("");
     }
-    char* msg = salivo_channel_pop_str(&g_channel_table[channel_handle]);
+    char* msg = salivo_channel_pop_str(chan);
     salivo_channel_unlock();
     return salivo_channel_out(msg);
+}
+
+/* The next message as an int64 into *out, without waiting: 1, or 0 when the channel is empty, closed or invalid */
+long long salivo_channel_try_recv_i64(long long channel_handle, long long out) {
+    salivo_channel_lock();
+    SalivoChannelSlot* chan = salivo_channel_open(channel_handle);
+    if (!chan || chan->count <= 0) {
+        salivo_channel_unlock();
+        return 0;
+    }
+    *(long long*)(intptr_t)out = salivo_channel_pop_i64(chan);
+    salivo_channel_unlock();
+    return 1;
 }
 #endif
 
@@ -4871,11 +4947,17 @@ long long salivo_condvar_wait(long long cv_handle, long long mutex_handle) {
     if (cv_handle < 1 || cv_handle > MAX_CONDVARS || !(*g_cv_slot(cv_handle)).is_active) return -1;
     if (mutex_handle < 1 || mutex_handle > MAX_MUTEXES || !(*g_mutex_slot(mutex_handle)).is_active) return -1;
     (*g_cv_slot(cv_handle)).waiter_count++;
+    /* the wait gives the mutex back and takes it again */
+    (*g_mutex_slot(mutex_handle)).is_locked = 0;
+    (*g_mutex_slot(mutex_handle)).owner_thread_id = 0;
 #ifdef _WIN32
     SleepConditionVariableCS(&(*g_cv_slot(cv_handle)).handle, &(*g_mutex_slot(mutex_handle)).handle, INFINITE);
+    (*g_mutex_slot(mutex_handle)).owner_thread_id = (long long)GetCurrentThreadId();
 #else
     pthread_cond_wait(&(*g_cv_slot(cv_handle)).handle, &(*g_mutex_slot(mutex_handle)).handle);
+    (*g_mutex_slot(mutex_handle)).owner_thread_id = (long long)pthread_self();
 #endif
+    (*g_mutex_slot(mutex_handle)).is_locked = 1;
     (*g_cv_slot(cv_handle)).waiter_count--;
     return 0;
 }
@@ -4931,6 +5013,7 @@ long long salivo_rwlock_read(long long handle) {
     pthread_rwlock_rdlock(&(*g_rwlock_slot(handle)).handle);
 #endif
     salivo_atomic_add_int(&(*g_rwlock_slot(handle)).reader_count, 1);
+    SALIVO_HOLD(1);
     return 0;
 }
 
@@ -4940,12 +5023,14 @@ long long salivo_rwlock_try_read(long long handle) {
 #ifdef _WIN32
     if (TryAcquireSRWLockShared(&(*g_rwlock_slot(handle)).handle)) {
         salivo_atomic_add_int(&(*g_rwlock_slot(handle)).reader_count, 1);
+        SALIVO_HOLD(1);
         return 1;
     }
     return 0;
 #else
     if (pthread_rwlock_tryrdlock(&(*g_rwlock_slot(handle)).handle) == 0) {
         salivo_atomic_add_int(&(*g_rwlock_slot(handle)).reader_count, 1);
+        SALIVO_HOLD(1);
         return 1;
     }
     return 0;
@@ -4960,6 +5045,7 @@ long long salivo_rwlock_write(long long handle) {
     pthread_rwlock_wrlock(&(*g_rwlock_slot(handle)).handle);
 #endif
     (*g_rwlock_slot(handle)).is_write_locked = 1;
+    SALIVO_HOLD(1);
     return 0;
 }
 
@@ -4969,12 +5055,14 @@ long long salivo_rwlock_try_write(long long handle) {
 #ifdef _WIN32
     if (TryAcquireSRWLockExclusive(&(*g_rwlock_slot(handle)).handle)) {
         (*g_rwlock_slot(handle)).is_write_locked = 1;
+        SALIVO_HOLD(1);
         return 1;
     }
     return 0;
 #else
     if (pthread_rwlock_trywrlock(&(*g_rwlock_slot(handle)).handle) == 0) {
         (*g_rwlock_slot(handle)).is_write_locked = 1;
+        SALIVO_HOLD(1);
         return 1;
     }
     return 0;
@@ -4991,6 +5079,7 @@ long long salivo_rwlock_unlock_read(long long handle) {
 #else
     pthread_rwlock_unlock(&(*g_rwlock_slot(handle)).handle);
 #endif
+    SALIVO_HOLD(-1);
     return 0;
 }
 
@@ -5002,6 +5091,7 @@ long long salivo_rwlock_unlock_write(long long handle) {
 #else
     pthread_rwlock_unlock(&(*g_rwlock_slot(handle)).handle);
 #endif
+    SALIVO_HOLD(-1);
     return 0;
 }
 
@@ -5335,7 +5425,17 @@ typedef struct {
     unsigned long thread_id;
 #endif
     int is_finished;
+    int taken;
 } SalivoOsThreadSlot;
+
+/* Two threads can start threads at the same time: spawn takes a slot, join gives it back last */
+#ifdef _WIN32
+#define SALIVO_SLOT_TAKE(p) (InterlockedCompareExchange((volatile LONG*)(p), 1, 0) == 0)
+#define SALIVO_SLOT_FREE(p) InterlockedExchange((volatile LONG*)(p), 0)
+#else
+static inline int SALIVO_SLOT_TAKE(int* p) { int none = 0; return __atomic_compare_exchange_n(p, &none, 1, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST); }
+static inline void SALIVO_SLOT_FREE(int* p) { __atomic_store_n(p, 0, __ATOMIC_SEQ_CST); }
+#endif
 
 #define MAX_OS_THREADS 256
 static SalivoOsThreadSlot g_os_threads[MAX_OS_THREADS + 1];
@@ -5386,7 +5486,7 @@ static void* salivo_os_thread_proc(void* param) {
 
 long long salivo_thread_spawn(long long fn_ptr, long long arg_ptr) {
     for (int i = 1; i <= MAX_OS_THREADS; i++) {
-        if (g_os_threads[i].handle == NULL && !g_os_threads[i].is_finished) {
+        if (SALIVO_SLOT_TAKE(&g_os_threads[i].taken)) {
             g_os_threads[i].fn_ptr = fn_ptr;
             g_os_threads[i].arg_ptr = arg_ptr;
             g_os_threads[i].result = 0;
@@ -5394,12 +5494,16 @@ long long salivo_thread_spawn(long long fn_ptr, long long arg_ptr) {
 #ifdef _WIN32
             DWORD tid = 0;
             HANDLE h = CreateThread(NULL, 0, salivo_os_thread_proc, (LPVOID)(intptr_t)i, 0, &tid);
-            if (!h) return -1;
+            if (!h) {
+                SALIVO_SLOT_FREE(&g_os_threads[i].taken);
+                return -1;
+            }
             g_os_threads[i].handle = h;
             g_os_threads[i].thread_id = tid;
 #else
             pthread_t pt;
             if (pthread_create(&pt, NULL, salivo_os_thread_proc, (void*)(intptr_t)i) != 0) {
+                SALIVO_SLOT_FREE(&g_os_threads[i].taken);
                 return -1;
             }
             g_os_threads[i].handle = (void*)pt;
@@ -5429,6 +5533,7 @@ long long salivo_thread_join(long long thread_handle) {
 #endif
     long long res = g_os_threads[thread_handle].result;
     g_os_threads[thread_handle].is_finished = 0;
+    SALIVO_SLOT_FREE(&g_os_threads[thread_handle].taken);
     return res;
 }
 

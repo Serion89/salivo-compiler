@@ -12,6 +12,7 @@
 #include <arpa/inet.h>
 #include <unistd.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <netdb.h>
 
 
@@ -31,6 +32,15 @@ static salivo_io_len_t salivo_io_len(long long n) { return n > INT_MAX ? INT_MAX
 typedef size_t salivo_io_len_t;
 static salivo_io_len_t salivo_io_len(long long n) { return (size_t)n; }
 #endif
+
+/* A program that this one starts does not get the socket, or the port stays taken as long as that program runs. On Windows
+   the child processes inherit the handles they are given and no others */
+static SOCKET net_own(SOCKET s) {
+#ifndef _WIN32
+    if (s != INVALID_SOCKET) fcntl(s, F_SETFD, FD_CLOEXEC);
+#endif
+    return s;
+}
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -89,13 +99,24 @@ static void ensure_wsa_init(void) {
 #endif
 }
 
+/* The state of a slot changes in one step, for threads that look for a free slot at the same time. cl.exe has no __atomic. */
+#if defined(_MSC_VER) && !defined(__clang__)
+#include <intrin.h>
+static int net_state_take(int* state, int from, int to) { return _InterlockedCompareExchange((volatile long*)state, to, from) == from; }
+static void net_state_set(int* state, int to) { _InterlockedExchange((volatile long*)state, to); }
+#else
+static int net_state_take(int* state, int from, int to) { return __atomic_compare_exchange_n(state, &from, to, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST); }
+static void net_state_set(int* state, int to) { __atomic_store_n(state, to, __ATOMIC_SEQ_CST); }
+#endif
+
 static long long alloc_socket_handle(SOCKET s, int is_listener, int port) {
     for (int i = 1; i <= MAX_SOCKET_HANDLES; i++) {
-        if (!g_socket_table[i].is_active) {
+        /* 2: taken, not filled in yet (two threads may look for a free slot at the same time) */
+        if (net_state_take(&g_socket_table[i].is_active, 0, 2)) {
             g_socket_table[i].sock = s;
-            g_socket_table[i].is_active = 1;
             g_socket_table[i].is_listener = is_listener;
             g_socket_table[i].port = port;
+            net_state_set(&g_socket_table[i].is_active, 1);
             return (long long)i;
         }
     }
@@ -114,14 +135,19 @@ static SOCKET get_socket_by_handle(long long handle) {
 
 long long salivo_net_listen_addr(const char* bind_ip, long long port) {
     ensure_wsa_init();
-    SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    SOCKET s = net_own(socket(AF_INET, SOCK_STREAM, IPPROTO_TCP));
     if (s == INVALID_SOCKET) {
         printf("[RT] socket creation failed: %d\n", WSAGetLastError());
         fflush(stdout);
         return -1;
     }
     int opt = 1;
+#ifdef _WIN32
+    /* with SO_REUSEADDR Windows gives the port of a running listener away a second time */
+    setsockopt(s, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, (const char*)&opt, sizeof(opt));
+#else
     setsockopt(s, SOL_SOCKET, SO_REUSEADDR, (const char*)&opt, sizeof(opt));
+#endif
 
     struct sockaddr_in addr;
     memset(&addr, 0, sizeof(addr));
@@ -164,7 +190,7 @@ long long salivo_net_listen(long long port) {
 
 long long salivo_net_connect_addr(const char* target_ip, long long port) {
     ensure_wsa_init();
-    SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    SOCKET s = net_own(socket(AF_INET, SOCK_STREAM, IPPROTO_TCP));
     if (s == INVALID_SOCKET) {
         SALIVO_NET_LOG("[RT] socket creation failed: %d\n", WSAGetLastError());
         return -1;
@@ -222,7 +248,7 @@ long long salivo_net_accept(long long listener_handle) {
 #else
     socklen_t len = sizeof(addr);
 #endif
-    SOCKET client_s = accept(listener_s, (struct sockaddr*)&addr, &len);
+    SOCKET client_s = net_own(accept(listener_s, (struct sockaddr*)&addr, &len));
     if (client_s == INVALID_SOCKET) {
         SALIVO_NET_LOG("[RT] accept failed: %d\n", WSAGetLastError());
         return -1;
@@ -302,15 +328,15 @@ long long salivo_net_close(long long handle) {
         SALIVO_NET_LOG("[RT] salivo_net_close error: out of bounds handle %lld\n", handle);
         return -1;
     }
-    if (!g_socket_table[handle].is_active) {
+    if (!net_state_take(&g_socket_table[handle].is_active, 1, 3)) {
         SALIVO_NET_LOG("[RT] salivo_net_close warning: double-close or inactive handle %lld\n", handle);
         return 0; // Safe double-close handling
     }
     SOCKET s = g_socket_table[handle].sock;
+    g_socket_table[handle].sock = INVALID_SOCKET;
     shutdown(s, SD_BOTH);
     closesocket(s);
-    g_socket_table[handle].is_active = 0;
-    g_socket_table[handle].sock = INVALID_SOCKET;
+    net_state_set(&g_socket_table[handle].is_active, 0); /* the slot is free only now */
     SALIVO_NET_LOG("[RT] salivo_net_close success closed handle=%lld\n", handle);
     return 0;
 }

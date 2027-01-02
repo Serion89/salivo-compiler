@@ -112,7 +112,7 @@ def stage_37_1(boot):
     work = tempfile.mkdtemp(prefix="salivo371_")
     results, diffs = {}, []
     ok_all = True
-    for prog in ["features.sal", "ints.sal", "memory.sal", "text.sal"]:
+    for prog in ["features.sal", "ints.sal", "memory.sal", "text.sal", "prelude_text.sal", "wide_mul.sal"]:
         nrc, nexe, nlog, nnote = build(prog, work)
         nat = exec_native(nexe) if nrc == 0 else (nrc, "")
         per = {"native_stage3": not nnote}

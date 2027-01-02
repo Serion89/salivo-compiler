@@ -4,12 +4,22 @@
 // 64 KB, or up to 25% more in quarter-octave steps, or (above 64 MB, never cached) a multiple of 64 KB. A cached
 // region is linked through its first word; class `salivo_os_idx` holds the regions of one rounded size, up to
 // 64 MB in all. Every + - * here wraps (runtime module); sizes reach the cache positive (a negative request is refused by salivo_os_round), so signed compares match unsigned.
-// The allocator's emitted IR calls salivo_os_round / take / give / drain (runtimeRoots in main.sal).
+// A big block made in a task's own heap is on that heap's list (salivo_os_link), so that a task that panicked gives its big blocks
+// back like its small ones. The list starts at word 36 of the heap state; a region on it holds the next region (+0), the address
+// of the word that points to it (+8), whether it is on a list (+16, 0 for every other big block) and its size (+24).
+// The allocator's emitted IR calls salivo_os_round / take / give / drain / link / unlink / release / rest / rested / share / shared / sharing (runtimeRoots in main.sal).
 module runtime.os;
 // SPDX-License-Identifier: Apache-2.0
 
 threadlocal let mut salivo_osc: [int; 41];
 threadlocal let mut salivo_osc_bytes: int = 0;
+shared let mut salivo_osl_lock: [int; 1];
+shared let mut salivo_os_rest_cell: [int; 1]; // the allocator states of ended threads, linked through word 36
+shared let mut salivo_os_pool: [int; 34]; // free small blocks for every thread: +0 lock, +1 a second thread has started, +2.. per size class
+shared let mut salivo_os_lean: [int; 1]; // 1: freed regions go straight back to the OS (memLean)
+
+extern "c" func salivo_os_x_trim() = "salivo_c_heap_trim";
+extern "c" func salivo_os_x_lean() = "salivo_c_heap_lean";
 
 /// Bit length of x > 0 (64 minus the leading zeros)
 func salivo_os_bits(x: int) -> int {
@@ -59,7 +69,7 @@ func salivo_os_take(m: int) -> int {
 func salivo_os_give(raw: int, m: int) {
     if (m <= 67108864) {
         let total = salivo_osc_bytes + m;
-        if (total <= 67108864) {
+        if (total <= 67108864 && rtmemreadi64(salivo_os_lean, 0) == 0) {
             let tab = salivo_osc;
             let slot = salivo_os_idx(m) * 8;
             rtmemwritei64(raw, 0, rtmemreadi64(tab, slot));
@@ -69,6 +79,124 @@ func salivo_os_give(raw: int, m: int) {
         }
     }
     salivo_os_unmap(raw, m);
+}
+
+/// std.mem memTrim: what this thread and the C library keep of freed memory goes back to the OS
+func salivo_os_mem_trim() {
+    salivo_os_drain();
+    salivo_os_x_trim();
+}
+
+/// std.mem memLean
+func salivo_os_mem_lean() {
+    atomicStore(salivo_os_lean, 1);
+    salivo_os_drain();
+    salivo_os_x_lean();
+}
+
+func salivo_os_list_lock() {
+    while (atomicCas(salivo_osl_lock, 0, 1) != 0) { }
+}
+
+/// Puts the region of a big block on the list of heap state st
+func salivo_os_link(raw: int, st: int) {
+    salivo_os_list_lock();
+    let first = rtmemreadi64(st, 288);
+    rtmemwritei64(raw, 0, first);
+    rtmemwritei64(raw, 8, st + 288);
+    if (first != 0) { rtmemwritei64(first, 8, raw); }
+    rtmemwritei64(st, 288, raw);
+    atomicStore(raw + 16, 1);
+    atomicStore(salivo_osl_lock, 0);
+}
+
+/// Takes a region off its list, if it still is on one: any thread may free the block while its heap ends
+func salivo_os_unlink(raw: int) {
+    salivo_os_list_lock();
+    if (rtmemreadi64(raw, 16) != 0) {
+        let next = rtmemreadi64(raw, 0);
+        let from = rtmemreadi64(raw, 8);
+        rtmemwritei64(from, 0, next);
+        if (next != 0) { rtmemwritei64(next, 8, from); }
+        rtmemwritei64(raw, 16, 0);
+    }
+    atomicStore(salivo_osl_lock, 0);
+}
+
+/// The heap state st ends. Its big blocks are given back when its task panicked (word 37 is 1); otherwise whoever holds them frees
+/// them.
+func salivo_os_release(st: int) {
+    salivo_os_list_lock();
+    let mut p = rtmemreadi64(st, 288);
+    rtmemwritei64(st, 288, 0);
+    let mut q = p;
+    while (q != 0) {
+        rtmemwritei64(q, 16, 0);
+        q = rtmemreadi64(q, 0);
+    }
+    atomicStore(salivo_osl_lock, 0);
+    if (rtmemreadi64(st, 296) == 0) { return; }
+    while (p != 0) {
+        let next = rtmemreadi64(p, 0);
+        salivo_os_give(p, rtmemreadi64(p, 24));
+        p = next;
+    }
+}
+
+/// Keeps the allocator state at p (words 0 to 35) of a thread that ends for the next thread that starts
+func salivo_os_rest(p: int) {
+    salivo_os_list_lock();
+    rtmemwritei64(p, 288, atomicLoad(salivo_os_rest_cell));
+    atomicStore(salivo_os_rest_cell, p);
+    atomicStore(salivo_osl_lock, 0);
+}
+
+/// The allocator state of a thread that ended, or 0. Every thread asks for one when it starts, the main thread first: lists are
+/// shared from the second thread on
+func salivo_os_rested() -> int {
+    if (atomicCas(salivo_os_pool + 8, 0, 1) != 0) { atomicStore(salivo_os_pool + 8, 2); }
+    if (atomicLoad(salivo_os_rest_cell) == 0) { return 0; }
+    salivo_os_list_lock();
+    let p = atomicLoad(salivo_os_rest_cell);
+    if (p != 0) { atomicStore(salivo_os_rest_cell, rtmemreadi64(p, 288)); }
+    atomicStore(salivo_osl_lock, 0);
+    return p;
+}
+
+/// 1 once a second thread has started
+func salivo_os_sharing() -> int {
+    if (atomicLoad(salivo_os_pool + 8) > 1) { return 1; }
+    return 0;
+}
+
+/// Hands the 32 free lists at fl to all threads. A list waits as one piece: its first block's tag word, 8 bytes before the block
+/// and unused while the block is free, holds the next piece of the size class
+func salivo_os_share(fl: int) {
+    if (atomicLoad(salivo_os_pool + 8) < 2) { return; }
+    while (atomicCas(salivo_os_pool, 0, 1) != 0) { }
+    let mut k = 0;
+    while (k < 32) {
+        let p = rtmemreadi64(fl, k * 8);
+        if (p != 0) {
+            let slot = salivo_os_pool + 16 + k * 8;
+            rtmemwritei64(p, 0 - 8, atomicLoad(slot));
+            atomicStore(slot, p);
+            rtmemwritei64(fl, k * 8, 0);
+        }
+        k = k + 1;
+    }
+    atomicStore(salivo_os_pool, 0);
+}
+
+/// A list of free blocks of size class k, or 0
+func salivo_os_shared(k: int) -> int {
+    let slot = salivo_os_pool + 16 + k * 8;
+    if (atomicLoad(slot) == 0) { return 0; }
+    while (atomicCas(salivo_os_pool, 0, 1) != 0) { }
+    let p = atomicLoad(slot);
+    if (p != 0) { atomicStore(slot, rtmemreadi64(p, 0 - 8)); }
+    atomicStore(salivo_os_pool, 0);
+    return p;
 }
 
 /// Returns every cached region of this thread to the OS (a class's size is rebuilt from its index)

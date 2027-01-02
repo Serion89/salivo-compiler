@@ -34,6 +34,7 @@
 #define _XOPEN_SOURCE 700
 #define _DARWIN_C_SOURCE
 #endif
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -42,6 +43,7 @@
 /* Hook the legacy runtime calls before a blocking primitive (sleep, blocking channel, mutex, join).
  * Defined in salivo_task_runtime.c, which is always linked. */
 extern void (*salivo_aio_blocking_hook)(const char* what);
+extern void (*salivo_aio_hold_hook)(int d);
 extern int (*salivo_aio_offload_hook)(long long (*fn)(long long), long long arg, long long* out);
 /* Thread start/end hooks (salivo_task_runtime.c): register the thread's allocation counter */
 extern void (*salivo_thread_enter_hook)(void);
@@ -177,7 +179,7 @@ typedef struct SaWaiter {
 enum { TS_CREATED = 0, TS_RUNNABLE, TS_RUNNING, TS_WAITING, TS_COMPLETED, TS_CANCELLED, TS_FAILED };
 /* Scheduling word: exactly one owner may move a task into a queue (IDLE->QUEUED). */
 enum { SW_IDLE = 0, SW_QUEUED, SW_RUNNING, SW_NOTIFIED, SW_DONE };
-enum { EXIT_NONE = 0, EXIT_YIELD, EXIT_PARK, EXIT_DONE };
+enum { EXIT_NONE = 0, EXIT_YIELD, EXIT_PARK, EXIT_DONE, EXIT_PANIC };
 enum { WK_NONE = 0, WK_IO, WK_TIMER, WK_CHANNEL, WK_JOIN, WK_BLOCKING };
 
 typedef int64_t (*sa_task_fn)(int64_t);
@@ -209,6 +211,8 @@ typedef struct SaTask {
     void* fiber;
     void* heap;        /* Stage 36.3 request heap attached to this task (allocator state), or NULL */
     void* heap_own;    /* request heap this task created (released when the task ends) */
+    int32_t guarded;   /* a panic ends this task only (salivo_aio_heap op 5) */
+    int32_t locks;     /* locks of std.sync it holds: no yield it did not ask for meanwhile */
     sa_mutex lock;     /* protects joiners and publication of the terminal state */
     SaWaiter* joiners; /* doubly linked */
     struct SaTask* qnext;               /* run-queue link (a task is in at most one queue) */
@@ -874,11 +878,37 @@ static void sa_run_task(SaRuntime* rt, SaWorker* w, SaTask* t) {
         sa_task_finalize(rt, t, final_state);
         break;
     }
+    case EXIT_PANIC: /* its stack was left as it was, so the fiber cannot serve another task */
+        sa_fiber_free(t->fiber);
+        A_DEC(&rt->st_fibers);
+        t->fiber = NULL;
+        /* when the heap it worked in ends (its own, or a request's that it attached), its big blocks are given back too */
+        if (t->heap) ((int64_t*)t->heap)[SA_HEAP_WORDS + 1] = 1;
+        if (t->heap_own) ((int64_t*)t->heap_own)[SA_HEAP_WORDS + 1] = 1;
+        sa_task_finalize(rt, t, TS_FAILED);
+        break;
     default:
         sa_violation(rt, "task switched out without an exit reason");
         break;
     }
 }
+
+/* The panic hook (salivo_panic_trace): a guarded task ends here as failed and the process goes on; any other panic returns and
+ * ends the process. What the task owns by handle is given back; a lock it holds stays locked. */
+static int64_t (*g_give_back)(int64_t); /* gives back the database handles of a task (sa_offload_op 1) */
+#if defined(SALIVO_RT_MODULES)
+static void sa_panic_hook(void) {
+    SaTask* t = sa_current_task();
+    if (!t || !t->guarded) return;
+    t->guarded = 0; /* a second panic on the way out ends the process */
+    if (g_give_back) g_give_back(t->handle);
+    t->fail_set = 1;
+    t->fail_code = SA_EFAILED;
+    t->exit_reason = EXIT_PANIC;
+    sa_switch_to_scheduler(t);
+}
+extern void salivo_c_set_panic_hook(long long p); /* compiler/stage3/runtime_shims.c */
+#endif
 
 /* Parks the calling task until something wakes it. Must be called on the task's fiber. */
 static void sa_park_task(SaTask* t, int kind) {
@@ -968,7 +998,7 @@ static int64_t sa_cancelled_here(void) {
 int64_t salivo_aio_yield(void);
 static void sa_coop(void) {
     SaTask* t = sa_current_task();
-    if (t && --t->budget <= 0) salivo_aio_yield();
+    if (t && --t->budget <= 0 && t->locks <= 0) salivo_aio_yield();
 }
 
 /* ============================================================================================
@@ -1177,7 +1207,31 @@ static int64_t sa_pool_run_ex(SaRuntime* rt, SaJob* j, int cancellable) {
 
 static int64_t sa_pool_run(SaRuntime* rt, SaJob* j) { return sa_pool_run_ex(rt, j, 1); }
 
-static int64_t sa_job_user_fn(SaJob* j) { return ((sa_task_fn)(intptr_t)j->a)(j->b); }
+/* Runs the function of job j. It works in the heap of the task that waits for it (j->p, NULL for none): what it frees or stores in
+ * its argument belongs to that heap, and would end up in the free lists of this thread, or the other way round. */
+static SA_TLS int64_t g_pool_heap[SA_HEAP_WORDS];
+static int64_t sa_job_user_fn(SaJob* j) {
+    if (!j->p) return ((sa_task_fn)(intptr_t)j->a)(j->b);
+    g_heap_swap(g_pool_heap, j->p);
+    int64_t r = ((sa_task_fn)(intptr_t)j->a)(j->b);
+    g_heap_swap(j->p, g_pool_heap);
+    return r;
+}
+
+/* Runs the user function of job j on the pool. The calling task hands its heap over and takes it back: it waits until a job that
+ * runs has ended, and a job that is withdrawn never ran, so one thread at a time works in the heap. */
+static int64_t sa_pool_run_user(SaRuntime* rt, SaJob* j, int cancellable) {
+    SaTask* t = sa_current_task();
+    void* h = t ? t->heap : NULL;
+    j->p = h;
+    if (!h) return sa_pool_run_ex(rt, j, cancellable);
+    g_heap_swap(h, sa_tls_worker()->heap_save);
+    t->heap = NULL;
+    int64_t r = sa_pool_run_ex(rt, j, cancellable);
+    g_heap_swap(sa_tls_worker()->heap_save, h); /* perhaps another worker than before */
+    t->heap = h;
+    return r;
+}
 
 /* ============================================================================================
  * Platform reactor and I/O (needs the core above)
@@ -1243,6 +1297,8 @@ static int64_t sa_spawn_in_ex(SaRuntime* rt, int64_t fn, int64_t arg, int owns) 
     t->fn = (sa_task_fn)(intptr_t)fn;
     t->arg = arg;
     t->owns_arg = owns;
+    SaTask* parent = sa_current_task();
+    t->guarded = parent ? parent->guarded : 0;
     t->running_on = -1;
     t->state = TS_CREATED;
     sa_mutex_init(&t->lock);
@@ -1293,17 +1349,19 @@ int64_t salivo_aio_call(int64_t fn, int64_t arg) {
 
 /* Stage 36.3 request heap of the calling task. op 0: create and attach a new heap (returns it);
  * 1: detach the attached heap; 2: attach heap h; 3: end heap h (detach, free its memory);
- * 4: free block h of the shared heap (a value built for this task alone; no heap attached). */
+ * 4: free block h of the shared heap (a value built for this task alone; no heap attached); 5: from now on a panic
+ * ends this task, and the tasks it starts, instead of the process. */
 int64_t salivo_aio_heap(int64_t op, int64_t h) {
     SaWorker* w = sa_tls_worker();
     SaTask* t = w ? w->current : NULL;
     if (!t) return SA_ENOTASK;
+    if (op == 5) { t->guarded = 1; return SA_OK; }
     if (!g_heap_swap) return SA_EUNSUPPORTED;
     void* st = (void*)(intptr_t)h;
     switch (op) {
     case 0:
         if (t->heap || t->heap_own) return SA_EINVAL;
-        st = calloc(SA_HEAP_WORDS, sizeof(int64_t));
+        st = calloc(SA_HEAP_WORDS + 2, sizeof(int64_t)); /* + its list of big blocks, whether to free those (std/runtime/os.sal) */
         if (!st) return SA_EOS;
         sa_mutex_lock(&g_heap_pool_lock);
         if (g_heap_pool) { /* start with a pooled chunk as the spare */
@@ -1508,6 +1566,8 @@ int64_t salivo_aio_yield(void) {
 int64_t salivo_aio_safepoint(void) {
     SaWorker* w = sa_tls_worker();
     if (!w || !w->current || !A_LOAD(&w->preempt)) return 0;
+    /* the others would wait for its lock on their workers, and none would be left to run it */
+    if (w->current->locks > 0) return 0;
     A_STORE(&w->preempt, 0);
     A_INC(&w->rt->st_preemptions);
     SaTask* t = w->current;
@@ -1558,8 +1618,9 @@ int64_t salivo_aio_blocking(int64_t fn, int64_t arg) {
     j.run = sa_job_user_fn;
     j.a = fn;
     j.b = arg;
-    int64_t r = sa_pool_run(rt, &j);
-    if (r == SA_ECANCELLED || r == SA_ESHUTDOWN) return r;
+    int64_t r = sa_pool_run_user(rt, &j, 1);
+    /* a job that ran may itself return the code of one that did not */
+    if (j.state != JOB_DONE) return r;
     sa_set_last(r);
     return SA_OK;
 }
@@ -1870,12 +1931,50 @@ int64_t salivo_aio_chan_len(int64_t h) {
  * ========================================================================================== */
 int64_t salivo_aio_last_value(void);
 /* Stage 36.4: blocking C work (database I/O) issued by a task runs on the blocking pool */
+static int sa_offload_op(int64_t op, SaWaiter* w, int64_t ms);
+/* *out is 1 on entry for a call that gives something back: it runs even when the task has been cancelled. An fn below 16 is no
+ * function but one of the operations of sa_offload_op. */
 static int sa_offload_hook(long long (*fn)(long long), long long arg, long long* out) {
+    if ((intptr_t)fn < 16) return sa_offload_op((int64_t)(intptr_t)fn, (SaWaiter*)(intptr_t)arg, (int64_t)(intptr_t)out);
     SaWorker* w = sa_tls_worker();
     if (!w || !w->current) return 0;
+    if (*out == 1) {
+        SaJob j;
+        memset(&j, 0, sizeof(j));
+        j.run = sa_job_user_fn;
+        j.a = (int64_t)(intptr_t)fn;
+        j.b = (int64_t)arg;
+        int64_t v = sa_pool_run_user(w->rt, &j, 0);
+        if (v == SA_ESHUTDOWN) return 0; /* the blocking pool has stopped: the caller runs it itself */
+        *out = (long long)v;
+        return 1;
+    }
     int64_t r = salivo_aio_blocking((int64_t)(intptr_t)fn, (int64_t)arg);
     *out = r == SA_OK ? (long long)salivo_aio_last_value() : (long long)r;
     return 1;
+}
+
+/* How the database pool lets a task wait without a thread. w: a block of the caller with a waiter, a timer and the timer's waiter.
+ * op 1: sets the waiter up for the calling task, 0 outside a task; ms is the function that gives back what a task that panicked
+ * holds (its argument: the task's handle). op 4: the calling task's handle into *w, 0 outside a task. op 2: waits until it fires, at most ms: 1 fired, 2 time over, 3
+ * the task was cancelled. op 3: fires it (from any thread; the caller holds the lock that protects it). */
+typedef struct { SaWaiter w; SaTimer tm; SaWaiter tw; } SaWaitBlock;
+typedef char sa_wait_block_layout[sizeof(SaWaiter) <= 64 && sizeof(SaWaitBlock) <= 176 && offsetof(SaWaiter, fired) == 16 && offsetof(SaWaiter, prev) == 40 ? 1 : -1];
+static int sa_offload_op(int64_t op, SaWaiter* w, int64_t ms) {
+    if (op == 3) { sa_waiter_fire(w); return 1; }
+    SaTask* t = sa_current_task();
+    if (!t) return 0;
+    if (op == 1) { sa_waiter_init(w); g_give_back = (int64_t (*)(int64_t))(intptr_t)ms; return 1; }
+    if (op == 4) { *(int64_t*)w = t->handle; return 1; }
+    SaWaitBlock* b = (SaWaitBlock*)w;
+    sa_waiter_init(&b->tw);
+    if (!sa_timer_arm(t->obj.rt, &b->tm, &b->tw, ms)) { salivo_aio_yield(); return 2; }
+    sa_wait2(w, &b->tw, WK_TIMER, 1);
+    sa_timer_disarm(t->obj.rt, &b->tm);
+    if (A_LOAD(&w->fired)) return 1;
+    if (A_LOAD(&b->tw.fired)) return 2;
+    sa_cancelled_here();
+    return 3;
 }
 
 static void sa_blocking_hook(const char* what) {
@@ -2116,11 +2215,20 @@ static void sa_stop_threads(SaRuntime* rt, int nworkers_started) {
     A_STORE(&rt->reactor_running, 0);
 }
 
+static void sa_hold_hook(int d) {
+    SaTask* t = sa_current_task();
+    if (t) t->locks += d;
+}
+
 static void sa_hook_ref(int delta) {
     sa_mutex_lock(&g_rt_lock);
     g_started_runtimes += delta;
     salivo_aio_blocking_hook = g_started_runtimes > 0 ? sa_blocking_hook : NULL;
     salivo_aio_offload_hook = g_started_runtimes > 0 ? sa_offload_hook : NULL;
+    salivo_aio_hold_hook = g_started_runtimes > 0 ? sa_hold_hook : NULL;
+#if defined(SALIVO_RT_MODULES)
+    salivo_c_set_panic_hook(g_started_runtimes > 0 ? (long long)(intptr_t)sa_panic_hook : 0);
+#endif
     sa_mutex_unlock(&g_rt_lock);
 }
 
@@ -2355,7 +2463,8 @@ int64_t salivo_aio_worker_id(void) {
 #define SA_BUF_MAGIC 0x53414C4956304246LL
 
 static int64_t sa_buf_cap(int64_t buf) {
-    if (buf <= 16) return -1;
+    /* the start of a page is never a buffer (salivo_aio_buf_new), and nothing may be mapped in front of it */
+    if (buf <= 16 || (buf & 4095) < 16) return -1;
     int64_t* hdr = (int64_t*)(intptr_t)(buf - 16);
     return hdr[0] == SA_BUF_MAGIC ? hdr[1] : -1;
 }
@@ -2363,6 +2472,13 @@ static int64_t sa_buf_cap(int64_t buf) {
 int64_t salivo_aio_buf_new(int64_t cap) {
     if (cap <= 0 || cap > (1LL << 30)) return SA_EINVAL;
     int64_t* hdr = (int64_t*)calloc(1, (size_t)cap + 16);
+    void* held = NULL;
+    while (hdr && (((intptr_t)hdr + 16) & 4095) == 0) { /* not at the start of a page: another block, while this one is held */
+        *(void**)hdr = held;
+        held = hdr;
+        hdr = (int64_t*)calloc(1, (size_t)cap + 16);
+    }
+    while (held) { void* next = *(void**)held; free(held); held = next; }
     if (!hdr) return SA_EOS;
     hdr[0] = SA_BUF_MAGIC;
     hdr[1] = cap;

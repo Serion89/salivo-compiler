@@ -305,6 +305,12 @@ void salivo_panic_trace(void) {}
    name: under --deny those uses are the runtime's, not the program's (lkOwnUse, leOwnSecs, lmOwnSec). So each one stays
    static, noinline and without parameters, and names what it touches itself. Never give one a parameter or a value
    the program can set. */
+/* Every panic comes through salivo_panic_trace before it ends the process. The async runtime's hook does not return when the
+   panicking task is one that may end alone (a web request): it leaves the task. */
+static void (*shim_panic_hook)(void) = 0;
+void salivo_c_set_panic_hook(long long p) { shim_panic_hook = (void (*)(void))(size_t)p; }
+static void shim_panic_leave(void) { if (shim_panic_hook) shim_panic_hook(); }
+
 static __attribute__((noinline)) int shim_bt_wanted(void) {
     const char* e = getenv("SALIVO_BACKTRACE");
     return e && *e && strcmp(e, "0") != 0;
@@ -419,7 +425,7 @@ static int shim_coff_name(unsigned long long rva, char* out, size_t n, unsigned 
 }
 
 void salivo_panic_trace(void) {
-    if (!shim_bt_wanted()) return;
+    if (!shim_bt_wanted()) { shim_panic_leave(); return; }
     void* pcs[64];
     USHORT n = RtlCaptureStackBackTrace(1, 64, pcs, NULL);
     HANDLE proc = GetCurrentProcess();
@@ -457,16 +463,18 @@ void salivo_panic_trace(void) {
         }
     }
     fflush(stderr);
+    shim_panic_leave();
 }
 #elif defined(__APPLE__)
 #include <execinfo.h>
 void salivo_panic_trace(void) {
-    if (!shim_bt_wanted()) return;
+    if (!shim_bt_wanted()) { shim_panic_leave(); return; }
     void* pcs[64];
     int n = backtrace(pcs, 64);
     fflush(stdout);
     fputs("stack backtrace:\n", stderr);
     if (n > 1) backtrace_symbols_fd(pcs + 1, n - 1, 2);
+    shim_panic_leave();
 }
 #else
 /* /proc/self/exe's .symtab: function symbols (address, size, name), read once per panic */
@@ -627,7 +635,7 @@ static int shim_unwind(const unsigned char* hdr, ShimFrame* f) { (void)hdr; (voi
 #endif
 
 void salivo_panic_trace(void) {
-    if (!shim_bt_wanted()) return;
+    if (!shim_bt_wanted()) { shim_panic_leave(); return; }
     ShimFn* fns = NULL;
     size_t nfn = 0;
     char* strs = NULL;
@@ -700,6 +708,7 @@ void salivo_panic_trace(void) {
     fflush(stderr);
     free(fns);
     free(strs);
+    shim_panic_leave();
 }
 #endif
 #endif
