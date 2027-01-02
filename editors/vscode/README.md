@@ -1,6 +1,6 @@
 # Salivo Programming Language for Visual Studio Code
 
-Salivo is a compiled, general-purpose programming language for native programs. The current version is 1.3.35. Salivo runs on Windows x64, Linux x64, Linux arm64 and macOS arm64 (Apple Silicon). Intel Macs are not supported. The compiler is self-hosted: it is written in Salivo and compiles itself, and so are the command-line tools. Salivo has its own native backend, Kiln, which builds executables without LLVM. Kiln is opt-in; LLVM is the default backend. Salivo is released under the Functional Source License (FSL-1.1-ALv2). Install it from [salivo.pages.dev](https://salivo.pages.dev).
+Salivo is a compiled, general-purpose programming language for native programs. The current version is 1.3.36. Salivo runs on Windows x64, Linux x64, Linux arm64 and macOS arm64 (Apple Silicon). Intel Macs are not supported. The compiler is self-hosted: it is written in Salivo and compiles itself, and so are the command-line tools. Salivo has its own native backend, Kiln, which builds executables without LLVM. Kiln is opt-in; LLVM is the default backend. Salivo is released under the Functional Source License (FSL-1.1-ALv2). Install it from [salivo.pages.dev](https://salivo.pages.dev).
 
 This extension adds editor support for Salivo `.sal` files: language server diagnostics, one-key run, build, check, format, lint and test, syntax highlighting and snippets.
 
@@ -252,15 +252,15 @@ These work on every Kiln target.
 
 ---
 
-## What is new in 1.3.35
+## What is new in 1.3.36
 
-The extension version matches the SDK version. This version fixes about 100 errors in the compiler, the standard library and the tools.
+The extension version matches the SDK version. This version adds encryption to the standard library.
 
-- **Fixed: security.** Parameters in PostgreSQL after `standard_conforming_strings = off`, roles in web tokens, and packages that `spm` accepted without comparing them with the lock file. **Please update if you use one of these.**
-- **Fixed: memory.** Programs that could read freed memory, and many leaks, for example in generic types with an `impl`, in threads and in global lists.
-- **Fixed: servers.** A panic in a web handler ends that request with status 500 and no longer the whole server. The database pool no longer locks up when many tasks wait for a connection.
-- **Faster.** Large functions compile many times faster, and pushing to a heap, queue or stack no longer copies it.
-- **New:** `compressAt` and `decompressAt`, `memTrim` and `memLean`.
+- **New: TLS and HTTPS.** Clients on Windows, Linux and macOS, servers on Windows and Linux. PostgreSQL, MySQL and MongoDB connections can be encrypted, and `useTls` turns a `salivo.std.web` server into one for HTTPS. Certificates are always checked.
+- **New: cryptography.** AES-GCM and ChaCha20-Poly1305, Argon2id for passwords, Ed25519, ECDSA and X25519, and key files and certificates.
+- **New: one error type.** `Error` of `salivo.std.error` says what failed, where and why. `?` turns the errors of other modules into it, and 27 functions such as `copyFileTry` and `dbQueryTry` give it.
+- **New: windows.** `windowCreateLight` opens a 2D window that needs little memory. 2D windows also work on a Linux desktop.
+- **Fixed:** options in a database URL became part of the database name, `symlink` on Windows said it had made a link that it had not made, and a variable could not be called like an imported module.
 
 The full list is in the [changelog](https://github.com/Serion89/Salivo/releases).
 
@@ -281,7 +281,7 @@ Third-party notices ship with the extension in `THIRD_PARTY_NOTICES.txt`.
 ## Maintainers
 
 - [Sahil Bhatt (@Serion89)](https://github.com/Serion89): creator and lead maintainer.
-- [@Ciel-441](https://github.com/Ciel-441): core maintainer of Salivo and Kiln (edge cases, bug finding and triage).
+- [@Ciel-441](https://github.com/Ciel-441): core maintainer of Salivo and Kiln.
 
 ## Links
 

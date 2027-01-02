@@ -91,7 +91,7 @@ def build_c(cc, src, out):
         return None
     exe = out / "c" / (src.parent.name + "__" + src.stem + EXE)
     exe.parent.mkdir(parents=True, exist_ok=True)
-    p = subprocess.run([cc, "-O2", str(c), "-o", str(exe), "-lm"], capture_output=True, text=True)
+    p = subprocess.run([cc, "-O2", str(c), "-o", str(exe)] + ([] if os.name == "nt" else ["-lm"]), capture_output=True, text=True)
     return exe if p.returncode == 0 and exe.exists() else None
 
 
@@ -101,7 +101,8 @@ def run_once(exe):
     p = subprocess.run([str(exe)], capture_output=True, text=True, timeout=600, cwd=exe.parent)
     wall = (time.perf_counter() - start) * 1000
     m = COMPUTE.search(p.stdout)
-    rest = COMPUTE.sub("", p.stdout).strip()
+    # some programs also print the elapsed nanoseconds, which differ in every run
+    rest = re.sub(r",?\s*ns: \d+", "", COMPUTE.sub("", p.stdout)).strip()
     metrics = {}
     for line in p.stdout.splitlines():
         mm = METRIC.match(line)

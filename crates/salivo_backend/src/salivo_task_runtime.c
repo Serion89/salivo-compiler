@@ -5588,6 +5588,22 @@ long long salivo_call_fn2(long long fn, long long a, long long b) {
 #include "salivo_compress.inc"
 #include "salivo_fsx.inc"
 
+/* cryptography for salivo.std.secret, cipher, kdf and keys, and TLS for salivo.std.tls: Stage 3 programs only (clang, a 64-bit system) */
+#ifdef SALIVO_RT_MODULES
+#include "salivo_hacl.inc"
+#include "salivo_argon2.inc"
+#include "salivo_aesgcm.inc"
+#include "salivo_crypto_ext.inc"
+#include "salivo_tls.inc"
+#if defined(__linux__)
+#include "salivo_tls_openssl.inc"
+#elif defined(_WIN32)
+#include "salivo_tls_schannel.inc"
+#elif defined(__APPLE__)
+#include "salivo_tls_mac.inc"
+#endif
+#endif
+
 /* n bytes at addr as a new program string (the bytes must not contain 0) */
 #if !defined(SALIVO_RT_MODULES) || (!defined(_WIN32) && !defined(__linux__)) /* ported to std/runtime/rtstr.sal */
 char* salivo_buf_str(long long addr, long long n) {

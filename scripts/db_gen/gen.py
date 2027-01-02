@@ -21,17 +21,18 @@ def layout(fields):
 
 L = {}
 L['BUF'] = layout('p n cap')
-L['URL'] = layout('driver port host:256 user:128 pass:128 db:128 path:512')
-L['CONN'] = layout('driver sock lite broken in_txn std_strings no_backslash last_used created err:512 seq url:%d pg_pid pg_secret my_thread connect_ms deadline grace tok tok_gen in_query stop kill scr:32 cell:16 psc:64 my_eof' % layout('driver port host:256 user:128 pass:128 db:128 path:512')['SIZE'])
+L['URL'] = layout('driver port host:256 user:128 pass:128 db:128 path:512 tls')
+L['CONN'] = layout('driver sock lite broken in_txn std_strings no_backslash last_used created err:512 seq url:%d pg_pid pg_secret my_thread connect_ms deadline grace tok tok_gen in_query stop kill scr:32 cell:16 psc:64 my_eof stmts stmt_tick tls' % layout('driver port host:256 user:128 pass:128 db:128 path:512 tls')['SIZE'])
 L['MG'] = layout('used busy req')   # offsets relative to the end of the CONN block: see MGBASE
+L['LS'] = layout('sql len st tick')   # one remembered SQLite statement; CONN.stmts points at LITE_STMTS of them
 L['RES'] = layout('cols rows cap_rows names cells affected last_id s owner')
-L['STR'] = layout('lease done failed tok_gen tok st row in:24')
+L['STR'] = layout('lease done failed tok_gen tok st row in:24 buf cap shown_buf shown_cap')
 L['POOL'] = layout('used closing busy url:%d max open in_use timeout_ms idle_check_ms connect_ms query_ms idle_ms life_ms idle:2048 nidle mu:64 cv:64 stat_created stat_waits stat_timeouts stat_broken stat_rollbacks stat_checkouts stat_expired err:512 wait_head wait_tail' % L['URL']['SIZE'])
 L['LEASE'] = layout('c pool used busy stream owner')
 L['WT'] = layout('task parker fired value status prev next pad timer:48 tw:64 deadline entered p linked owner')
-L['TOK'] = layout('cancelled gen used')
+L['TOK'] = layout('cancelled gen used next')
 L['CALL'] = layout('a b c s1 s2 r')
-L['G'] = layout('lock:64 pools leases results tokens free_lease free_lease_n free_res free_res_n free_tok free_tok_n tok_gen last_err:512 reaper mg mg_open_err:512')
+L['G'] = layout('lock:64 pools leases results tokens free_lease high_lease free_res free_res_n high_res free_tok high_tok tok_gen last_err:512 reaper mg mg_open_err:512')
 L['SC'] = layout('bufs:128 failed raw:24 server_first:1024 r:512 s64:256 ibuf:32 salted:32 ckey:32 skey:32 stored:32 sig:32 proof:32 ssig:32 vexp:128')
 L['JS'] = layout('s i n depth err tmp:32')
 L['MS'] = layout('bufs:128 raw:24 conv:32 pay:1024 okv:16 em:400 done:16 server_first:1024 rn:512 s64:256 ibuf:32 salted:32 ckey:32 skey:32 stored:32 sig:32 proof:32 ssig:32 vexp:128')
@@ -42,7 +43,7 @@ L['MG'] = {'used': CONN_SIZE, 'busy': CONN_SIZE + 8, 'req': CONN_SIZE + 16, 'SIZ
 
 CONST = {
     'DRV_SQLITE': 1, 'DRV_PG': 2, 'DRV_MYSQL': 3,
-    'MAX_POOLS': 64, 'MAX_CONNS_PER_POOL': 256, 'MAX_RESULTS': 4096, 'MAX_TOKENS': 4096, 'MAX_LEASES': 16384, 'MG_MAX': 64,
+    'CHUNK': 256, 'LITE_STMTS': 16, 'LITE_SQL_MAX': 4096, 'MAX_POOLS': 64, 'MAX_CONNS_PER_POOL': 256, 'MAX_RESULTS': 4096, 'MAX_TOKENS': 4096, 'MAX_LEASES': 16384, 'MG_MAX': 64,
     'DB_MAX_MESSAGE': 268435456, 'BN_SIZE': 2088, 'M32': 4294967295,
 }
 

@@ -3,7 +3,8 @@
  *
  * Included by salivo_sys_runtime.c after salivo_gfx_runtime.inc (shares its error codes and string
  * helpers). Same ABI rows and semantics as the Win32 backend, with these platform differences:
- *  - The process owns the whole screen: KMS through a DRM dumb buffer (/dev/dri/card0), or the
+ *  - On a desktop (DISPLAY is set) the window is an X11 window, see salivo_gfx_x11.inc: one at a time.
+ *  - Without a desktop (Salivo OS) the process owns the whole screen: KMS through a DRM dumb buffer (/dev/dri/card0), or the
  *    fbdev framebuffer (/dev/fb0) when KMS is unavailable. One window at a time; its client size is
  *    the display mode, and resize / move report -15.
  *  - Rendering is software into a cached back buffer; present copies it to the scanout buffer and
@@ -75,7 +76,7 @@ typedef struct { uint32_t fb_id, flags, color, num_clips; uint64_t clips_ptr; } 
 /* ---------- display ---------- */
 
 static struct {
-    int mode;            /* 0 closed, 1 KMS, 2 fbdev */
+    int mode;            /* 0 closed, 1 KMS, 2 fbdev, 3 X11 window */
     int fd;
     int w, h, hz;
     uint8_t* front;      /* scanout memory */
@@ -173,8 +174,11 @@ static int lx_fbdev_open(void) {
     return 1;
 }
 
+static void x_close(void);
+
 static void lx_display_close(void) {
     if (!g_lx.mode) return;
+    if (g_lx.mode == 3) { x_close(); memset(&g_lx, 0, sizeof g_lx); return; }
     if (g_lx.mode == 1 && g_lx.have_saved && g_lx.saved.fb_id) {
         /* give the screen back to the console */
         LxCrtc c = g_lx.saved;
@@ -192,7 +196,8 @@ static void lx_display_close(void) {
 typedef struct { int used, gen; uint8_t* bmp; int w, h, xoff, yoff; float adv; int cp; } LxGlyph;
 typedef struct {
     stbtt_fontinfo info;
-    unsigned char* data;
+    unsigned char* data;         /* the font file, mapped: all sizes of a font share its pages */
+    size_t bytes;
     float scale;
     int ascent, line;            /* pixels */
     LxGlyph* cache;              /* open addressing on the code point */
@@ -247,7 +252,7 @@ static void lx_font_free(LxFont* f) {
     if (!f) return;
     for (int i = 0; i < f->cap; i++) free(f->cache[i].bmp);
     free(f->cache);
-    free(f->data);
+    if (f->data) munmap(f->data, f->bytes);
     free(f);
 }
 
@@ -388,6 +393,9 @@ static int lx_char(int code) {
     return c;
 }
 
+static void x_pump(int ms);
+static int x_poll_fd(void);
+
 static void lx_clamp_mouse(void) {
     if (g_lmx < 0) g_lmx = 0;
     if (g_lmy < 0) g_lmy = 0;
@@ -457,7 +465,7 @@ static void lx_read_input(void) {
 
 long long salivo_sys_ev_poll(void) {
     if (!g_lw.used) return 0;
-    lx_read_input();
+    if (g_lx.mode == 3) { if (!g_levcount) x_pump(0); } else lx_read_input();
     if (!g_levcount) return 0;
     g_levcur = g_levq[g_levhead];
     g_levhead = (g_levhead + 1) % LX_EVQ;
@@ -472,6 +480,8 @@ long long salivo_sys_ev_wait(long long timeout_ms) {
     struct pollfd p[LX_DEV_MAX + SYS_PTYS];
     int ptyOf[LX_DEV_MAX + SYS_PTYS];
     int n = 0;
+    int x = g_lx.mode == 3;
+    if (x && x_poll_fd() >= 0) { p[n].fd = x_poll_fd(); p[n].events = POLLIN; p[n].revents = 0; ptyOf[n++] = 0; }
     for (int i = 0; i < g_ldevn; i++) { p[n].fd = g_ldev[i].fd; p[n].events = POLLIN; p[n].revents = 0; ptyOf[n++] = 0; }
     /* programs on pseudo-terminals (terminals, the browser engine) wake the loop when they write;
        one that hung up is left out until it is closed, so it cannot spin the loop */
@@ -479,8 +489,8 @@ long long salivo_sys_ev_wait(long long timeout_ms) {
         if (g_pty[i].fd <= 0 || g_pty[i].hup) continue;
         p[n].fd = g_pty[i].fd; p[n].events = POLLIN; p[n].revents = 0; ptyOf[n++] = i;
     }
-    /* wake at least once a second to pick up newly plugged devices */
-    poll(p, (nfds_t)n, (int)(timeout_ms > 1000 ? 1000 : timeout_ms));
+    /* without a desktop wake at least once a second to pick up newly plugged devices */
+    poll(p, (nfds_t)n, (int)(timeout_ms > 1000 && !x ? 1000 : timeout_ms > 2147483647 ? 2147483647 : timeout_ms));
     for (int i = 0; i < n; i++) if (ptyOf[i] && (p[i].revents & (POLLHUP | POLLERR)) && !(p[i].revents & POLLIN)) g_pty[ptyOf[i]].hup = 1;
     return salivo_sys_ev_poll();
 }
@@ -506,6 +516,8 @@ long long salivo_sys_mouse(long long which) {
     }
 }
 
+#include "salivo_gfx_x11.inc"
+
 /* ---------- windows ---------- */
 
 static void lx_atexit(void) {
@@ -514,20 +526,29 @@ static void lx_atexit(void) {
 }
 
 long long salivo_sys_win_create(const char* title, long long width, long long height) {
+    /* 1048576 + w asks for a light window of width w (windowCreateLight); every window here is drawn by the processor */
+    int light = (width >> 20) == 1;
+    if (light) width -= 1048576;
     if (width < 1 || height < 1 || width > 16384 || height > 16384) return SYS_INVALID_ARG;
-    if (g_lw.used) return -11;   /* the process owns the screen: one window */
+    if (g_lw.used) return -11;   /* one window */
+    if (!title || strlen(title) > 4096) return SYS_INVALID_ARG;
+    const char* dpy = getenv("DISPLAY");
+    const char* way = getenv("WAYLAND_DISPLAY");
+    int desktop = (dpy && *dpy) || (way && *way);
+    /* never take over the screen and the keyboard of somebody's desktop */
+    if (desktop && (!dpy || !*dpy || !x_open(title, (int)width, (int)height))) return SYS_UNSUPPORTED;
     if (!g_lx.mode && !lx_kms_open() && !lx_fbdev_open()) return SYS_UNSUPPORTED;
     if (!g_lx.bb) {
         g_lx.bb = (uint32_t*)calloc((size_t)g_lx.w * (size_t)g_lx.h, 4);
         if (!g_lx.bb) return SYS_OS;
-        static int registered;
-        if (!registered) { atexit(lx_atexit); registered = 1; }
     }
+    static int registered;
+    if (!registered) { atexit(lx_atexit); registered = 1; }
     g_lw.used = 1; g_lw.gen = (g_lw.gen + 1) & 0x7FFF; if (!g_lw.gen) g_lw.gen = 1;
-    g_lw.shown = 0; g_lw.in_frame = 0; g_lw.vsync = 1; g_lw.cam = 0;
+    g_lw.shown = 0; g_lw.in_frame = 0; g_lw.vsync = !light || !desktop; g_lw.cam = 0;
     snprintf(g_lw.title, sizeof g_lw.title, "%s", title ? title : "");
     g_lmx = g_lx.w / 2; g_lmy = g_lx.h / 2;
-    lx_scan_devices();
+    if (g_lx.mode != 3) lx_scan_devices();
     return lx_handle(g_lw.gen, 0);
 }
 
@@ -544,6 +565,12 @@ long long salivo_sys_win_destroy(long long win) {
 long long salivo_sys_win_show(long long win, long long mode) {
     if (!lx_win_ok(win)) return SYS_INVALID_HANDLE;
     if (mode < 0 || mode > 5) return SYS_INVALID_ARG;
+    if (g_lx.mode == 3) {
+        if (mode == 5 && !g_lw.shown) return GFX_STATE;
+        g_lw.shown = mode != 0;
+        x_show((int)mode);
+        return 0;
+    }
     g_lw.shown = mode != 0;
     if (mode == 1 || mode == 5) lx_push(4, 1, 0, 0, 0, 0);
     return 0;
@@ -552,12 +579,31 @@ long long salivo_sys_win_show(long long win, long long mode) {
 long long salivo_sys_win_title(long long win, const char* title) {
     if (!lx_win_ok(win)) return SYS_INVALID_HANDLE;
     snprintf(g_lw.title, sizeof g_lw.title, "%s", title ? title : "");
+    if (g_lx.mode == 3) x_title(g_lw.title);
     return 0;
 }
 
-long long salivo_sys_win_resize(long long win, long long a, long long b) { (void)a; (void)b; return lx_win_ok(win) ? GFX_STATE : SYS_INVALID_HANDLE; }
-long long salivo_sys_win_move(long long win, long long a, long long b) { (void)a; (void)b; return lx_win_ok(win) ? GFX_STATE : SYS_INVALID_HANDLE; }
-long long salivo_sys_win_fullscreen(long long win, long long on) { (void)on; return lx_win_ok(win) ? 0 : SYS_INVALID_HANDLE; }
+long long salivo_sys_win_resize(long long win, long long w, long long h) {
+    if (!lx_win_ok(win)) return SYS_INVALID_HANDLE;
+    if (g_lx.mode != 3) return GFX_STATE;
+    if (w < 1 || h < 1 || w > 16384 || h > 16384) return SYS_INVALID_ARG;
+    if (g_x.fullscreen || g_lw.in_frame) return GFX_STATE;
+    x_resize((int)w, (int)h);
+    if (!g_x.mapped) x_pump(0);
+    return 0;
+}
+long long salivo_sys_win_move(long long win, long long x, long long y) {
+    if (!lx_win_ok(win)) return SYS_INVALID_HANDLE;
+    if (g_lx.mode != 3 || g_x.fullscreen) return GFX_STATE;
+    if (x < -32768 || y < -32768 || x > 32767 || y > 32767) return SYS_INVALID_ARG;
+    x_move((int)x, (int)y);
+    return 0;
+}
+long long salivo_sys_win_fullscreen(long long win, long long on) {
+    if (!lx_win_ok(win)) return SYS_INVALID_HANDLE;
+    if (g_lx.mode == 3) x_ask_wm(XA_STATE, on != 0, g_x.atom[XA_FULL], 0, 1);
+    return 0;
+}
 
 long long salivo_sys_win_vsync(long long win, long long on) {
     if (!lx_win_ok(win)) return SYS_INVALID_HANDLE;
@@ -567,6 +613,10 @@ long long salivo_sys_win_vsync(long long win, long long on) {
 
 long long salivo_sys_win_int(long long win, long long which) {
     if (!lx_win_ok(win)) return SYS_INVALID_HANDLE;
+    if (g_lx.mode == 3) switch (which) {
+    case 2: return g_x.x; case 3: return g_x.y; case 5: return g_x.fullscreen; case 6: return g_x.minimized;
+    case 7: return g_x.focused; case 8: return g_x.scale;
+    }
     switch (which) {
     case 0: return g_lx.w; case 1: return g_lx.h; case 2: return 0; case 3: return 0;
     case 4: return g_lw.shown; case 5: return 1; case 6: return 0; case 7: return 1;
@@ -581,9 +631,13 @@ static inline void lx_blend(uint32_t* d, uint32_t rgb, int a) {
     if (a >= 255) { *d = rgb; return; }
     if (a <= 0) return;
     uint32_t s = *d;
-    uint32_t rb = ((((rgb & 0xFF00FF) * (uint32_t)a) + ((s & 0xFF00FF) * (uint32_t)(255 - a))) >> 8) & 0xFF00FF;
-    uint32_t g = ((((rgb & 0x00FF00) * (uint32_t)a) + ((s & 0x00FF00) * (uint32_t)(255 - a))) >> 8) & 0x00FF00;
-    *d = rb | g;
+    /* each channel divided by 255 and rounded to the nearest value */
+    uint32_t i = 255 - (uint32_t)a;
+    uint32_t rb = (rgb & 0xFF00FF) * (uint32_t)a + (s & 0xFF00FF) * i + 0x800080;
+    uint32_t g = ((rgb >> 8) & 255) * (uint32_t)a + ((s >> 8) & 255) * i + 128;
+    rb = ((rb + ((rb >> 8) & 0xFF00FF)) >> 8) & 0xFF00FF;
+    g = (g + (g >> 8)) >> 8;
+    *d = rb | (g << 8);
 }
 
 static int lx_frame(long long win, long long* err) {
@@ -672,6 +726,7 @@ static void lx_quad(float cx, float cy, float w, float h, float rot, uint32_t rg
 long long salivo_sys_frame_begin(long long win) {
     if (!lx_win_ok(win)) return SYS_INVALID_HANDLE;
     if (g_lw.in_frame) return GFX_STATE;
+    if (g_lx.mode == 3) { x_frame_wait(); g_x.valid = 0; }
     g_lw.in_frame = 1;
     g_lw.cam = 0;
     g_lw.clip_x0 = 0; g_lw.clip_y0 = 0; g_lw.clip_x1 = g_lx.w; g_lw.clip_y1 = g_lx.h;
@@ -715,18 +770,21 @@ long long salivo_sys_frame_round(long long win, long long x, long long y, long l
     /* the cross-shaped interior has full coverage */
     lx_fill((int)x, (int)y + ri, (int)(x + wd), (int)(y + ht) - ri, rgb, a);
     lx_fill((int)x + ri, (int)y, (int)(x + wd) - ri, (int)y + ri, rgb, a);
-    lx_fill((int)x + ri, (int)(y + ht) - ri, (int)(x + wd) - ri, (int)(y + ht), rgb, a);
+    /* in a box with an odd size the corners meet in one row or column: it belongs to the upper or left ones */
+    int midx = (int)x + ri > (int)(x + wd) - ri ? (int)x + ri : (int)(x + wd) - ri;
+    int midy = (int)y + ri > (int)(y + ht) - ri ? (int)y + ri : (int)(y + ht) - ri;
+    lx_fill((int)x + ri, midy, (int)(x + wd) - ri, (int)(y + ht), rgb, a);
     if (ri <= 0) return 0;
     /* four corners: coverage from the distance to the corner circle */
     for (int corner = 0; corner < 4; corner++) {
-        int bx = corner & 1 ? (int)(x + wd) - ri : (int)x;
-        int by = corner & 2 ? (int)(y + ht) - ri : (int)y;
+        int bx = corner & 1 ? midx : (int)x, ex = corner & 1 ? (int)(x + wd) : (int)x + ri;
+        int by = corner & 2 ? midy : (int)y, ey = corner & 2 ? (int)(y + ht) : (int)y + ri;
         float ccx = corner & 1 ? (float)(x + wd) - r : (float)x + r;
         float ccy = corner & 2 ? (float)(y + ht) - r : (float)y + r;
-        for (int py = by; py < by + ri; py++) {
+        for (int py = by; py < ey; py++) {
             if (py < g_lw.clip_y0 || py >= g_lw.clip_y1) continue;
             uint32_t* row = g_lx.bb + (size_t)py * g_lx.w;
-            for (int px = bx; px < bx + ri; px++) {
+            for (int px = bx; px < ex; px++) {
                 if (px < g_lw.clip_x0 || px >= g_lw.clip_x1) continue;
                 float dx = px + 0.5f - ccx, dy = py + 0.5f - ccy;
                 /* pixels beyond the circle center along an axis are inside the straight edge */
@@ -822,6 +880,7 @@ long long salivo_sys_frame_present(long long win) {
         if (wait > 0 && wait <= period) { struct timespec ts = { 0, (long)(wait * 1000) }; nanosleep(&ts, 0); }
     }
     g_lw.last_present_us = salivo_sys_time_us();
+    if (g_lx.mode == 3) { g_x.valid = 1; g_x.expose = 0; x_put(0); return 0; }
     for (int y = 0; y < g_lx.h; y++) {
         uint32_t* src = g_lx.bb + (size_t)y * g_lx.w;
         uint8_t* dst = g_lx.front + (size_t)y * g_lx.pitch;
@@ -1090,17 +1149,16 @@ long long salivo_sys_font_load(long long win, const char* src, long long size) {
         for (int i = 0; dirs[i] && !found; i++) found = lx_font_find(dirs[i], fam, path, &score, 0);
         if (!found) return GFX_NOT_FOUND;
     }
-    FILE* f = fopen(path, "rb");
-    if (!f) return GFX_NOT_FOUND;
-    fseek(f, 0, SEEK_END);
-    long n = ftell(f);
-    fseek(f, 0, SEEK_SET);
-    unsigned char* data = n > 0 ? (unsigned char*)malloc((size_t)n) : 0;
-    if (!data || fread(data, 1, (size_t)n, f) != (size_t)n) { fclose(f); free(data); return GFX_BAD_ASSET; }
-    fclose(f);
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return GFX_NOT_FOUND;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 12) { close(fd); return GFX_BAD_ASSET; }
+    size_t bytes = (size_t)st.st_size;
+    unsigned char* data = (unsigned char*)mmap(0, bytes, PROT_READ, MAP_PRIVATE, fd, 0);
+    close(fd);
+    if (data == MAP_FAILED) return SYS_OS;
     LxFont* font = (LxFont*)calloc(1, sizeof(LxFont));
-    if (!font) { free(data); return SYS_OS; }
-    font->data = data;
+    if (!font) { munmap(data, bytes); return SYS_OS; }
+    font->data = data; font->bytes = bytes;
     if (!stbtt_InitFont(&font->info, data, stbtt_GetFontOffsetForIndex(data, 0))) { lx_font_free(font); return GFX_BAD_ASSET; }
     font->scale = stbtt_ScaleForMappingEmToPixels(&font->info, (float)size);
     int asc, desc, gap;
@@ -1166,6 +1224,7 @@ static int lx_text(LxFont* f, const char* text, int x, int y, uint32_t rgba, int
     int a = (int)(rgba & 255);
     while (*s) {
         int cp = lx_utf8(&s);
+        if (cp == '\r' && *s == '\n') continue;
         if (cp == '\n') {
             if ((int)ceilf(pen) > widest) widest = (int)ceilf(pen);
             pen = 0; prev = 0; nlines++;

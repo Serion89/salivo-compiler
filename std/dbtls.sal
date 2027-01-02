@@ -1,0 +1,108 @@
+module salivo.std.dbtls;
+// SPDX-License-Identifier: Apache-2.0
+
+// Salivo Standard Library: TLS for the databases of salivo.std.db and salivo.std.mongo. Call dbEnableTls() once at the start of the
+// program; after that the URL says whether a connection is encrypted:
+//   postgres://user:pass@host/db?sslmode=require      mysql://user:pass@host/db?sslmode=require      mongodb://host/?tls=true
+// Certificate, dates and host name are always checked (sslmode=require, verify-ca and verify-full mean the same here). sslrootcert=FILE
+// (MongoDB: tlsCAFile=FILE) names the certificates to trust instead of the system's. Only sslmode=unsafe-skip-verify (MongoDB:
+// tlsInsecure=true) checks nothing. A URL without these options is not encrypted. See docs/STD_TLS.md.
+
+><salivo.std.core::{Result};
+><salivo.std.tls::{TlsConfig, TlsError, tlsClientConfig, tlsCheck, tlsTrustFile, tlsUnsafeSkipVerification, tlsFailure, tlsStateNew, tlsStateFree, tlsStateText, tlsShake, tlsCheckNow, tlsReadLoop, tlsWriteLoop};
+
+// The state of a connection is the one of salivo.std.tls: +32 engine, +40 the driver's connection, +80 receive(connection, p, n),
+// +88 send(connection, p, n), +96 where the driver keeps its reason (C text), +104 how long that may be. One thread uses it at a time
+
+/// From now on a database URL may ask for TLS. Without this call such a URL is an error that says so
+pub func dbEnableTls() { salivo_db_tls_hook(fnaddr_dbTlsStart()); }
+
+/// A C text at p, whatever happens to that memory later
+func dbTlsText(p: int) -> string {
+    let mut n = 0;
+    while (p != 0 && rtmemreadbyte(p, n) != 0) { n = n + 1; }
+    if (n == 0) { return ""; }
+    return rtbufstr(p, n);
+}
+
+/// Writes the reason where the driver looks for it, cut to cap bytes with the 0
+func dbTlsSay(p: int, cap: int, text: string) {
+    let mut n = len(text);
+    if (n > cap - 1) { n = cap - 1; }
+    rtmemcopy(rtstrtoptr(text), p, n);
+    rtmemwritebyte(p, n, 0);
+}
+
+func dbTlsRead(t: int, buf: int, cap: int) -> int {
+    let r = tlsReadLoop(t, buf, cap);
+    if (r == 0 - 205) { dbTlsSay(rtmemreadi64(t, 96), rtmemreadi64(t, 104), "connection lost"); }
+    else if (r <= 0 - 200) { dbTlsSay(rtmemreadi64(t, 96), rtmemreadi64(t, 104), "connection lost: " + tlsStateText(t)); }
+    return r;
+}
+func dbTlsWrite(t: int, p1: int, n1: int, p2: int, n2: int) -> int {
+    let r = tlsWriteLoop(t, p1, n1, p2, n2);
+    if (r <= 0 - 200) { dbTlsSay(rtmemreadi64(t, 96), rtmemreadi64(t, 104), "connection lost: " + tlsStateText(t)); }
+    return r;
+}
+func dbTlsRawRead(t: int, p: int, n: int) -> int { return rtcallptr3(rtmemreadi64(t, 80), rtmemreadi64(t, 40), p, n); }
+func dbTlsRawWrite(t: int, p: int, n: int) -> int {
+    let mut at = 0;
+    while (at < n) {
+        let r = rtcallptr3(rtmemreadi64(t, 88), rtmemreadi64(t, 40), p + at, n - at);
+        if (r <= 0) { return 0 - 3; }
+        at = at + r;
+    }
+    return n;
+}
+/// The goodbye before a close; the driver limits how long it may take
+func dbTlsRawLast(t: int, p: int, n: int) -> int {
+    if (n > 0) { return dbTlsRawWrite(t, p, n); }
+    return 0;
+}
+func dbTlsGate(t: int, which: int, op: int) -> int { return 1; }
+func dbTlsCheck(t: int) -> int { return tlsCheckNow(t); }
+
+/// The driver calls this on a connected socket. b: +0 connection, +8 receive, +16 send, +24 host (C text), +32 1 for no check, +40 file
+/// with the trusted certificates (C text, empty for the system's), +48 milliseconds that are left, +56 where the reason goes, +64 its
+/// size. Gives the state, or 0
+func dbTlsStart(b: int) -> int {
+    let why = rtmemreadi64(b, 56);
+    let cap = rtmemreadi64(b, 64);
+    rtmemwritebyte(why, 0, 0);
+    let cfg = tlsClientConfig();
+    let root = dbTlsText(rtmemreadi64(b, 40));
+    if (root != "") {
+        let r = tlsTrustFile(cfg, root);
+        if (!r.is_ok) { dbTlsSay(why, cap, "the trusted certificates cannot be used: " + r.error.message); return 0; }
+    }
+    if (rtmemreadi64(b, 32) != 0) { let _ = tlsUnsafeSkipVerification(cfg); }
+    let ready = tlsCheck(cfg);
+    if (!ready.is_ok) { dbTlsSay(why, cap, ready.error.message); return 0; }
+    let t = tlsStateNew(cfg, dbTlsText(rtmemreadi64(b, 24)), "");
+    if (t < 0) { dbTlsSay(why, cap, tlsFailure(t, cfg.address, 0).message); return 0; }
+    rtmemwritei64(t, 0, fnaddr_dbTlsRead());
+    rtmemwritei64(t, 8, fnaddr_dbTlsWrite());
+    rtmemwritei64(t, 40, rtmemreadi64(b, 0));
+    rtmemwritei64(t, 48, fnaddr_dbTlsRawRead());
+    rtmemwritei64(t, 56, fnaddr_dbTlsRawWrite());
+    rtmemwritei64(t, 64, fnaddr_dbTlsGate());
+    rtmemwritei64(t, 72, fnaddr_dbTlsRawLast());
+    rtmemwritei64(t, 80, rtmemreadi64(b, 8));
+    rtmemwritei64(t, 88, rtmemreadi64(b, 16));
+    rtmemwritei64(t, 96, why);
+    rtmemwritei64(t, 104, cap);
+    rtmemwritei64(t, 256, fnaddr_dbTlsCheck());
+    rtmemwritei64(t, 264, rtclocknanos() + rtmemreadi64(b, 48) * 1000000);
+    let r = tlsShake(t);
+    if (r == 0) { return t; }
+    if (r == 0 - 4) { dbTlsSay(why, cap, "timed out"); }
+    else if (r <= 0 - 200) {
+        let mut text = tlsStateText(t);
+        if (r >= 0 - 203) {
+            text = text + ". Every check is on with sslmode=require; sslrootcert=FILE in the URL (MongoDB: tlsCAFile) names a certificate authority of your own";
+        }
+        dbTlsSay(why, cap, text);
+    }
+    tlsStateFree(t);
+    return 0;
+}

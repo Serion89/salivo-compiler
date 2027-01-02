@@ -113,6 +113,9 @@ func main() -> int {
 
 ### Law 6: Clean Dot Namespacing for Libraries
 - Standard library modules use clean dot notation (`salivo.std.collections`, `salivo.std.math`, `salivo.std.fs`).
+- **Errors in new std code (since 1.3.36):** a function that can fail gives a `Result`. Its error is `Error` of `salivo.std.error`, or a struct of the module with a `kind` (an enum) and a `message`, with an `impl ToError`. Never -1, `""` or `false`.
+- An error enum that has been released gets no new value: an old `match` over it must stay complete. Use `Other` with a message.
+- A function that gives a `Result` beside an older one without it has the same name with `Try` at the end (`copyFile`, `copyFileTry`).
 
 ### Law 7: Automatic Terminal Flushing
 - All interactive console output (`out`, `outln`) guarantees `stdout` flushing before terminal input (`in()`).

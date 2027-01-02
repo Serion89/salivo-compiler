@@ -32,7 +32,7 @@ func start(text: string, name: string) -> Result<int, string> {
 
 ## What is in this repository
 
-This is the Salivo compiler, version 1.3.35. Kiln ships in every installer: Windows x64, Linux x86-64 and arm64, and macOS Apple Silicon. The installers are in the [SDK repository](https://github.com/Serion89/Salivo).
+This is the Salivo compiler, version 1.3.36. Kiln ships in every installer: Windows x64, Linux x86-64 and arm64, and macOS Apple Silicon. The installers are in the [SDK repository](https://github.com/Serion89/Salivo).
 
 The production compiler (Stage 3) is written in Salivo and compiles itself; every change is checked by a bootstrap that must rebuild the compiler bit for bit. It has two backends: **LLVM**, and **Kiln**, our own code generator with our own PE, ELF and Mach-O linkers, which needs no LLVM at all. The command-line tools that ship (`sf`, `spm`, `salivofmt`, `salivolint`, `salivo-lsp`, `salivodoc`) are written in Salivo too, in `tools/`. The repository also holds their older Rust versions, which developers use to run the bootstrap and to compare results, the standard library (web, database, UI, desktop and game modules among them), the tests, the benchmarks and the VS Code extension.
 
@@ -85,17 +85,16 @@ Kiln checks its own output (`kiln_check.sal`, `lir_verify.sal`) and can write a 
 | macOS x86-64 (Intel) | yes | no |
 | wasm32 (`--target wasm32`) | yes (needs clang and `wasm-ld`) | no, planned |
 
-## What is new in 1.3.35
+## What is new in 1.3.36
 
-**This release fixes about 100 errors of 1.3.34 in the compiler, the standard library and the tools, three of them security faults. Please update.**
+**This release adds encryption: TLS and HTTPS for clients, servers and databases, and a set of cryptography modules. It also gives the standard library one error type.**
 
-- **Security:** parameters in PostgreSQL after `SET standard_conforming_strings = off`, a role with a line feed that passed `requireRole`, and packages that `spm` accepted without comparing them with the lock file.
-- **Memory:** several programs could read freed memory or free it twice. They are fixed, or refused with a message. Generic types with an `impl`, threads, global lists and `Box` no longer leak.
-- **Servers:** a panic in a web handler ends that request with status 500 and no longer the whole server. The database pool no longer locks up when many tasks wait for a connection. Changes to a struct inside another struct are no longer lost.
-- **A program that was wrong without a message may be refused now.** The message says what to change.
-- **Library:** `tryGet`, `upper`, `lower`, `parent`, `regex`, `csv`, channels, sockets and child processes give correct results in cases where they did not.
-- **Faster:** large functions compile many times faster, and pushing to a heap, queue or stack no longer copies it.
-- **New:** `compressAt` and `decompressAt`, `memTrim` and `memLean`.
+- **TLS and HTTPS:** `salivo.std.tls`, `salivo.std.tlsnet` and `httpsConnect` for clients on Windows, Linux and macOS; `useTls` and `tlsServer` for servers on Windows and Linux. The chain, the dates and the host name of a certificate are always checked.
+- **Databases:** encrypted connections to PostgreSQL, MySQL and MongoDB.
+- **Cryptography:** AES-GCM, ChaCha20-Poly1305, Argon2id, HKDF, PBKDF2, Ed25519, ECDSA, ECDH, X25519, key files and X.509 certificates. This code has not been reviewed by an outside expert.
+- **Errors:** `Error` of `salivo.std.error` says what failed, where and why. `?` converts other errors into it, and 27 functions such as `copyFileTry` and `dbQueryTry` give it.
+- **Windows:** `windowCreateLight`, a 2D window that needs little memory, and 2D windows on a Linux desktop.
+- **Fixed:** a change that a function made to a struct inside another struct was lost, options in a database URL became part of the database name, `symlink` on Windows reported links it had not made, and more.
 - All fixes: [CHANGELOG.md](CHANGELOG.md).
 
 ## Building from source
@@ -176,7 +175,7 @@ docs/                        design notes and stage specifications
 ## Maintainers
 
 - [Sahil Bhatt (@Serion89)](https://github.com/Serion89): creator and lead maintainer.
-- [@Ciel-441](https://github.com/Ciel-441): core maintainer of Salivo and Kiln (edge cases, bug finding and triage).
+- [@Ciel-441](https://github.com/Ciel-441): core maintainer of Salivo and Kiln.
 
 See [MAINTAINERS.md](MAINTAINERS.md).
 

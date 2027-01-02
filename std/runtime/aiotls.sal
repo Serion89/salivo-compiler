@@ -1,0 +1,88 @@
+module runtime.aiotls;
+// SPDX-License-Identifier: Apache-2.0
+
+// =============================================================================
+// Where TLS meets the sockets of the async runtime. std/tls.sal has the rest; the protocol is the system's (salivo_tls*.inc).
+//
+// A stream has one word for its TLS state (salivo_aio_os_tls_at, 0: none). What stands there begins with four function values:
+//   +0 read(state, buf, cap), +8 write(state, p1, n1, p2, n2), +16 free(state), +24 end(state, wait)
+// read and write get what salivo_aio_read and salivo_aio_write got and give what those give. free runs when the last user of the
+// socket is gone. end says to the other side that nothing follows; with wait 0 (a close) it must not wait for anything.
+// A program without TLS contains only the check for 0.
+//
+// A gate lets one task at a time through and parks the others: +0 taken, +8 waiters head, +16 tail, +24 lock (64)    (88 bytes)
+// =============================================================================
+
+pub func salivo_aio_gate_init(g: int) { salivo_aio_os_mx_init(g + 24); }
+
+/// 0, or an error code when the task was cancelled while it waited
+pub func salivo_aio_gate_enter(g: int) -> int {
+    salivo_aio_lock(g + 24);
+    if (rtmemreadi64(g, 0) == 0) {
+        rtmemwritei64(g, 0, 1);
+        salivo_aio_unlock(g + 24);
+        return 0;
+    }
+    let w = salivo_aio_frame(64);
+    salivo_aio_waiter_init(w);
+    salivo_aio_list_push(g + 8, g + 16, w);
+    salivo_aio_unlock(g + 24);
+    salivo_aio_wait(w, 3);
+    salivo_aio_lock(g + 24);
+    let got = atomicLoad(w + 16);
+    if (got == 0) { salivo_aio_list_unlink(g + 8, g + 16, w); }
+    salivo_aio_unlock(g + 24);
+    salivo_aio_frame_free(w, 64);
+    if (got == 0) { return salivo_aio_cancelled_here(); }
+    return 0;
+}
+
+/// 1 when nobody was inside
+pub func salivo_aio_gate_try(g: int) -> int {
+    salivo_aio_lock(g + 24);
+    let mut r = 0;
+    if (rtmemreadi64(g, 0) == 0) {
+        rtmemwritei64(g, 0, 1);
+        r = 1;
+    }
+    salivo_aio_unlock(g + 24);
+    return r;
+}
+
+/// The next one in the queue goes in, so nobody can pass it
+pub func salivo_aio_gate_leave(g: int) {
+    salivo_aio_lock(g + 24);
+    let w = salivo_aio_list_pop(g + 8, g + 16);
+    if (w != 0) { salivo_aio_waiter_fire(w); } else { rtmemwritei64(g, 0, 0); }
+    salivo_aio_unlock(g + 24);
+}
+
+/// The socket behind a stream's handle, held until salivo_aio_tls_done; 0 when it is none
+pub func salivo_aio_tls_take(h: int) -> int { return salivo_aio_lookup(h, 4); }
+pub func salivo_aio_tls_done(k: int) { salivo_aio_obj_unref(k); }
+pub func salivo_aio_tls_state(k: int) -> int { return rtmemreadi64(k, salivo_aio_os_tls_at()); }
+pub func salivo_aio_tls_attach(k: int, state: int) { atomicStore(k + salivo_aio_os_tls_at(), state); }
+
+/// A deadline for everything on the stream h until salivo_aio_tls_relax: when it passes, the stream is closed.
+/// Frame: a timer (48 bytes), +48 the handle, +56 whether it passed, +64 whether it is armed, +72 the runtime
+func salivo_aio_tls_late(f: int) -> int {
+    atomicStore(f + 56, 1);
+    salivo_aio_close(rtmemreadi64(f, 48));
+    return 0;
+}
+pub func salivo_aio_tls_deadline(k: int, h: int, ms: int) -> int {
+    let f = salivo_aio_frame(80);
+    let rt = rtmemreadi64(k, 16);
+    rtmemwritei64(f, 48, h);
+    rtmemwritei64(f, 56, 0);
+    rtmemwritei64(f, 72, rt);
+    rtmemwritei64(f, 64, salivo_aio_timer_arm_ex(rt, f, 0, ms, fnaddr_salivo_aio_tls_late()));
+    return f;
+}
+/// 1 when the deadline passed
+pub func salivo_aio_tls_relax(f: int) -> int {
+    if (rtmemreadi64(f, 64) != 0) { salivo_aio_timer_disarm(rtmemreadi64(f, 72), f); }
+    let late = atomicLoad(f + 56);
+    salivo_aio_frame_free(f, 80);
+    return late;
+}

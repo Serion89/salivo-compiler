@@ -11,9 +11,11 @@ module salivo.std.web;
 // Design, guarantees and limits: docs/STAGE_36_3_WEB.md.
 
 ><salivo.std.core::{Result, ok, err, Drop};
+><salivo.std.error::{Error, ErrorKind, ToError, errorNew};
 ><salivo.std.collections::{Vec, vecNew, push, get, set, veclen};
 ><salivo.std.text::{joinParts, sliceUnchecked};
 ><salivo.std.runtime::{TcpListener, TcpStream, tcpListen, listenerPort, tcpAccept, listenerClose, tcpClose, tcpShutdown, sleep, nowMicros};
+><salivo.std.tls::{TlsConfig, tlsCheck, tlsServer, tlsRole, tlsAlpnDefault, tlsHold, tlsLetGo};
 ><salivo.std.http::{
     HttpStream, HttpConn, httpServer, nextRequest, setLimit, goaway, httpClose, freeStream, resetStream,
     addHeader, respond, writeText, finish, protoAuto, connProtocol, limitRequestLine, limitHeaderCount,
@@ -49,6 +51,47 @@ pub enum JwtError {
     IssuedInFuture,
     MissingClaim,
     InvalidClaim,
+}
+
+/// The error as the one type of salivo.std.error
+impl ToError for WebError {
+    func toError(self) -> Error {
+        return match (self) {
+            WebError::InvalidConfig => errorNew(ErrorKind::InvalidInput, "web", "InvalidConfig", ""),
+            WebError::InvalidArgument => errorNew(ErrorKind::InvalidInput, "web", "InvalidArgument", ""),
+            WebError::InvalidRoute => errorNew(ErrorKind::InvalidInput, "web", "InvalidRoute", ""),
+            WebError::DuplicateRoute => errorNew(ErrorKind::AlreadyExists, "web", "DuplicateRoute", ""),
+            WebError::InvalidHeader => errorNew(ErrorKind::InvalidInput, "web", "InvalidHeader", ""),
+            WebError::AlreadyResponded => errorNew(ErrorKind::Closed, "web", "AlreadyResponded", ""),
+            WebError::BodyTooLarge => errorNew(ErrorKind::Full, "web", "BodyTooLarge", ""),
+            WebError::BadRequest => errorNew(ErrorKind::InvalidData, "web", "BadRequest", ""),
+            WebError::Transport => errorNew(ErrorKind::Unreachable, "web", "Transport", ""),
+            WebError::Listen => errorNew(ErrorKind::Other, "web", "Listen", ""),
+        };
+    }
+}
+
+/// The error as the one type of salivo.std.error
+impl ToError for JwtError {
+    func toError(self) -> Error {
+        return match (self) {
+            JwtError::Config => errorNew(ErrorKind::InvalidInput, "jwt", "Config", ""),
+            JwtError::Malformed => errorNew(ErrorKind::InvalidData, "jwt", "Malformed", ""),
+            JwtError::BadEncoding => errorNew(ErrorKind::InvalidData, "jwt", "BadEncoding", ""),
+            JwtError::UnsupportedAlgorithm => errorNew(ErrorKind::Unsupported, "jwt", "UnsupportedAlgorithm", ""),
+            JwtError::UnsupportedHeader => errorNew(ErrorKind::Unsupported, "jwt", "UnsupportedHeader", ""),
+            JwtError::UnknownKey => errorNew(ErrorKind::Untrusted, "jwt", "UnknownKey", ""),
+            JwtError::KeyMismatch => errorNew(ErrorKind::Untrusted, "jwt", "KeyMismatch", ""),
+            JwtError::BadSignature => errorNew(ErrorKind::Untrusted, "jwt", "BadSignature", ""),
+            JwtError::Expired => errorNew(ErrorKind::Untrusted, "jwt", "Expired", ""),
+            JwtError::NotYetValid => errorNew(ErrorKind::Untrusted, "jwt", "NotYetValid", ""),
+            JwtError::IssuerMismatch => errorNew(ErrorKind::Untrusted, "jwt", "IssuerMismatch", ""),
+            JwtError::AudienceMismatch => errorNew(ErrorKind::Untrusted, "jwt", "AudienceMismatch", ""),
+            JwtError::IssuedInFuture => errorNew(ErrorKind::Untrusted, "jwt", "IssuedInFuture", ""),
+            JwtError::MissingClaim => errorNew(ErrorKind::Untrusted, "jwt", "MissingClaim", ""),
+            JwtError::InvalidClaim => errorNew(ErrorKind::Untrusted, "jwt", "InvalidClaim", ""),
+        };
+    }
 }
 
 pub struct Route {
@@ -150,6 +193,9 @@ pub struct WebServer {
     bool hstsPreload;
     // gzip text/JSON bodies of at least this many bytes (0 = off)
     int gzipMin;
+    // HTTPS: the address of webTlsStep (0: HTTP; a program that never calls useTls contains no TLS) and the settings, guarded by lock
+    int tlsFn;
+    int tlsCfg;
     // runtime state
     int listener;
     int port;
@@ -186,7 +232,27 @@ pub struct WebServer {
 /// One server is shared by every connection and request (ConnState.srv, WebCtx.srv). A struct with a Drop
 /// impl is a resource: storing it in another struct shares it, while other structs are copied in.
 impl Drop for WebServer {
-    func drop(self) { }
+    func drop(self) {
+        // the settings of useTls, on Windows with the key in the store of the user
+        if (self.tlsFn != 0 && self.tlsCfg != 0) { let _ = rtcallptr3(self.tlsFn, 3, 0, self.tlsCfg); }
+        // a lock or a counter is a place in a table, which its owner gives back
+        let _ = rtmutexdestroy(self.rlLock);
+        let _ = rtmutexdestroy(self.lock);
+        let _ = rtatomicdestroy(self.draining);
+        let _ = rtatomicdestroy(self.idCounter);
+        let _ = rtatomicdestroy(self.mRequests);
+        let _ = rtatomicdestroy(self.mActive);
+        let _ = rtatomicdestroy(self.m2xx);
+        let _ = rtatomicdestroy(self.m3xx);
+        let _ = rtatomicdestroy(self.m4xx);
+        let _ = rtatomicdestroy(self.m5xx);
+        let _ = rtatomicdestroy(self.mRateLimited);
+        let _ = rtatomicdestroy(self.mAuthFailures);
+        let _ = rtatomicdestroy(self.mLatencyTotal);
+        let _ = rtatomicdestroy(self.mLatencyMax);
+        let _ = rtatomicdestroy(self.mTimeouts);
+        let _ = rtatomicdestroy(self.mConnections);
+    }
 }
 
 /// Request-local state. One per request; never shared between requests.
@@ -1091,7 +1157,7 @@ pub func webServer() -> WebServer {
         rlHash: vecNew<int>(), rlStart: vecNew<int>(), rlCount: vecNew<int>(),
         jwt: jwtVerifier(), authEnabled: false,
         secNosniff: true, secFrame: "DENY", secReferrer: "no-referrer", secCsp: "", hstsMaxAge: 0,
-        hstsSubdomains: false, hstsPreload: false, gzipMin: 0,
+        hstsSubdomains: false, hstsPreload: false, gzipMin: 0, tlsFn: 0, tlsCfg: 0,
         listener: 0, port: 0, lock: rtmutexcreate(), draining: rtatomicintcreate(0), connSocks: vecNew<int>(),
         connHandles: vecNew<int>(), connBusy: vecNew<int>(), connFree: vecNew<int>(), connFreeN: 0, accepted: vecNew<int>(), acceptedN: 0, tasks: vecNew<int>(), taskCursor: 0,
         idPrefix: slice(rtcryptosha256str(str(nowMicros()) + ":" + str(rtrandomint())), 0, 12),
@@ -2575,6 +2641,46 @@ func serveConn(srv: WebServer) -> int {
     return r;
 }
 
+/// HTTPS instead of HTTP, with settings of tlsServerConfig. HTTP/2 or HTTP/1.1, whichever the client prefers, unless tlsAlpn was called on
+/// cfg. Also on a server that runs already, for a new certificate: connections from then on use the new settings, the others go on
+pub func useTls(srv: WebServer, cfg: TlsConfig) -> Result<int, WebError> {
+    let ready = tlsCheck(cfg);
+    if (!ready.is_ok) { return configFail(srv, "TLS: " + ready.error.message); }
+    let role = tlsRole(cfg, true);
+    if (!role.is_ok) { return configFail(srv, "TLS: " + role.error.message); }
+    let names = tlsAlpnDefault(cfg, push<string>(push<string>(vecNew<string>(), "h2"), "http/1.1"));
+    if (!names.is_ok) { return configFail(srv, "TLS: " + names.error.message); }
+    tlsHold(cfg.address);
+    rtmutexlock(srv.lock);
+    let old = srv.tlsCfg;
+    srv.tlsCfg = cfg.address;
+    srv.tlsFn = fnaddr_webTlsStep();
+    rtmutexunlock(srv.lock);
+    if (old != 0) { tlsLetGo(old); }
+    return ok<int, WebError>(0);
+}
+
+/// what 1: one more owner of the settings at cfg; 2: the handshake on a socket, and one owner less; 3: one owner less.
+/// 0, or 1 with the socket closed
+func webTlsStep(what: int, sock: int, cfg: int) -> int {
+    if (what == 1) { tlsHold(cfg); return 0; }
+    if (what == 3) { tlsLetGo(cfg); return 0; }
+    let mine = TlsConfig { address: cfg };
+    let r = tlsServer(TcpStream { handle: sock }, mine);
+    if (r.is_ok) { return 0; }
+    return 1;
+}
+
+/// Starts TLS on an accepted socket where the server has it
+func secured(srv: WebServer, sock: int) -> bool {
+    if (srv.tlsFn == 0) { return true; }
+    rtmutexlock(srv.lock);
+    let cfg = srv.tlsCfg;
+    let h = rtcallptr3(srv.tlsFn, 1, 0, cfg);
+    rtmutexunlock(srv.lock);
+    return rtcallptr3(srv.tlsFn, 2, sock, cfg) == 0;
+}
+
 /// The socket of one accepted connection no task serves yet
 func takeAccepted(srv: WebServer) -> int {
     rtmutexlock(srv.lock);
@@ -2587,6 +2693,8 @@ func takeAccepted(srv: WebServer) -> int {
 
 func serveConnIn(cs: ConnState, heap: int) -> int {
     let mut srv = cs.srv;
+    if (!secured(srv, cs.sock)) { return 0; }
+    if (srv.tlsFn != 0 && webAtomicLoad(srv.draining) == 1) { let x = rtaioclose(cs.sock); return 0; }
     let conn = rtaiohttpserver(cs.sock, protoAuto());
     if (conn < 0) {
         let x = rtaioclose(cs.sock);

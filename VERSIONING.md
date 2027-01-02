@@ -60,3 +60,13 @@ To allow the language to evolve without breaking existing codebases, Salivo impl
 - **Per-Package Opt-in**: Each package specifies its edition in `salivo.toml` (`edition = "2026"`).
 - **Compiler Interoperability**: The compiler (`sf`) can compile and link modules written in different editions into the same binary executable.
 - **Deprecations**: Features deprecated in Edition $N$ are removed in Edition $N+1$, but existing Edition $N$ code continues to compile indefinitely on newer compiler toolchains.
+
+---
+
+## 4. The Standard Library: What Stays and How Something Goes
+
+- **Within 1.x nothing public is removed or renamed, and nothing changes its meaning.** Public is every `pub` function, type, enum value and constant in `std/`, except in `std/runtime/`. An enum gets no new value, because an old `match` over it must stay complete. A wrong result is a defect, not a promise, and is fixed.
+- **A function that has a better successor is marked**, with a comment line right above it: `/// Deprecated since 1.4: use pathJoin`. It names the version and the successor. The function goes on working.
+- **It is removed at the earliest in 2.0**, and not before it was marked for a full minor version. The changelog lists it twice: when it is marked and when it goes.
+- **Old spellings** (`pathjoin` beside `pathJoin`) are kept as they are. New functions get one spelling only.
+- **Limits of a system** may shrink in any version: what gave `Unsupported` may work in the next one.

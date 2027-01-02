@@ -268,6 +268,7 @@ typedef struct HEx {
     int32_t in_table, queued, reset, reset_code, local_end, remote_end;
     SaWaiter* w; /* the owning task, waiting for head/data/window */
     struct HEx* aq_next;
+    int32_t tls;
 } HEx;
 
 typedef struct {
@@ -329,6 +330,7 @@ typedef struct HConn {
     unsigned char *cq, *cq2, *wb, *wb2;
     uint32_t cqn, wbcap, wb2cap;
     char* authority; /* client: default Host / :authority */
+    int32_t tls;     /* https */
 } HConn;
 
 static void h_chunks_free(HEx* e) {
@@ -367,6 +369,7 @@ static HEx* h_ex_new(HConn* c, int refs) {
     e->conn_h = c->self;
     e->proto = c->proto;
     e->client = c->client;
+    e->tls = c->tls;
     e->f = e->fin;
     e->fcap = H_FIN;
     e->clen = -1;
@@ -2489,7 +2492,7 @@ static int64_t h2_encode(HConn* c, HEx* e, int64_t status, int64_t len, uint32_t
         o += hp_enc_field(p + o, (const unsigned char*)":authority", 10, (const unsigned char*)t, tl);
     } else if (e->client) {
         o += hp_enc_field(p + o, (const unsigned char*)":method", 7, (const unsigned char*)e->mout, (uint32_t)strlen(e->mout));
-        o += hp_enc_field(p + o, (const unsigned char*)":scheme", 7, (const unsigned char*)"http", 4);
+        o += hp_enc_field(p + o, (const unsigned char*)":scheme", 7, (const unsigned char*)"https", c->tls ? 5 : 4);
         if (authority) o += hp_enc_field(p + o, (const unsigned char*)":authority", 10, authority, alen);
         o += hp_enc_field(p + o, (const unsigned char*)":path", 5, (const unsigned char*)e->tout, (uint32_t)strlen(e->tout));
     } else {
@@ -2748,6 +2751,11 @@ static int64_t h_conn_new(int64_t sock, int64_t proto, int client) {
     SaObj* so = sa_lookup(sock, OT_TCP_STREAM);
     if (!so) return SA_EHANDLE;
     SaRuntime* rt = so->rt;
+#ifdef _WIN32
+    int tls = 0; /* the C runtime of Windows is not part of Stage 3 programs, and only those have TLS */
+#else
+    int tls = ((SaSock*)so)->tls != NULL;
+#endif
     sa_obj_unref(so);
     if (HST(HS_CONNS, 1) > A_LOAD(&g_hmax_conns)) {
         HST(HS_CONNS, -1);
@@ -2764,6 +2772,7 @@ static int64_t h_conn_new(int64_t sock, int64_t proto, int client) {
     for (int i = 0; i < HL_COUNT; i++) c->lim[i] = A_LOAD(&g_hlim[i]);
     c->proto = (int32_t)proto;
     c->client = client;
+    c->tls = tls;
     int64_t h = sa_tab_insert(rt, &c->obj);
     if (!h) {
         sa_obj_unref(&c->obj); /* sock is still 0: the caller keeps the stream */
@@ -3104,7 +3113,7 @@ char* salivo_aio_http_text_str(int64_t ex, int64_t key) {
             p = e->hbase + f->voff;
             n = f->vlen;
         }
-    } else if (key == 5) lit = "http";
+    } else if (key == 5) lit = e->tls ? "https" : "http";
     if (key == 7) lit = e->version == 20 ? "HTTP/2" : e->version == 10 ? "HTTP/1.0" : "HTTP/1.1";
     if ((key == 2 || key == 3) && p && e->tform == 1) { /* absolute-form: drop scheme://authority */
         const unsigned char* s = (const unsigned char*)memchr(p, ':', n) + 3;

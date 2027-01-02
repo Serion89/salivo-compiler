@@ -385,6 +385,8 @@ static void win_free(GfxWin* w) {
 }
 
 long long salivo_sys_win_create(const char* title, long long width, long long height) {
+    /* 1048576 + w asks for a light window of width w (windowCreateLight); this C copy has OpenGL windows only and gives one */
+    if ((width >> 20) == 1) width -= 1048576;
     if (!gfx_thread_ok()) return GFX_WRONG_THREAD;
     if (!title || strlen(title) > 4096 || width < 1 || height < 1 || width > 16384 || height > 16384) return SYS_INVALID_ARG;
     dpi_aware();

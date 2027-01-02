@@ -1,0 +1,163 @@
+module main;
+
+// Server and client of TLS in one program: std.tls, std.tlsnet and std.web, with and without a certificate of the client. Needs no
+// network. The leak audit runs this too; clients that are not ours are in tests/tls/server.py. Ends with "OK tls_server".
+
+><salivo.std.core::{Result, assert, assertStrEq, outln};
+><salivo.std.collections::{veclen};
+><salivo.std.runtime::{TcpStream, bufferNew, bufferText, bufferFree, runtimeCreate, runtimeStart, runtimeRun, runtimeShutdown, runtimeJoin, runtimeDestroy, tcpListen, tcpAccept, tcpConnect, tcpRead, tcpWriteText, tcpClose, listenerPort, listenerClose, spawn, awaitTask, release};
+><salivo.std.http::{HttpConn, httpsConnect, request, sendRequest, finish, awaitResponse, status, readAll, freeStream, httpClose};
+><salivo.std.tls::{TlsConfig, TlsError, TlsErrorKind, tlsServerConfig, tlsClientConfig, tlsTrustPem, tlsRequireClientCert, tlsClientCert, tlsServer, tlsConnect, tlsShutdown, tlsInfo, tlsErrorName, tlsHandshakeTimeout};
+><salivo.std.web::{WebCtx, webServer, useTls, route, listen, shutdown, sendText};
+
+// a certificate for localhost that is its own authority, good for 100 years; the key is no secret
+func cert() -> string {
+    return "-----BEGIN CERTIFICATE-----\n" +
+        "MIIBwTCCAWagAwIBAgIUXXy6meJvNucTA0WIeH1RkytrhlUwCgYIKoZIzj0EAwIw\n" +
+        "FjEUMBIGA1UEAwwLU2FsaXZvIHRlc3QwIBcNMjcwMTAyMTAzOTQxWhgPMjEyNjEy\n" +
+        "MDkxMDM5NDFaMBYxFDASBgNVBAMMC1NhbGl2byB0ZXN0MFkwEwYHKoZIzj0CAQYI\n" +
+        "KoZIzj0DAQcDQgAE0FB971j767eZQy2ZTkocGY4K2MRAwhvX7SIFpVYqeyBdGPOt\n" +
+        "1OS1qR2O7TaO5fclEOYc/tIf1SDjXmg7fT3YnqOBjzCBjDAdBgNVHQ4EFgQUjuW6\n" +
+        "Pn5XMhH4hGCjhwU0aZGjfLAwHwYDVR0jBBgwFoAUjuW6Pn5XMhH4hGCjhwU0aZGj\n" +
+        "fLAwGgYDVR0RBBMwEYIJbG9jYWxob3N0hwR/AAABMB0GA1UdJQQWMBQGCCsGAQUF\n" +
+        "BwMBBggrBgEFBQcDAjAPBgNVHRMBAf8EBTADAQH/MAoGCCqGSM49BAMCA0kAMEYC\n" +
+        "IQC6gvearEf4yGb3rnb6KcHVq/mxuZ1yxhADBKblVuqWqQIhAOyu1nlm6MWVlQt3\n" +
+        "SLqexc3qRcL/FG5lVg9tt7ZmiyXR\n" +
+        "-----END CERTIFICATE-----\n";
+}
+func key() -> string {
+    return "-----BEGIN PRIVATE KEY-----\n" +
+        "MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgd2k//r4Yh4ZbuycD\n" +
+        "+tjBRfoh18nl2CsE1cNHZLxgyomhRANCAATQUH3vWPvrt5lDLZlOShwZjgrYxEDC\n" +
+        "G9ftIgWlVip7IF0Y863U5LWpHY7tNo7l9yUQ5hz+0h/VIONeaDt9Pdie\n" +
+        "-----END PRIVATE KEY-----\n";
+}
+
+let mut mutual: bool = false;
+let mut refusals: int = 0;
+
+func serverSettings() -> TlsConfig {
+    let c = tlsServerConfig(cert(), key()).value;
+    if (mutual) { assert(tlsRequireClientCert(c, cert()).is_ok, "the authority of the clients"); }
+    return c;
+}
+func clientSettings() -> TlsConfig {
+    let c = tlsClientConfig();
+    assert(tlsTrustPem(c, cert()).is_ok, "trust");
+    return c;
+}
+
+/// Answers each client with what it sent
+func serveOne(sock: int) -> int {
+    let r = tlsServer(TcpStream { handle: sock }, serverSettings());
+    if (!r.is_ok) { refusals = refusals + 1; return 0; }
+    let b = bufferNew(1000).value;
+    let n = tcpRead(r.value, b, 1000);
+    if (n.is_ok) {
+        let info = tlsInfo(r.value).value;
+        let _ = tcpWriteText(r.value, bufferText(b, n.value) + "/" + str(veclen<int>(info.peerCertificate) > 100));
+    } else { refusals = refusals + 1; }
+    let _ = bufferFree(b);
+    let _ = tlsShutdown(r.value);
+    let _ = tcpClose(r.value);
+    return 0;
+}
+
+func exchange(port: int, cfg: TlsConfig, text: string) -> string {
+    let s = tlsConnect("localhost", port, cfg);
+    if (!s.is_ok) { return tlsErrorName(s.error.kind); }
+    let _ = tcpWriteText(s.value, text);
+    let b = bufferNew(1000).value;
+    let n = tcpRead(s.value, b, 1000);
+    let mut got = "nothing";
+    if (n.is_ok) { got = bufferText(b, n.value); }
+    let _ = bufferFree(b);
+    let _ = tcpClose(s.value);
+    return got;
+}
+
+func pairs(rounds: int) {
+    let l = tcpListen("127.0.0.1", 0, 64).value;
+    let port = listenerPort(l);
+    for (let mut i = 0; i < rounds; i = i + 1) {
+        mutual = i % 2 == 1;
+        let c = clientSettings();
+        if (mutual) { assert(tlsClientCert(c, cert(), key()).is_ok, "the certificate of the client"); }
+        let t = spawn(oneClient, port).value;
+        let a = tcpAccept(l).value;
+        let _ = serveOne(a.handle);
+        let _ = awaitTask(t);
+        let _ = release(t);
+    }
+    // a client without a certificate where one is needed
+    mutual = true;
+    let before = refusals;
+    let t = spawn(bareClient, port).value;
+    let _ = serveOne(tcpAccept(l).value.handle);
+    let _ = awaitTask(t);
+    let _ = release(t);
+    assert(refusals == before + 1, "refused without a certificate");
+    mutual = false;
+    let _ = listenerClose(l);
+}
+func oneClient(port: int) -> int {
+    let c = clientSettings();
+    let mut want = "hello/false";
+    if (mutual) { let _ = tlsClientCert(c, cert(), key()); want = "hello/true"; }
+    assertStrEq(exchange(port, c, "hello"), want, "the answer");
+    return 0;
+}
+func bareClient(port: int) -> int {
+    assert(find(exchange(port, clientSettings(), "hello"), "hello") < 0, "no answer without a certificate");
+    return 0;
+}
+
+func hPage(ctx: WebCtx) -> int { return sendText(ctx, 200, "page"); }
+func pages() {
+    let srv = webServer();
+    assert(!useTls(srv, tlsClientConfig()).is_ok, "settings of a client");
+    let good = webServer();
+    assert(useTls(good, tlsServerConfig(cert(), key()).value).is_ok, "HTTPS");
+    assert(useTls(good, tlsServerConfig(cert(), key()).value).is_ok, "a new certificate");
+    let _ = route(good, "GET", "/", hPage);
+    let port = listen(good, "127.0.0.1", 0).value;
+    for (let mut i = 0; i < 3; i = i + 1) {
+        let c = httpsConnect("localhost", port, clientSettings());
+        assert(c.is_ok, "connected");
+        let s = request(c.value, "GET", "/").value;
+        let _ = sendRequest(s, 0);
+        let _ = finish(s);
+        let _ = awaitResponse(s);
+        assert(status(s) == 200, "200");
+        let b = bufferNew(100).value;
+        assertStrEq(bufferText(b, readAll(s, b).value), "page", "the page");
+        let _ = bufferFree(b);
+        let _ = freeStream(s);
+        let _ = httpClose(c.value);
+    }
+    let _ = shutdown(good);
+}
+
+func all(x: int) -> int {
+    pairs(6);
+    pages();
+    return 0;
+}
+
+func main() -> int {
+    let c = tlsServerConfig(cert(), key());
+    if (!c.is_ok) {
+        // macOS has no server, a system without OpenSSL 3 no TLS
+        assert(c.error.kind == TlsErrorKind::Unsupported || c.error.kind == TlsErrorKind::Unavailable, c.error.message);
+        outln("OK tls_server");
+        return 0;
+    }
+    let rt = runtimeCreate(2).value;
+    let _ = runtimeStart(rt);
+    assert(runtimeRun(rt, all, 0).is_ok, "the task");
+    let _ = runtimeShutdown(rt);
+    let _ = runtimeJoin(rt, 5000);
+    let _ = runtimeDestroy(rt);
+    outln("OK tls_server");
+    return 0;
+}

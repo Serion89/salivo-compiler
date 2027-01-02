@@ -53,6 +53,34 @@ def section(title, body):
     return "%s\n%s\n%s\n\n%s\n\n" % (RULE, title, RULE, body)
 
 
+def first_comment(name, start):
+    """The comment of a vendored C file that begins with `start`, without its stars"""
+    text = read(os.path.join(ROOT, "crates", "salivo_backend", "src", name))
+    at = text.index(start)
+    lines = text[at + 2:text.index("*/", at)].splitlines()
+    return "\n".join(l.strip().lstrip("*").strip() for l in lines).strip()
+
+
+def vendored():
+    """The cryptography in C (scripts/vendor_crypto/gen.py)"""
+    return [
+        section(
+            "HACL* (MIT), in programs that use salivo.std.cipher, kdf, keys, pem, digest",
+            "https://github.com/hacl-star/hacl-star: crates/salivo_backend/src/salivo_hacl.inc\n\n"
+            + first_comment("salivo_hacl.inc", "/* MIT License")),
+        section(
+            "Argon2 reference implementation (CC0 1.0), in programs that use salivo.std.kdf",
+            "https://github.com/P-H-C/phc-winner-argon2: crates/salivo_backend/src/salivo_argon2.inc\n"
+            "Copyright 2015 Daniel Dinu, Dmitry Khovratovich, Jean-Philippe Aumasson, and Samuel Neves. Used under CC0 1.0\n"
+            "(public domain dedication), https://creativecommons.org/publicdomain/zero/1.0"),
+        section(
+            "BoringSSL, AES and GHASH (Apache License 2.0), in programs that use salivo.std.cipher",
+            "https://github.com/google/boringssl: crates/salivo_backend/src/salivo_aesgcm.inc\n"
+            "Copyright 2019 The BoringSSL Authors. Changed for Salivo: the two files are C here and have other names.\n"
+            "The text of the Apache License 2.0 stands above, at LLVM."),
+    ]
+
+
 def rust_crates():
     meta = json.loads(subprocess.check_output(["cargo", "metadata", "--format-version", "1", "--locked"], cwd=ROOT))
     members = set(meta["workspace_members"])
@@ -79,6 +107,8 @@ def main():
         "LLVM is Copyright (c) the LLVM Project contributors, https://llvm.org, and is licensed under\n"
         "the Apache License v2.0 with LLVM Exceptions. The license text follows.\n\n"
         + apache + "\n\n" + LLVM_EXCEPTION))
+
+    out += vendored()
 
     for title, body in EXTRA:
         out.append(section(title, body))

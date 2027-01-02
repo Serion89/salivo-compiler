@@ -1,0 +1,409 @@
+module client;
+
+// The client of tests/tls/run.py. Arguments: what host port trust [name=value ...]
+//   what   get (std.tls), net (std.tlsnet), https (httpsConnect), duplex, half, cancel, loop, close, misuse; db URL sql, dbtry URL sql, mongo URL, mongotry URL
+//   trust  a PEM file, "system" or "skip"
+//   names  min=13  alpn=a,b  ms=N (time for the handshake)  cert=FILE key=FILE  say=TEXT (the line for the server)  name=HOST (the name to check)  n=N  path=/...
+// One line for each thing that happened; run.py compares them.
+
+><salivo.std.core::{Result, ok, err};
+><salivo.std.args::{arg, argCount};
+><salivo.std.collections::{Vec, vecNew, push, veclen};
+><salivo.std.io::{readStr};
+><salivo.std.net::{tcpsendstr, tcprecvstr, tcpconnecthost, shutdown};
+><salivo.std.runtime::{TcpStream, Buffer, bufferNew, bufferGet, bufferSet, bufferText, bufferFree, tcpConnect, tcpRead, tcpWrite, tcpWriteText, tcpShutdown, tcpClose, runtimeCreate, runtimeStart, runtimeRun, runtimeShutdown, runtimeJoin, runtimeDestroy, errorName, spawn, awaitTask, timeout, release, sleep};
+><salivo.std.http::{HttpConn, httpsConnect, request, sendRequest, finish, awaitResponse, status, readAll, httpClose, freeStream, protocolName, scheme, setLimit, limitBodySize};
+><salivo.std.tls::{TlsConfig, TlsInfo, TlsError, TlsErrorKind, TlsVersion, tlsClientConfig, tlsCheck, tlsTrustFile, tlsTrustPem, tlsClientCert, tlsMinVersion, tlsAlpn, tlsHandshakeTimeout, tlsUnsafeSkipVerification, tlsConnect, tlsClient, tlsShutdown, tlsInfo, tlsReason, tlsErrorName, tlsError};
+><salivo.std.dbtls::{dbEnableTls};
+><salivo.std.db::{dbOpen, dbOpenError, poolOk, dbAcquire, connOk, dbError, dbQuery, rowsOk, rowCount, cellText, setQueryTimeout, dbClose, dbOpenTry, dbAcquireTry, dbQueryTry};
+><salivo.std.error::{Error, errorLine};
+><salivo.std.mongo::{mongoConnectWith, mongoOk, mongoError, mongoPing, mongoConnectTry, mongoCommandTry};
+><salivo.std.tlsnet::{tlsNetConnect, tlsNetInfo, tlsNetReason};
+
+func opt(name: string) -> string {
+    for (let mut i = 5; i < argCount(); i = i + 1) {
+        let a = arg(i);
+        if (find(a, name + "=") == 0) { return slice(a, len(name) + 1, len(a)); }
+    }
+    return "";
+}
+
+func optInt(name: string, other: int) -> int {
+    let v = opt(name);
+    if (v == "") { return other; }
+    return strint(v);
+}
+
+func told(what: string, r: Result<int, TlsError>) {
+    if (!r.is_ok) { outln(what + " " + tlsErrorName(r.error.kind) + ": " + r.error.message); }
+}
+
+func settings() -> TlsConfig {
+    let cfg = tlsClientConfig();
+    if (arg(4) == "skip") { told("skip", tlsUnsafeSkipVerification(cfg)); }
+    else if (arg(4) != "system") { told("trust", tlsTrustFile(cfg, arg(4))); }
+    if (opt("min") == "13") { told("min", tlsMinVersion(cfg, TlsVersion::Tls13)); }
+    if (opt("min") == "12") { told("min", tlsMinVersion(cfg, TlsVersion::Tls12)); }
+    if (opt("ms") != "") { told("ms", tlsHandshakeTimeout(cfg, optInt("ms", 0))); }
+    if (opt("cert") != "") { told("cert", tlsClientCert(cfg, readStr(opt("cert")).value, readStr(opt("key")).value)); }
+    let names = opt("alpn");
+    if (names != "") {
+        let mut list = vecNew<string>();
+        let mut rest = names;
+        while (rest != "") {
+            let k = find(rest, ",");
+            if (k < 0) { list = push<string>(list, rest); break; }
+            list = push<string>(list, slice(rest, 0, k));
+            rest = slice(rest, k + 1, len(rest));
+        }
+        told("alpn", tlsAlpn(cfg, list));
+    }
+    return cfg;
+}
+
+func showInfo(i: TlsInfo) { outln("connected " + i.version + " [" + i.protocol + "] certificate " + str(veclen<int>(i.peerCertificate)) + " cipher " + i.cipher); }
+
+func mix(h: int, v: int) -> int { return (h * 31 + v) % 1000000007; }
+
+/// Reads to the end and tells what came: the number of bytes, a number for their content, how it ended
+func drainAll(s: TcpStream, show: int) {
+    let b = bufferNew(65536).value;
+    let mut total = 0;
+    let mut h = 7;
+    while (true) {
+        let n = tcpRead(s, b, 65536);
+        if (!n.is_ok) {
+            outln("read " + str(total) + " " + str(h) + " " + errorName(n.error));
+            let why = tlsReason(s);
+            if (why != "") { outln("reason " + why); }
+            break;
+        }
+        if (show != 0) { out(bufferText(b, n.value)); }
+        for (let mut i = 0; i < n.value; i = i + 1) { h = mix(h, bufferGet(b, i) & 255); }
+        total = total + n.value;
+    }
+    let _ = bufferFree(b);
+}
+
+func open() -> int {
+    let mut r = tlsError<TcpStream>(TlsErrorKind::ConnectFailed, "");
+    if (opt("name") == "") { r = tlsConnect(arg(2), strint(arg(3)), settings()); }
+    else { r = tlsClient(tcpConnect(arg(2), strint(arg(3))).value, opt("name"), settings()); }
+    if (!r.is_ok) { outln(tlsErrorName(r.error.kind) + ": " + r.error.message); return 0; }
+    showInfo(tlsInfo(r.value).value);
+    return r.value.handle;
+}
+
+func doGet(x: int) -> int {
+    let h = open();
+    if (h == 0) { return 1; }
+    let s = TcpStream { handle: h };
+    let mut say = opt("say");
+    if (say == "") { say = "send 5000"; }
+    let w = tcpWriteText(s, say + "\n");
+    if (!w.is_ok) { outln("write " + errorName(w.error)); }
+    drainAll(s, optInt("show", 0));
+    let _ = tcpClose(s);
+    return 0;
+}
+
+func doNet() -> int {
+    let r = tlsNetConnect(arg(2), strint(arg(3)), settings());
+    if (!r.is_ok) { outln(tlsErrorName(r.error.kind) + ": " + r.error.message); return 1; }
+    showInfo(tlsNetInfo(r.value).value);
+    let mut say = opt("say");
+    if (say == "") { say = "send 5000"; }
+    let _ = tcpsendstr(r.value, say + "\n");
+    let mut total = 0;
+    let mut h = 7;
+    while (true) {
+        let d = tcprecvstr(r.value, 5000);
+        if (!d.is_ok) { outln("read " + str(total) + " " + str(h) + " error"); outln("reason " + tlsNetReason(r.value)); break; }
+        let n = len(d.value);
+        if (n == 0) { outln("read " + str(total) + " " + str(h) + " end"); break; }
+        for (let mut i = 0; i < n; i = i + 1) { h = mix(h, rtmemreadbyte(rtstrtoptr(d.value), i) & 255); }
+        total = total + n;
+    }
+    let _ = shutdown(r.value);
+    return 0;
+}
+
+func doHttps(x: int) -> int {
+    let r = httpsConnect(arg(2), strint(arg(3)), settings());
+    if (!r.is_ok) { outln(tlsErrorName(r.error.kind) + ": " + r.error.message); return 1; }
+    let size = optInt("n", 1000000);
+    let b = bufferNew(size).value;
+    let _ = setLimit(r.value, limitBodySize(), size);
+    for (let mut i = 0; i < 2; i = i + 1) {
+        let s = request(r.value, "GET", opt("path"));
+        if (!s.is_ok) { outln("no request"); break; }
+        let _ = sendRequest(s.value, 0);
+        let _ = finish(s.value);
+        let w = awaitResponse(s.value);
+        if (!w.is_ok) { outln("no answer"); let _ = freeStream(s.value); break; }
+        let n = readAll(s.value, b);
+        let mut h = 7;
+        let mut total = 0 - 1;
+        if (n.is_ok) { total = n.value; }
+        for (let mut k = 0; k < total; k = k + 1) { h = mix(h, bufferGet(b, k) & 255); }
+        outln(protocolName(s.value) + " " + scheme(s.value) + " " + str(status(s.value)) + " " + str(total) + " " + str(h));
+        let _ = freeStream(s.value);
+    }
+    let _ = httpClose(r.value);
+    let _ = bufferFree(b);
+    return 0;
+}
+
+// One task writes while another one reads the echo of it
+func duplexWriter(h: int) -> int {
+    let b = bufferNew(50000).value;
+    let n = optInt("n", 1000000);
+    let mut at = 0;
+    let mut v = 0;
+    while (at < n) {
+        let mut k = 50000;
+        if (n - at < k) { k = n - at; }
+        for (let mut i = 0; i < k; i = i + 1) { let _ = bufferSet(b, i, (v * 7 + i / 3) & 255); v = v + 1; }
+        let w = tcpWrite(TcpStream { handle: h }, b, k);
+        if (!w.is_ok) { outln("write " + errorName(w.error)); break; }
+        at = at + k;
+    }
+    let _ = bufferFree(b);
+    // "echo N": the server ends by itself
+    if (opt("say") == "") { told("shutdown", tlsShutdown(TcpStream { handle: h })); }
+    return 0;
+}
+func doDuplex(x: int) -> int {
+    let h = open();
+    if (h == 0) { return 1; }
+    let mut line = opt("say");
+    if (line == "") { line = "echo"; }
+    let _ = tcpWriteText(TcpStream { handle: h }, line + "\n");
+    let t = spawn(duplexWriter, h).value;
+    drainAll(TcpStream { handle: h }, 0);
+    let _ = awaitTask(t);
+    let _ = release(t);
+    if (opt("say") != "") {
+        let e = tlsShutdown(TcpStream { handle: h });
+        told("shutdown", e);
+        if (e.is_ok) { outln("shutdown after the end"); }
+    }
+    let _ = tcpClose(TcpStream { handle: h });
+    return 0;
+}
+
+// The sending half ends while the answer is still to come. Where that cannot be done, nothing may be lost
+func doHalf(x: int) -> int {
+    let h = open();
+    if (h == 0) { return 1; }
+    let s = TcpStream { handle: h };
+    let _ = tcpWriteText(s, "late 3000\n");
+    if (opt("with") == "tcp") {
+        let r = tcpShutdown(s);
+        if (r.is_ok) { outln("ended"); } else { outln("not ended " + errorName(r.error)); }
+    } else {
+        let r = tlsShutdown(s);
+        if (r.is_ok) { outln("ended"); } else { outln("not ended " + tlsErrorName(r.error.kind) + ": " + r.error.message); }
+    }
+    drainAll(s, 0);
+    let _ = tcpClose(s);
+    return 0;
+}
+
+// db URL sql: each statement (";;" between them) and its answer
+func doDb() {
+    if (opt("tls") != "no") { dbEnableTls(); }
+    let pool = dbOpen(arg(2), 2, 3000);
+    if (!poolOk(pool)) { outln("no pool: " + dbOpenError()); return; }
+    if (optInt("ms", 0) > 0) { let _ = setQueryTimeout(pool, optInt("ms", 0)); }
+    let mut rest = arg(3);
+    while (rest != "") {
+        let k = find(rest, ";;");
+        let mut sql = rest;
+        if (k >= 0) { sql = slice(rest, 0, k); rest = slice(rest, k + 2, len(rest)); } else { rest = ""; }
+        let c = dbAcquire(pool);
+        if (!connOk(c)) { outln("no connection"); break; }
+        let r = dbQuery(c, sql);
+        if (!rowsOk(r)) { outln("error " + dbError(c)); continue; }
+        let mut line = "rows " + str(rowCount(r));
+        for (let mut i = 0; i < rowCount(r) && i < 3; i = i + 1) {
+            let t = cellText(r, i, 0);
+            if (len(t) < 200) { line = line + " " + t; } else { line = line + " " + str(len(t)) + slice(t, 0, 1) + slice(t, len(t) - 1, len(t)); }
+        }
+        outln(line);
+    }
+    let _ = dbClose(pool);
+    outln("closed");
+}
+// From a task the driver works on the blocking pool, and another task goes on
+func ticks(n: int) -> int {
+    for (let mut i = 0; i < n; i = i + 1) { let _ = sleep(10); }
+    outln("ticks");
+    return 0;
+}
+func dbTask(x: int) -> int {
+    let t = spawn(ticks, 10).value;
+    doDb();
+    let _ = awaitTask(t);
+    let _ = release(t);
+    return 0;
+}
+/// The same with the functions that give an Error: a statement after the other on one connection, `?` passes the first failure on
+func tryDb() -> Result<int, Error> {
+    let pool = dbOpenTry(arg(2), 1, 3000)?;
+    let c = dbAcquireTry(pool)?;
+    let _ = setQueryTimeout(pool, optInt("ms", 3000));
+    let n = dbQueryTry(c, arg(3))?;
+    return ok<int, Error>(rowCount(n));
+}
+func doDbTry() {
+    dbEnableTls();
+    let r = tryDb();
+    if (r.is_ok) { outln("rows " + str(r.value)); } else { outln(errorLine(r.error)); }
+}
+func doMongoTry() {
+    dbEnableTls();
+    let m = mongoConnectTry(arg(2), 3000, 3000);
+    if (!m.is_ok) { outln(errorLine(m.error)); return; }
+    let good = mongoCommandTry(m.value, "admin", "{\"ping\": 1}");
+    outln(str(good.is_ok));
+}
+func doMongo() {
+    if (opt("tls") != "no") { dbEnableTls(); }
+    let m = mongoConnectWith(arg(2), 3000, 3000);
+    if (!mongoOk(m)) { outln("no connection: " + mongoError(m)); return; }
+    if (mongoPing(m)) { outln("pong"); } else { outln("error " + mongoError(m)); }
+}
+
+// A task that waits in a read is cancelled; the stream goes on working. Then one that is in a handshake is cancelled
+func waitRead(h: int) -> int {
+    let b = bufferNew(10).value;
+    let r = tcpRead(TcpStream { handle: h }, b, 10);
+    if (!r.is_ok) { outln("waiting read " + errorName(r.error)); }
+    let _ = bufferFree(b);
+    return 0;
+}
+func connectSilent(port: int) -> int {
+    let cfg = tlsClientConfig();
+    let r = tlsConnect("127.0.0.1", port, cfg);
+    if (!r.is_ok) { outln("handshake " + tlsErrorName(r.error.kind)); }
+    return 0;
+}
+func doCancel(x: int) -> int {
+    let h = open();
+    if (h == 0) { return 1; }
+    let t = spawn(waitRead, h).value;
+    let r = timeout(t, 200);
+    if (!r.is_ok) { outln("task " + errorName(r.error)); }
+    let _ = awaitTask(t);
+    let _ = release(t);
+    let _ = tcpWriteText(TcpStream { handle: h }, "send 3000\n");
+    drainAll(TcpStream { handle: h }, 0);
+    let _ = tcpClose(TcpStream { handle: h });
+    let c = spawn(connectSilent, optInt("silent", 0)).value;
+    let q = timeout(c, 200);
+    if (!q.is_ok) { outln("task " + errorName(q.error)); }
+    let _ = awaitTask(c);
+    let _ = release(c);
+    return 0;
+}
+
+// Another task closes the stream while one waits in a read
+func doClose(x: int) -> int {
+    let h = open();
+    if (h == 0) { return 1; }
+    let t = spawn(waitRead, h).value;
+    let _ = sleep(150);
+    let _ = tcpClose(TcpStream { handle: h });
+    let _ = awaitTask(t);
+    let _ = release(t);
+    let w = tcpWriteText(TcpStream { handle: h }, "x");
+    if (!w.is_ok) { outln("write " + errorName(w.error)); }
+    if (!tlsInfo(TcpStream { handle: h }).is_ok) { outln("no info"); }
+    return 0;
+}
+
+// n connections one after the other, with all their settings made new: run.py watches the memory
+func doLoop(x: int) -> int {
+    let b = bufferNew(20000).value;
+    let n = optInt("n", 100);
+    let mut good = 0;
+    for (let mut i = 0; i < n; i = i + 1) {
+        let r = tlsConnect(arg(2), strint(arg(3)), settings());
+        if (!r.is_ok) { continue; }
+        let _ = tcpWriteText(r.value, "send 20000\n");
+        let mut total = 0;
+        while (true) {
+            let k = tcpRead(r.value, b, 20000);
+            if (!k.is_ok) { break; }
+            total = total + k.value;
+        }
+        if (total == 20000 && veclen<int>(tlsInfo(r.value).value.peerCertificate) > 0) { good = good + 1; }
+        let _ = tcpClose(r.value);
+    }
+    let _ = bufferFree(b);
+    outln("good " + str(good));
+    let m = readStr("/proc/self/status");
+    if (m.is_ok) {
+        let at = find(m.value, "VmRSS:");
+        outln("rss " + str(strint(trim(slice(m.value, at + 6, find(m.value, "RssAnon") - 4)))));
+    }
+    return 0;
+}
+
+// Wrong uses: each gives an error and nothing breaks
+func doMisuse(x: int) -> int {
+    let port = strint(arg(3));
+    let a = tlsClientConfig();
+    told("empty list", tlsTrustPem(a, ""));
+    told("after that", tlsCheck(a));
+    let b = tlsClientConfig();
+    told("damaged", tlsTrustPem(b, "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n"));
+    let c = tlsClientConfig();
+    told("no file", tlsTrustFile(c, "/no/such/file.pem"));
+    told("time", tlsHandshakeTimeout(c, 0 - 1));
+    let mut names = vecNew<string>();
+    names = push<string>(names, "");
+    told("empty name", tlsAlpn(c, names));
+    let d = tlsClientConfig();
+    told("not a key", tlsClientCert(d, "x", "y"));
+    let cfg = settings();
+    let r = tlsConnect(arg(2), port, cfg);
+    if (!r.is_ok) { outln("not connected: " + r.error.message); return 1; }
+    told("in use", tlsMinVersion(cfg, TlsVersion::Tls12));
+    let twice = tlsClient(r.value, arg(2), cfg);
+    if (!twice.is_ok) { outln("twice " + tlsErrorName(twice.error.kind)); }
+    let p = tcpConnect("127.0.0.1", port).value;
+    let i = tlsInfo(p);
+    if (!i.is_ok) { outln("plain " + tlsErrorName(i.error.kind)); }
+    if (tlsReason(p) == "") { outln("plain has no reason"); }
+    let noname = tlsClient(p, "", cfg);
+    if (!noname.is_ok) { outln("no name " + tlsErrorName(noname.error.kind)); }
+    let gone = tlsClient(p, arg(2), cfg);
+    if (!gone.is_ok) { outln("closed " + tlsErrorName(gone.error.kind)); }
+    return 0;
+}
+
+func main() -> int {
+    let what = arg(1);
+    if (what == "net") { let _ = doNet(); return 0; }
+    if (what == "db" && opt("task") == "") { doDb(); return 0; }
+    if (what == "mongo") { doMongo(); return 0; }
+    if (what == "dbtry") { doDbTry(); return 0; }
+    if (what == "mongotry") { doMongoTry(); return 0; }
+    let rt = runtimeCreate(3).value;
+    let _ = runtimeStart(rt);
+    if (what == "get") { let _ = runtimeRun(rt, doGet, 0); }
+    if (what == "db") { let _ = runtimeRun(rt, dbTask, 0); }
+    if (what == "https") { let _ = runtimeRun(rt, doHttps, 0); }
+    if (what == "duplex") { let _ = runtimeRun(rt, doDuplex, 0); }
+    if (what == "half") { let _ = runtimeRun(rt, doHalf, 0); }
+    if (what == "cancel") { let _ = runtimeRun(rt, doCancel, 0); }
+    if (what == "close") { let _ = runtimeRun(rt, doClose, 0); }
+    if (what == "loop") { let _ = runtimeRun(rt, doLoop, 0); }
+    if (what == "misuse") { let _ = runtimeRun(rt, doMisuse, 0); }
+    let _ = runtimeShutdown(rt);
+    let _ = runtimeJoin(rt, 5000);
+    let _ = runtimeDestroy(rt);
+    return 0;
+}

@@ -1,0 +1,127 @@
+module salivo.std.cipher;
+// SPDX-License-Identifier: Apache-2.0
+
+// Salivo Standard Library: authenticated encryption. AES-GCM (NIST SP 800-38D, keys of 16, 24 or 32 bytes) and
+// ChaCha20-Poly1305 (RFC 8439, keys of 32 bytes). Both keep a message secret and notice every change to it.
+//   sealText, openText                text in, text out, the nonce is chosen for you: use these when they fit
+//   aesGcmSeal, chachaSeal, ...       lists of bytes, for a format that somebody else defines
+//   aesGcmSealAt, chachaSealAt, ...   memory, for large data: a Vec<int> needs 8 bytes for each byte
+// A nonce has 12 bytes and must never be used twice with the same key: both ciphers lose all protection then. Use a counter,
+// or randomNonce for at most 2^32 messages with one key. Extra data (`extra`) is not encrypted, but opening needs the same.
+// Thread-safe: no function keeps anything. AES uses the instructions of an x86 CPU when it has them, otherwise code without
+// tables. Messages up to 4 GiB with ChaCha20-Poly1305 and 64 GiB with AES-GCM.
+
+><salivo.std.collections::{Vec, vecCap, vecNew, push, get, veclen};
+><salivo.std.crypto::{CryptoError, CryptoErrorKind, cryptoerror};
+><salivo.std.secret::{Secret, secretNew, secretFromText, secretFromBytes, secretRandom, secretBytes, secretHex, secretFromHex};
+
+extern "c" func salivo_cipher_x_seal(alg: int, args: int) -> int = "salivo_c_aead_seal";
+extern "c" func salivo_cipher_x_open(alg: int, args: int) -> int = "salivo_c_aead_open";
+
+func cipherError<T>(kind: CryptoErrorKind, text: string) -> Result<T, CryptoError> { return err<T, CryptoError>(cryptoerror(kind, text)); }
+
+/// 12 random bytes
+pub func randomNonce() -> Result<Vec<int>, CryptoError> {
+    let r = secretRandom(12);
+    if (!r.is_ok) { return err<Vec<int>, CryptoError>(r.error); }
+    return ok<Vec<int>, CryptoError>(secretBytes(r.value));
+}
+
+/// alg 1 AES-GCM, 2 ChaCha20-Poly1305; the result code of the runtime as a Result
+func cipherRun(alg: int, open: bool, key: Secret, nonce: int, extra: int, extraLen: int, data: int, length: int, out: int) -> Result<int, CryptoError> {
+    let n = key.length;
+    if (!(n == 32 || (alg == 1 && (n == 16 || n == 24)))) { return cipherError<int>(CryptoErrorKind::InvalidKeySize, "the key has " + str(n) + " bytes"); }
+    if (length < 0 || extraLen < 0 || nonce == 0) { return cipherError<int>(CryptoErrorKind::BufferTooSmall, "a length below 0 or no nonce"); }
+    let args = rtalloc(64, 8);
+    if (args == 0) { return cipherError<int>(CryptoErrorKind::Other, "out of memory"); }
+    rtmemwritei64(args, 0, key.address);
+    rtmemwritei64(args, 8, n);
+    rtmemwritei64(args, 16, nonce);
+    rtmemwritei64(args, 24, extra);
+    rtmemwritei64(args, 32, extraLen);
+    rtmemwritei64(args, 40, data);
+    rtmemwritei64(args, 48, length);
+    rtmemwritei64(args, 56, out);
+    let mut r = 0;
+    if (open) { r = salivo_cipher_x_open(alg, args); } else { r = salivo_cipher_x_seal(alg, args); }
+    rtdeallocate(args, 64, 8);
+    if (r == 0 - 1) { return cipherError<int>(CryptoErrorKind::AuthenticationFailed, "wrong key, nonce or extra data, or the message was changed"); }
+    if (r != 0) { return cipherError<int>(CryptoErrorKind::Other, "the message is too long for this cipher"); }
+    if (open) { return ok<int, CryptoError>(length - 16); }
+    return ok<int, CryptoError>(length + 16);
+}
+
+/// Encrypts the length bytes at data to out, which needs room for length + 16 (the tag stands at the end) and may be data itself.
+/// nonce: the address of 12 bytes. Gives the number of bytes written
+pub func aesGcmSealAt(key: Secret, nonce: int, extra: int, extraLen: int, data: int, length: int, out: int) -> Result<int, CryptoError> {
+    return cipherRun(1, false, key, nonce, extra, extraLen, data, length, out);
+}
+
+/// Decrypts what aesGcmSealAt wrote (length counts the tag) to out, which needs room for length - 16. Nothing is written when
+/// the message does not prove authentic. Gives the number of bytes written
+pub func aesGcmOpenAt(key: Secret, nonce: int, extra: int, extraLen: int, data: int, length: int, out: int) -> Result<int, CryptoError> {
+    return cipherRun(1, true, key, nonce, extra, extraLen, data, length, out);
+}
+
+/// Like aesGcmSealAt, with ChaCha20-Poly1305
+pub func chachaSealAt(key: Secret, nonce: int, extra: int, extraLen: int, data: int, length: int, out: int) -> Result<int, CryptoError> {
+    return cipherRun(2, false, key, nonce, extra, extraLen, data, length, out);
+}
+
+/// Like aesGcmOpenAt, with ChaCha20-Poly1305
+pub func chachaOpenAt(key: Secret, nonce: int, extra: int, extraLen: int, data: int, length: int, out: int) -> Result<int, CryptoError> {
+    return cipherRun(2, true, key, nonce, extra, extraLen, data, length, out);
+}
+
+func cipherLists(alg: int, open: bool, key: Secret, nonce: Vec<int>, extra: Vec<int>, data: Vec<int>) -> Result<Vec<int>, CryptoError> {
+    if (veclen<int>(nonce) != 12) { return cipherError<Vec<int>>(CryptoErrorKind::InvalidNonce, "the nonce has " + str(veclen<int>(nonce)) + " bytes, not 12"); }
+    let n = veclen<int>(data);
+    if (open && n < 16) { return cipherError<Vec<int>>(CryptoErrorKind::AuthenticationFailed, "the message is shorter than its tag"); }
+    let nn = secretFromBytes(nonce);
+    let ex = secretFromBytes(extra);
+    let src = secretFromBytes(data);
+    let mut room = n + 16;
+    if (open) { room = n - 16; }
+    let dst = secretNew(room);
+    let r = cipherRun(alg, open, key, nn.address, ex.address, ex.length, src.address, n, dst.address);
+    if (!r.is_ok) { return err<Vec<int>, CryptoError>(r.error); }
+    return ok<Vec<int>, CryptoError>(secretBytes(dst));
+}
+
+/// plain encrypted, with the 16-byte tag at the end. nonce: 12 bytes, a new one for every message
+pub func aesGcmSeal(key: Secret, nonce: Vec<int>, extra: Vec<int>, plain: Vec<int>) -> Result<Vec<int>, CryptoError> { return cipherLists(1, false, key, nonce, extra, plain); }
+/// The plain bytes of what aesGcmSeal gave; AuthenticationFailed when the key, the nonce, extra or one bit of sealed differs
+pub func aesGcmOpen(key: Secret, nonce: Vec<int>, extra: Vec<int>, sealed: Vec<int>) -> Result<Vec<int>, CryptoError> { return cipherLists(1, true, key, nonce, extra, sealed); }
+/// Like aesGcmSeal, with ChaCha20-Poly1305
+pub func chachaSeal(key: Secret, nonce: Vec<int>, extra: Vec<int>, plain: Vec<int>) -> Result<Vec<int>, CryptoError> { return cipherLists(2, false, key, nonce, extra, plain); }
+/// Like aesGcmOpen, with ChaCha20-Poly1305
+pub func chachaOpen(key: Secret, nonce: Vec<int>, extra: Vec<int>, sealed: Vec<int>) -> Result<Vec<int>, CryptoError> { return cipherLists(2, true, key, nonce, extra, sealed); }
+
+/// text encrypted with AES-256-GCM (a key of 32 bytes) and a random nonce, as hex: 24 digits nonce, the message, 32 digits tag.
+/// context is not in the result, and openText needs the same one: name the use ("session", "user 17") so that a text made for
+/// one place is refused in another. At most 2^32 texts with one key
+pub func sealText(key: Secret, text: string, context: string) -> Result<string, CryptoError> {
+    if (key.length != 32) { return cipherError<string>(CryptoErrorKind::InvalidKeySize, "sealText needs a key of 32 bytes, not " + str(key.length)); }
+    let nonce = secretRandom(12);
+    if (!nonce.is_ok) { return err<string, CryptoError>(nonce.error); }
+    let ex = secretFromText(context);
+    let src = secretFromText(text);
+    let all = secretNew(12 + src.length + 16);
+    rtmemcopy(nonce.value.address, all.address, 12);
+    let r = cipherRun(1, false, key, all.address, ex.address, ex.length, src.address, src.length, all.address + 12);
+    if (!r.is_ok) { return err<string, CryptoError>(r.error); }
+    return ok<string, CryptoError>(secretHex(all));
+}
+
+/// The text that sealText encrypted with this key and context
+pub func openText(key: Secret, sealed: string, context: string) -> Result<string, CryptoError> {
+    if (key.length != 32) { return cipherError<string>(CryptoErrorKind::InvalidKeySize, "openText needs a key of 32 bytes, not " + str(key.length)); }
+    let all = secretFromHex(sealed);
+    if (!all.is_ok || all.value.length < 28) { return cipherError<string>(CryptoErrorKind::AuthenticationFailed, "not a text that sealText made"); }
+    let ex = secretFromText(context);
+    let n = all.value.length - 12;
+    let dst = secretNew(n - 16);
+    let r = cipherRun(1, true, key, all.value.address, ex.address, ex.length, all.value.address + 12, n, dst.address);
+    if (!r.is_ok) { return err<string, CryptoError>(r.error); }
+    return ok<string, CryptoError>(rtbufstr(dst.address, dst.length));
+}

@@ -26,7 +26,7 @@ OUT = os.path.join(ROOT, "build", "runtime_feat")
 os.makedirs(OUT, exist_ok=True)
 windows = os.name == "nt"
 
-POSITIVE = ["owner_literals", "value_calls", "view_lives", "lea_args", "absent_payload", "global_store", "modules", "decl_order", "void_ok", "global_types", "nested_set", "type_names", "builtin_names", "runtime_names", "borrow_copy", "borrow_view", "local_names", "first_value", "issue36", "try_get", "letter_case", "std_small", "regex_forms", "path_parts", "generic_std_name", "sync_waits", "thread_memory", "thread_handover", "arena_threads", "db_changed", "text_build", "db_wire", "mongo_decimal", "enum_args_known", "web_h2_table", "thread_blocks", "blocking_values", "lock_slice", "net_handles", "net_close", "web_client_cut", "jwt_lists", "web_error_page", "io_handles", "lent_fields", "env_own", "second_name", "param_values", "code_after_return", "field_from_call", "owner_names", "text_strings", "text_types", "text_of", "number_of", "enum_type_params", "none_types", "match_patterns", "library_names", "function_names", "std_edges", "enum_nested", "payload_types", "math_accuracy", "own_std_names", "total_ranges", "bool_compare", "shared_read", "map_text_value", "loop_first", "shared_binding", "member_types", "string_free", "u3_misc", "rtstr_diff", "rtstr_dead", "alloc_diff", "cfile_diff", "task_diff", "thread_diff", "aio_diff", "http_diff", "fnvalue_scope", "str_leak", "db_diff", "db_leak", "db_stress", "wrap", "atomic", "tls", "os_layer", "net", "mem", "fmt", "fs", "fs_durable", "fs_unicode", "fs_long", "env", "process", "sysinfo", "ident", "time", "sync", "compress", "crypto", "rsa", "shims", "immut_ok", "edge_a", "edge_b", "edge_c", "text_scale", "fs_copymode", "fs_dirread", "fs_kind", "fs_clean", "io_stdout", "clibc_diff", "view_updated", "stored_then_left", "push_viewed", "drop_then", "global_grow", "drop_field", "drop_value", "const_names", "own_print", "shared_set", "no_memory", "tensor_shape", "find_far", "debug_text", "regex_long", "physics_rays", "many_entities", "kept_through", "checked_bounds", "box_arc", "stored_then_read", "generic_impl", "drop_in_loop", "port_taken"] + (["extern_win", "callback", "gfx", "gfx_diff", "gfx_f32"] if windows else ["extern_posix", "read_proc", "child_handles", "child_sigpipe", "process_count", "read_kinds", "disk_full"])
+POSITIVE = ["owner_literals", "value_calls", "view_lives", "lea_args", "absent_payload", "global_store", "modules", "decl_order", "void_ok", "global_types", "nested_set", "type_names", "builtin_names", "runtime_names", "borrow_copy", "borrow_view", "local_names", "first_value", "issue36", "try_get", "try_error", "letter_case", "std_small", "regex_forms", "path_parts", "generic_std_name", "sync_waits", "thread_memory", "thread_handover", "arena_threads", "db_changed", "db_reuse", "db_tables", "db_url", "text_build", "db_wire", "mongo_decimal", "enum_args_known", "web_h2_table", "thread_blocks", "blocking_values", "lock_slice", "net_handles", "net_close", "web_client_cut", "jwt_lists", "web_error_page", "io_handles", "lent_fields", "env_own", "second_name", "param_values", "code_after_return", "field_from_call", "owner_names", "text_strings", "text_types", "text_of", "number_of", "enum_type_params", "none_types", "match_patterns", "library_names", "function_names", "std_edges", "enum_nested", "payload_types", "math_accuracy", "own_std_names", "total_ranges", "bool_compare", "shared_read", "map_text_value", "loop_first", "shared_binding", "member_types", "string_free", "u3_misc", "rtstr_diff", "rtstr_dead", "alloc_diff", "cfile_diff", "task_diff", "thread_diff", "aio_diff", "http_diff", "fnvalue_scope", "str_leak", "db_diff", "db_leak", "db_stress", "wrap", "atomic", "tls", "os_layer", "net", "mem", "fmt", "fs", "fs_durable", "fs_unicode", "fs_long", "env", "process", "sysinfo", "ident", "time", "sync", "compress", "crypto", "rsa", "shims", "immut_ok", "edge_a", "edge_b", "edge_c", "text_scale", "fs_copymode", "fs_dirread", "fs_kind", "fs_clean", "io_stdout", "clibc_diff", "view_updated", "stored_then_left", "push_viewed", "drop_then", "global_grow", "drop_field", "drop_value", "const_names", "own_print", "shared_set", "no_memory", "tensor_shape", "find_far", "debug_text", "regex_long", "physics_rays", "many_entities", "kept_through", "checked_bounds", "box_arc", "stored_then_read", "generic_impl", "drop_in_loop", "port_taken", "crypto_std", "crypto_vectors", "pem_files", "ip_parse", "tls_settings", "tls_server", "second_close", "try_errors", "try_std", "std_impls", "try_reserve", "own_error_names", "own_error_import", "module_named", "method_named"] + (["extern_win", "callback", "gfx", "gfx_diff", "gfx_f32", "gfx_light"] if windows else ["extern_posix", "read_proc", "child_handles", "child_sigpipe", "process_count", "read_kinds", "disk_full"] + (["seed_posix"] if sys.platform == "linux" else []))
 # name: (SALIVO_OVERFLOW_CHECKS on, text the output must contain)
 TRAPS = {
     "wrap_checked": (True, ""),
@@ -74,6 +74,8 @@ NEGATIVE = {
     "neg_block_end": "'y' does not exist here: the block that declares it has ended",
     "neg_no_value": "'p' may have no value here",
     "neg_member_option": "'Option<int>' has no member 'is_ok'",
+    "neg_member_enum": "'WebError' has no member 'message'",
+    "neg_member_own_enum": "'Color' has no member 'message'",
     "neg_if_container": "SEM049",
     "neg_file_statement": "SYN028: expected a declaration (func, struct, enum, trait, impl, const, let, type or an import), found 'outln'",
     "neg_import_list": "expected ';' after the import, found 'max'",
@@ -132,6 +134,7 @@ NEGATIVE = {
     "neg_main_text": "'main' returns the exit code of the program",
     "neg_float_bits": "bit operator '&' requires int operands, found 'float' and 'float'",
     "neg_try_caller": "the function around it must return a Result or an Option",
+    "neg_try_error": "has a method `toError(self) -> Fault`",
     "neg_try_place": "'?' cannot stand here",
     "neg_type_arguments": "'Vec' takes one type argument, found 'Vec<int,string>'",
     "neg_method": "unknown method 'nope'",
@@ -173,8 +176,9 @@ def compile_one(name, backend, hook, overflow=True, target=None):
     env["SALIVO_BOOTSTRAP_OUTPUT"] = exe
     env["SALIVO_STAGE3_DIR"] = os.path.join(ROOT, "compiler", "stage3")
     env["SALIVO_STD_DIR"] = os.path.join(ROOT, "std")
-    env["SALIVO_TARGET_OS"] = "windows" if windows else "linux"
-    env["SALIVO_TARGET_TRIPLE"] = "x86_64-pc-windows-msvc" if windows else "x86_64-unknown-linux-gnu"
+    if sys.platform != "darwin":  # on a Mac the compiler knows its own target
+        env["SALIVO_TARGET_OS"] = "windows" if windows else "linux"
+        env["SALIVO_TARGET_TRIPLE"] = "x86_64-pc-windows-msvc" if windows else "x86_64-unknown-linux-gnu"
     env.pop("SALIVO_RUNTIME_TEST", None)
     env.pop("SALIVO_OVERFLOW_CHECKS", None)
     if hook:
@@ -235,7 +239,7 @@ for name, text in NEGATIVE.items():
 # Kiln with its optimizer switched off (SALIVO_KILN_OPT=0, for debugging and for half of scripts/fuzz_sal.py)
 if "kiln" in backends and (not names or "kiln_noopt" in names):
     os.environ["SALIVO_KILN_OPT"] = "0"
-    for name in ["try_get", "owner_literals", "value_calls"]:
+    for name in ["try_get", "try_error", "owner_literals", "value_calls"]:
         exe, rc, log = compile_one(name, "kiln", True)
         r = subprocess.run([exe], capture_output=True, text=True, errors="replace", timeout=120) if rc == 0 and os.path.exists(exe) else None
         check("%s [kiln, no optimizer]" % name, r is not None and r.returncode == 0 and ("OK " + name.split("_")[0]) in r.stdout, r.stdout + r.stderr if r else log)
@@ -269,6 +273,16 @@ for backend in backends:
     check("own_trace [%s] lines" % backend, sorted(got) == sorted(want), "\n".join(["missing: " + x for x in want if x not in got] + ["not expected: " + x for x in got if x not in want]))
     check("own_trace [%s] same code, silent without it, one function" % backend, ir == ir_traced and "own: " not in plain and
           [x for x in one.splitlines() if x.startswith("own: ")] == [x for x in got if ") leaks: " in x], plain[-300:] + one[-900:])
+
+# Linux windows: input must not wait in the buffer behind an answer of the X server (x11_server.py plays the server)
+if sys.platform == "linux" and (not names or "x11_wait" in names):
+    for backend in backends:
+        exe, rc, log = compile_one("x11_wait", backend, True)
+        if rc != 0 or not os.path.exists(exe):
+            check("x11_wait [%s] compile" % backend, False, log)
+            continue
+        r = subprocess.run([sys.executable, os.path.join(HERE, "x11_server.py"), exe], capture_output=True, text=True, errors="replace", timeout=120)
+        check("x11_wait [%s]" % backend, r.returncode == 0 and "OK x11" in r.stdout, r.stdout + r.stderr)
 
 # total func: the lines of neg_total_ranges.sal marked with BAD are refused, and no others
 if not names or "neg_total_ranges" in names:

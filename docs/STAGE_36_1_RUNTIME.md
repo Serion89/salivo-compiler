@@ -330,7 +330,7 @@ The cycle is repeatable: `runtime_core.sal` runs three full create → run → s
 These are **not** part of 36.1:
 - **36.2:** select/multi-wait over channels and I/O; channel payloads beyond `int` and `string`;
   `async func` parameters beyond `int`/`bool`/`string`.
-- **36.3:** TLS.
+- **36.3:** TLS (since 1.3.36: `STD_TLS.md`).
 - **36.4:** HTTP server framework and connection pooling built on this runtime.
 
 ## 15. Known limitations

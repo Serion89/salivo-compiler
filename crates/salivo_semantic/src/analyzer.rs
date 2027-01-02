@@ -312,6 +312,32 @@ impl<'a> SemanticAnalyzer<'a> {
                 is_pub: true,
             },
         );
+        // std/runtime/oserror*.sal: why a system call failed
+        for (name, params, return_type) in [
+            ("salivo_oserror_clear", vec![], SemanticType::Void),
+            ("salivo_oserror_code", vec![], SemanticType::Int),
+            (
+                "salivo_oserror_text",
+                vec![SemanticType::Int],
+                SemanticType::Int,
+            ),
+            (
+                "salivo_oserror_kind",
+                vec![SemanticType::Int],
+                SemanticType::Int,
+            ),
+        ] {
+            self.symbol_table.declare(
+                name.to_string(),
+                Symbol::Function {
+                    name: name.to_string(),
+                    type_parameters: Vec::new(),
+                    params,
+                    return_type,
+                    is_pub: true,
+                },
+            );
+        }
         self.symbol_table.declare(
             "rtstrtoptr".to_string(),
             Symbol::Function {

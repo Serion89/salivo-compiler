@@ -6361,13 +6361,14 @@ pub func coreRuntimeArgs(is_windows: bool) -> string {
         oi = oi + 1;
     }
     if (is_windows) {
-        return args + " -lws2_32 -luser32 -ladvapi32 -lbcrypt -lpdh -liphlpapi -lshell32 -lgdi32 -lversion -Wl,/OPT:REF";
+        return args + " -lws2_32 -luser32 -ladvapi32 -lbcrypt -lpdh -liphlpapi -lshell32 -lgdi32 -lversion -lsecur32 -lcrypt32 -lncrypt -Wl,/OPT:REF";
     }
     if (targetIsMacos()) {
         // ld64: dead-code stripping is -dead_strip (--gc-sections is an ELF-only flag)
         return args + " -lpthread -lm -Wl,-dead_strip";
     }
-    return args + " -lpthread -lm -Wl,--gc-sections";
+    // dlopen (salivo_tls_openssl.inc) is in libdl before glibc 2.34
+    return args + " -lpthread -lm -ldl -Wl,--gc-sections";
 }
 
 /// The runtime's object files (compiled from their C sources when missing or stale), or none when
@@ -6613,6 +6614,36 @@ func sysrootRuntimeObjects() -> Vec<string> {
     return runtimeObjects();
 }
 
+/// Whether the IR calls the TLS engine (crates/salivo_backend/src/salivo_tls.inc): only a program that reaches TLS declares it
+func irUsesTls(ll_path: string) -> bool {
+    let ir = readStr(ll_path);
+    if (!ir.is_ok) { return false; }
+    let name = "@salivo_c_tls_engine(";
+    let m = len(name);
+    let n = len(ir.value) - m;
+    let p = rtstrtoptr(ir.value);
+    let mut i = 0;
+    while (i <= n) {
+        if (rtmemreadbyte(p, i) == 64 && slice(ir.value, i, i + m) == name) { return true; }
+        i = i + 1;
+    }
+    return false;
+}
+
+/// Why a program with TLS cannot be linked on Linux with these settings, or ""
+func tlsLinkRefused() -> string {
+    if (env("SALIVO_CERTIFY", "") == "1" || env("SALIVO_SLA_INSNS", "") != "") {
+        return "a program that uses TLS (salivo.std.tls) cannot be certified (--certify, --sla): it loads OpenSSL when it runs, and that code is not checked";
+    }
+    if (env("SALIVO_SYSROOT", "") != "") {
+        return "a program that uses TLS (salivo.std.tls) is linked with the shared C library of the system and cannot be built with SALIVO_SYSROOT. Build it on Linux without it";
+    }
+    if (system("clang --version > /dev/null 2>&1") != 0) {
+        return "a program that uses TLS (salivo.std.tls) needs clang as its linker on Linux, and clang was not found. Install it (Debian, Ubuntu, Fedora: the package clang)";
+    }
+    return "";
+}
+
 /// compileClangExecutable with `compat` (clang flags for reading the IR) added to every clang run
 /// that parses the IR
 pub func compileClangExecutableWith(ll_path: string, output_path: string, compat: string) -> int {
@@ -6733,10 +6764,32 @@ pub func compileClangExecutableWith(ll_path: string, output_path: string, compat
             reportBackendError("BE022", "Kiln: " + kiln_err);
             return 1;
         }
+        // A program that uses TLS loads the system's OpenSSL. A static program cannot: with glibc it gets a second C library that
+        // only works in the first thread, with musl it cannot load anything. So clang links it, dynamically
+        let uses_tls = irUsesTls(ll_path);
+        if (uses_tls) {
+            let refused = tlsLinkRefused();
+            if (refused != "") {
+                removeFile(kiln_obj);
+                removeFile(kiln_obj + ".cert");
+                reportBackendError("BE024", refused);
+                return 1;
+            }
+        }
         let mut musl = kilnMuslDirs(kiln_obj);
         // x86-64 glibc: Kiln's linker links statically against glibc too
         if (veclen<string>(musl) == 0 && kiln_arch == "x64") { musl = kilnGlibcDirs(kiln_obj); }
-        if (veclen<string>(musl) > 0) {
+        if (uses_tls && kiln_policy && veclen<string>(musl) > 0) {
+            // the policy is checked by Kiln's linker on the same objects; only the result of clang is kept
+            let checked = clean_out + ".policy";
+            let policy_err = kilnLinkElf(kiln_obj, sysrootRuntimeObjects(), musl, kiln_arch == "x64", checked);
+            removeFile(checked);
+            if (policy_err != "") {
+                removeFile(kiln_obj);
+                reportBackendError("BE022", "Kiln: link: " + policy_err);
+                return 1;
+            }
+        } else if (veclen<string>(musl) > 0 && !uses_tls) {
             let rt = sysrootRuntimeObjects();
             let link_err = kilnLinkElf(kiln_obj, rt, musl, kiln_arch == "x64", clean_out);
             removeFile(kiln_obj);
@@ -6748,7 +6801,7 @@ pub func compileClangExecutableWith(ll_path: string, output_path: string, compat
             let ex = rtfschmod(clean_out, 493);
             return 0;
         }
-        if (kiln_policy) {
+        if (kiln_policy && veclen<string>(musl) == 0) {
             removeFile(kiln_obj);
             reportBackendError("BE023", "capability enforcement on Linux needs musl, or glibc on x86-64 (set SALIVO_SYSROOT to a musl sysroot)");
             return 1;
@@ -8453,7 +8506,7 @@ func destroyedType(insts: Vec<SsaInstruction>, at: int, producer: HashMap<int, i
         } else if (base == "set" || base == "pop" || base == "remove" || base == "clear" || base == "truncate" || base == "insert" ||
             (startsWithType(base, "salivo_") && (findTextIndex(base, "_clear") > 0 || findTextIndex(base, "_pop") > 0 || findTextIndex(base, "_remove") > 0 ||
             findTextIndex(base, "_delete") > 0 || findTextIndex(base, "_truncate") > 0 || findTextIndex(base, "_take") > 0 || findTextIndex(base, "_drop_") > 0 ||
-            findTextIndex(base, "_put") > 0 || findTextIndex(base, "_set") > 0 || findTextIndex(base, "_resize") > 0))) {
+            findTextIndex(base, "_put") > 0 || base == "salivo_set_add" || (findTextIndex(base, "_set") > 0 && !startsWithType(base, "salivo_set_")) || findTextIndex(base, "_resize") > 0))) {
             if (base == "set") { ty = canonicalTypeName(lastGenericArg(it.type_name)); }
             if (ty == "" && veclen<int>(ids) > 0) {
                 let ci = lookupOr<int, int>(producer, get<int>(ids, 0), 0 - 1);
@@ -8641,7 +8694,9 @@ func typeHolds(d: string, want: string, struct_defs: Vec<StructDef>, drop_types:
         if (has<string, int>(seen, ty) || isPlainScalarType(ty) || isOwnedTextType(ty) || ty == "StrSlice") { continue; }
         seen = put<string, int>(seen, ty, 1);
         let si = findStructDef(struct_defs, ty);
-        if (si >= 0) {
+        let args = splitGenericArgs(ty);
+        // the fields of a library container name its type parameters (`T value`): what it holds is in its type arguments
+        if (si >= 0 && (veclen<string>(args) == 0 || !isGenericContainer(extractBaseType(ty)))) {
             let nfields = veclen<FieldDef>(get<StructDef>(struct_defs, si).fields);
             let mut j = 0;
             while (j < nfields) {
@@ -8649,7 +8704,6 @@ func typeHolds(d: string, want: string, struct_defs: Vec<StructDef>, drop_types:
                 j = j + 1;
             }
         }
-        let args = splitGenericArgs(ty);
         if (si < 0 && veclen<string>(args) == 0 && len(ty) > 1 && !isDropType(ty, drop_types)) { continue; }
         if (veclen<string>(args) == 0 && (si < 0 || isGenericContainer(ty))) { return true; }
         let mut a = 0;

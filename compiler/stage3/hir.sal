@@ -603,10 +603,15 @@ pub func hirSplitChar(text: string, ch: string) -> Vec<string> {
 
 /// A deep copy of the value just produced (B7): owned by whoever receives it
 func hirCloneItem(node: AstNode, fn_id: int, operand_id: int, ty: string, prefix: string) -> HirItem {
+    return hirCallItem(node, fn_id, operand_id, prefix + mangleTypeForSymbol(ty), ty);
+}
+
+/// A call of `callee` with the value just produced as its one argument, which returns a new value of the type `ty`
+func hirCallItem(node: AstNode, fn_id: int, operand_id: int, callee: string, ty: string) -> HirItem {
     return HirItem {
         id: node.id,
         kind: HirItemKind::Expression,
-        name: prefix + mangleTypeForSymbol(ty),
+        name: callee,
         item_type: "call",
         is_desugared: true,
         parent_fn_id: fn_id,
@@ -729,6 +734,24 @@ func hirNeverFits(model: SemanticModel, want: string, found: string) -> bool {
     return !numbers && hirKnownType(model, a) && hirKnownType(model, b);
 }
 
+/// True for the `error` that `expr?` hands on to the caller (`__try_N.error`, made by desugarTryTokens)
+func hirTryError(nodes: Vec<AstNode>, root: int) -> bool {
+    if (root < 1) { return false; }
+    let node = get<AstNode>(nodes, root);
+    let holder = get<AstNode>(nodes, root - 1);
+    return node.kind == AstNodeKind::MemberAccessExpr && node.name == "error" && holder.kind == AstNodeKind::IdentifierExpr &&
+        len(holder.name) > 6 && slice(holder.name, 0, 6) == "__try_";
+}
+
+/// The method that turns an error of type `found` into the error type `want` of the function around the `?`: `toError` of `found`,
+/// when it returns a `want`. "" when there is none
+func hirErrorCallee(model: SemanticModel, found: string, want: string) -> string {
+    if (canonicalTypeName(found) == canonicalTypeName(want) || findStructDef(model.struct_defs, want) < 0) { return ""; }
+    let callee = extractBaseType(found) + ".toError";
+    if (canonicalTypeName(lookupOr<string, string>(model.func_ret_types, callee, "")) != canonicalTypeName(want)) { return ""; }
+    return callee;
+}
+
 /// Adds hirTextCallee's conversion of the expression at root. Entry -1 marks a program with a view of a new text
 func hirAddText(model: SemanticModel, nodes: Vec<AstNode>, root: int, wanted: string, conversions: HashMap<int, string>) -> HashMap<int, string> {
     if (wanted == "") { return conversions; }
@@ -739,9 +762,16 @@ func hirAddText(model: SemanticModel, nodes: Vec<AstNode>, root: int, wanted: st
     let last = slice(wanted, len(wanted) - 1, len(wanted));
     if (last == "=") { want = slice(wanted, 0, len(wanted) - 1); }
     let given = hirGivenType(model, nodes, root);
+    let handed_on = hirTryError(nodes, root);
+    if (handed_on) {
+        let callee = hirErrorCallee(model, given, want);
+        if (callee != "") { return put<int, string>(conversions, root, "=" + callee); }
+    }
     if (hirNeverFits(model, want, given)) {
         let at = get<AstNode>(nodes, root);
-        reportSemanticErrorAt("SEM088", "expected " + want + ", found " + given, at.line, at.column);
+        let mut hint = "";
+        if (handed_on && findStructDef(model.struct_defs, want) >= 0) { hint = ": '?' converts the error when " + given + " has a method `toError(self) -> " + want + "`"; }
+        reportSemanticErrorAt("SEM088", "expected " + want + ", found " + given + hint, at.line, at.column);
         return put<int, string>(conversions, 0 - 1, "!");
     }
     if (want == "int" || want == "float" || want == "string" || want == "bool" || want == "char") {
@@ -780,9 +810,11 @@ func hirNoEquality(model: SemanticModel, ty: string) -> bool {
     return findStructDef(model.struct_defs, base) >= 0;
 }
 
-/// True for a member that a value of the type `ty` never has: any of a number, and those of Option and Result on another type
-func hirNoSuchMember(ty: string, member: string) -> bool {
+/// True for a member that a value of the type `ty` never has: any of a number or of an enum without payloads, and those of Option and
+/// Result on another type
+func hirNoSuchMember(model: SemanticModel, ty: string, member: string) -> bool {
     let base = extractBaseType(ty);
+    if (hirIsEnum(model, base) && findStructDef(model.struct_defs, base) < 0) { return true; }
     if (base == "int" || base == "float" || base == "bool" || base == "char") { return true; }
     if (base == "Option") { return member != "value" && member != "is_some"; }
     if (base == "Result") { return member != "value" && member != "error" && member != "is_ok"; }
@@ -893,7 +925,7 @@ pub func collectConcatConversions(model: SemanticModel, nodes: Vec<AstNode>) -> 
         let node = get<AstNode>(nodes, idx);
         if (node.kind == AstNodeKind::FunctionDecl) { ret_type = node.type_name + ""; }
         if (node.kind == AstNodeKind::CallExpr && node.child_count > 0) { conversions = hirStringOperands(model, nodes, idx, conversions); }
-        if (node.kind == AstNodeKind::MemberAccessExpr && node.op == "get_field" && hirNoSuchMember(hirGivenType(model, nodes, idx - 1), node.name)) {
+        if (node.kind == AstNodeKind::MemberAccessExpr && node.op == "get_field" && hirNoSuchMember(model, hirGivenType(model, nodes, idx - 1), node.name)) {
             reportSemanticErrorAt("SEM078", "'" + hirGivenType(model, nodes, idx - 1) + "' has no member '" + node.name + "'", node.line, node.column);
             conversions = put<int, string>(conversions, 0 - 1, "!");
         }
@@ -1638,12 +1670,18 @@ pub func lowerToHir(model: SemanticModel, source_nodes: Vec<AstNode>) -> HirProg
             let conv = lookup<int, string>(concat_conversions, i);
             // "a|b" is two conversions in sequence (a user `display` returning a String, then that String's text)
             let bar = hirBarIndex(conv.value);
+            let to_error = slice(conv.value, 0, 1) == "=";
             let mut conv_names = vecNew<string>();
             if (bar >= 0) {
                 conv_names = push<string>(conv_names, slice(conv.value, 0, bar));
                 conv_names = push<string>(conv_names, slice(conv.value, bar + 1, len(conv.value)));
-            } else {
+            } else if (!to_error) {
                 conv_names = push<string>(conv_names, conv.value);
+            } else {
+                // `expr?` with another error type: a call of its `toError`, whose new value the returned Result owns
+                let method = slice(conv.value, 1, len(conv.value));
+                items = push<HirItem>(items, hirCallItem(node, current_fn_id, last_expr_id, method, lookupOr<string, string>(model.func_ret_types, method, "")));
+                desugared = desugared + 1;
             }
             let mut cn = 0;
             while (cn < veclen<string>(conv_names)) {

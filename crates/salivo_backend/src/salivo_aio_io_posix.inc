@@ -169,10 +169,24 @@ typedef struct SaSock {
     sa_mutex lock;    /* waiter lists and readiness sequences */
     uint64_t rd_seq, wr_seq;
     SaWaiter *rd_h, *rd_t, *wr_h, *wr_t;
+    int64_t* tls; /* TLS state of std/tls.sal or NULL (see std/runtime/aiotls.sal): begins with the function values */
 } SaSock;
+
+/* read(state, buf, cap), write(state, p1, n1, p2, n2), free(state), end(state, wait) */
+static int64_t sa_tls_read(SaSock* k, int64_t buf, int64_t cap) {
+    return ((int64_t(*)(int64_t, int64_t, int64_t))(intptr_t)k->tls[0])((int64_t)(intptr_t)k->tls, buf, cap);
+}
+static int64_t sa_tls_write(SaSock* k, int64_t p1, int64_t n1, int64_t p2, int64_t n2) {
+    return ((int64_t(*)(int64_t, int64_t, int64_t, int64_t, int64_t))(intptr_t)k->tls[1])((int64_t)(intptr_t)k->tls, p1, n1, p2, n2);
+}
+static void sa_tls_free(SaSock* k) { ((int64_t(*)(int64_t))(intptr_t)k->tls[2])((int64_t)(intptr_t)k->tls); }
+static int64_t sa_tls_end(SaSock* k, int64_t wait) {
+    return ((int64_t(*)(int64_t, int64_t))(intptr_t)k->tls[3])((int64_t)(intptr_t)k->tls, wait);
+}
 
 static void sa_sock_destroy(SaObj* o) {
     SaSock* k = (SaSock*)o;
+    if (k->tls) sa_tls_free(k);
     if (!k->closed) close(k->fd);
     A_DEC(&o->rt->st_socks);
     sa_rw_destroy(&k->iolock);
@@ -582,6 +596,7 @@ int64_t salivo_aio_tcp_shutdown(int64_t h) {
     SaSock* k = (SaSock*)sa_lookup(h, OT_TCP_STREAM);
     if (!k) return SA_EHANDLE;
     int64_t r = sa_io_check(&k->obj);
+    if (!r && k->tls) r = sa_tls_end(k, 1);
     if (!r) {
         sa_rw_rdlock(&k->iolock);
         r = A_LOAD(&k->closed) ? SA_ECLOSED : (shutdown(k->fd, SHUT_WR) == 0 ? SA_OK : sa_map_errno(errno));
@@ -932,7 +947,7 @@ int64_t salivo_aio_read(int64_t h, int64_t buf, int64_t cap) {
     if (!o) return SA_EHANDLE;
     int64_t r = sa_io_check(o);
     if (!r) {
-        if (o->type == OT_TCP_STREAM) r = sa_sock_read((SaSock*)o, buf, cap);
+        if (o->type == OT_TCP_STREAM) r = ((SaSock*)o)->tls ? sa_tls_read((SaSock*)o, buf, cap) : sa_sock_read((SaSock*)o, buf, cap);
         else if (o->type == OT_FILE) {
             if (!sa_file_claim((SaFile*)o)) r = SA_EINVAL;
             else {
@@ -991,7 +1006,8 @@ static int64_t sa_aio_write2(int64_t h, const void* p1, int64_t n1, const void* 
     SaObj* o = sa_lookup(h, OT_TCP_STREAM);
     if (!o) return SA_EHANDLE;
     int64_t r = sa_io_check(o);
-    if (!r) r = sa_sock_write2((SaSock*)o, (const char*)p1, n1, (const char*)p2, n2);
+    if (!r) r = ((SaSock*)o)->tls ? sa_tls_write((SaSock*)o, (int64_t)(intptr_t)p1, n1, (int64_t)(intptr_t)p2, n2)
+                                  : sa_sock_write2((SaSock*)o, (const char*)p1, n1, (const char*)p2, n2);
     sa_obj_unref(o);
     return r;
 }
@@ -1002,7 +1018,7 @@ int64_t salivo_aio_write(int64_t h, int64_t buf, int64_t len) {
     if (!o) return SA_EHANDLE;
     int64_t r = sa_io_check(o);
     if (!r) {
-        if (o->type == OT_TCP_STREAM) r = sa_sock_write((SaSock*)o, buf, len);
+        if (o->type == OT_TCP_STREAM) r = ((SaSock*)o)->tls ? sa_tls_write((SaSock*)o, buf, len, 0, 0) : sa_sock_write((SaSock*)o, buf, len);
         else if (o->type == OT_FILE) {
             if (!sa_file_claim((SaFile*)o)) r = SA_EINVAL;
             else {
@@ -1045,6 +1061,7 @@ int64_t salivo_aio_close(int64_t h) {
         if (!A_LOAD(&rt->reactor_running) || sa_pool_run_ex(rt, &j, 0) != SA_OK) sa_file_close_job(&j);
     } else {
         SaSock* k = (SaSock*)o;
+        if (type == OT_TCP_STREAM && k->tls) sa_tls_end(k, 0);
         sa_rw_wrlock(&k->iolock); /* no system call is in progress on the fd now */
         A_STORE(&k->closed, 1);
 #ifdef SA_HAVE_EPOLL
@@ -1069,3 +1086,110 @@ int64_t salivo_aio_close(int64_t h) {
     sa_obj_unref(o);
     return SA_OK;
 }
+
+/* ---- what std/tls.sal needs of a stream -----------------------------------------------------
+ * The same as std/runtime/aiotls.sal and the end of aiolinux.sal, which Linux and Windows use; on macOS
+ * std/runtime/aiotlsmacos.sal calls these. An address of a SaSock or of a gate is an int64_t here. */
+#if defined(SALIVO_RT_MODULES)
+typedef struct SaGate {
+    int64_t taken;
+    SaWaiter *h, *t;
+    sa_mutex lock;
+} SaGate;
+_Static_assert(sizeof(SaGate) <= 88, "a gate has 88 bytes in std/tls.sal");
+
+void salivo_aio_c_gate_init(int64_t g) { sa_mutex_init(&((SaGate*)(intptr_t)g)->lock); }
+
+int64_t salivo_aio_c_gate_enter(int64_t at) {
+    SaGate* g = (SaGate*)(intptr_t)at;
+    sa_mutex_lock(&g->lock);
+    if (!g->taken) {
+        g->taken = 1;
+        sa_mutex_unlock(&g->lock);
+        return SA_OK;
+    }
+    SaWaiter w;
+    sa_waiter_init(&w);
+    sa_list_push(&g->h, &g->t, &w);
+    sa_mutex_unlock(&g->lock);
+    sa_wait(&w, WK_CHANNEL);
+    sa_mutex_lock(&g->lock);
+    int got = A_LOAD(&w.fired);
+    if (!got) sa_list_unlink(&g->h, &g->t, &w);
+    sa_mutex_unlock(&g->lock);
+    return got ? SA_OK : sa_cancelled_here();
+}
+
+int64_t salivo_aio_c_gate_try(int64_t at) {
+    SaGate* g = (SaGate*)(intptr_t)at;
+    sa_mutex_lock(&g->lock);
+    int64_t r = !g->taken;
+    g->taken = 1;
+    sa_mutex_unlock(&g->lock);
+    return r;
+}
+
+void salivo_aio_c_gate_leave(int64_t at) {
+    SaGate* g = (SaGate*)(intptr_t)at;
+    sa_mutex_lock(&g->lock);
+    SaWaiter* w = sa_list_pop(&g->h, &g->t);
+    if (w) sa_waiter_fire(w); /* the gate stays taken: it is the next one's now */
+    else g->taken = 0;
+    sa_mutex_unlock(&g->lock);
+}
+
+int64_t salivo_aio_c_tls_take(int64_t h) { return (int64_t)(intptr_t)sa_lookup(h, OT_TCP_STREAM); }
+void salivo_aio_c_tls_done(int64_t k) { sa_obj_unref((SaObj*)(intptr_t)k); }
+int64_t salivo_aio_c_tls_state(int64_t k) { return (int64_t)(intptr_t)((SaSock*)(intptr_t)k)->tls; }
+void salivo_aio_c_tls_attach(int64_t k, int64_t state) { __atomic_store_n(&((SaSock*)(intptr_t)k)->tls, (int64_t*)(intptr_t)state, __ATOMIC_SEQ_CST); }
+
+/* A deadline for everything on a stream: when it passes, the stream is closed */
+typedef struct {
+    SaTimer tm; /* first member */
+    SaRuntime* rt;
+    int64_t h;
+    int32_t late, armed;
+} SaTlsDeadline;
+
+static void sa_tls_late(SaTimer* tm) {
+    SaTlsDeadline* d = (SaTlsDeadline*)tm;
+    A_STORE(&d->late, 1);
+    salivo_aio_close(d->h);
+}
+
+int64_t salivo_aio_c_tls_deadline(int64_t k, int64_t h, int64_t ms) {
+    SaTlsDeadline* d = (SaTlsDeadline*)calloc(1, sizeof(SaTlsDeadline));
+    if (!d) return 0;
+    d->rt = ((SaObj*)(intptr_t)k)->rt;
+    d->h = h;
+    d->armed = sa_timer_arm_cb(d->rt, &d->tm, ms, sa_tls_late);
+    return (int64_t)(intptr_t)d;
+}
+
+int64_t salivo_aio_c_tls_relax(int64_t at) {
+    SaTlsDeadline* d = (SaTlsDeadline*)(intptr_t)at;
+    if (!d) return 0;
+    if (d->armed) sa_timer_disarm(d->rt, &d->tm);
+    int64_t late = A_LOAD(&d->late);
+    free(d);
+    return late;
+}
+
+/* The socket's own bytes, past TLS */
+int64_t salivo_aio_c_raw_read(int64_t k, int64_t p, int64_t n) { return sa_sock_read((SaSock*)(intptr_t)k, p, n); }
+int64_t salivo_aio_c_raw_write(int64_t k, int64_t p, int64_t n) { return sa_sock_write((SaSock*)(intptr_t)k, p, n); }
+
+/* Before a close: sends the n bytes at p if that is possible at once, says that nothing follows, and throws away what has arrived,
+ * because the system answers unread bytes with a reset. Never waits */
+void salivo_aio_c_raw_last(int64_t at, int64_t p, int64_t n) {
+    SaSock* k = (SaSock*)(intptr_t)at;
+    sa_rw_rdlock(&k->iolock);
+    if (!A_LOAD(&k->closed)) {
+        char b[512];
+        if (n > 0) { ssize_t sent = send(k->fd, (const void*)(intptr_t)p, (size_t)n, MSG_NOSIGNAL); (void)sent; }
+        shutdown(k->fd, SHUT_WR);
+        for (int i = 0; i < 256 && recv(k->fd, b, sizeof b, 0) > 0; i++) {}
+    }
+    sa_rw_rdunlock(&k->iolock);
+}
+#endif

@@ -20,9 +20,19 @@ fn main() {
     println!("cargo:rerun-if-changed=src/salivo_db_runtime.c");
     println!("cargo:rerun-if-changed=src/salivo_sys_runtime.c");
     println!("cargo:rerun-if-changed=src/salivo_gfx_runtime.inc");
+    println!("cargo:rerun-if-changed=src/salivo_gfx_linux.inc");
+    println!("cargo:rerun-if-changed=src/salivo_gfx_x11.inc");
     println!("cargo:rerun-if-changed=src/salivo_rsa.inc");
     println!("cargo:rerun-if-changed=src/salivo_compress.inc");
     println!("cargo:rerun-if-changed=src/salivo_fsx.inc");
+    println!("cargo:rerun-if-changed=src/salivo_hacl.inc");
+    println!("cargo:rerun-if-changed=src/salivo_argon2.inc");
+    println!("cargo:rerun-if-changed=src/salivo_aesgcm.inc");
+    println!("cargo:rerun-if-changed=src/salivo_crypto_ext.inc");
+    println!("cargo:rerun-if-changed=src/salivo_tls.inc");
+    println!("cargo:rerun-if-changed=src/salivo_tls_openssl.inc");
+    println!("cargo:rerun-if-changed=src/salivo_tls_schannel.inc");
+    println!("cargo:rerun-if-changed=src/salivo_tls_mac.inc");
     println!("cargo:rerun-if-changed=src/salivo_posix_exec.inc");
     println!("cargo:rerun-if-changed=build.rs");
 

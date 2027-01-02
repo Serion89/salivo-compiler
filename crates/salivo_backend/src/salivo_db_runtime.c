@@ -369,6 +369,8 @@ typedef struct {
     sqlite3_stmt* st;
     char** row; /* the row being read, swapped with the visible one */
     Buf in;
+    char *buf, *shown_buf; /* SQLite: the texts of the row being read and of the visible one, each used again for a later row */
+    size_t cap, shown_cap;
 } Stream;
 typedef struct {
     int cols, rows, cap_rows;
@@ -379,11 +381,19 @@ typedef struct {
     long long owner; /* the task (handle) that got it, 0 for a thread */
 } Result;
 static void free_row(char** row, int n) { for (int i = 0; row && i < n; i++) { free(row[i]); row[i] = NULL; } }
+/* Frees the cells of a stream's hidden row. Cells of a SQLite stream lie in its buffer */
+static void stream_free_row(Stream* s, int n) { if (!s->buf && !s->shown_buf) free_row(s->row, n); }
+/* The hidden row of a stream became the visible one: so do their buffers */
+static void stream_swap(Stream* s) {
+    char* b = s->buf; s->buf = s->shown_buf; s->shown_buf = b;
+    size_t n = s->cap; s->cap = s->shown_cap; s->shown_cap = n;
+}
 static void result_free(Result* r) {
     if (!r) return;
+    if (r->s && (r->s->buf || r->s->shown_buf)) r->rows = 0; /* the cells lie in the buffers */
     for (int i = 0; i < r->cols; i++) free(r->names[i]);
     for (long i = 0; i < (long)r->rows * r->cols; i++) free(r->cells[i]);
-    if (r->s) { free_row(r->s->row, r->cols); free(r->s->row); if (r->s->st) sqlite3_finalize(r->s->st); buf_free(&r->s->in); free(r->s); }
+    if (r->s) { stream_free_row(r->s, r->cols); free(r->s->buf); free(r->s->shown_buf); free(r->s->row); if (r->s->st) sqlite3_finalize(r->s->st); buf_free(&r->s->in); free(r->s); }
     free(r->names); free(r->cells); free(r);
 }
 static int result_add_row(Result* r) {
@@ -403,7 +413,11 @@ static void put_be32(uint8_t* p, uint32_t v) { p[0] = (uint8_t)(v >> 24); p[1] =
 
 /* ---- connections ------------------------------------------------------------------------------ */
 enum { DRV_SQLITE = 1, DRV_PG = 2, DRV_MYSQL = 3 };
-typedef struct { int driver; char host[256], user[128], pass[128], db[128], path[512]; int port; } DbUrl;
+typedef struct { int driver; char host[256], user[128], pass[128], db[128], path[512]; int port, tls; } DbUrl; /* tls: 0 none, 1 with every check, 2 without; path is then sslrootcert */
+/* One remembered SQLite statement: see lite_stmt */
+#define LITE_STMTS 16
+#define LITE_SQL_MAX 4096
+typedef struct { char* sql; size_t len; sqlite3_stmt* st; long long tick; } LiteStmt;
 typedef struct {
     int driver;
     db_sock sock;
@@ -422,6 +436,9 @@ typedef struct {
     Token* tok;
     int tok_gen, in_query, stop;
     volatile int kill; /* dbCloseWait ran out of time: cancel what runs, refuse what comes */
+    LiteStmt stmts[LITE_STMTS];
+    long long stmt_tick;
+    long long* tls; /* state of std/tls.sal or NULL: begins with the addresses of read, write, free and end */
 } Conn;
 
 static void set_err(Conn* c, const char* fmt, const char* a) { snprintf(c->err, sizeof c->err, fmt, a ? a : ""); }
@@ -468,7 +485,7 @@ static int conn_wait(Conn* c, int wr) {
     for (;;) {
         int why = conn_stop_reason(c);
         if (why && !c->in_query) { set_err(c, why == 1 ? "operation cancelled%s" : "timed out%s", ""); return -1; }
-        if (why && !c->stop) { c->stop = why; c->grace = now_ms() + c->connect_ms; conn_send_cancel(c); }
+        if (why && !c->stop) { c->stop = why; conn_send_cancel(c); c->grace = now_ms() + c->connect_ms; }
         if (c->stop && now_ms() >= c->grace) { set_err(c, "the server did not answer the cancel request%s", ""); return -1; }
         int r = sock_poll(c->sock, wr, 50);
         if (r > 0) return 0;
@@ -479,20 +496,61 @@ static int conn_wait(Conn* c, int wr) {
 #ifndef MSG_NOSIGNAL
 #define MSG_NOSIGNAL 0
 #endif
+/* Some of the n bytes at p: how many, or below 0 with the reason in err; -2 at the end of the connection. std/dbtls.sal calls them too */
+static long long raw_send(long long conn, long long p, long long n) {
+    Conn* c = (Conn*)(intptr_t)conn;
+    if (conn_wait(c, 1)) return -3;
+    int r = send(c->sock, (const char*)(intptr_t)p, (int)(n > 65536 ? 65536 : n), MSG_NOSIGNAL);
+    if (r <= 0) { set_err(c, "connection lost%s", ""); return -3; }
+    return r;
+}
+static long long raw_recv(long long conn, long long p, long long n) {
+    Conn* c = (Conn*)(intptr_t)conn;
+    if (conn_wait(c, 0)) return -3;
+    int r = recv(c->sock, (char*)(intptr_t)p, (int)(n > 65536 ? 65536 : n), 0);
+    if (r <= 0) set_err(c, "connection lost%s", "");
+    return r > 0 ? r : r == 0 ? -2 : -3;
+}
+/* What std.dbtls puts in: the function that starts TLS on a connection, 0 without it */
+static volatile long long g_tls_hook;
+void salivo_db_c_tls_hook(long long f) { g_tls_hook = f; }
+/* Starts TLS on a connected socket; nothing of the database was sent yet */
+static int tls_start(Conn* c, int mode, const char* host, const char* root) {
+    /* what std/dbtls.sal reads */
+    long long ms = c->deadline - now_ms();
+    long long b[9] = { (long long)(intptr_t)c, (long long)(intptr_t)raw_recv, (long long)(intptr_t)raw_send, (long long)(intptr_t)host, mode == 2,
+                       (long long)(intptr_t)root, ms < 1 ? 1 : ms, (long long)(intptr_t)c->err, sizeof c->err };
+    if (!g_tls_hook) { set_err(c, "TLS is not there: call dbEnableTls() from salivo.std.dbtls%s", ""); return -1; }
+    c->tls = (long long*)(intptr_t)((long long(*)(long long))(intptr_t)g_tls_hook)((long long)(intptr_t)b);
+    if (!c->tls) { c->broken = 1; return -1; }
+    db_trace("encrypted with TLS");
+    return 0;
+}
+/* Ends the TLS and the socket */
+static void sock_close(Conn* c) {
+    if (c->tls) {
+        long long t = (long long)(intptr_t)c->tls;
+        if (!c->broken) ((long long(*)(long long, long long))(intptr_t)c->tls[3])(t, 0);
+        ((long long(*)(long long))(intptr_t)c->tls[2])(t);
+        c->tls = NULL;
+    }
+    if (c->sock != DB_BAD_SOCK) db_closesock(c->sock);
+    c->sock = DB_BAD_SOCK;
+}
 static int conn_send(Conn* c, const uint8_t* p, size_t n) {
+    if (c->tls) return n && ((long long(*)(long long, long long, long long, long long, long long))(intptr_t)c->tls[1])((long long)(intptr_t)c->tls, (long long)(intptr_t)p, (long long)n, 0, 0) < 0 ? -1 : 0;
     while (n) {
-        if (conn_wait(c, 1)) return -1;
-        int r = send(c->sock, (const char*)p, (int)(n > 65536 ? 65536 : n), MSG_NOSIGNAL);
-        if (r <= 0) { set_err(c, "connection lost%s", ""); return -1; }
+        long long r = raw_send((long long)(intptr_t)c, (long long)(intptr_t)p, (long long)n);
+        if (r < 0) return -1;
         p += r; n -= (size_t)r;
     }
     return 0;
 }
 static int conn_recv(Conn* c, uint8_t* p, size_t n) {
     while (n) {
-        if (conn_wait(c, 0)) return -1;
-        int r = recv(c->sock, (char*)p, (int)(n > 65536 ? 65536 : n), 0);
-        if (r <= 0) { set_err(c, "connection lost%s", ""); return -1; }
+        long long r = c->tls ? ((long long(*)(long long, long long, long long))(intptr_t)c->tls[0])((long long)(intptr_t)c->tls, (long long)(intptr_t)p, (long long)n)
+                             : raw_recv((long long)(intptr_t)c, (long long)(intptr_t)p, (long long)n);
+        if (r <= 0) return -1;
         p += r; n -= (size_t)r;
     }
     return 0;
@@ -535,7 +593,75 @@ static int tcp_connect(Conn* c, const char* host, int port) {
     return 0;
 }
 
-/* url: postgres://user:pass@host:port/db | mysql://user:pass@host:port/db | sqlite:path | sqlite::memory: */
+static int pct_decode(const char* s, size_t n, char* out, size_t cap) {
+    size_t o = 0;
+    for (size_t i = 0; i < n; i++) {
+        if (o + 1 >= cap) return -1;
+        if (s[i] == '%' && i + 2 < n && isxdigit((unsigned char)s[i + 1]) && isxdigit((unsigned char)s[i + 2])) {
+            char h[3] = { s[i + 1], s[i + 2], 0 };
+            out[o++] = (char)strtol(h, NULL, 16);
+            i += 2;
+        } else out[o++] = s[i];
+    }
+    out[o] = 0;
+    return 0;
+}
+
+/* Whether the n bytes at p are this name, in small or capital letters */
+static int opt_is(const char* p, size_t n, const char* name) {
+    if (strlen(name) != n) return 0;
+    for (size_t i = 0; i < n; i++) if (tolower((unsigned char)p[i]) != tolower((unsigned char)name[i])) return 0;
+    return 1;
+}
+/* Why a URL is refused; it takes the place of the path */
+static int url_why(DbUrl* u, const char* why, const char* p, size_t n) { snprintf(u->path, sizeof u->path, "%s%.*s", why, (int)(n > 100 ? 100 : n), p); return -2; }
+/* The options after the "?". One that is not known is an error: it could be the one that asks for TLS */
+static int parse_opts(const char* q, DbUrl* u) {
+    int mode = 0, root = 0;
+    while (*q) {
+        size_t n = strcspn(q, "&");
+        const char* eq = memchr(q, '=', n);
+        size_t nl = eq ? (size_t)(eq - q) : n;
+        const char* v = eq ? eq + 1 : q + n;
+        size_t vl = (size_t)(q + n - v);
+        if (!n) {
+        } else if (opt_is(q, nl, "sslmode")) {
+            if (mode) return url_why(u, "the database URL has sslmode twice", "", 0);
+            mode = 1;
+            if (opt_is(v, vl, "disable")) {
+            } else if (opt_is(v, vl, "require") || opt_is(v, vl, "verify-ca") || opt_is(v, vl, "verify-full")) u->tls = 1;
+            else if (opt_is(v, vl, "unsafe-skip-verify")) u->tls = 2;
+            else if (opt_is(v, vl, "prefer") || opt_is(v, vl, "allow"))
+                return url_why(u, "sslmode=prefer and sslmode=allow are refused, because they can go on without encryption and say nothing: use require, or disable", "", 0);
+            else return url_why(u, "sslmode is disable, require, verify-ca, verify-full or unsafe-skip-verify, not ", v, vl);
+        } else if (opt_is(q, nl, "sslrootcert")) {
+            if (root) return url_why(u, "the database URL has sslrootcert twice", "", 0);
+            root = 1;
+            if (!vl || pct_decode(v, vl, u->path, sizeof u->path)) return url_why(u, "sslrootcert needs the name of a file, of at most 511 bytes", "", 0);
+        } else return url_why(u, "the database URL has an unknown option: ", q, nl);
+        q += n;
+        if (*q) q++;
+    }
+    if (root && u->tls != 1) return url_why(u, "sslrootcert needs sslmode=require, otherwise nothing is checked with it", "", 0);
+    if (u->tls && !g_tls_hook) return url_why(u, "this database URL asks for TLS: call dbEnableTls() from salivo.std.dbtls once before", "", 0);
+    return 0;
+}
+/* The "?" in front of the options, or NULL. A "?" can also stand in the password: then a "@" follows and no name with a "=" */
+static const char* url_query(const char* p) {
+    int at = 0;
+    for (; *p; p++) {
+        if (*p == '@') at = 1;
+        if (*p == '?' && at) {
+            const char* k = p + 1;
+            while (isalnum((unsigned char)*k) || *k == '_' || *k == '-') k++;
+            if (*k == '=' || !strchr(p, '@')) return p;
+        }
+    }
+    return NULL;
+}
+static int parse_place(const char* rest, DbUrl* u);
+/* 0; -1: no URL of a database; -2: refused, the reason stands at path
+   url: postgres://user:pass@host:port/db | mysql://user:pass@host:port/db | sqlite:path | sqlite::memory: */
 static int parse_url(const char* url, DbUrl* u) {
     memset(u, 0, sizeof *u);
     if (!url) return -1;
@@ -545,6 +671,17 @@ static int parse_url(const char* url, DbUrl* u) {
     else if (!strncmp(url, "postgresql://", 13)) { u->driver = DRV_PG; u->port = 5432; rest = url + 13; }
     else if (!strncmp(url, "mysql://", 8)) { u->driver = DRV_MYSQL; u->port = 3306; rest = url + 8; }
     else return -1;
+    /* the part before the options gets an end of its own */
+    const char* query = url_query(rest);
+    if (!query) return parse_place(rest, u);
+    char* copy = dup_n(rest, (size_t)(query - rest));
+    if (!copy) return -1;
+    int r = parse_place(copy, u);
+    free(copy);
+    return r ? r : parse_opts(query + 1, u);
+}
+/* user:pass@host:port/db */
+static int parse_place(const char* rest, DbUrl* u) {
     const char* at = strrchr(rest, '@');
     const char* hostp = rest;
     if (at) {
@@ -684,8 +821,19 @@ static void pg_setting(Conn* c, const Buf* in) {
     const char* v = strlen(k) + 1 < in->n ? k + strlen(k) + 1 : "";
     if (!strcmp(k, "standard_conforming_strings")) c->std_strings = !strcmp(v, "on");
 }
-static int pg_connect(Conn* c, const DbUrl* u) {
+/* Connects, and starts TLS where the URL asks for it */
+static int pg_reach(Conn* c, const DbUrl* u) {
     if (tcp_connect(c, u->host, u->port)) return -1;
+    if (!u->tls) return 0;
+    static const uint8_t ask[8] = { 0, 0, 0, 8, 4, 210, 22, 47 }; /* SSLRequest, 80877103 */
+    uint8_t a;
+    /* one byte, no more: what comes after it in plain text could be forged, and is no TLS */
+    if (conn_send(c, ask, 8) || conn_recv(c, &a, 1)) return -1;
+    if (a != 'S') { set_err(c, "the PostgreSQL server does not offer TLS; nothing was sent to it unencrypted%s", ""); c->broken = 1; return -1; }
+    return tls_start(c, u->tls, u->host, u->path);
+}
+static int pg_connect(Conn* c, const DbUrl* u) {
+    if (pg_reach(c, u)) return -1;
     Buf m = {0}, in = {0};
     uint8_t ver[4] = { 0, 3, 0, 0 };
     buf_put(&m, ver, 4);
@@ -959,6 +1107,11 @@ static int my_connect(Conn* c, const DbUrl* u) {
         hdr[0] = (uint8_t)flags; hdr[1] = (uint8_t)(flags >> 8); hdr[2] = (uint8_t)(flags >> 16); hdr[3] = (uint8_t)(flags >> 24);
         hdr[4] = 0; hdr[5] = 0; hdr[6] = 0; hdr[7] = 1; /* 16 MiB max packet */
         hdr[8] = 255; /* utf8mb4_0900_ai_ci */
+        if (u->tls) {
+            if (!(caps & 0x800)) { set_err(c, "the MySQL server does not offer TLS; nothing was sent to it unencrypted%s", ""); c->broken = 1; goto out; }
+            hdr[1] |= 8; /* CLIENT_SSL; this much alone asks for TLS */
+            if (my_send(c, hdr, 32) || tls_start(c, u->tls, u->host, u->path)) goto out;
+        }
         buf_put(&out, hdr, 32);
         buf_str0(&out, u->user);
         uint8_t resp[64]; size_t rn;
@@ -986,6 +1139,11 @@ static int my_connect(Conn* c, const DbUrl* u) {
         }
         if (k == 0x01 && in.n >= 2 && !strcmp(plugin, "caching_sha2_password")) {
             if (in.p[1] == 3) { db_trace("mysql auth: caching_sha2 fast"); continue; } /* OK follows */
+            if (in.p[1] == 4 && c->tls) { /* full auth: inside of TLS the password goes as it is */
+                db_trace("mysql auth: caching_sha2 full (TLS)");
+                if (my_send(c, (const uint8_t*)u->pass, strlen(u->pass) + 1)) goto out;
+                continue;
+            }
             if (in.p[1] == 4) { /* full auth: without TLS the password goes RSA-encrypted */
                 db_trace("mysql auth: caching_sha2 full (RSA-OAEP)");
                 uint8_t req = 2;
@@ -1084,6 +1242,25 @@ static void lite_row(sqlite3_stmt* st, int n, char** row) {
     for (int i = 0; i < n; i++)
         if (sqlite3_column_type(st, i) != SQLITE_NULL) { const char* t = (const char*)sqlite3_column_text(st, i); row[i] = dup_n(t, (size_t)sqlite3_column_bytes(st, i)); }
 }
+/* The row of a stream: the texts go one after another into the stream's buffer, which grows to the longest row */
+static int lite_stream_row(Stream* s, int n) {
+    size_t at = 0;
+    for (int i = 0; i < n; i++) {
+        const char* t = (const char*)sqlite3_column_text(s->st, i);
+        if (!t) { s->row[i] = NULL; continue; }
+        size_t len = (size_t)sqlite3_column_bytes(s->st, i);
+        if (at + len + 1 > s->cap) {
+            char* b = (char*)realloc(s->buf, (at + len + 1) * 2);
+            if (!b) { memset(s->row, 0, (size_t)n * sizeof(char*)); return -1; }
+            s->buf = b; s->cap = (at + len + 1) * 2;
+        }
+        memcpy(s->buf + at, t, len); s->buf[at + len] = 0;
+        s->row[i] = (char*)(at + 1); /* the place for now: the buffer may still move */
+        at += len + 1;
+    }
+    for (int i = 0; i < n; i++) if (s->row[i]) s->row[i] = s->buf + ((size_t)s->row[i] - 1);
+    return 0;
+}
 static char** lite_names(sqlite3_stmt* st, int n) {
     char** names = (char**)calloc((size_t)(n ? n : 1), sizeof(char*));
     for (int i = 0; i < n; i++) { const char* nm = sqlite3_column_name(st, i); names[i] = dup_n(nm, strlen(nm)); }
@@ -1099,6 +1276,26 @@ static int lite_progress(void* p) {
 /* The rows the statement that just ended changed; before is the connection's total when it began. sqlite3_changes alone still holds
  * the count of an earlier INSERT, UPDATE or DELETE after any other statement. */
 static int lite_changed(sqlite3* db, int before) { return sqlite3_total_changes(db) == before ? 0 : sqlite3_changes(db); }
+/* Steps st to its end and puts its rows in r. 0 ok, -1 failed (the reason is in c->err). The caller ends the statement. The columns
+ * are read after the first step: a changed schema is noticed there and the statement is prepared again. */
+static int lite_run(Conn* c, Result* r, sqlite3_stmt* st) {
+    int before = sqlite3_total_changes(c->lite), s = sqlite3_step(st), n = sqlite3_column_count(st);
+    if (n) {
+        for (int i = 0; i < r->cols; i++) free(r->names[i]);
+        free(r->names);
+        for (long i = 0; i < (long)r->rows * r->cols; i++) free(r->cells[i]);
+        free(r->cells); r->cells = NULL; r->rows = r->cap_rows = 0;
+        r->cols = n;
+        r->names = lite_names(st, n);
+    }
+    for (; s == SQLITE_ROW; s = sqlite3_step(st)) {
+        if (result_add_row(r)) break;
+        lite_row(st, n, &r->cells[(long)(r->rows - 1) * r->cols]);
+    }
+    if (s != SQLITE_DONE) { set_err(c, "%s", sqlite3_errmsg(c->lite)); return -1; }
+    if (!n || sqlite3_total_changes(c->lite) != before) { r->affected = lite_changed(c->lite, before); r->last_id = sqlite3_last_insert_rowid(c->lite); }
+    return 0;
+}
 static Result* lite_query(Conn* c, const char* sql) {
     Result* r = (Result*)calloc(1, sizeof(Result));
     r->affected = -1;
@@ -1107,26 +1304,28 @@ static Result* lite_query(Conn* c, const char* sql) {
         sqlite3_stmt* st = NULL;
         if (sqlite3_prepare_v2(c->lite, tail, -1, &st, &tail) != SQLITE_OK) { set_err(c, "%s", sqlite3_errmsg(c->lite)); result_free(r); return NULL; }
         if (!st) break;
-        int n = sqlite3_column_count(st);
-        if (n) {
-            for (int i = 0; i < r->cols; i++) free(r->names[i]);
-            free(r->names);
-            for (long i = 0; i < (long)r->rows * r->cols; i++) free(r->cells[i]);
-            free(r->cells); r->cells = NULL; r->rows = r->cap_rows = 0;
-            r->cols = n;
-            r->names = lite_names(st, n);
-        }
-        int s, before = sqlite3_total_changes(c->lite);
-        while ((s = sqlite3_step(st)) == SQLITE_ROW) {
-            if (result_add_row(r)) break;
-            lite_row(st, n, &r->cells[(long)(r->rows - 1) * r->cols]);
-        }
-        if (s != SQLITE_DONE) { set_err(c, "%s", sqlite3_errmsg(c->lite)); sqlite3_finalize(st); result_free(r); c->in_txn = !sqlite3_get_autocommit(c->lite); return NULL; }
-        if (!n || sqlite3_total_changes(c->lite) != before) { r->affected = lite_changed(c->lite, before); r->last_id = sqlite3_last_insert_rowid(c->lite); }
+        int rc = lite_run(c, r, st);
         sqlite3_finalize(st);
+        if (rc) { result_free(r); c->in_txn = !sqlite3_get_autocommit(c->lite); return NULL; }
     }
     c->in_txn = !sqlite3_get_autocommit(c->lite);
     return r;
+}
+/* Runs a statement from lite_stmt and makes it ready for its next use: a reset statement holds no lock and no values */
+static Result* lite_query_stmt(Conn* c, sqlite3_stmt* st) {
+    Result* r = (Result*)calloc(1, sizeof(Result));
+    r->affected = -1;
+    int rc = lite_run(c, r, st);
+    sqlite3_reset(st);
+    sqlite3_clear_bindings(st);
+    c->in_txn = !sqlite3_get_autocommit(c->lite);
+    if (rc) { result_free(r); return NULL; }
+    return r;
+}
+/* Forgets every remembered statement (before the database is closed) */
+static void lite_forget(Conn* c) {
+    for (int i = 0; i < LITE_STMTS; i++) { sqlite3_finalize(c->stmts[i].st); free(c->stmts[i].sql); }
+    memset(c->stmts, 0, sizeof c->stmts);
 }
 
 /* ---- connections: statements, deadlines, cancellation ------------------------------------------ */
@@ -1147,9 +1346,9 @@ static void conn_stopped_err(Conn* c) { if (c->stop) set_err(c, c->stop == 1 ? (
 /* Error code for a failed statement */
 static long long conn_rc(const Conn* c) { return c->stop == 1 ? -14 : c->stop == 2 ? -15 : c->broken ? -3 : -18; }
 /* Runs sql. A statement that was cancelled or timed out fails even if the server finished it. */
-static Result* conn_query(Conn* c, const char* sql) {
+static Result* conn_query(Conn* c, const char* sql, sqlite3_stmt* st) {
     if (conn_ready(c)) return NULL;
-    Result* r = c->driver == DRV_PG ? pg_query(c, sql) : c->driver == DRV_MYSQL ? my_command(c, 0x03, sql) : lite_query(c, sql);
+    Result* r = st ? lite_query_stmt(c, st) : c->driver == DRV_PG ? pg_query(c, sql) : c->driver == DRV_MYSQL ? my_command(c, 0x03, sql) : lite_query(c, sql);
     c->last_used = now_ms();
     if (c->stop) { result_free(r); r = NULL; conn_stopped_err(c); }
     return r;
@@ -1168,7 +1367,8 @@ static void conn_close(Conn* c) {
     c->in_query = 0; c->tok = NULL; c->kill = 0; c->deadline = now_ms() + 1000; /* a goodbye never waits long */
     if (c->driver == DRV_PG && c->sock != DB_BAD_SOCK && !c->broken) { Buf e = {0}; pg_send(c, 'X', &e); }
     if (c->driver == DRV_MYSQL && c->sock != DB_BAD_SOCK && !c->broken) { uint8_t q = 0x01; c->seq = 0; my_send(c, &q, 1); }
-    if (c->sock != DB_BAD_SOCK) db_closesock(c->sock);
+    sock_close(c);
+    lite_forget(c);
     if (c->lite) sqlite3_close(c->lite);
     free(c);
 }
@@ -1212,10 +1412,12 @@ static void conn_send_cancel(Conn* c) {
     k->driver = c->driver; k->sock = DB_BAD_SOCK; k->url = c->url; k->connect_ms = c->connect_ms;
     k->deadline = now_ms() + c->connect_ms;
     if (c->driver == DRV_PG) {
-        if (!tcp_connect(k, c->url.host, c->url.port)) {
+        if (!pg_reach(k, &c->url)) { /* the secret of the request is encrypted too */
             uint8_t m[16];
             put_be32(m, 16); put_be32(m + 4, 80877102); put_be32(m + 8, c->pg_pid); put_be32(m + 12, c->pg_secret);
-            conn_send(k, m, 16);
+            /* then until the server closes, as libpq does. Closing first, with bytes that nobody read (the session tickets of TLS 1.3),
+             * makes Windows send a reset, and that throws the request away on the other side */
+            if (!conn_send(k, m, 16)) while (!conn_recv(k, m, 1)) {}
         }
         k->broken = 1; /* CancelRequest connections get no Terminate */
     } else if (!my_connect(k, &c->url)) {
@@ -1277,8 +1479,9 @@ static int stream_next(Conn* c, Result* r) {
     Stream* s = r->s;
     if (c->driver == DRV_SQLITE) {
         int k = sqlite3_step(s->st);
-        if (k == SQLITE_ROW) { lite_row(s->st, r->cols, s->row); return 1; }
-        if (k != SQLITE_DONE) set_err(c, "%s", sqlite3_errmsg(c->lite));
+        if (k == SQLITE_ROW && !lite_stream_row(s, r->cols)) return 1;
+        if (k == SQLITE_ROW) set_err(c, "out of memory%s", "");
+        else if (k != SQLITE_DONE) set_err(c, "%s", sqlite3_errmsg(c->lite));
         sqlite3_finalize(s->st); s->st = NULL; s->done = 1;
         c->in_txn = !sqlite3_get_autocommit(c->lite);
         return k == SQLITE_DONE ? 0 : -1;
@@ -1307,7 +1510,7 @@ static void stream_drain(Conn* c, Result* r) {
         return;
     }
     conn_begin(c, NULL, 0, 50);
-    while (!s->done) if (stream_next(c, r) > 0) free_row(s->row, r->cols);
+    while (!s->done) if (stream_next(c, r) > 0) stream_free_row(s, r->cols);
     conn_end(c);
     c->stop = 0;
     if (!c->broken) snprintf(c->err, sizeof c->err, "%s", err);
@@ -1387,6 +1590,58 @@ static char* bind_params(Conn* c, const char* sql, const char* params, int npara
     if (used != nparams) { buf_free(&o); set_err(c, "fewer ? placeholders than parameters%s", ""); return NULL; }
     buf_byte(&o, 0);
     return (char*)o.p;
+}
+
+/* The number of ? placeholders in sql, or -1 when one has a number (?1), which only the text path handles */
+static int count_marks(const Conn* c, const char* sql) {
+    int n = 0;
+    for (const char* s = sql; *s;) {
+        size_t skip = sql_skip(c, sql, s);
+        if (skip) { s += skip; continue; }
+        if (*s++ == '?') { if (*s >= '0' && *s <= '9') return -1; n++; }
+    }
+    return n;
+}
+/* The SQLite statement for sql with the parameters bound (format: bind_params), remembered on the connection so that the next use of
+ * the same text is not parsed and planned again. NULL when it cannot be used (too long, several statements, a wrong number of
+ * parameters, SQL that allows no parameters, any error): the caller then takes bind_params, which also reports the error. The values
+ * are not copied: params must live until the statement has run. */
+static sqlite3_stmt* lite_stmt(Conn* c, const char* sql, const char* params, int nparams) {
+    size_t n = strlen(sql);
+    if (n > LITE_SQL_MAX) return NULL;
+    LiteStmt *e = NULL, *oldest = c->stmts;
+    c->stmt_tick++;
+    for (int i = 0; i < LITE_STMTS && !e; i++) {
+        LiteStmt* x = &c->stmts[i];
+        if (x->st && x->len == n && !memcmp(x->sql, sql, n)) e = x;
+        else if (x->tick < oldest->tick) oldest = x;
+    }
+    if (!e) {
+        sqlite3_stmt* st = NULL;
+        const char* tail = NULL;
+        if (count_marks(c, sql) != nparams || sqlite3_prepare_v2(c->lite, sql, -1, &st, &tail) != SQLITE_OK || !st) return NULL;
+        while (tail && (*tail == ' ' || (*tail >= 9 && *tail <= 13))) tail++;
+        char* text = dup_n(sql, n);
+        if (!text || (tail && *tail) || sqlite3_bind_parameter_count(st) != nparams) { sqlite3_finalize(st); free(text); return NULL; }
+        sqlite3_finalize(oldest->st);
+        free(oldest->sql);
+        e = oldest;
+        e->sql = text; e->len = n; e->st = st;
+    }
+    e->tick = c->stmt_tick;
+    if (sqlite3_bind_parameter_count(e->st) != nparams) return NULL;
+    const char *p = params, *pend = params + strlen(params);
+    for (int k = 1; k <= nparams; k++) {
+        long long len = 0;
+        const char* first = p;
+        while (*p >= '0' && *p <= '9' && p - first < 10) len = len * 10 + (*p++ - '0');
+        if (p == first || *p != ':' || len > pend - p - 1 || len > 1000000000 || sqlite3_bind_text(e->st, k, p + 1, (int)len, SQLITE_STATIC) != SQLITE_OK) {
+            sqlite3_clear_bindings(e->st);
+            return NULL;
+        }
+        p += 1 + len;
+    }
+    return e->st;
 }
 
 /* ---- pools and handles ------------------------------------------------------------------------ */
@@ -1581,7 +1836,9 @@ static void reaper_start(void) {
 
 static long long db_pool_open_impl(const char* url, long long max_conns, long long timeout_ms) {
     DbUrl u;
-    if (parse_url(url, &u) || max_conns < 1 || max_conns > MAX_CONNS_PER_POOL || timeout_ms < 0) { snprintf(g_last_err, sizeof g_last_err, "invalid database URL or pool size"); return -7; }
+    int why = parse_url(url, &u);
+    if (why == -2) { snprintf(g_last_err, sizeof g_last_err, "%s", u.path); return -7; }
+    if (why || max_conns < 1 || max_conns > MAX_CONNS_PER_POOL || timeout_ms < 0) { snprintf(g_last_err, sizeof g_last_err, "invalid database URL or pool size"); return -7; }
     tab_lock();
     long long h = -11;
     for (int i = 1; i <= MAX_POOLS; i++) if (!g_pools[i].used) { h = i; g_pools[i].used = 1; break; }
@@ -1707,12 +1964,12 @@ static long long res_put(Result* r, long long owner) {
 static void stream_detach(Lease* l, Result* r) {
     tab_lock();
     char** shown = r->cells;
-    r->cells = r->s->row; r->s->row = shown;
+    r->cells = r->s->row; r->s->row = shown; stream_swap(r->s);
     r->rows = 0;
     l->stream = NULL;
     l->busy = 0;
     mtx_unlock(&g_tab_mu);
-    free_row(r->s->row, r->cols);
+    stream_free_row(r->s, r->cols);
 }
 
 /* Gives the connection back after any running statement; an open row stream is ended, an open
@@ -1763,16 +2020,18 @@ static long long db_query_impl(long long lease, const char* sql, const char* par
     long long h = lease_enter(lease, &l);
     if (h) return h;
     Conn* c = l->c;
-    char* bound = bind_params(c, sql ? sql : "", params ? params : "", (int)nparams);
+    const char *text = sql ? sql : "", *pr = params ? params : "";
     Result* r = NULL;
     h = -7;
-    if (bound) {
-        conn_begin(c, t, gen, g_pools[l->pool].query_ms);
-        r = conn_query(c, bound);
-        conn_end(c);
+    conn_begin(c, t, gen, g_pools[l->pool].query_ms);
+    sqlite3_stmt* st = nparams > 0 && c->driver == DRV_SQLITE && !conn_ready(c) ? lite_stmt(c, text, pr, (int)nparams) : NULL;
+    char* bound = st ? NULL : bind_params(c, text, pr, (int)nparams);
+    if (st || bound) {
+        r = conn_query(c, bound, st);
         free(bound);
         h = r ? -11 : conn_rc(c);
     }
+    conn_end(c);
     tab_lock();
     l->busy = 0;
     if (r) h = res_put(r, l->owner);
@@ -1842,15 +2101,15 @@ static long long db_next_impl(long long h) {
     conn_end(c);
     c->last_used = now_ms();
     if (k < 0 && !s->done) stream_drain(c, r);
-    if (k <= 0) free_row(s->row, r->cols);
+    if (k <= 0) stream_free_row(s, r->cols);
     tab_lock();
     char** shown = r->cells; /* the visible row becomes the read buffer */
-    r->cells = s->row; s->row = shown;
+    r->cells = s->row; s->row = shown; stream_swap(s);
     r->rows = k > 0;
     if (s->done) l->stream = NULL;
     l->busy = 0;
     mtx_unlock(&g_tab_mu);
-    free_row(s->row, r->cols);
+    stream_free_row(s, r->cols);
     return k > 0 ? 1 : k == 0 ? 0 : rc;
 }
 
@@ -2737,26 +2996,45 @@ out:
     return rc;
 }
 
-static int pct_decode(const char* s, size_t n, char* out, size_t cap) {
-    size_t o = 0;
-    for (size_t i = 0; i < n; i++) {
-        if (o + 1 >= cap) return -1;
-        if (s[i] == '%' && i + 2 < n && isxdigit((unsigned char)s[i + 1]) && isxdigit((unsigned char)s[i + 2])) {
-            char h[3] = { s[i + 1], s[i + 2], 0 };
-            out[o++] = (char)strtol(h, NULL, 16);
-            i += 2;
-        } else out[o++] = s[i];
+static int mg_open_fail(const char* why) { snprintf(g_mg_open_err, sizeof g_mg_open_err, "%s", why); return -7; }
+/* A goodbye never waits long */
+static void mg_end(Mongo* m) { m->c.deadline = now_ms() + 1000; sock_close(&m->c); free(m); }
+/* The options that begin with tls or ssl: 0 no TLS, 1 with every check, 2 without, below 0 refused. The others are passed over, as before */
+static int mg_tls_mode(const char* q, char* root, size_t cap) {
+    int on = 0, off = 0, skip = 0;
+    q = strchr(q, '?');
+    if (!q) return 0;
+    for (q++; *q;) {
+        size_t n = strcspn(q, "&");
+        const char* eq = memchr(q, '=', n);
+        size_t nl = eq ? (size_t)(eq - q) : n;
+        const char* v = eq ? eq + 1 : q + n;
+        size_t vl = (size_t)(q + n - v);
+        int yes = opt_is(v, vl, "true"), no = opt_is(v, vl, "false");
+        if (opt_is(q, nl, "tls") || opt_is(q, nl, "ssl")) {
+            if (yes) on = 1; else if (no) off = 1; else return mg_open_fail("tls in the URL is true or false");
+        } else if (opt_is(q, nl, "tlsInsecure")) {
+            if (yes) skip = 1; else if (!no) return mg_open_fail("tlsInsecure in the URL is true or false");
+        } else if (opt_is(q, nl, "tlsCAFile")) {
+            if (!vl || pct_decode(v, vl, root, cap)) return mg_open_fail("tlsCAFile needs the name of a file, of at most 511 bytes");
+        } else if (nl >= 3 && (opt_is(q, 3, "tls") || opt_is(q, 3, "ssl")))
+            return mg_open_fail("the URL has a TLS option that is not supported: only tls, tlsCAFile and tlsInsecure are");
+        q += n;
+        if (*q) q++;
     }
-    out[o] = 0;
-    return 0;
+    if (on && off) return mg_open_fail("the URL asks for TLS and forbids it");
+    if (!on) return skip || *root ? mg_open_fail("tlsCAFile and tlsInsecure need tls=true") : 0;
+    if (!g_tls_hook) return mg_open_fail("this URL asks for TLS: call dbEnableTls() from salivo.std.dbtls once before");
+    return skip ? 2 : 1;
 }
 
 static long long mg_open(const char* url, long long timeout_ms) {
+    char root[512] = "";
     char user[128] = "", pass[128] = "", host[256] = "", authdb[128] = "admin";
     int port = 27017;
     g_mg_open_err[0] = 0;
     if (!url || strncmp(url, "mongodb://", 10)) {
-        snprintf(g_mg_open_err, sizeof g_mg_open_err, "URL must start with mongodb:// (mongodb+srv and TLS are not supported)");
+        snprintf(g_mg_open_err, sizeof g_mg_open_err, "URL must start with mongodb:// (mongodb+srv is not supported)");
         return -7;
     }
     const char* rest = url + 10;
@@ -2783,14 +3061,15 @@ static long long mg_open(const char* url, long long timeout_ms) {
     if (slash && slash[1] && slash[1] != '?') { size_t dl = strcspn(slash + 1, "?"); if (dl < sizeof authdb) { memcpy(authdb, slash + 1, dl); authdb[dl] = 0; } }
     const char* src = strstr(url, "authSource=");
     if (src) { size_t sl = strcspn(src + 11, "&"); if (sl < sizeof authdb) { memcpy(authdb, src + 11, sl); authdb[sl] = 0; } }
-    if (strstr(url, "tls=true") || strstr(url, "ssl=true")) { snprintf(g_mg_open_err, sizeof g_mg_open_err, "TLS connections are not supported"); return -7; }
+    int mode = mg_tls_mode(tail, root, sizeof root);
+    if (mode < 0) return mode;
 
     Mongo* m = (Mongo*)calloc(1, sizeof *m);
     if (!m) return -11;
     m->c.sock = DB_BAD_SOCK;
     m->c.connect_ms = timeout_ms > 0 ? timeout_ms : 5000;
     m->c.deadline = now_ms() + m->c.connect_ms;
-    int ok = !tcp_connect(&m->c, host, port);
+    int ok = !tcp_connect(&m->c, host, port) && (!mode || !tls_start(&m->c, mode, host, root));
     if (ok) {
         Buf cmd = {0}, reply = {0};
         const char* why = NULL;
@@ -2802,15 +3081,14 @@ static long long mg_open(const char* url, long long timeout_ms) {
     m->c.deadline = 0;
     if (!ok) {
         snprintf(g_mg_open_err, sizeof g_mg_open_err, "%s", m->c.err[0] ? m->c.err : "cannot connect");
-        if (m->c.sock != DB_BAD_SOCK) db_closesock(m->c.sock);
-        free(m);
+        mg_end(m);
         return -8;
     }
     tab_lock();
     long long h = -11;
     for (int i = 1; i <= MG_MAX; i++) if (!g_mg[i]) { g_mg[i] = m; m->used = 1; h = i; break; }
     mtx_unlock(&g_tab_mu);
-    if (h < 0) { db_closesock(m->c.sock); free(m); snprintf(g_mg_open_err, sizeof g_mg_open_err, "too many open MongoDB connections"); }
+    if (h < 0) { mg_end(m); snprintf(g_mg_open_err, sizeof g_mg_open_err, "too many open MongoDB connections"); }
     return h;
 }
 
@@ -2873,8 +3151,7 @@ long long salivo_mongo_close(long long h) {
     if (m) g_mg[h] = NULL;
     mtx_unlock(&g_tab_mu);
     if (!m) return -10;
-    if (m->c.sock != DB_BAD_SOCK) db_closesock(m->c.sock);
-    free(m);
+    mg_end(m);
     return 0;
 }
 

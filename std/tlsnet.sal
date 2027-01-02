@@ -1,0 +1,143 @@
+module salivo.std.tlsnet;
+// SPDX-License-Identifier: Apache-2.0
+
+// Salivo Standard Library: TLS for the blocking sockets of salivo.std.net. After tlsNetConnect or tlsNetClient a TcpStream is
+// used as before (tcpsendstr, tcprecvstr, tcpsendbuf, shutdown), and everything on it is encrypted. Settings, checks and errors are
+// those of salivo.std.tls.
+// Every call blocks its thread. The time for the handshake (tlsHandshakeTimeout) is a limit for each wait in it, not for the
+// whole. Thread-safe; one thread may read a stream while another one writes.
+
+><salivo.std.core::{Result, ok, err};
+><salivo.std.net::{TcpStream, tcpconnecthost, shutdown};
+><salivo.std.tls::{tlsRole, TlsConfig, TlsError, TlsErrorKind, TlsInfo, tlsError, tlsFailure, tlsCheck, tlsStateNew, tlsStateFree, tlsStateInfo, tlsStateText, tlsShake, tlsCheckNow, tlsTimeoutOf, tlsReadLoop, tlsWriteLoop};
+
+extern "c" func salivo_tlsnet_x_gate(engine: int, which: int, op: int) -> int = "salivo_c_tls_gate";
+extern "c" func salivo_tlsnet_x_wait(s: int, ms: int) = "salivo_c_tls_socket_wait";
+
+// The state of a stream is the one of salivo.std.tls: +32 engine, +40 socket, +80 whether a wait has a limit (during the
+// handshake), +88 the time in microseconds when it is over
+
+func tlsNetRead(t: int, buf: int, cap: int) -> int {
+    let r = tlsReadLoop(t, buf, cap);
+    if (r == 0 - 205) { return 0; }
+    if (r < 0) { return 0 - 1; }
+    return r;
+}
+func tlsNetWrite(t: int, p1: int, n1: int, p2: int, n2: int) -> int {
+    let r = tlsWriteLoop(t, p1, n1, p2, n2);
+    if (r < 0) { return 0 - 1; }
+    return r;
+}
+/// Whether the time for the handshake is over: then a failed call is a timeout
+func tlsNetLate(t: int) -> int {
+    if (rtmemreadi64(t, 80) != 0 && rtclocknanos() >= rtmemreadi64(t, 88)) { return 0 - 4; }
+    return 0 - 3;
+}
+func tlsNetRawRead(t: int, p: int, n: int) -> int {
+    let r = salivo_net_os_recv(rtmemreadi64(t, 40), p, n);
+    if (r == 0) { return 0 - 2; }
+    if (r < 0) { return tlsNetLate(t); }
+    return r;
+}
+func tlsNetRawWrite(t: int, p: int, n: int) -> int {
+    let mut at = 0;
+    while (at < n) {
+        let r = salivo_net_os_send(rtmemreadi64(t, 40), p + at, n - at);
+        if (r <= 0) { return tlsNetLate(t); }
+        at = at + r;
+    }
+    return n;
+}
+/// Before a close. The message that ends the connection is small; the socket's own buffer takes it
+func tlsNetRawLast(t: int, p: int, n: int) -> int {
+    salivo_tlsnet_x_wait(rtmemreadi64(t, 40), 1);
+    if (n > 0) { let _ = salivo_net_os_send(rtmemreadi64(t, 40), p, n); }
+    return 0;
+}
+func tlsNetCheck(t: int) -> int { return tlsCheckNow(t); }
+func tlsNetGate(t: int, which: int, op: int) -> int { return salivo_tlsnet_x_gate(rtmemreadi64(t, 32), which, op); }
+
+/// Starts TLS as the client on a connected stream. host: the name that the certificate of the other side has to carry (or its
+/// address). Gives the same stream back. After an error the stream is closed
+pub func tlsNetClient(stream: TcpStream, host: string, cfg: TlsConfig) -> Result<TcpStream, TlsError> { return tlsNetStart(stream, host, cfg, false); }
+
+/// Starts TLS as the server on a stream from tcpaccept, with settings of tlsServerConfig. Gives the same stream back. After an error the
+/// stream is closed
+pub func tlsNetServer(stream: TcpStream, cfg: TlsConfig) -> Result<TcpStream, TlsError> { return tlsNetStart(stream, "", cfg, true); }
+
+func tlsNetStart(stream: TcpStream, host: string, cfg: TlsConfig, server: bool) -> Result<TcpStream, TlsError> {
+    let role = tlsRole(cfg, server);
+    if (!role.is_ok) {
+        let _ = shutdown(stream);
+        return err<TcpStream, TlsError>(role.error);
+    }
+    let h = stream.socket.fd;
+    let s = salivo_net_get_socket(h);
+    if (s == 0 - 1) { return tlsError<TcpStream>(TlsErrorKind::Closed, "the stream is closed"); }
+    if (salivo_net_tls_has(h) != 0) { return tlsError<TcpStream>(TlsErrorKind::InvalidArgument, "the stream has TLS already"); }
+    let t = tlsStateNew(cfg, host, "");
+    let mut r = t;
+    if (t > 0) {
+        rtmemwritei64(t, 0, fnaddr_tlsNetRead());
+        rtmemwritei64(t, 8, fnaddr_tlsNetWrite());
+        rtmemwritei64(t, 40, s);
+        rtmemwritei64(t, 48, fnaddr_tlsNetRawRead());
+        rtmemwritei64(t, 56, fnaddr_tlsNetRawWrite());
+        rtmemwritei64(t, 64, fnaddr_tlsNetGate());
+        rtmemwritei64(t, 72, fnaddr_tlsNetRawLast());
+        rtmemwritei64(t, 256, fnaddr_tlsNetCheck());
+        let ms = tlsTimeoutOf(cfg);
+        if (ms > 0) {
+            salivo_tlsnet_x_wait(s, ms);
+            rtmemwritei64(t, 80, 1);
+            rtmemwritei64(t, 264, rtclocknanos() + ms * 1000000);
+            rtmemwritei64(t, 88, rtclocknanos() + ms * 1000000 - 20000000);
+        }
+        r = tlsShake(t);
+        if (ms > 0) {
+            salivo_tlsnet_x_wait(s, 0);
+            rtmemwritei64(t, 80, 0);
+        }
+    }
+    if (r != 0) {
+        let mut e = 0;
+        if (t > 0) { e = rtmemreadi64(t, 32); }
+        let why = tlsFailure(r, cfg.address, e);
+        if (t > 0) { tlsStateFree(t); }
+        let _ = shutdown(stream);
+        return err<TcpStream, TlsError>(why);
+    }
+    salivo_net_tls_attach(h, t);
+    return ok<TcpStream, TlsError>(stream);
+}
+
+/// Connects to host and starts TLS
+pub func tlsNetConnect(host: string, port: int, cfg: TlsConfig) -> Result<TcpStream, TlsError> {
+    let bad = tlsCheck(cfg);
+    if (!bad.is_ok) { return err<TcpStream, TlsError>(bad.error); }
+    let s = tcpconnecthost(host, port);
+    if (!s.is_ok) { return tlsError<TcpStream>(TlsErrorKind::ConnectFailed, "no connection to " + host + ":" + str(port)); }
+    return tlsNetClient(s.value, host, cfg);
+}
+
+/// What was agreed on; an error for a stream without TLS
+pub func tlsNetInfo(stream: TcpStream) -> Result<TlsInfo, TlsError> {
+    let h = stream.socket.fd;
+    if (salivo_net_get_socket(h) == 0 - 1) { return tlsError<TlsInfo>(TlsErrorKind::Closed, "the stream is closed"); }
+    let t = salivo_net_tls_enter(h);
+    if (t <= 0) { return tlsError<TlsInfo>(TlsErrorKind::InvalidArgument, "the stream has no TLS"); }
+    let i = tlsStateInfo(t);
+    salivo_net_tls_leave(h);
+    return ok<TlsInfo, TlsError>(i);
+}
+
+/// Why reading or writing failed, when TLS was the reason; otherwise "". Ask before the stream is closed
+pub func tlsNetReason(stream: TcpStream) -> string {
+    let h = stream.socket.fd;
+    if (salivo_net_get_socket(h) == 0 - 1) { return ""; }
+    let t = salivo_net_tls_enter(h);
+    if (t <= 0) { return ""; }
+    let s = tlsStateText(t);
+    salivo_net_tls_leave(h);
+    return s;
+}

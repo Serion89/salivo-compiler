@@ -631,12 +631,8 @@ impl<'a> Parser<'a> {
                 self.parse_type()?;
             }
             self.consume(TokenKind::Equal, "Expected '=' after 'let _'")?;
-            let expr = self.parse_expression()?;
-            self.consume(
-                TokenKind::Semicolon,
-                "Expected ';' after variable declaration",
-            )?;
-            return Ok(Statement::Expression(expr));
+            // parse_statement takes the ';' of an expression statement
+            return Ok(Statement::Expression(self.parse_expression()?));
         }
 
         if is_let {

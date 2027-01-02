@@ -65,7 +65,8 @@ static pid_t posix_argv_spawn(char** argv, int fin, int fout, int ferr) {
         dup2(ferr, 2);
         signal(SIGPIPE, SIG_DFL); /* ignored here, and exec would hand that on: see std/runtime/processlinux.sal */
         execvp(argv[0], argv);
-        ssize_t told = write(probe[1], "x", 1);
+        char why = (char)errno; /* fits a byte on macOS and Linux */
+        ssize_t told = write(probe[1], &why, 1);
         (void)told;
         _exit(127);
     }
@@ -80,6 +81,7 @@ static pid_t posix_argv_spawn(char** argv, int fin, int fout, int ferr) {
     close(probe[0]);
     if (got != 0) {
         while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {}
+        if (got == 1) errno = (unsigned char)failed;
         return -1;
     }
     return pid;

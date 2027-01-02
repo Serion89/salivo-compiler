@@ -151,7 +151,8 @@ three drivers.
 
 ### Limitations
 
-- **Connections are plaintext; there is no TLS.** Use them on trusted networks or through a tunnel.
+- **Connections are plaintext unless the URL asks for TLS** (since 1.3.36: `dbEnableTls()` and `?sslmode=require`, see `STD_TLS.md`).
+- **The options after `?` are checked since 1.3.36.** Before, they became part of the database name. An option that is not known is now an error.
 - **Parameters are bound as literals, not with the servers' prepared-statement protocols.** Every
   value is sent as text.
 - **`dbQuery` buffers the whole result.** Use `dbStream` for large results.

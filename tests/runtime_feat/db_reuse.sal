@@ -1,0 +1,89 @@
+// dbQueryArgs and dbExecArgs on SQLite bind their values and remember the last 16 statements of a connection: the same text with
+// other values, after a schema change, after an error, and the texts that cannot be remembered
+module db_reuse;
+><salivo.std.core::{outln, assert, asserteq, assertstreq};
+><salivo.std.collections::{Vec, vecNew, push};
+><salivo.std.db::{DbConn, DbRows, dbOpen, dbAcquire, dbExec, dbExecArgs, dbQuery, dbQueryArgs, dbStreamArgs, dbNext, dbBegin, dbCommit, dbRollback, dbError, rowsOk, rowCount, colCount, colName, cellText, cellIsNull};
+
+func one(a: string) -> Vec<string> { return push<string>(vecNew<string>(), a); }
+func two(a: string, b: string) -> Vec<string> { return push<string>(one(a), b); }
+func first(c: DbConn, sql: string, a: string) -> string {
+    let r = dbQueryArgs(c, sql, one(a));
+    if (!rowsOk(r)) { return "error: " + dbError(c); }
+    if (rowCount(r) == 0) { return "none"; }
+    return cellText(r, 0, 0);
+}
+
+func main() -> int {
+    let p = dbOpen("sqlite::memory:", 1, 1000);
+    let c = dbAcquire(p);
+    asserteq(dbExec(c, "CREATE TABLE t(id INTEGER PRIMARY KEY, name TEXT UNIQUE, x REAL, raw)"), 0, "create");
+    for (let mut i = 1; i <= 50; i = i + 1) { asserteq(dbExecArgs(c, "INSERT INTO t(id, name) VALUES (?, ?)", two($"{i}", $"n{i}")), 1, "insert"); }
+    for (let mut i = 1; i <= 50; i = i + 1) {
+        assertstreq(first(c, "SELECT name FROM t WHERE id = ?", $"{i}"), $"n{i}", "by id");
+        assertstreq(first(c, "SELECT id FROM t WHERE name = ?", $"n{i}"), $"{i}", "by name");
+    }
+    assertstreq(first(c, "SELECT name FROM t WHERE id = ?", "99"), "none", "no row after rows");
+    assertstreq(first(c, "SELECT typeof(?)", "5"), "text", "a value is text");
+    assertstreq(first(c, "SELECT count(*) FROM t WHERE id < ?", "11"), "10", "compared as a number");
+    assertstreq(first(c, "SELECT count(*) FROM t WHERE name LIKE ?", "n4%"), "11", "like");
+    assertstreq(first(c, "SELECT count(*) FROM t WHERE name LIKE ?", "%9"), "5", "like, other pattern");
+    asserteq(rowCount(dbQueryArgs(c, "SELECT id FROM t LIMIT ?", one("7"))), 7, "limit");
+    assertstreq(first(c, "SELECT ?", ""), "", "empty");
+    assertstreq(first(c, "SELECT ?", "it's \"q\" \\ 1:2 ?"), "it's \"q\" \\ 1:2 ?", "quotes");
+    assertstreq(first(c, "SELECT '?' || ? -- ?", "v"), "?v", "marks in text and comment");
+
+    // errors, then the same text again
+    asserteq(dbExecArgs(c, "INSERT INTO t(id, name) VALUES (?, ?)", two("1", "zz")), 0 - 18, "twice the same key");
+    assertstreq(dbError(c), "UNIQUE constraint failed: t.id", "its message");
+    asserteq(dbExecArgs(c, "INSERT INTO t(id, name) VALUES (?, ?)", two("51", "n51")), 1, "works again");
+    asserteq(dbExecArgs(c, "INSERT INTO t(id, name) VALUES (?, ?)", one("52")), 0 - 7, "too few values, remembered text");
+    asserteq(dbExecArgs(c, "INSERT INTO t(id, name) VALUES (?, ?)", push<string>(two("52", "a"), "b")), 0 - 7, "too many values, remembered text");
+    asserteq(dbExecArgs(c, "INSERT INTO t(id, name) VALUES (?, ?)", two("52", "n52")), 1, "and again");
+    assert(!rowsOk(dbQueryArgs(c, "SELECT nope FROM t WHERE id = ?", one("1"))), "unknown column");
+    assertstreq(dbError(c), "no such column: nope", "its message");
+
+    // the schema changes under a remembered statement
+    let star = "SELECT * FROM t WHERE id = ?";
+    asserteq(colCount(dbQueryArgs(c, star, one("1"))), 4, "columns before");
+    asserteq(dbExec(c, "ALTER TABLE t ADD COLUMN extra TEXT DEFAULT 'e'"), 0, "alter");
+    let wide = dbQueryArgs(c, star, one("1"));
+    asserteq(colCount(wide), 5, "columns after");
+    assertstreq(colName(wide, 4), "extra", "the new name");
+    assertstreq(cellText(wide, 0, 4), "e", "the new value");
+    assert(cellIsNull(wide, 0, 3), "null");
+    asserteq(dbExec(c, "CREATE TABLE u(a)"), 0, "create u");
+    asserteq(dbExecArgs(c, "INSERT INTO u VALUES (?)", one("1")), 1, "insert u");
+    asserteq(dbExec(c, "DROP TABLE u"), 0, "drop while remembered");
+    asserteq(dbExecArgs(c, "INSERT INTO u VALUES (?)", one("1")), 0 - 18, "table is gone");
+    assertstreq(dbError(c), "no such table: u", "its message");
+    asserteq(dbExec(c, "CREATE TABLE u(a)"), 0, "create u again");
+    asserteq(dbExecArgs(c, "INSERT INTO u VALUES (?)", one("1")), 1, "table is back");
+
+    // transactions, VACUUM (needs that no statement is open), more texts than are remembered
+    assert(dbBegin(c), "begin");
+    asserteq(dbExecArgs(c, "UPDATE t SET x = ? WHERE id = ?", two("2.5", "3")), 1, "update");
+    assert(dbRollback(c), "rollback");
+    assertstreq(first(c, "SELECT x IS NULL FROM t WHERE id = ?", "3"), "1", "rolled back");
+    asserteq(dbExec(c, "VACUUM"), 0, "vacuum");
+    for (let mut round = 0; round < 3; round = round + 1) {
+        for (let mut k = 0; k < 40; k = k + 1) { assertstreq(first(c, $"SELECT {k} + ?", "1"), $"{k + 1}", "many texts"); }
+    }
+
+    // texts that only the older way handles
+    asserteq(dbExecArgs(c, "CREATE VIEW v AS SELECT id FROM t WHERE id < ?", one("4")), 0, "a view");
+    assertstreq(first(c, "SELECT count(*) FROM v WHERE id > ?", "1"), "2", "its rows");
+    asserteq(dbExecArgs(c, "DELETE FROM t WHERE id = ?; DELETE FROM t WHERE id = ?", two("51", "52")), 1, "two statements");
+    assertstreq(first(c, "SELECT count(*) FROM t WHERE id > ?", "50"), "0", "both ran");
+    let mut long = "SELECT ? /* ";
+    for (let mut i = 0; i < 1000; i = i + 1) { long = long + "filler "; }
+    assertstreq(first(c, long + "*/", "ok"), "ok", "a long text");
+
+    let s = dbStreamArgs(c, "SELECT id FROM t WHERE id > ? ORDER BY id", one("48"));
+    asserteq(dbNext(s), 1, "stream");
+    assertstreq(cellText(s, 0, 0), "49", "stream row");
+    asserteq(dbNext(s), 1, "stream 2");
+    asserteq(dbNext(s), 0, "stream end");
+    outln("OK db_reuse");
+    return 0;
+}

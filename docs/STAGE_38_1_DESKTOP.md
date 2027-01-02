@@ -13,7 +13,9 @@ Verification: `python scripts/stage38_1_38_2.py` writes `STAGE_38_1_VERIFICATION
 | Platform | Status |
 | :--- | :--- |
 | Windows x86-64 (`x86_64-pc-windows-msvc`), Win32 + WGL/OpenGL | Supported and verified (real desktop E2E) |
-| Linux, macOS | Unsupported. Every call returns -12 and strings are empty. The code compiles there. |
+| Linux with a desktop (`DISPLAY` is set) | 2D windows over the X11 protocol, also on Wayland through XWayland (`salivo_gfx_x11.inc`; no library needed). One window, no 3D or sound, no dead keys or input methods. Checked with Xvfb and openbox in Docker, x86-64. |
+| Linux without a desktop (Salivo OS) | The process takes the whole screen (KMS or fbdev) and the input devices. |
+| macOS | Unsupported. Every call returns -12 and strings are empty. The code compiles there. |
 | `wasm32` | Not available. The desktop runtime is native-only, so a wasm32 build that uses it fails to link. Use `salivo.std.browser` / `salivo.std.ui` in the browser. |
 
 ## Architecture
@@ -154,3 +156,14 @@ events, 6 queued events, 7 sounds), `graphicsInfo`, `errorName`.
 Not covered: sanitizers (ASan/UBSan/TSan are not run on this runtime), Linux and macOS (no
 backend), exclusive fullscreen, multi-monitor DPI transitions (implemented, not exercised by the
 tests), IME composition UI.
+
+## Light windows
+
+`windowCreateLight(title, width, height)` opens a window that the processor draws into a bitmap, without OpenGL. Use it for
+tools; use `windowCreate` for games. On Windows an empty test window used 4.2 MB of private memory instead of 60.5 MB
+(one PC with an NVIDIA driver, 900 x 600). The bitmap needs width x height x 4 bytes.
+
+- Works: rectangles, rounded boxes, circles, clipping, `framePixel`, textures, sprites, text in any language, icon fonts.
+- Dragging an edge or corner does not stop the program: it gets an `EventResize` for every step and can draw each size.
+  Windows cannot snap a window while an edge is dragged this way; moving by the title bar is unchanged.
+- Returns -12: turned sprites, `camera2d`, `camera3d`, meshes, shaders, `windowVsync`.

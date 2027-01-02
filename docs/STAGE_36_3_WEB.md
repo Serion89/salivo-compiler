@@ -173,6 +173,10 @@ let m = useMiddleware(srv, rateLimiter);
   needs about 2^30 tracked identities to become likely.
 * Token bucket is not provided.
 
+## HTTPS (since 1.3.36)
+
+`useTls(srv, cfg)` before `listen`, with settings of `tlsServerFiles` or `tlsServerConfig`, serves HTTP/2 and HTTP/1.1 over TLS. Linux and Windows. Examples and limits: `STD_TLS.md`.
+
 ## 8. Security headers
 
 `securityHeaders` sends `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY` and

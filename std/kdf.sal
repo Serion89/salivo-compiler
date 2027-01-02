@@ -1,0 +1,207 @@
+module salivo.std.kdf;
+// SPDX-License-Identifier: Apache-2.0
+
+// Salivo Standard Library: passwords and derived keys.
+//   hashPassword, verifyPassword   store and check the password of a user: use these for logins
+//   argon2id (RFC 9106)            a key from a password
+//   pbkdf2 (RFC 8018)              the same where a format or a rule asks for it; argon2id resists graphics cards far better
+//   hkdf (RFC 5869)                keys from a secret that is already random, such as an x25519 result; never from a password
+//   hmac (RFC 2104)                a tag that proves who made a message
+// Thread-safe. argon2id, hashPassword, verifyPassword and pbkdf2 are slow on purpose and keep their thread busy: inside an
+// async task run them through salivo.std.runtime `blocking`.
+
+><salivo.std.collections::{Vec, vecCap, vecNew, push, get, veclen};
+><salivo.std.crypto::{CryptoError, CryptoErrorKind, cryptoerror};
+><salivo.std.secret::{Secret, secretNew, secretFromText, secretFromBytes, secretRandom, secretBytes, secretEq, secretBase64, secretFromBase64};
+><salivo.std.text::{split};
+
+extern "c" func salivo_kdf_x_hmac(alg: int, key: int, kn: int, p: int, n: int, out: int) -> int = "salivo_c_hmac";
+extern "c" func salivo_kdf_x_expand(alg: int, prk: int, pn: int, info: int, iln: int, out: int, on: int) -> int = "salivo_c_hkdf_expand";
+extern "c" func salivo_kdf_x_pbkdf2(alg: int, pw: int, pn: int, salt: int, sn: int, rounds: int, out: int, on: int) -> int = "salivo_c_pbkdf2";
+extern "c" func salivo_kdf_x_argon2id(args: int, out: int, on: int) -> int = "salivo_c_argon2id";
+
+/// The hash inside hmac, hkdf and pbkdf2
+pub enum HashKind { Sha256, Sha384, Sha512 }
+
+/// Bytes of a hash: 32, 48 or 64
+pub func hashLen(hash: HashKind) -> int {
+    if (hash == HashKind::Sha256) { return 32; }
+    if (hash == HashKind::Sha384) { return 48; }
+    return 64;
+}
+
+func kdfAlg(hash: HashKind) -> int {
+    if (hash == HashKind::Sha256) { return 1; }
+    if (hash == HashKind::Sha384) { return 2; }
+    return 3;
+}
+
+func kdfError(text: string) -> Result<Secret, CryptoError> { return err<Secret, CryptoError>(cryptoerror(CryptoErrorKind::Other, text)); }
+
+/// HMAC of data under key. Compare two tags with hmacVerify, never with a loop of your own
+pub func hmac(hash: HashKind, key: Secret, data: Vec<int>) -> Vec<int> {
+    let src = secretFromBytes(data);
+    let out = secretNew(hashLen(hash));
+    let _ = salivo_kdf_x_hmac(kdfAlg(hash), key.address, key.length, src.address, src.length, out.address);
+    return secretBytes(out);
+}
+
+/// Whether tag is the HMAC of data under key; the time does not tell how much of it is right
+pub func hmacVerify(hash: HashKind, key: Secret, data: Vec<int>, tag: Vec<int>) -> bool {
+    return secretEq(secretFromBytes(hmac(hash, key, data)), secretFromBytes(tag));
+}
+
+/// The first step of hkdf alone: a key of hashLen(hash) bytes for hkdfExpand. An empty salt is allowed
+pub func hkdfExtract(hash: HashKind, secret: Secret, salt: Vec<int>) -> Secret {
+    let s = secretFromBytes(salt);
+    let out = secretNew(hashLen(hash));
+    let _ = salivo_kdf_x_hmac(kdfAlg(hash), s.address, s.length, secret.address, secret.length, out.address);
+    return out;
+}
+
+/// The second step alone: length bytes (1 to 255 times hashLen(hash)) from the key of hkdfExtract, other ones for every info
+pub func hkdfExpand(hash: HashKind, key: Secret, info: Vec<int>, length: int) -> Result<Secret, CryptoError> {
+    if (key.length < hashLen(hash)) { return err<Secret, CryptoError>(cryptoerror(CryptoErrorKind::InvalidKeySize, "hkdfExpand needs a key as long as the hash")); }
+    if (length < 1 || length > 255 * hashLen(hash)) { return kdfError("hkdf gives 1 to " + str(255 * hashLen(hash)) + " bytes with this hash"); }
+    let i = secretFromBytes(info);
+    let out = secretNew(length);
+    let _ = salivo_kdf_x_expand(kdfAlg(hash), key.address, key.length, i.address, i.length, out.address, length);
+    return ok<Secret, CryptoError>(out);
+}
+
+/// length bytes from a random secret. Give every use its own info ("file key", "log key"): the keys have nothing in common then
+pub func hkdf(hash: HashKind, secret: Secret, salt: Vec<int>, info: Vec<int>, length: int) -> Result<Secret, CryptoError> {
+    return hkdfExpand(hash, hkdfExtract(hash, secret, salt), info, length);
+}
+
+/// length bytes from a password. Use a random salt of 16 bytes, stored beside the result, and as many rounds as you can wait for
+/// (600,000 or more with SHA-256)
+pub func pbkdf2(hash: HashKind, password: Secret, salt: Vec<int>, rounds: int, length: int) -> Result<Secret, CryptoError> {
+    if (rounds < 1) { return kdfError("pbkdf2 needs at least one round"); }
+    if (length < 1 || length > 4294967294 * hashLen(hash)) { return kdfError("pbkdf2 cannot give " + str(length) + " bytes"); }
+    let s = secretFromBytes(salt);
+    let out = secretNew(length);
+    let _ = salivo_kdf_x_pbkdf2(kdfAlg(hash), password.address, password.length, s.address, s.length, rounds, out.address, length);
+    return ok<Secret, CryptoError>(out);
+}
+
+/// What argon2id costs: memory in KiB, passes over it, and lanes (they are part of the result; this version computes them one
+/// after the other)
+pub struct Argon2Cost { memoryKib: int, passes: int, lanes: int }
+
+/// The second recommendation of RFC 9106: 64 MiB, 3 passes, 4 lanes
+pub func argon2Default() -> Argon2Cost { return Argon2Cost { memoryKib: 65536, passes: 3, lanes: 4 }; }
+
+func kdfArgon2(password: Secret, salt: Secret, key: Secret, extra: Secret, cost: Argon2Cost, length: int) -> Result<Secret, CryptoError> {
+    if (salt.length < 8) { return kdfError("argon2id needs a salt of 8 bytes or more"); }
+    if (cost.passes < 1 || cost.lanes < 1 || cost.lanes > 16777215 || cost.memoryKib < 8 * cost.lanes || cost.memoryKib > 4294967295 || cost.passes > 4294967295) {
+        return kdfError("argon2id needs at least 1 pass, 1 lane and 8 KiB for each lane");
+    }
+    if (length < 4 || length > 4294967295) { return kdfError("argon2id gives 4 bytes or more"); }
+    let out = secretNew(length);
+    let args = rtalloc(88, 8);
+    if (args == 0) { return kdfError("out of memory"); }
+    rtmemwritei64(args, 0, password.address);
+    rtmemwritei64(args, 8, password.length);
+    rtmemwritei64(args, 16, salt.address);
+    rtmemwritei64(args, 24, salt.length);
+    rtmemwritei64(args, 32, key.address);
+    rtmemwritei64(args, 40, key.length);
+    rtmemwritei64(args, 48, extra.address);
+    rtmemwritei64(args, 56, extra.length);
+    rtmemwritei64(args, 64, cost.memoryKib);
+    rtmemwritei64(args, 72, cost.passes);
+    rtmemwritei64(args, 80, cost.lanes);
+    let r = salivo_kdf_x_argon2id(args, out.address, length);
+    rtdeallocate(args, 88, 8);
+    if (r == 0 - 3) { return kdfError("argon2id: no memory for " + str(cost.memoryKib) + " KiB"); }
+    if (r != 0) { return kdfError("argon2id refused its arguments"); }
+    return ok<Secret, CryptoError>(out);
+}
+
+/// length bytes from a password, with memory that an attacker needs as well. Use a random salt of 16 bytes
+pub func argon2id(password: Secret, salt: Vec<int>, cost: Argon2Cost, length: int) -> Result<Secret, CryptoError> {
+    return kdfArgon2(password, secretFromBytes(salt), secretNew(0), secretNew(0), cost, length);
+}
+
+/// argon2id with the two other inputs of RFC 9106: a key that is stored elsewhere ("pepper"), and extra data
+pub func argon2idKeyed(password: Secret, salt: Vec<int>, key: Secret, extra: Vec<int>, cost: Argon2Cost, length: int) -> Result<Secret, CryptoError> {
+    return kdfArgon2(password, secretFromBytes(salt), key, secretFromBytes(extra), cost, length);
+}
+
+// ---- stored passwords: the text form that other libraries read too ----
+
+/// Base64 without "=" of the bytes of s
+func kdfBase64(s: Secret) -> string {
+    let t = secretBase64(s);
+    let mut n = len(t);
+    while (n > 0 && charat(t, n - 1) == 61) { n = n - 1; }
+    return slice(t, 0, n);
+}
+
+/// The bytes of such a text; none when it is not one
+func kdfUnbase64(t: string) -> Secret {
+    let r = secretFromBase64(t);
+    if (!r.is_ok) { return secretNew(0); }
+    return r.value;
+}
+
+/// A password for the database: "$argon2id$v=19$m=65536,t=3,p=4$salt$hash", with a random salt in it. Nobody can get the
+/// password back from it; verifyPassword checks one against it
+pub func hashPassword(password: string) -> Result<string, CryptoError> { return hashPasswordWith(password, argon2Default()); }
+
+/// hashPassword with another cost
+pub func hashPasswordWith(password: string, cost: Argon2Cost) -> Result<string, CryptoError> {
+    let salt = secretRandom(16);
+    if (!salt.is_ok) { return err<string, CryptoError>(salt.error); }
+    let h = kdfArgon2(secretFromText(password), salt.value, secretNew(0), secretNew(0), cost, 32);
+    if (!h.is_ok) { return err<string, CryptoError>(h.error); }
+    return ok<string, CryptoError>("$argon2id$v=19$m=" + str(cost.memoryKib) + ",t=" + str(cost.passes) + ",p=" + str(cost.lanes) + "$" + kdfBase64(salt.value) + "$" + kdfBase64(h.value));
+}
+
+/// The number after `name` in "m=65536,t=3,p=4", or -1
+func kdfField(part: string, name: string) -> int {
+    if (!startswith(part, name) || len(part) < 3 || len(part) > 12) { return 0 - 1; }
+    let mut v = 0;
+    let mut i = 2;
+    while (i < len(part)) {
+        let c = charat(part, i);
+        if (c < 48 || c > 57) { return 0 - 1; }
+        v = v * 10 + c - 48;
+        i = i + 1;
+    }
+    return v;
+}
+
+/// The cost in a stored password; passes 0 when it is not one that hashPassword makes
+func kdfCost(stored: string) -> Argon2Cost {
+    let bad = Argon2Cost { memoryKib: 0, passes: 0, lanes: 0 };
+    let f = split(stored, "$");
+    if (veclen<string>(f) != 6 || get<string>(f, 0) != "" || get<string>(f, 1) != "argon2id" || get<string>(f, 2) != "v=19") { return bad; }
+    let c = split(get<string>(f, 3), ",");
+    if (veclen<string>(c) != 3) { return bad; }
+    let m = kdfField(get<string>(c, 0), "m=");
+    let t = kdfField(get<string>(c, 1), "t=");
+    let p = kdfField(get<string>(c, 2), "p=");
+    if (m < 8 || t < 1 || p < 1) { return bad; }
+    return Argon2Cost { memoryKib: m, passes: t, lanes: p };
+}
+
+/// Whether password is the one behind a text from hashPassword (or another library that writes argon2id in this form). false for
+/// a text that is damaged or asks for more than 4 GiB
+pub func verifyPassword(password: string, stored: string) -> bool {
+    let cost = kdfCost(stored);
+    if (cost.passes == 0 || cost.memoryKib > 4194304) { return false; }
+    let f = split(stored, "$");
+    let salt = kdfUnbase64(get<string>(f, 4));
+    let want = kdfUnbase64(get<string>(f, 5));
+    if (salt.length < 8 || want.length < 16) { return false; }
+    let h = kdfArgon2(secretFromText(password), salt, secretNew(0), secretNew(0), cost, want.length);
+    return h.is_ok && secretEq(h.value, want);
+}
+
+/// Whether a stored password was made with another cost than this one: after a successful login, store a new hashPasswordWith
+pub func passwordNeedsRehash(stored: string, cost: Argon2Cost) -> bool {
+    let c = kdfCost(stored);
+    return c.memoryKib != cost.memoryKib || c.passes != cost.passes || c.lanes != cost.lanes;
+}

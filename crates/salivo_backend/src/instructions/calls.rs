@@ -4956,6 +4956,20 @@ pub fn lower_call<'ctx>(
     arg_types: &[Option<&salivo_semantic::types::SemanticType>],
 ) -> Result<Option<BasicValueEnum<'ctx>>, BackendError> {
     let callee = map_runtime_name(raw_callee);
+    // This pipeline does not compile std/runtime/oserror*.sal: the system never has a reason here
+    // (code 0), and std then says so in its error text
+    if callee
+        .rsplit('.')
+        .next()
+        .is_some_and(|n| n.starts_with("salivo_oserror_"))
+    {
+        if let Some(target_id) = target {
+            let zero = codegen_ctx.context.i64_type().const_zero();
+            codegen_ctx.value_cache.insert(target_id, zero.into());
+            return Ok(Some(zero.into()));
+        }
+        return Ok(None);
+    }
     if callee == "salivo_call_fn1" || callee == "salivo_call_fn2" {
         // Function value plus arguments, each passed as its 64-bit value: a pointer or a String's
         // buffer pointer as an integer, a float as its bits

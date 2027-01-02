@@ -1,0 +1,685 @@
+module salivo.std.tls;
+// SPDX-License-Identifier: Apache-2.0
+
+// Salivo Standard Library: TLS for the streams of salivo.std.runtime. After tlsConnect or tlsClient a TcpStream is used as before
+// (tcpRead, tcpWrite, tcpClose, salivo.std.http), and everything on it is encrypted.
+//   tlsConnect(host, port, cfg)        connects and agrees on the keys
+//   tlsClient(stream, host, cfg)       the same on a stream that is there already
+//   tlsServer(stream, cfg)             the other side: on a stream from tcpAccept, with settings of tlsServerConfig
+//   httpsConnect in salivo.std.http    HTTP/2 or HTTP/1.1 over TLS; servers: useTls in salivo.std.web
+//   salivo.std.tlsnet                  the same for the blocking sockets of salivo.std.net
+// The protocol is the system's: OpenSSL 3 on Linux (loaded when TLS is used first; without it every call gives Unavailable),
+// SChannel on Windows, Secure Transport on macOS (TLS 1.2 only). An error never leads to an unencrypted connection.
+// Always checked: the chain of certificates up to one that the system trusts, the dates, the name of the host. Only
+// tlsUnsafeSkipVerification turns that off. Limits: docs/STD_TLS.md.
+// Thread-safe; only the task that waits is suspended. A stream may be read by one task while another one writes.
+
+><salivo.std.core::{Result, ok, err, Drop};
+><salivo.std.collections::{Vec, vecCap, vecNew, push, get, veclen};
+><salivo.std.io::{readStr};
+><salivo.std.secret::{secretFromText};
+><salivo.std.runtime::{TcpStream, tcpConnect, tcpClose, errorName, errorText};
+><salivo.std.error::{Error, ErrorKind, ToError, errorNew};
+
+extern "c" func salivo_tls_x_calloc(n: int, m: int) -> int = "calloc";
+extern "c" func salivo_tls_x_malloc(n: int) -> int = "malloc";
+extern "c" func salivo_tls_x_free(p: int) = "free";
+extern "c" func salivo_tls_x_config(server: int) -> int = "salivo_c_tls_config";
+extern "c" func salivo_tls_x_config_ref(cfg: int) = "salivo_c_tls_config_ref";
+extern "c" func salivo_tls_x_is_server(cfg: int) -> int = "salivo_c_tls_is_server";
+extern "c" func salivo_tls_x_config_unref(cfg: int) = "salivo_c_tls_config_unref";
+extern "c" func salivo_tls_x_state(cfg: int) -> int = "salivo_c_tls_state";
+extern "c" func salivo_tls_x_timeout(cfg: int) -> int = "salivo_c_tls_timeout";
+extern "c" func salivo_tls_x_set(cfg: int, what: int, p: int, n: int, q: int, qn: int) -> int = "salivo_c_tls_set";
+extern "c" func salivo_tls_x_text(cfg: int, engine: int, out: int, cap: int) -> int = "salivo_c_tls_text";
+extern "c" func salivo_tls_x_engine(cfg: int, host: int, alpn: int, code: int) -> int = "salivo_c_tls_engine";
+extern "c" func salivo_tls_x_engine_free(engine: int) = "salivo_c_tls_free";
+extern "c" func salivo_tls_x_handshake(engine: int) -> int = "salivo_c_tls_handshake";
+extern "c" func salivo_tls_x_check(engine: int, ms: int) -> int = "salivo_c_tls_check";
+extern "c" func salivo_tls_x_feed(engine: int, p: int, n: int) -> int = "salivo_c_tls_feed";
+extern "c" func salivo_tls_x_drain(engine: int, p: int, cap: int) -> int = "salivo_c_tls_drain";
+extern "c" func salivo_tls_x_pending(engine: int) -> int = "salivo_c_tls_pending";
+extern "c" func salivo_tls_x_read(engine: int, p: int, cap: int) -> int = "salivo_c_tls_read";
+extern "c" func salivo_tls_x_write(engine: int, p: int, n: int) -> int = "salivo_c_tls_write";
+extern "c" func salivo_tls_x_close(engine: int) = "salivo_c_tls_close";
+extern "c" func salivo_tls_x_half(engine: int) -> int = "salivo_c_tls_half";
+extern "c" func salivo_tls_x_break(engine: int) = "salivo_c_tls_break";
+extern "c" func salivo_tls_x_info(engine: int, what: int, out: int, cap: int) -> int = "salivo_c_tls_info";
+
+pub enum TlsErrorKind {
+    /// the certificate has expired, or is not valid yet
+    CertificateExpired,
+    /// no chain from the certificate to one that is trusted, or the certificate is damaged or not meant for this
+    CertificateUntrusted,
+    /// the certificate is for other hosts
+    HostnameMismatch,
+    /// the two sides could not agree, or the other side refused
+    HandshakeFailed,
+    /// the stream is closed
+    Closed,
+    /// no answer in time
+    Timeout,
+    /// the system has no TLS that can be used
+    Unavailable,
+    /// not possible on this system
+    Unsupported,
+    /// there is no connection to the other side
+    ConnectFailed,
+    /// a setting that cannot be used: a damaged certificate, a key that does not fit, ...
+    InvalidArgument,
+    /// the task was cancelled
+    Cancelled,
+}
+
+/// kind for the program, message for a person
+pub struct TlsError { kind: TlsErrorKind, message: string }
+
+/// The error as the one type of salivo.std.error
+impl ToError for TlsError {
+    func toError(self) -> Error {
+        return match (self.kind) {
+            TlsErrorKind::CertificateExpired => errorNew(ErrorKind::Untrusted, "tls", "CertificateExpired", self.message),
+            TlsErrorKind::CertificateUntrusted => errorNew(ErrorKind::Untrusted, "tls", "CertificateUntrusted", self.message),
+            TlsErrorKind::HostnameMismatch => errorNew(ErrorKind::Untrusted, "tls", "HostnameMismatch", self.message),
+            TlsErrorKind::HandshakeFailed => errorNew(ErrorKind::Refused, "tls", "HandshakeFailed", self.message),
+            TlsErrorKind::Closed => errorNew(ErrorKind::Closed, "tls", "Closed", self.message),
+            TlsErrorKind::Timeout => errorNew(ErrorKind::Timeout, "tls", "Timeout", self.message),
+            TlsErrorKind::Unavailable => errorNew(ErrorKind::Unsupported, "tls", "Unavailable", self.message),
+            TlsErrorKind::Unsupported => errorNew(ErrorKind::Unsupported, "tls", "Unsupported", self.message),
+            TlsErrorKind::ConnectFailed => errorNew(ErrorKind::Unreachable, "tls", "ConnectFailed", self.message),
+            TlsErrorKind::InvalidArgument => errorNew(ErrorKind::InvalidInput, "tls", "InvalidArgument", self.message),
+            TlsErrorKind::Cancelled => errorNew(ErrorKind::Cancelled, "tls", "Cancelled", self.message),
+        };
+    }
+}
+
+/// Settings for any number of connections. Complete them before the first one: later changes are refused
+pub struct TlsConfig { address: int }
+
+impl Drop for TlsConfig { func drop(self) { salivo_tls_x_config_unref(self.address); } }
+
+pub enum TlsVersion { Tls12, Tls13 }
+
+/// What the two sides agreed on. version like "TLSv1.3"; protocol: the ALPN name ("h2"), or ""; peerCertificate: the certificate
+/// of the other side in DER (salivo.std.pem certificateFromDer reads it), empty when it has none
+pub struct TlsInfo { version: string, cipher: string, protocol: string, peerCertificate: Vec<int> }
+
+/// The name of an error kind ("HostnameMismatch")
+pub func tlsErrorName(k: TlsErrorKind) -> string {
+    if (k == TlsErrorKind::CertificateExpired) { return "CertificateExpired"; }
+    if (k == TlsErrorKind::CertificateUntrusted) { return "CertificateUntrusted"; }
+    if (k == TlsErrorKind::HostnameMismatch) { return "HostnameMismatch"; }
+    if (k == TlsErrorKind::HandshakeFailed) { return "HandshakeFailed"; }
+    if (k == TlsErrorKind::Closed) { return "Closed"; }
+    if (k == TlsErrorKind::Timeout) { return "Timeout"; }
+    if (k == TlsErrorKind::Unavailable) { return "Unavailable"; }
+    if (k == TlsErrorKind::Unsupported) { return "Unsupported"; }
+    if (k == TlsErrorKind::ConnectFailed) { return "ConnectFailed"; }
+    if (k == TlsErrorKind::InvalidArgument) { return "InvalidArgument"; }
+    return "Cancelled";
+}
+
+/// An error of this module, for modules on top of it
+pub func tlsError<T>(kind: TlsErrorKind, text: string) -> Result<T, TlsError> { return err<T, TlsError>(TlsError { kind: kind, message: text }); }
+
+/// The sentence that the system's TLS gave for the last error
+func tlsSentence(cfg: int, engine: int) -> string {
+    let b = salivo_tls_x_malloc(400);
+    if (b == 0 || (cfg == 0 && engine == 0)) { salivo_tls_x_free(b); return "out of memory"; }
+    let n = salivo_tls_x_text(cfg, engine, b, 400);
+    let s = rtbufstr(b, n);
+    salivo_tls_x_free(b);
+    return s;
+}
+
+/// The error for a code of the engine (-201 and below) or of the sockets
+pub func tlsFailure(code: int, cfg: int, engine: int) -> TlsError {
+    if (code <= 0 - 200) {
+        let mut kind = TlsErrorKind::HandshakeFailed;
+        if (code == 0 - 201) { kind = TlsErrorKind::CertificateExpired; }
+        if (code == 0 - 202) { kind = TlsErrorKind::CertificateUntrusted; }
+        if (code == 0 - 203) { kind = TlsErrorKind::HostnameMismatch; }
+        if (code == 0 - 205 || code == 0 - 206) { kind = TlsErrorKind::Closed; }
+        if (code == 0 - 207) { kind = TlsErrorKind::Unavailable; }
+        if (code == 0 - 208) { kind = TlsErrorKind::Unsupported; }
+        if (code == 0 - 209) { kind = TlsErrorKind::InvalidArgument; }
+        return TlsError { kind: kind, message: tlsSentence(cfg, engine) };
+    }
+    if (code == 0 - 4) { return TlsError { kind: TlsErrorKind::Timeout, message: "the other side did not finish the TLS handshake in time" }; }
+    if (code == 0 - 5) { return TlsError { kind: TlsErrorKind::Cancelled, message: "the task was cancelled" }; }
+    if (code == 0 - 6 || code == 0 - 10) { return TlsError { kind: TlsErrorKind::Closed, message: "the stream is closed" }; }
+    return TlsError { kind: TlsErrorKind::HandshakeFailed, message: "the connection broke off during the TLS handshake (" + errorText(code) + ")" };
+}
+
+// ---- settings ----
+
+/// Settings for clients: TLS 1.2 or newer, the certificates that the system trusts, every check on
+pub func tlsClientConfig() -> TlsConfig { return TlsConfig { address: salivo_tls_x_config(0) }; }
+
+/// Settings for servers: the certificate and its private key, both as PEM texts. certPem goes on with the certificates that lead to the
+/// authority. TLS 1.2 or newer; clients need no certificate. Not on macOS (Unsupported)
+pub func tlsServerConfig(certPem: string, keyPem: string) -> Result<TlsConfig, TlsError> {
+    let cfg = TlsConfig { address: salivo_tls_x_config(1) };
+    let ready = tlsCheck(cfg);
+    if (!ready.is_ok) { return err<TlsConfig, TlsError>(ready.error); }
+    let r = tlsIdentity(cfg, certPem, keyPem);
+    if (!r.is_ok) { return err<TlsConfig, TlsError>(r.error); }
+    return ok<TlsConfig, TlsError>(cfg);
+}
+
+/// Like tlsServerConfig, with the texts of two files
+pub func tlsServerFiles(certPath: string, keyPath: string) -> Result<TlsConfig, TlsError> {
+    let cert = readStr(certPath);
+    if (!cert.is_ok) { return tlsError<TlsConfig>(TlsErrorKind::InvalidArgument, "the file with the certificate cannot be read: " + certPath); }
+    let key = readStr(keyPath);
+    if (!key.is_ok) { return tlsError<TlsConfig>(TlsErrorKind::InvalidArgument, "the file with the private key cannot be read: " + keyPath); }
+    return tlsServerConfig(cert.value, key.value);
+}
+
+/// A server takes only clients with a certificate that leads to one of the authorities in caPem. tlsInfo gives the certificate; who may
+/// do what is for the program to decide
+pub func tlsRequireClientCert(cfg: TlsConfig, caPem: string) -> Result<int, TlsError> {
+    if (!tlsIsServer(cfg)) { return tlsError<int>(TlsErrorKind::InvalidArgument, "only a server can ask for a certificate: these are the settings of a client"); }
+    let r = tlsTrustPem(cfg, caPem);
+    if (!r.is_ok) { return r; }
+    return tlsSet(cfg, 6, 0, 0, 0, 0);
+}
+
+/// Whether the settings are meant for this side
+pub func tlsRole(cfg: TlsConfig, server: bool) -> Result<int, TlsError> {
+    if (cfg.address == 0 || tlsIsServer(cfg) == server) { return ok<int, TlsError>(0); }
+    if (server) { return tlsError<int>(TlsErrorKind::InvalidArgument, "a server needs settings of tlsServerConfig, these are of a client"); }
+    return tlsError<int>(TlsErrorKind::InvalidArgument, "a client needs settings of tlsClientConfig, these are of a server");
+}
+
+func tlsIsServer(cfg: TlsConfig) -> bool { return cfg.address != 0 && salivo_tls_x_is_server(cfg.address) != 0; }
+
+/// For modules that keep settings longer than the value lives: one more owner, one less
+pub func tlsHold(address: int) { salivo_tls_x_config_ref(address); }
+pub func tlsLetGo(address: int) { salivo_tls_x_config_unref(address); }
+
+/// A copy of a text with its end, for C; the caller frees it. The address of the text itself may not go into a C function: the compiler
+/// would take the text as kept there and never free it
+func tlsCText(s: string) -> int {
+    let n = len(s);
+    let b = salivo_tls_x_malloc(n + 1);
+    if (b != 0) {
+        rtmemcopy(rtstrtoptr(s), b, n);
+        rtmemwritebyte(b, n, 0);
+    }
+    return b;
+}
+
+func tlsSet(cfg: TlsConfig, what: int, p: int, n: int, q: int, qn: int) -> Result<int, TlsError> {
+    if (cfg.address == 0) { return tlsError<int>(TlsErrorKind::Unavailable, "out of memory"); }
+    let r = salivo_tls_x_set(cfg.address, what, p, n, q, qn);
+    if (r < 0) { return err<int, TlsError>(tlsFailure(r, cfg.address, 0)); }
+    return ok<int, TlsError>(0);
+}
+
+/// Whether connections can be made with these settings: TLS is there, and every setting was accepted
+pub func tlsCheck(cfg: TlsConfig) -> Result<int, TlsError> {
+    if (cfg.address == 0) { return tlsError<int>(TlsErrorKind::Unavailable, "out of memory"); }
+    let r = salivo_tls_x_state(cfg.address);
+    if (r != 0) { return err<int, TlsError>(tlsFailure(r, cfg.address, 0)); }
+    return ok<int, TlsError>(0);
+}
+
+/// Trusts the certificates in this PEM text and no others: those of the system no longer count. For a private authority
+pub func tlsTrustPem(cfg: TlsConfig, pem: string) -> Result<int, TlsError> {
+    let b = tlsCText(pem);
+    if (b == 0) { return tlsError<int>(TlsErrorKind::Unavailable, "out of memory"); }
+    let r = tlsSet(cfg, 1, b, len(pem), 0, 0);
+    salivo_tls_x_free(b);
+    return r;
+}
+
+/// Like tlsTrustPem, with the text of a file
+pub func tlsTrustFile(cfg: TlsConfig, path: string) -> Result<int, TlsError> {
+    let text = readStr(path);
+    if (!text.is_ok) { return tlsError<int>(TlsErrorKind::InvalidArgument, "the file with the trusted certificates cannot be read: " + path); }
+    return tlsTrustPem(cfg, text.value);
+}
+
+/// The certificate with which a client shows who it is, and its private key, both as PEM texts. certPem may go on with the
+/// certificates that lead to the authority. Not on macOS yet (Unsupported)
+pub func tlsClientCert(cfg: TlsConfig, certPem: string, keyPem: string) -> Result<int, TlsError> {
+    if (tlsIsServer(cfg)) { return tlsError<int>(TlsErrorKind::InvalidArgument, "these are the settings of a server, which has its certificate already"); }
+    return tlsIdentity(cfg, certPem, keyPem);
+}
+
+func tlsIdentity(cfg: TlsConfig, certPem: string, keyPem: string) -> Result<int, TlsError> {
+    let b = tlsCText(certPem);
+    let k = secretFromText(keyPem);
+    if (b == 0) { return tlsError<int>(TlsErrorKind::Unavailable, "out of memory"); }
+    let r = tlsSet(cfg, 2, b, len(certPem), k.address, k.length);
+    salivo_tls_x_free(b);
+    return r;
+}
+
+/// The oldest version that is accepted; TLS 1.2 when it is not set. Nothing older is possible
+pub func tlsMinVersion(cfg: TlsConfig, v: TlsVersion) -> Result<int, TlsError> {
+    if (v == TlsVersion::Tls13) { return tlsSet(cfg, 3, 0, 13, 0, 0); }
+    return tlsSet(cfg, 3, 0, 12, 0, 0);
+}
+
+/// The names of the protocols that may be spoken inside TLS (ALPN), the preferred one first: "h2", "http/1.1"
+pub func tlsAlpn(cfg: TlsConfig, names: Vec<string>) -> Result<int, TlsError> { return tlsNames(cfg, names, 4); }
+
+/// The same for settings that have no names yet; the others stay as they are
+pub func tlsAlpnDefault(cfg: TlsConfig, names: Vec<string>) -> Result<int, TlsError> { return tlsNames(cfg, names, 8); }
+
+func tlsNames(cfg: TlsConfig, names: Vec<string>, what: int) -> Result<int, TlsError> {
+    let b = salivo_tls_x_malloc(256);
+    if (b == 0) { return tlsError<int>(TlsErrorKind::Unavailable, "out of memory"); }
+    let mut at = 0;
+    for (let mut i = 0; i < veclen<string>(names); i = i + 1) {
+        let name = get<string>(names, i);
+        let n = len(name);
+        if (n == 0 || n > 255 || at + 1 + n > 256) {
+            salivo_tls_x_free(b);
+            return tlsError<int>(TlsErrorKind::InvalidArgument, "the protocol names are empty or longer than 255 bytes together");
+        }
+        rtmemwritebyte(b, at, n);
+        rtmemcopy(rtstrtoptr(name), b + at + 1, n);
+        at = at + 1 + n;
+    }
+    let r = tlsSet(cfg, what, b, at, 0, 0);
+    salivo_tls_x_free(b);
+    return r;
+}
+
+/// How long the other side may take for the handshake; 10 seconds when it is not set, 0: no limit
+pub func tlsHandshakeTimeout(cfg: TlsConfig, ms: int) -> Result<int, TlsError> {
+    if (ms < 0) { return tlsError<int>(TlsErrorKind::InvalidArgument, "a time below 0"); }
+    return tlsSet(cfg, 7, 0, ms, 0, 0);
+}
+
+/// Turns off every check of the other side. The connection is encrypted, but with anybody who can get between the two sides.
+/// Only for tests; for a private authority use tlsTrustFile
+pub func tlsUnsafeSkipVerification(cfg: TlsConfig) -> Result<int, TlsError> { return tlsSet(cfg, 5, 0, 0, 0, 0); }
+
+// ---- the engine on a socket ----
+// The state of a stream, a block from calloc (it lives as long as the socket, longer than the memory of a web request):
+//   +0 read, +8 write, +16 free, +24 end (see std/runtime/aiotls.sal and net.sal), +32 engine, +40 socket,
+//   +48 raw read(state, p, n), +56 raw write(state, p, n), +64 gate(state, which, op): op 0 leave, 1 enter, 2 enter if free,
+//   +72 raw last(state, p, n), +80 gate of the readers (88), +168 gate of the writers (88),
+//   +256 check(state), +264 when the time for the handshake is over (rtclocknanos), 0: never,
+//   +272 1 when this side closes the stream                                                                            (280 bytes)
+// raw read and raw write give the codes of the async sockets: -2 is the end.
+
+func tlsGate(t: int, which: int, op: int) -> int { return rtcallptr3(rtmemreadi64(t, 64), t, which, op); }
+
+/// Sends what the engine has for the network; the caller is in the gate of the writers
+func tlsFlush(t: int) -> int {
+    let e = rtmemreadi64(t, 32);
+    if (salivo_tls_x_pending(e) == 0) { return 0; }
+    let b = salivo_tls_x_malloc(17408);
+    if (b == 0) { return 0 - 8; }
+    let mut r = 0;
+    while (r >= 0) {
+        let n = salivo_tls_x_drain(e, b, 17408);
+        if (n <= 0) { break; }
+        r = rtcallptr3(rtmemreadi64(t, 56), t, b, n);
+        // part of a record may be out: what follows could not be read on the other side
+        if (r < 0) { salivo_tls_x_break(e); }
+    }
+    salivo_tls_x_free(b);
+    if (r < 0) { return r; }
+    return 0;
+}
+
+/// Waits for bytes from the network and gives them to the engine; the caller is in the gate of the readers, or alone
+func tlsFill(t: int, b: int) -> int {
+    let e = rtmemreadi64(t, 32);
+    let n = rtcallptr3(rtmemreadi64(t, 48), t, b, 16384);
+    if (n == 0 - 2) { return salivo_tls_x_feed(e, 0, 0); }
+    if (n < 0) { return n; }
+    return salivo_tls_x_feed(e, b, n);
+}
+
+/// Sends what the engine has to say by itself: an answer to a change of keys, a refusal, the reason of a failure. When somebody is
+/// writing, that one does it (tlsWriteLoop looks again after it has left the gate), so this never waits for a writer
+func tlsAnswer(t: int) {
+    if (salivo_tls_x_pending(rtmemreadi64(t, 32)) != 0 && tlsGate(t, 1, 2) == 1) {
+        let _ = tlsFlush(t);
+        let _ = tlsGate(t, 1, 0);
+    }
+}
+
+/// Up to cap bytes; a code of the engine or the sockets
+pub func tlsReadLoop(t: int, buf: int, cap: int) -> int {
+    let e = rtmemreadi64(t, 32);
+    let mut r = salivo_tls_x_read(e, buf, cap);
+    if (r == 0 - 100) {
+        let g = tlsGate(t, 0, 1);
+        if (g < 0) { return g; }
+        let b = salivo_tls_x_malloc(16384);
+        // another reader may have been first
+        r = salivo_tls_x_read(e, buf, cap);
+        if (b == 0) { r = 0 - 8; }
+        while (r == 0 - 100) {
+            // the other side may wait for the answer before it goes on
+            tlsAnswer(t);
+            r = tlsFill(t, b);
+            if (r >= 0) { r = salivo_tls_x_read(e, buf, cap); }
+        }
+        salivo_tls_x_free(b);
+        let _ = tlsGate(t, 0, 0);
+    }
+    tlsAnswer(t);
+    // the other side can answer our goodbye with its end before the socket is closed: that is no end of data
+    if (r <= 0 - 200 && atomicLoad(t + 272) != 0) { return 0 - 6; }
+    return r;
+}
+
+/// Writes all n bytes at p into the engine; what it has for the network goes out in between when it gets much
+func tlsPut(t: int, p: int, n: int) -> int {
+    let e = rtmemreadi64(t, 32);
+    let mut at = 0;
+    while (at < n) {
+        let w = salivo_tls_x_write(e, p + at, n - at);
+        if (w < 0) { return w; }
+        at = at + w;
+        if (salivo_tls_x_pending(e) >= 16384) {
+            let r = tlsFlush(t);
+            if (r < 0) { return r; }
+        }
+    }
+    return 0;
+}
+
+pub func tlsWriteLoop(t: int, p1: int, n1: int, p2: int, n2: int) -> int {
+    let g = tlsGate(t, 1, 1);
+    if (g < 0) { return g; }
+    let mut r = tlsPut(t, p1, n1);
+    if (r >= 0 && n2 > 0) { r = tlsPut(t, p2, n2); }
+    let f = tlsFlush(t);
+    if (r >= 0) { r = f; }
+    let _ = tlsGate(t, 1, 0);
+    tlsAnswer(t);
+    if (r < 0) { return r; }
+    return n1 + n2;
+}
+
+func tlsEnd(t: int, wait: int) -> int {
+    let e = rtmemreadi64(t, 32);
+    if (wait != 0) {
+        let g = tlsGate(t, 1, 1);
+        if (g < 0) { return g; }
+        // nothing was sent: the stream goes on working
+        if (salivo_tls_x_half(e) == 0) {
+            let _ = tlsGate(t, 1, 0);
+            return 0 - 12;
+        }
+        salivo_tls_x_close(e);
+        let r = tlsFlush(t);
+        let _ = tlsGate(t, 1, 0);
+        return r;
+    }
+    atomicStore(t + 272, 1);
+    if (tlsGate(t, 1, 2) != 1) { return 0; }
+    salivo_tls_x_close(e);
+    let b = salivo_tls_x_malloc(17408);
+    if (b != 0) {
+        rtcallptr3(rtmemreadi64(t, 72), t, b, salivo_tls_x_drain(e, b, 17408));
+        salivo_tls_x_free(b);
+    }
+    let _ = tlsGate(t, 1, 0);
+    return 0;
+}
+
+func tlsFree(t: int) -> int {
+    salivo_tls_x_engine_free(rtmemreadi64(t, 32));
+    salivo_tls_x_free(t);
+    return 0;
+}
+
+/// A new state with an engine of cfg, or a code below 0. The caller sets +0, +8 and +40 to +72
+pub func tlsStateNew(cfg: TlsConfig, host: string, alpn: string) -> int {
+    let t = salivo_tls_x_calloc(1, 280);
+    if (cfg.address == 0 || t == 0) {
+        salivo_tls_x_free(t);
+        return 0 - 207;
+    }
+    // the code comes back in a word that is used later
+    let h = tlsCText(host);
+    let a = tlsCText(alpn);
+    let mut e = 0;
+    if (h != 0 && a != 0) { e = salivo_tls_x_engine(cfg.address, h, a, t); } else { rtmemwritei64(t, 0, 0 - 207); }
+    salivo_tls_x_free(h);
+    salivo_tls_x_free(a);
+    if (e == 0) {
+        let code = rtmemreadi64(t, 0);
+        salivo_tls_x_free(t);
+        return code;
+    }
+    rtmemwritei64(t, 16, fnaddr_tlsFree());
+    rtmemwritei64(t, 24, fnaddr_tlsEnd());
+    rtmemwritei64(t, 32, e);
+    return t;
+}
+
+pub func tlsStateFree(t: int) { let _ = tlsFree(t); }
+
+/// The check of the certificate within the time that is left. It may wait for the system: never on a worker of std.runtime
+pub func tlsCheckNow(t: int) -> int {
+    let end = rtmemreadi64(t, 264);
+    let mut ms = 0;
+    if (end != 0) {
+        ms = (end - rtclocknanos()) / 1000000;
+        if (ms <= 0) { return 0 - 4; }
+    }
+    return salivo_tls_x_check(rtmemreadi64(t, 32), ms);
+}
+
+/// The handshake on a state whose raw functions are set: 0 or a code. Nobody else uses the stream yet
+pub func tlsShake(t: int) -> int {
+    let e = rtmemreadi64(t, 32);
+    let b = salivo_tls_x_malloc(16384);
+    if (b == 0) { return 0 - 8; }
+    let mut r = 0 - 100;
+    while (r == 0 - 100) {
+        r = salivo_tls_x_handshake(e);
+        if (r == 0 - 101) {
+            // nothing is sent before the certificate is accepted
+            r = rtcallptr1(rtmemreadi64(t, 256), t);
+            if (r != 0) { break; }
+            r = 0 - 100;
+            continue;
+        }
+        let f = tlsFlush(t);
+        if (f < 0 && (r == 0 || r == 0 - 100)) { r = f; }
+        if (r == 0 - 100) {
+            let n = tlsFill(t, b);
+            if (n < 0) { r = n; }
+        }
+    }
+    salivo_tls_x_free(b);
+    return r;
+}
+
+// ---- on the streams of std.runtime ----
+
+func tlsAioRead(t: int, buf: int, cap: int) -> int {
+    let r = tlsReadLoop(t, buf, cap);
+    if (r == 0 - 205) { return 0 - 2; }
+    if (r == 0 - 206) { return 0 - 16; }
+    if (r <= 0 - 100) { return 0 - 3; }
+    return r;
+}
+func tlsAioWrite(t: int, p1: int, n1: int, p2: int, n2: int) -> int {
+    let r = tlsWriteLoop(t, p1, n1, p2, n2);
+    if (r == 0 - 205) { return 0 - 6; }
+    if (r <= 0 - 100) { return 0 - 3; }
+    return r;
+}
+func tlsAioRawRead(t: int, p: int, n: int) -> int { return salivo_aio_os_raw_read(rtmemreadi64(t, 40), p, n); }
+func tlsAioRawWrite(t: int, p: int, n: int) -> int { return salivo_aio_os_raw_write(rtmemreadi64(t, 40), p, n); }
+func tlsAioRawLast(t: int, p: int, n: int) -> int {
+    salivo_aio_os_raw_last(rtmemreadi64(t, 40), p, n);
+    return 0;
+}
+/// On the blocking pool, so that the other tasks go on. A check that runs is waited for, also by a cancelled task
+func tlsAioCheck(t: int) -> int {
+    let r = rtaioblocking(fnaddr_tlsCheckNow(), t);
+    if (r < 0) { return r; }
+    return rtaiolastvalue();
+}
+func tlsAioGate(t: int, which: int, op: int) -> int {
+    let g = t + 80 + 88 * which;
+    if (op == 1) { return salivo_aio_gate_enter(g); }
+    if (op == 2) { return salivo_aio_gate_try(g); }
+    salivo_aio_gate_leave(g);
+    return 0;
+}
+
+/// The handshake on the stream h; host is empty for a server. alpn: the names to offer when cfg has none, with commas between them
+func tlsStart(h: int, host: string, cfg: TlsConfig, alpn: string) -> Result<TcpStream, TlsError> {
+    let k = salivo_aio_tls_take(h);
+    if (k == 0) { return tlsError<TcpStream>(TlsErrorKind::Closed, "the stream is closed"); }
+    if (salivo_aio_tls_state(k) != 0) {
+        salivo_aio_tls_done(k);
+        return tlsError<TcpStream>(TlsErrorKind::InvalidArgument, "the stream has TLS already");
+    }
+    let t = tlsStateNew(cfg, host, alpn);
+    if (t < 0) {
+        salivo_aio_tls_done(k);
+        return err<TcpStream, TlsError>(tlsFailure(t, cfg.address, 0));
+    }
+    rtmemwritei64(t, 0, fnaddr_tlsAioRead());
+    rtmemwritei64(t, 8, fnaddr_tlsAioWrite());
+    rtmemwritei64(t, 40, k);
+    rtmemwritei64(t, 48, fnaddr_tlsAioRawRead());
+    rtmemwritei64(t, 56, fnaddr_tlsAioRawWrite());
+    rtmemwritei64(t, 64, fnaddr_tlsAioGate());
+    rtmemwritei64(t, 72, fnaddr_tlsAioRawLast());
+    rtmemwritei64(t, 256, fnaddr_tlsAioCheck());
+    salivo_aio_gate_init(t + 80);
+    salivo_aio_gate_init(t + 168);
+    let ms = salivo_tls_x_timeout(cfg.address);
+    let mut r = 0;
+    if (ms > 0) {
+        rtmemwritei64(t, 264, rtclocknanos() + ms * 1000000);
+        let d = salivo_aio_tls_deadline(k, h, ms);
+        r = tlsShake(t);
+        if (salivo_aio_tls_relax(d) != 0) { r = 0 - 4; }
+    } else {
+        r = tlsShake(t);
+    }
+    if (r != 0) {
+        let e = tlsFailure(r, cfg.address, rtmemreadi64(t, 32));
+        tlsStateFree(t);
+        salivo_aio_tls_done(k);
+        return err<TcpStream, TlsError>(e);
+    }
+    salivo_aio_tls_attach(k, t);
+    salivo_aio_tls_done(k);
+    return ok<TcpStream, TlsError>(TcpStream { handle: h });
+}
+
+/// Starts TLS as the client on a connected stream. host: the name that the certificate of the other side has to carry (or its
+/// address). Gives the same stream back. After an error the stream is closed
+pub func tlsClient(stream: TcpStream, host: string, cfg: TlsConfig) -> Result<TcpStream, TlsError> { return tlsClientOffer(stream, host, cfg, ""); }
+
+/// tlsClient with the ALPN names ("h2,http/1.1") for settings that have none
+pub func tlsClientOffer(stream: TcpStream, host: string, cfg: TlsConfig, alpn: string) -> Result<TcpStream, TlsError> {
+    let role = tlsRole(cfg, false);
+    if (!role.is_ok) { let _ = tcpClose(stream); return err<TcpStream, TlsError>(role.error); }
+    let r = tlsStart(stream.handle, host, cfg, alpn);
+    if (!r.is_ok) { let _ = tcpClose(stream); }
+    return r;
+}
+
+/// Starts TLS as the server on a stream from tcpAccept. Gives the same stream back. After an error the stream is closed; the next client
+/// is not touched by it. Call it in the task of the connection, not in the one that accepts: a client may be slow
+pub func tlsServer(stream: TcpStream, cfg: TlsConfig) -> Result<TcpStream, TlsError> {
+    let role = tlsRole(cfg, true);
+    if (!role.is_ok) { let _ = tcpClose(stream); return err<TcpStream, TlsError>(role.error); }
+    let r = tlsStart(stream.handle, "", cfg, "");
+    if (!r.is_ok) { let _ = tcpClose(stream); }
+    return r;
+}
+
+/// Connects to host and starts TLS
+pub func tlsConnect(host: string, port: int, cfg: TlsConfig) -> Result<TcpStream, TlsError> { return tlsConnectOffer(host, port, cfg, ""); }
+
+pub func tlsConnectOffer(host: string, port: int, cfg: TlsConfig, alpn: string) -> Result<TcpStream, TlsError> {
+    // settings that cannot work are told before anything is sent
+    let bad = tlsCheck(cfg);
+    if (!bad.is_ok) { return err<TcpStream, TlsError>(bad.error); }
+    let s = tcpConnect(host, port);
+    if (!s.is_ok) { return tlsError<TcpStream>(TlsErrorKind::ConnectFailed, "no connection to " + host + ":" + str(port) + ": " + errorName(s.error)); }
+    return tlsClientOffer(s.value, host, cfg, alpn);
+}
+
+/// Says to the other side that nothing more follows (close_notify) and ends the sending half. Reading goes on. tcpClose alone
+/// says it too, but does not wait until it is sent; the other side sees then a complete end or, on a full line, a broken one.
+/// On macOS reading cannot go on after it, so before the end of the other side this gives Unsupported there and changes nothing
+pub func tlsShutdown(stream: TcpStream) -> Result<int, TlsError> {
+    let r = rtaiotcpshutdown(stream.handle);
+    if (r == 0 - 12) { return tlsError<int>(TlsErrorKind::Unsupported, "the Mac cannot end the sending half alone: what the other side still sends would be lost. Read to its end first, or close the stream"); }
+    if (r < 0) { return err<int, TlsError>(tlsFailure(r, 0, 0)); }
+    return ok<int, TlsError>(0);
+}
+
+/// How long a handshake with these settings may take, in milliseconds; 0: no limit
+pub func tlsTimeoutOf(cfg: TlsConfig) -> int {
+    if (cfg.address == 0) { return 0; }
+    return salivo_tls_x_timeout(cfg.address);
+}
+
+/// The sentence of the system's TLS on the last error of a state
+pub func tlsStateText(t: int) -> string { return tlsSentence(0, rtmemreadi64(t, 32)); }
+
+/// One text of the engine: 0 version, 1 cipher, 2 ALPN
+func tlsInfoText(e: int, what: int) -> string {
+    let b = salivo_tls_x_malloc(256);
+    if (b == 0) { return ""; }
+    let n = salivo_tls_x_info(e, what, b, 256);
+    let mut s = "";
+    if (n > 0 && n <= 256) { s = rtbufstr(b, n); }
+    salivo_tls_x_free(b);
+    return s;
+}
+
+/// What a state knows about its connection
+pub func tlsStateInfo(t: int) -> TlsInfo {
+    let e = rtmemreadi64(t, 32);
+    let mut cert = vecNew<int>();
+    let n = salivo_tls_x_info(e, 3, 0, 0);
+    if (n > 0) {
+        let b = salivo_tls_x_malloc(n);
+        if (b != 0 && salivo_tls_x_info(e, 3, b, n) == n) {
+            for (let mut i = 0; i < n; i = i + 1) { cert = push<int>(cert, rtmemreadbyte(b, i) & 255); }
+        }
+        salivo_tls_x_free(b);
+    }
+    return TlsInfo { version: tlsInfoText(e, 0), cipher: tlsInfoText(e, 1), protocol: tlsInfoText(e, 2), peerCertificate: cert };
+}
+
+/// What was agreed on; an error for a stream without TLS
+pub func tlsInfo(stream: TcpStream) -> Result<TlsInfo, TlsError> {
+    let k = salivo_aio_tls_take(stream.handle);
+    if (k == 0) { return tlsError<TlsInfo>(TlsErrorKind::Closed, "the stream is closed"); }
+    let t = salivo_aio_tls_state(k);
+    if (t == 0) {
+        salivo_aio_tls_done(k);
+        return tlsError<TlsInfo>(TlsErrorKind::InvalidArgument, "the stream has no TLS");
+    }
+    let i = tlsStateInfo(t);
+    salivo_aio_tls_done(k);
+    return ok<TlsInfo, TlsError>(i);
+}
+
+/// Why reading or writing failed, when TLS was the reason (a refused client certificate, damaged data, a cut connection);
+/// otherwise "". Ask before the stream is closed
+pub func tlsReason(stream: TcpStream) -> string {
+    let k = salivo_aio_tls_take(stream.handle);
+    if (k == 0) { return ""; }
+    let t = salivo_aio_tls_state(k);
+    let mut s = "";
+    if (t != 0) { s = tlsStateText(t); }
+    salivo_aio_tls_done(k);
+    return s;
+}

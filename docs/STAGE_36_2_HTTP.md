@@ -42,7 +42,7 @@ TCP (IOCP on Windows, epoll on Linux, poll(2) on macOS)
 
 | Group | Functions |
 |---|---|
-| Connections | `httpServer(stream, proto)`, `httpClient(stream, proto)`, `httpConnect(host, port, proto)`, `setAuthority`, `setLimit`, `setDefaultLimit`, `httpClose`, `goaway`, `ping`, `connProtocol`, `openStreams`, `requestsServed`, `connInfo` |
+| Connections | `httpServer(stream, proto)`, `httpClient(stream, proto)`, `httpConnect(host, port, proto)`, `httpsConnect(host, port, cfg)` (1.3.36, see `STD_TLS.md`), `setAuthority`, `setLimit`, `setDefaultLimit`, `httpClose`, `goaway`, `ping`, `connProtocol`, `openStreams`, `requestsServed`, `connInfo` |
 | Server exchanges | `nextRequest(conn)`, then `respond(s, status, length)`, `writeBody`, `writeText`, `finish`, or `respondText(s, status, text)` |
 | Client exchanges | `request(conn, method, target)`, `addHeader`, `sendRequest(s, length)`, `writeBody`, `finish`, `awaitResponse(s)` |
 | Inbound head | `method`, `target`, `path`, `query`, `authority`, `scheme`, `reason`, `protocolName`, `version`, `targetForm`, `status`, `contentLength`, `keepAlive`, `streamId`, `header`, `headerN`, `headerCount`, `hasHeader`, `fieldCount`, `headerAt`, `trailer` |
@@ -547,7 +547,7 @@ cancellation and backpressure.
 - routing, middleware, a server object with a connection-accept loop and graceful drain
 - handler scheduling policy, request/response convenience types, connection pooling for
   clients
-- TLS and ALPN (there is no TLS abstraction in the repository yet)
+- TLS and ALPN (since 1.3.36: `STD_TLS.md`)
 
 **Deferred to later stages.**
 
@@ -564,7 +564,7 @@ cancellation and backpressure.
   go out in SETTINGS when the engine starts; changing them later would need a SETTINGS update.
 - **Stream lookup is linear after the last-stream cache.** It is bounded by the concurrent-stream
   limit (`Limit:` note in the source).
-- **HTTP/2 client connections need prior knowledge.** Without TLS there is no ALPN.
+- **HTTP/2 client connections without TLS need prior knowledge.** With `httpsConnect` the server chooses (ALPN).
 - **Linux and macOS.** Linux is verified at the C level in Docker; the Salivo-level
   suites and macOS run through the script on those hosts.
 

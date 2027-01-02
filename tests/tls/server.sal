@@ -1,0 +1,183 @@
+module server;
+
+// The servers of tests/tls/server.py. Arguments: what cert key [name=value ...]
+//   what   task (std.tls), net (std.tlsnet), misuse
+//   names  ca=FILE (clients need a certificate of it)  min=13  alpn=a,b  ms=N (time for the handshake)  port=N (net)
+// Prints "port N", then one line for each connection that ended badly. Each client sends one line: info, send N, echo N, quit
+
+><salivo.std.core::{Result};
+><salivo.std.args::{arg, argCount};
+><salivo.std.collections::{vecNew, push, veclen};
+><salivo.std.io::{readStr};
+><salivo.std.net::{tcplistenaddr, tcpaccept, tcpsendstr, tcprecvstr, shutdown, lastRecv};
+><salivo.std.runtime::{TcpStream, bufferNew, bufferText, bufferFree, tcpListen, listenerPort, tcpAccept, listenerClose, tcpConnect, tcpRead, tcpWrite, tcpWriteText, tcpClose, runtimeCreate, runtimeStart, runtimeRun, runtimeShutdown, runtimeJoin, runtimeDestroy, spawn, release, errorName};
+><salivo.std.tls::{TlsConfig, TlsError, TlsErrorKind, TlsVersion, TlsInfo, tlsError, tlsServerFiles, tlsServerConfig, tlsClientConfig, tlsRequireClientCert, tlsClientCert, tlsMinVersion, tlsAlpn, tlsHandshakeTimeout, tlsServer, tlsClient, tlsShutdown, tlsInfo, tlsErrorName, tlsHold};
+><salivo.std.tlsnet::{tlsNetServer, tlsNetInfo};
+
+func opt(name: string) -> string {
+    for (let mut i = 4; i < argCount(); i = i + 1) {
+        let a = arg(i);
+        if (find(a, name + "=") == 0) { return slice(a, len(name) + 1, len(a)); }
+    }
+    return "";
+}
+
+func told(what: string, r: Result<int, TlsError>) {
+    if (!r.is_ok) { outln(what + " " + tlsErrorName(r.error.kind) + ": " + r.error.message); }
+}
+
+func settings() -> Result<TlsConfig, TlsError> {
+    let c = tlsServerFiles(arg(2), arg(3));
+    if (!c.is_ok) { return c; }
+    if (opt("ca") != "") { told("ca", tlsRequireClientCert(c.value, readStr(opt("ca")).value)); }
+    if (opt("min") == "13") { told("min", tlsMinVersion(c.value, TlsVersion::Tls13)); }
+    if (opt("ms") != "") { told("ms", tlsHandshakeTimeout(c.value, strint(opt("ms")))); }
+    if (opt("alpn") != "") { told("alpn", tlsAlpn(c.value, push<string>(vecNew<string>(), opt("alpn")))); }
+    return c;
+}
+
+func infoText(i: TlsInfo) -> string { return i.version + " [" + i.protocol + "] " + str(veclen<int>(i.peerCertificate)) + " " + i.cipher + "\n"; }
+
+/// Byte i of what "send" gives
+func pattern(n: int) -> string { return slice(repeat("0123456789abcdef", n / 16 + 1), 0, n); }
+
+// ---- with tasks ----
+
+let mut config: int = 0;
+let mut listening: int = 0;
+
+func talk(sock: int) -> int {
+    // the settings are shared by every connection
+    tlsHold(config);
+    let c = TlsConfig { address: config };
+    let r = tlsServer(TcpStream { handle: sock }, c);
+    if (!r.is_ok) { outln("refused " + tlsErrorName(r.error.kind) + ": " + r.error.message); return 0; }
+    let s = r.value;
+    let b = bufferNew(65536).value;
+    let mut line = "";
+    while (find(line, "\n") < 0) {
+        let n = tcpRead(s, b, 65536);
+        if (!n.is_ok) { outln("no line " + errorName(n.error)); let _ = bufferFree(b); let _ = tcpClose(s); return 0; }
+        line = line + bufferText(b, n.value);
+    }
+    let nl = find(line, "\n");
+    let word = slice(line, 0, nl);
+    if (word == "info") { let _ = tcpWriteText(s, infoText(tlsInfo(s).value)); }
+    if (find(word, "send ") == 0) {
+        let w = tcpWriteText(s, pattern(strint(slice(word, 5, len(word)))));
+        if (!w.is_ok) { outln("write " + errorName(w.error)); }
+    }
+    if (find(word, "echo ") == 0) {
+        let n = strint(slice(word, 5, len(word)));
+        let mut done = len(line) - nl - 1;
+        let _ = tcpWriteText(s, slice(line, nl + 1, len(line)));
+        while (done < n) {
+            let k = tcpRead(s, b, 65536);
+            if (!k.is_ok) { outln("read " + str(done) + " " + errorName(k.error)); break; }
+            if (!tcpWrite(s, b, k.value).is_ok) { outln("no echo"); break; }
+            done = done + k.value;
+        }
+    }
+    let _ = bufferFree(b);
+    let _ = tlsShutdown(s);
+    let _ = tcpClose(s);
+    if (word == "quit") { let _ = rtaioclose(listening); }
+    return 0;
+}
+
+func serve(x: int) -> int {
+    let c = settings();
+    if (!c.is_ok) { outln("no settings " + tlsErrorName(c.error.kind) + ": " + c.error.message); return 1; }
+    config = c.value.address;
+    let l = tcpListen("127.0.0.1", 0, 512).value;
+    listening = l.handle;
+    outln("port " + str(listenerPort(l)));
+    while (true) {
+        let s = tcpAccept(l);
+        if (!s.is_ok) { break; }
+        let t = spawn(talk, s.value.handle);
+        if (t.is_ok) { let _ = release(t.value); }
+    }
+    return 0;
+}
+
+// ---- the blocking sockets, one client after the other ----
+
+func serveNet() {
+    let c = settings();
+    if (!c.is_ok) { outln("no settings " + tlsErrorName(c.error.kind) + ": " + c.error.message); return; }
+    let l = tcplistenaddr("127.0.0.1", strint(opt("port"))).value;
+    outln("port " + opt("port"));
+    let mut word = "";
+    while (word != "quit") {
+        let a = tcpaccept(l);
+        if (!a.is_ok) { break; }
+        let r = tlsNetServer(a.value, c.value);
+        if (!r.is_ok) { outln("refused " + tlsErrorName(r.error.kind) + ": " + r.error.message); continue; }
+        let mut line = "";
+        while (find(line, "\n") < 0) {
+            line = line + tcprecvstr(r.value, 65536).value;
+            if (lastRecv() <= 0) { break; }
+        }
+        let nl = find(line, "\n");
+        if (nl < 0) { outln("no line"); let _ = shutdown(r.value); continue; }
+        word = slice(line, 0, nl);
+        if (word == "info") { let _ = tcpsendstr(r.value, infoText(tlsNetInfo(r.value).value)); }
+        if (find(word, "send ") == 0) { let _ = tcpsendstr(r.value, pattern(strint(slice(word, 5, len(word))))); }
+        if (find(word, "echo ") == 0) {
+            let n = strint(slice(word, 5, len(word)));
+            let mut done = len(line) - nl - 1;
+            let _ = tcpsendstr(r.value, slice(line, nl + 1, len(line)));
+            while (done < n) {
+                let t = tcprecvstr(r.value, 65536);
+                if (!t.is_ok || lastRecv() <= 0) { outln("read " + str(done)); break; }
+                let _ = tcpsendstr(r.value, t.value);
+                done = done + lastRecv();
+            }
+        }
+        let _ = shutdown(r.value);
+    }
+}
+
+// ---- settings that cannot work ----
+
+func misuse(x: int) -> int {
+    let cert = readStr(arg(2)).value;
+    let key = readStr(arg(3)).value;
+    let a = tlsServerConfig("", key);
+    if (!a.is_ok) { outln("no certificate " + tlsErrorName(a.error.kind)); }
+    let b = tlsServerConfig(cert, "");
+    if (!b.is_ok) { outln("no key " + tlsErrorName(b.error.kind)); }
+    let c = tlsServerConfig(cert, readStr(opt("other")).value);
+    if (!c.is_ok) { outln("the key of another " + tlsErrorName(c.error.kind)); }
+    let d = tlsServerConfig(slice(cert, 0, 200) + "AAAA" + slice(cert, 204, len(cert)), key);
+    if (!d.is_ok) { outln("damaged " + tlsErrorName(d.error.kind)); }
+    let e = tlsServerFiles("/no/such/file", arg(3));
+    if (!e.is_ok) { outln("no file " + tlsErrorName(e.error.kind)); }
+    let good = tlsServerConfig(cert, key).value;
+    let f = tlsRequireClientCert(tlsClientConfig(), cert);
+    if (!f.is_ok) { outln("a client asks " + tlsErrorName(f.error.kind)); }
+    let g = tlsClientCert(good, cert, key);
+    if (!g.is_ok) { outln("a second identity " + tlsErrorName(g.error.kind)); }
+    let l = tcpListen("127.0.0.1", 0, 16).value;
+    let p = listenerPort(l);
+    let h = tlsServer(tcpConnect("127.0.0.1", p).value, tlsClientConfig());
+    if (!h.is_ok) { outln("settings of a client " + tlsErrorName(h.error.kind)); }
+    let i = tlsClient(tcpConnect("127.0.0.1", p).value, "localhost", good);
+    if (!i.is_ok) { outln("settings of a server " + tlsErrorName(i.error.kind)); }
+    let _ = listenerClose(l);
+    return 0;
+}
+
+func main() -> int {
+    let what = arg(1);
+    if (what == "net") { serveNet(); outln("end"); return 0; }
+    let rt = runtimeCreate(3).value;
+    let _ = runtimeStart(rt);
+    if (what == "misuse") { let _ = runtimeRun(rt, misuse, 0); } else { let _ = runtimeRun(rt, serve, 0); }
+    let _ = runtimeShutdown(rt);
+    let _ = runtimeJoin(rt, 5000);
+    let _ = runtimeDestroy(rt);
+    outln("end");
+    return 0;
+}

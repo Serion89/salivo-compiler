@@ -1,0 +1,620 @@
+module salivo.std.pem;
+// SPDX-License-Identifier: Apache-2.0
+
+// Salivo Standard Library: keys and certificates in files. PEM is base64 between two lines ("-----BEGIN PRIVATE KEY-----"), DER
+// the bytes in it.
+//   private keys   PKCS#8 (RFC 5958) for Ed25519, X25519, P-256 and RSA; also the older "EC PRIVATE KEY" and "RSA PRIVATE KEY"
+//   public keys    "PUBLIC KEY" (RFC 5280), or the one of a certificate
+//   certificates   X.509 (RFC 5280): who it is for, by whom, from when to when. Reading one proves nothing: whether it is to be
+//                  trusted is decided when a TLS connection is made
+// Not read: files with a password on them ("ENCRYPTED PRIVATE KEY"); take it off with `openssl pkcs8`. DER is read strictly:
+// indefinite lengths, lengths with zeros in front, and bytes after the end are errors. Thread-safe.
+
+><salivo.std.collections::{Vec, vecCap, vecNew, push, get, veclen};
+><salivo.std.crypto::{CryptoError, CryptoErrorKind, cryptoerror};
+><salivo.std.datetime::{daysFromCivil};
+><salivo.std.digest::{sha256Buf};
+><salivo.std.keys::{ed25519Public, x25519Public, p256Public, p256PublicKey};
+><salivo.std.secret::{Secret, secretNew, secretFromBytes, secretFromHex, secretBytes, secretHex, secretEq, secretFromBase64, secretBase64};
+
+/// What a key is for
+pub enum KeyAlgorithm { Ed25519, X25519, P256, Rsa, Unknown }
+
+/// A private key. secretKey: the 32 bytes that salivo.std.keys takes, for RSA the DER of PKCS#1. publicKey: as in salivo.std.keys,
+/// for RSA the DER of PKCS#1
+pub struct PrivateKey { algorithm: KeyAlgorithm, secretKey: Secret, publicKey: Vec<int> }
+
+/// A public key. bytes: as in salivo.std.keys, for RSA the DER of PKCS#1, otherwise what the file holds
+pub struct PublicKey { algorithm: KeyAlgorithm, bytes: Vec<int> }
+
+/// One "-----BEGIN label-----" block
+pub struct PemBlock { label: string, data: Secret }
+
+/// What a certificate says. Times in Unix seconds. subject and issuer like "CN=example.com, O=Example". dnsNames and ipAddresses:
+/// the hosts it is for. serial and fingerprint (SHA-256 of the certificate) in hex
+pub struct Certificate {
+    subject: string,
+    issuer: string,
+    commonName: string,
+    dnsNames: Vec<string>,
+    ipAddresses: Vec<string>,
+    notBefore: int,
+    notAfter: int,
+    isCa: bool,
+    serial: string,
+    fingerprint: string,
+    publicKey: PublicKey,
+    der: Vec<int>,
+}
+
+func pemError<T>(text: string) -> Result<T, CryptoError> { return err<T, CryptoError>(cryptoerror(CryptoErrorKind::Other, text)); }
+
+/// The name of a key algorithm
+pub func keyAlgorithmName(a: KeyAlgorithm) -> string {
+    if (a == KeyAlgorithm::Ed25519) { return "Ed25519"; }
+    if (a == KeyAlgorithm::X25519) { return "X25519"; }
+    if (a == KeyAlgorithm::P256) { return "P-256"; }
+    if (a == KeyAlgorithm::Rsa) { return "RSA"; }
+    return "unknown";
+}
+
+// ---- PEM ----
+
+/// All blocks of a PEM text, in their order; text between them is skipped. An error for a block that is damaged, has headers
+/// (an old encrypted key) or does not end
+pub func pemBlocks(text: string) -> Result<Vec<PemBlock>, CryptoError> {
+    let mut out = vecNew<PemBlock>();
+    let n = len(text);
+    let p = rtstrtoptr(text);
+    let mut inside = false;
+    let mut label = "";
+    let mut body = secretNew(0);
+    let mut used = 0;
+    let mut i = 0;
+    while (i < n) {
+        let mut e = i;
+        while (e < n && rtmemreadbyte(p, e) != 10) { e = e + 1; }
+        let mut last = e;
+        while (last > i && pemSpace(rtmemreadbyte(p, last - 1))) { last = last - 1; }
+        let marker = last - i >= 16 && rtmemreadbyte(p, i) == 45 && rtmemreadbyte(p, i + 1) == 45;
+        if (!inside) {
+            if (marker) {
+                let line = rtbufstr(p + i, last - i);
+                if (startswith(line, "-----BEGIN ") && endswith(line, "-----")) {
+                    label = slice(line, 11, len(line) - 5);
+                    inside = true;
+                    used = 0;
+                    // room for every character up to the end of the text
+                    body = secretNew(n - i);
+                }
+            }
+        } else if (marker) {
+            if (rtbufstr(p + i, last - i) != "-----END " + label + "-----") { return pemError<Vec<PemBlock>>("the block " + label + " does not end as it began"); }
+            let data = secretFromBase64(rtbufstr(body.address, used));
+            if (!data.is_ok || used == 0) { return pemError<Vec<PemBlock>>("the block " + label + " is not base64"); }
+            out = push<PemBlock>(out, PemBlock { label: label, data: data.value });
+            inside = false;
+        } else {
+            let mut k = i;
+            while (k < last) {
+                let c = rtmemreadbyte(p, k);
+                if (c == 58) { return pemError<Vec<PemBlock>>("the block " + label + " has headers: a key with a password has to be converted first (openssl pkcs8)"); }
+                if (!pemSpace(c)) {
+                    rtmemwritebyte(body.address, used, c);
+                    used = used + 1;
+                }
+                k = k + 1;
+            }
+        }
+        i = e + 1;
+    }
+    if (inside) { return pemError<Vec<PemBlock>>("the block " + label + " has no end"); }
+    return ok<Vec<PemBlock>, CryptoError>(out);
+}
+
+func pemSpace(c: int) -> bool { return c == 32 || c == 13 || c == 9; }
+
+/// data as a PEM block with lines of 64 characters
+pub func pemText(label: string, data: Secret) -> string {
+    let b = secretBase64(data);
+    let n = len(b);
+    let mut out = "-----BEGIN " + label + "-----\n";
+    let mut i = 0;
+    while (i < n) {
+        let mut e = i + 64;
+        if (e > n) { e = n; }
+        out = out + slice(b, i, e) + "\n";
+        i = e;
+    }
+    return out + "-----END " + label + "-----\n";
+}
+
+// ---- DER ----
+
+/// One element: its tag, where its content starts and ends. tag -1: there is none, or it is malformed
+struct PemDer { tag: int, from: int, to: int }
+
+/// The element at `at`, which has to end at `end` or before it
+func pemDer(s: Secret, at: int, end: int) -> PemDer {
+    let none = PemDer { tag: 0 - 1, from: end, to: end };
+    if (at + 2 > end) { return none; }
+    let tag = rtmemreadbyte(s.address, at) & 255;
+    if ((tag & 31) == 31) { return none; }
+    let first = rtmemreadbyte(s.address, at + 1) & 255;
+    let mut from = at + 2;
+    let mut n = first;
+    if (first >= 128) {
+        let bytes = first - 128;
+        if (bytes < 1 || bytes > 4 || from + bytes > end) { return none; }
+        n = 0;
+        let mut i = 0;
+        while (i < bytes) {
+            n = n * 256 + (rtmemreadbyte(s.address, from + i) & 255);
+            i = i + 1;
+        }
+        if (n < 128 || (bytes > 1 && (rtmemreadbyte(s.address, from) & 255) == 0)) { return none; }
+        from = from + bytes;
+    }
+    if (n > end - from) { return none; }
+    return PemDer { tag: tag, from: from, to: from + n };
+}
+
+/// The element after e, inside the same parent
+func pemNext(s: Secret, e: PemDer, end: int) -> PemDer { return pemDer(s, e.to, end); }
+
+func pemPart(s: Secret, from: int, to: int) -> Secret {
+    let out = secretNew(to - from);
+    if (to > from) { rtmemcopy(s.address + from, out.address, to - from); }
+    return out;
+}
+
+/// "1.2.840.113549.1.1.1" for an object identifier, "" for anything else
+func pemOid(s: Secret, e: PemDer) -> string {
+    if (e.tag != 6 || e.to == e.from) { return ""; }
+    let mut out = "";
+    let mut v = 0;
+    let mut i = e.from;
+    while (i < e.to) {
+        let b = rtmemreadbyte(s.address, i) & 255;
+        if (v > 72057594037927935) { return ""; }
+        v = v * 128 + (b & 127);
+        if (b < 128) {
+            if (out == "") {
+                if (v < 40) { out = "0." + str(v); } else if (v < 80) { out = "1." + str(v - 40); } else { out = "2." + str(v - 80); }
+            } else {
+                out = out + "." + str(v);
+            }
+            v = 0;
+        } else if (i + 1 == e.to) {
+            return "";
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+/// The algorithm of an AlgorithmIdentifier: the curve counts for an elliptic curve key
+func pemAlgorithm(s: Secret, e: PemDer) -> KeyAlgorithm {
+    if (e.tag != 48) { return KeyAlgorithm::Unknown; }
+    let id = pemDer(s, e.from, e.to);
+    let oid = pemOid(s, id);
+    if (oid == "1.3.101.112") { return KeyAlgorithm::Ed25519; }
+    if (oid == "1.3.101.110") { return KeyAlgorithm::X25519; }
+    if (oid == "1.2.840.113549.1.1.1") { return KeyAlgorithm::Rsa; }
+    if (oid == "1.2.840.10045.2.1" && pemOid(s, pemNext(s, id, e.to)) == "1.2.840.10045.3.1.7") { return KeyAlgorithm::P256; }
+    return KeyAlgorithm::Unknown;
+}
+
+/// The length bytes of DER for n
+func pemLength(n: int) -> string {
+    if (n < 128) { return pemHex2(n); }
+    if (n < 256) { return "81" + pemHex2(n); }
+    if (n < 65536) { return "82" + pemHex2(n / 256) + pemHex2(n % 256); }
+    return "83" + pemHex2(n / 65536) + pemHex2(n / 256 % 256) + pemHex2(n % 256);
+}
+func pemHex2(v: int) -> string {
+    let d = "0123456789abcdef";
+    return slice(d, v / 16, v / 16 + 1) + slice(d, v % 16, v % 16 + 1);
+}
+
+/// The bytes of head (hex) followed by tail
+func pemJoin(head: string, tail: Secret) -> Secret {
+    let h = secretFromHex(head).value;
+    let out = secretNew(h.length + tail.length);
+    rtmemcopy(h.address, out.address, h.length);
+    if (tail.length > 0) { rtmemcopy(tail.address, out.address + h.length, tail.length); }
+    return out;
+}
+
+// ---- private keys ----
+
+/// The private key for 32 secret bytes: computes the public key
+func pemPrivate(a: KeyAlgorithm, key: Secret) -> Result<PrivateKey, CryptoError> {
+    if (key.length != 32) { return pemError<PrivateKey>("the " + keyAlgorithmName(a) + " key has " + str(key.length) + " bytes, not 32"); }
+    let mut p = ed25519Public(key);
+    if (a == KeyAlgorithm::X25519) { p = x25519Public(key); }
+    if (a == KeyAlgorithm::P256) { p = p256Public(key); }
+    if (!p.is_ok) { return err<PrivateKey, CryptoError>(p.error); }
+    return ok<PrivateKey, CryptoError>(PrivateKey { algorithm: a, secretKey: key, publicKey: p.value });
+}
+
+/// ECPrivateKey (RFC 5915). curveKnown: the algorithm stood outside, as in PKCS#8
+func pemSec1(s: Secret, curveKnown: bool) -> Result<PrivateKey, CryptoError> {
+    let bad = "not an EC private key";
+    let all = pemDer(s, 0, s.length);
+    if (all.tag != 48 || all.to != s.length) { return pemError<PrivateKey>(bad); }
+    let version = pemDer(s, all.from, all.to);
+    let key = pemNext(s, version, all.to);
+    if (version.tag != 2 || key.tag != 4) { return pemError<PrivateKey>(bad); }
+    let mut known = curveKnown;
+    let mut given = secretNew(0);
+    let mut at = key.to;
+    while (at < all.to) {
+        let e = pemDer(s, at, all.to);
+        if (e.tag == 160) {
+            if (pemOid(s, pemDer(s, e.from, e.to)) != "1.2.840.10045.3.1.7") { return pemError<PrivateKey>("an EC key of another curve than P-256"); }
+            known = true;
+        } else if (e.tag == 161) {
+            let bits = pemDer(s, e.from, e.to);
+            if (bits.tag != 3 || bits.to - bits.from < 2) { return pemError<PrivateKey>(bad); }
+            given = pemPart(s, bits.from + 1, bits.to);
+        } else {
+            return pemError<PrivateKey>(bad);
+        }
+        at = e.to;
+    }
+    if (!known) { return pemError<PrivateKey>("the EC key does not name its curve"); }
+    let r = pemPrivate(KeyAlgorithm::P256, pemPart(s, key.from, key.to));
+    if (r.is_ok && given.length > 0) {
+        let g = p256PublicKey(secretBytes(given));
+        if (!g.is_ok || !secretEq(secretFromBytes(g.value), secretFromBytes(r.value.publicKey))) { return pemError<PrivateKey>("the public key in the file belongs to another private key"); }
+    }
+    return r;
+}
+
+/// RSAPrivateKey (RFC 8017): the public key is made of its first two numbers after the version
+func pemPkcs1(s: Secret) -> Result<PrivateKey, CryptoError> {
+    let all = pemDer(s, 0, s.length);
+    let version = pemDer(s, all.from, all.to);
+    if (all.tag != 48 || all.to != s.length || version.tag != 2) { return pemError<PrivateKey>("not an RSA private key"); }
+    let modulus = pemNext(s, version, all.to);
+    let exponent = pemNext(s, modulus, all.to);
+    let mut e = exponent;
+    let mut count = 2;
+    while (count < 8) {
+        e = pemNext(s, e, all.to);
+        if (e.tag != 2) { return pemError<PrivateKey>("not an RSA private key"); }
+        count = count + 1;
+    }
+    if (modulus.tag != 2 || exponent.tag != 2 || e.to != all.to) { return pemError<PrivateKey>("not an RSA private key"); }
+    let pk = pemPart(s, version.to, exponent.to);
+    return ok<PrivateKey, CryptoError>(PrivateKey { algorithm: KeyAlgorithm::Rsa, secretKey: pemPart(s, 0, s.length), publicKey: secretBytes(pemJoin("30" + pemLength(pk.length), pk)) });
+}
+
+/// A private key from the DER of PKCS#8
+pub func privateKeyFromDer(der: Secret) -> Result<PrivateKey, CryptoError> {
+    let bad = "not a private key in PKCS#8";
+    let all = pemDer(der, 0, der.length);
+    let version = pemDer(der, all.from, all.to);
+    let alg = pemNext(der, version, all.to);
+    let key = pemNext(der, alg, all.to);
+    if (all.tag != 48 || all.to != der.length || version.tag != 2 || alg.tag != 48 || key.tag != 4) { return pemError<PrivateKey>(bad); }
+    let a = pemAlgorithm(der, alg);
+    let inner = pemPart(der, key.from, key.to);
+    if (a == KeyAlgorithm::Rsa) { return pemPkcs1(inner); }
+    if (a == KeyAlgorithm::P256) { return pemSec1(inner, true); }
+    if (a == KeyAlgorithm::Unknown) { return pemError<PrivateKey>("a private key of a kind that is not supported"); }
+    let raw = pemDer(inner, 0, inner.length);
+    if (raw.tag != 4 || raw.to != inner.length) { return pemError<PrivateKey>(bad); }
+    return pemPrivate(a, pemPart(inner, raw.from, raw.to));
+}
+
+/// The first private key in a PEM text; certificates and parameters beside it are skipped
+pub func privateKeyFromPem(text: string) -> Result<PrivateKey, CryptoError> {
+    let blocks = pemBlocks(text);
+    if (!blocks.is_ok) { return err<PrivateKey, CryptoError>(blocks.error); }
+    for (let mut i = 0; i < veclen<PemBlock>(blocks.value); i = i + 1) {
+        let b = get<PemBlock>(blocks.value, i);
+        if (b.label == "PRIVATE KEY") { return privateKeyFromDer(b.data); }
+        if (b.label == "EC PRIVATE KEY") { return pemSec1(b.data, false); }
+        if (b.label == "RSA PRIVATE KEY") { return pemPkcs1(b.data); }
+        if (b.label == "ENCRYPTED PRIVATE KEY") { return pemError<PrivateKey>("the key has a password: convert it first (openssl pkcs8)"); }
+    }
+    return pemError<PrivateKey>("no private key in this text");
+}
+
+/// A key as the DER of PKCS#8
+pub func privateKeyToDer(key: PrivateKey) -> Result<Secret, CryptoError> {
+    let k = key.secretKey;
+    if (key.algorithm == KeyAlgorithm::Rsa) {
+        let inner = pemJoin("020100300d06092a864886f70d010101050004" + pemLength(k.length), k);
+        return ok<Secret, CryptoError>(pemJoin("30" + pemLength(inner.length), inner));
+    }
+    if (k.length != 32) { return pemError<Secret>("the key has " + str(k.length) + " bytes, not 32"); }
+    if (key.algorithm == KeyAlgorithm::Ed25519) { return ok<Secret, CryptoError>(pemJoin("302e020100300506032b657004220420", k)); }
+    if (key.algorithm == KeyAlgorithm::X25519) { return ok<Secret, CryptoError>(pemJoin("302e020100300506032b656e04220420", k)); }
+    if (key.algorithm == KeyAlgorithm::P256) {
+        let p = p256Public(k);
+        if (!p.is_ok) { return err<Secret, CryptoError>(p.error); }
+        let pk = pemJoin("a144034200", secretFromBytes(p.value));
+        let tail = secretNew(32 + pk.length);
+        rtmemcopy(k.address, tail.address, 32);
+        rtmemcopy(pk.address, tail.address + 32, pk.length);
+        return ok<Secret, CryptoError>(pemJoin("308187020100301306072a8648ce3d020106082a8648ce3d030107046d306b0201010420", tail));
+    }
+    return pemError<Secret>("a private key of a kind that is not supported");
+}
+
+/// A key as a PEM text ("PRIVATE KEY"). The text is not cleared from memory. Write it to a file that only its owner can read
+pub func privateKeyToPem(key: PrivateKey) -> Result<string, CryptoError> {
+    let d = privateKeyToDer(key);
+    if (!d.is_ok) { return err<string, CryptoError>(d.error); }
+    return ok<string, CryptoError>(pemText("PRIVATE KEY", d.value));
+}
+
+// ---- public keys ----
+
+/// SubjectPublicKeyInfo at e
+func pemSpki(s: Secret, e: PemDer) -> Result<PublicKey, CryptoError> {
+    let alg = pemDer(s, e.from, e.to);
+    let bits = pemNext(s, alg, e.to);
+    if (e.tag != 48 || alg.tag != 48 || bits.tag != 3 || bits.to != e.to || bits.to - bits.from < 2 || rtmemreadbyte(s.address, bits.from) != 0) {
+        return pemError<PublicKey>("not a public key");
+    }
+    let a = pemAlgorithm(s, alg);
+    let raw = secretBytes(pemPart(s, bits.from + 1, bits.to));
+    if ((a == KeyAlgorithm::Ed25519 || a == KeyAlgorithm::X25519) && veclen<int>(raw) != 32) { return pemError<PublicKey>("the public key does not have 32 bytes"); }
+    if (a == KeyAlgorithm::P256) {
+        let p = p256PublicKey(raw);
+        if (!p.is_ok) { return err<PublicKey, CryptoError>(p.error); }
+        return ok<PublicKey, CryptoError>(PublicKey { algorithm: a, bytes: p.value });
+    }
+    return ok<PublicKey, CryptoError>(PublicKey { algorithm: a, bytes: raw });
+}
+
+/// The first public key in a PEM text: a "PUBLIC KEY", or the key of a certificate
+pub func publicKeyFromPem(text: string) -> Result<PublicKey, CryptoError> {
+    let blocks = pemBlocks(text);
+    if (!blocks.is_ok) { return err<PublicKey, CryptoError>(blocks.error); }
+    for (let mut i = 0; i < veclen<PemBlock>(blocks.value); i = i + 1) {
+        let b = get<PemBlock>(blocks.value, i);
+        if (b.label == "PUBLIC KEY") {
+            let e = pemDer(b.data, 0, b.data.length);
+            if (e.to != b.data.length) { return pemError<PublicKey>("not a public key"); }
+            return pemSpki(b.data, e);
+        }
+        if (b.label == "CERTIFICATE") {
+            let c = pemCertificate(b.data);
+            if (!c.is_ok) { return err<PublicKey, CryptoError>(c.error); }
+            return ok<PublicKey, CryptoError>(c.value.publicKey);
+        }
+    }
+    return pemError<PublicKey>("no public key in this text");
+}
+
+/// A public key as a PEM text ("PUBLIC KEY")
+pub func publicKeyToPem(key: PublicKey) -> Result<string, CryptoError> {
+    let b = secretFromBytes(key.bytes);
+    let mut head = "";
+    if (key.algorithm == KeyAlgorithm::Ed25519 && b.length == 32) { head = "302a300506032b6570032100"; }
+    else if (key.algorithm == KeyAlgorithm::X25519 && b.length == 32) { head = "302a300506032b656e032100"; }
+    else if (key.algorithm == KeyAlgorithm::P256 && b.length == 65) { head = "3059301306072a8648ce3d020106082a8648ce3d030107034200"; }
+    else if (key.algorithm == KeyAlgorithm::Rsa) {
+        let inner = pemJoin("300d06092a864886f70d010101050003" + pemLength(b.length + 1) + "00", b);
+        return ok<string, CryptoError>(pemText("PUBLIC KEY", pemJoin("30" + pemLength(inner.length), inner)));
+    }
+    if (head == "") { return pemError<string>("not a public key of a kind that is supported"); }
+    return ok<string, CryptoError>(pemText("PUBLIC KEY", pemJoin(head, b)));
+}
+
+// ---- certificates ----
+
+/// The text of a name part. Control characters, a 0 byte among them, and what separates the parts are written as \XX, so that no
+/// name can look like another one
+func pemNameText(s: Secret, e: PemDer) -> string {
+    let wide = e.tag == 30;
+    let mut out = "";
+    let mut plain = e.from;
+    let mut i = e.from;
+    while (i < e.to) {
+        let c = rtmemreadbyte(s.address, i) & 255;
+        if (c < 32 || c == 127 || c == 44 || c == 43 || c == 92 || c == 34 || c == 59 || c == 60 || c == 62 || wide || (c >= 128 && e.tag != 12)) {
+            out = out + rtbufstr(s.address + plain, i - plain) + "\\" + pemHex2(c);
+            plain = i + 1;
+        }
+        i = i + 1;
+    }
+    return out + rtbufstr(s.address + plain, e.to - plain);
+}
+
+func pemNameLabel(oid: string) -> string {
+    if (oid == "2.5.4.3") { return "CN"; }
+    if (oid == "2.5.4.6") { return "C"; }
+    if (oid == "2.5.4.7") { return "L"; }
+    if (oid == "2.5.4.8") { return "ST"; }
+    if (oid == "2.5.4.10") { return "O"; }
+    if (oid == "2.5.4.11") { return "OU"; }
+    if (oid == "2.5.4.5") { return "serialNumber"; }
+    if (oid == "0.9.2342.19200300.100.1.25") { return "DC"; }
+    if (oid == "1.2.840.113549.1.9.1") { return "emailAddress"; }
+    return oid;
+}
+
+/// A Name as "CN=..., O=...". commonOnly: only the last common name. "?" when it is malformed
+func pemName(s: Secret, name: PemDer, commonOnly: bool) -> string {
+    let mut out = "";
+    let mut at = name.from;
+    while (at < name.to) {
+        let group = pemDer(s, at, name.to);
+        if (group.tag != 49) { return "?"; }
+        let mut g = group.from;
+        while (g < group.to) {
+            let pair = pemDer(s, g, group.to);
+            let id = pemDer(s, pair.from, pair.to);
+            let value = pemNext(s, id, pair.to);
+            let oid = pemOid(s, id);
+            if (pair.tag != 48 || oid == "" || value.tag < 0) { return "?"; }
+            if (commonOnly) {
+                if (oid == "2.5.4.3") { out = pemNameText(s, value); }
+            } else {
+                if (out != "") { out = out + ", "; }
+                out = out + pemNameLabel(oid) + "=" + pemNameText(s, value);
+            }
+            g = pair.to;
+        }
+        at = group.to;
+    }
+    return out;
+}
+
+/// Unix seconds of a UTCTime or GeneralizedTime in the form that RFC 5280 asks for; -1 when it is malformed
+func pemTime(s: Secret, e: PemDer) -> int {
+    let n = e.to - e.from;
+    if (!((e.tag == 23 && n == 13) || (e.tag == 24 && n == 15)) || rtmemreadbyte(s.address, e.to - 1) != 90) { return 0 - 1; }
+    let mut i = e.from;
+    while (i < e.to - 1) {
+        let c = rtmemreadbyte(s.address, i);
+        if (c < 48 || c > 57) { return 0 - 1; }
+        i = i + 1;
+    }
+    let d = e.to - 11;
+    let mut year = pemTwo(s, d - 2);
+    if (e.tag == 24) { year = year + 100 * pemTwo(s, d - 4); } else if (year < 50) { year = year + 2000; } else { year = year + 1900; }
+    let month = pemTwo(s, d);
+    let day = pemTwo(s, d + 2);
+    if (month < 1 || month > 12 || day < 1 || day > 31 || pemTwo(s, d + 4) > 23 || pemTwo(s, d + 6) > 59 || pemTwo(s, d + 8) > 60) { return 0 - 1; }
+    return daysFromCivil(year, month, day) * 86400 + pemTwo(s, d + 4) * 3600 + pemTwo(s, d + 6) * 60 + pemTwo(s, d + 8);
+}
+func pemTwo(s: Secret, at: int) -> int { return (rtmemreadbyte(s.address, at) - 48) * 10 + rtmemreadbyte(s.address, at + 1) - 48; }
+
+/// An address of 4 or 16 bytes as a text, "" for another length
+func pemIp(s: Secret, e: PemDer) -> string {
+    let n = e.to - e.from;
+    let mut out = "";
+    if (n == 4) {
+        for (let mut i = 0; i < 4; i = i + 1) {
+            if (i > 0) { out = out + "."; }
+            out = out + str(rtmemreadbyte(s.address, e.from + i) & 255);
+        }
+        return out;
+    }
+    if (n != 16) { return ""; }
+    for (let mut i = 0; i < 16; i = i + 2) {
+        if (i > 0) { out = out + ":"; }
+        let v = (rtmemreadbyte(s.address, e.from + i) & 255) * 256 + (rtmemreadbyte(s.address, e.from + i + 1) & 255);
+        let h = pemHex2(v / 256) + pemHex2(v % 256);
+        let mut z = 0;
+        while (z < 3 && charat(h, z) == 48) { z = z + 1; }
+        out = out + slice(h, z, 4);
+    }
+    return out;
+}
+
+/// X.509 in DER
+func pemCertificate(s: Secret) -> Result<Certificate, CryptoError> {
+    let bad = "not a certificate";
+    let all = pemDer(s, 0, s.length);
+    let tbs = pemDer(s, all.from, all.to);
+    let signed = pemNext(s, tbs, all.to);
+    let signature = pemNext(s, signed, all.to);
+    if (all.tag != 48 || all.to != s.length || tbs.tag != 48 || signed.tag != 48 || signature.tag != 3 || signature.to != all.to) { return pemError<Certificate>(bad); }
+    let mut serial = pemDer(s, tbs.from, tbs.to);
+    if (serial.tag == 160) { serial = pemNext(s, serial, tbs.to); }
+    let alg = pemNext(s, serial, tbs.to);
+    let issuer = pemNext(s, alg, tbs.to);
+    let validity = pemNext(s, issuer, tbs.to);
+    let subject = pemNext(s, validity, tbs.to);
+    let key = pemNext(s, subject, tbs.to);
+    if (serial.tag != 2 || alg.tag != 48 || issuer.tag != 48 || validity.tag != 48 || subject.tag != 48 || key.tag != 48) { return pemError<Certificate>(bad); }
+    let from = pemDer(s, validity.from, validity.to);
+    let to = pemNext(s, from, validity.to);
+    let notBefore = pemTime(s, from);
+    let notAfter = pemTime(s, to);
+    if ((notBefore == 0 - 1) || (notAfter == 0 - 1) || to.to != validity.to) { return pemError<Certificate>("a certificate with a malformed date"); }
+    let pk = pemSpki(s, key);
+    if (!pk.is_ok) { return err<Certificate, CryptoError>(pk.error); }
+    let mut dns = vecNew<string>();
+    let mut ips = vecNew<string>();
+    let mut ca = false;
+    let mut at = key.to;
+    while (at < tbs.to) {
+        let e = pemDer(s, at, tbs.to);
+        if (e.tag < 0) { return pemError<Certificate>(bad); }
+        if (e.tag == 163) {
+            let list = pemDer(s, e.from, e.to);
+            if (list.tag != 48 || list.to != e.to) { return pemError<Certificate>(bad); }
+            let mut x = list.from;
+            while (x < list.to) {
+                let ext = pemDer(s, x, list.to);
+                let id = pemDer(s, ext.from, ext.to);
+                let mut value = pemNext(s, id, ext.to);
+                if (value.tag == 1) { value = pemNext(s, value, ext.to); }
+                if (ext.tag != 48 || id.tag != 6 || value.tag != 4 || value.to != ext.to) { return pemError<Certificate>(bad); }
+                let oid = pemOid(s, id);
+                let inner = pemDer(s, value.from, value.to);
+                if (oid == "2.5.29.19") {
+                    if (inner.tag != 48) { return pemError<Certificate>(bad); }
+                    let flag = pemDer(s, inner.from, inner.to);
+                    ca = flag.tag == 1 && flag.to - flag.from == 1 && rtmemreadbyte(s.address, flag.from) != 0;
+                }
+                if (oid == "2.5.29.17") {
+                    if (inner.tag != 48) { return pemError<Certificate>(bad); }
+                    let mut n = inner.from;
+                    while (n < inner.to) {
+                        let name = pemDer(s, n, inner.to);
+                        if (name.tag < 0) { return pemError<Certificate>(bad); }
+                        if (name.tag == 130) {
+                            for (let mut i = name.from; i < name.to; i = i + 1) {
+                                let c = rtmemreadbyte(s.address, i) & 255;
+                                if (c < 33 || c > 126) { return pemError<Certificate>("a certificate with a malformed host name"); }
+                            }
+                            dns = push<string>(dns, rtbufstr(s.address + name.from, name.to - name.from));
+                        }
+                        if (name.tag == 135) {
+                            let ip = pemIp(s, name);
+                            if (ip == "") { return pemError<Certificate>("a certificate with a malformed address"); }
+                            ips = push<string>(ips, ip);
+                        }
+                        n = name.to;
+                    }
+                }
+                x = ext.to;
+            }
+        }
+        at = e.to;
+    }
+    return ok<Certificate, CryptoError>(Certificate {
+        subject: pemName(s, subject, false),
+        issuer: pemName(s, issuer, false),
+        commonName: pemName(s, subject, true),
+        dnsNames: dns,
+        ipAddresses: ips,
+        notBefore: notBefore,
+        notAfter: notAfter,
+        isCa: ca,
+        serial: secretHex(pemPart(s, serial.from, serial.to)),
+        fingerprint: sha256Buf(s.address, s.length),
+        publicKey: pk.value,
+        der: secretBytes(s),
+    });
+}
+
+/// A certificate from its DER
+pub func certificateFromDer(der: Vec<int>) -> Result<Certificate, CryptoError> { return pemCertificate(secretFromBytes(der)); }
+
+/// Every certificate in a PEM text, in their order: a chain file has the server's own first
+pub func certificatesFromPem(text: string) -> Result<Vec<Certificate>, CryptoError> {
+    let blocks = pemBlocks(text);
+    if (!blocks.is_ok) { return err<Vec<Certificate>, CryptoError>(blocks.error); }
+    let mut out = vecNew<Certificate>();
+    for (let mut i = 0; i < veclen<PemBlock>(blocks.value); i = i + 1) {
+        let b = get<PemBlock>(blocks.value, i);
+        if (b.label == "CERTIFICATE") {
+            let c = pemCertificate(b.data);
+            if (!c.is_ok) { return err<Vec<Certificate>, CryptoError>(c.error); }
+            out = push<Certificate>(out, c.value);
+        }
+    }
+    if (veclen<Certificate>(out) == 0) { return pemError<Vec<Certificate>>("no certificate in this text"); }
+    return ok<Vec<Certificate>, CryptoError>(out);
+}

@@ -1,5 +1,52 @@
 # Changelog
 
+## 1.3.36
+
+### Added: standard library
+- **Encryption:** `salivo.std.cipher` has AES-GCM and ChaCha20-Poly1305. `sealText` and `openText` do the common case in one call.
+- **Passwords and keys:** `salivo.std.kdf` has Argon2id (`hashPassword`, `verifyPassword`), HMAC, HKDF and PBKDF2.
+- **Signatures and key exchange:** `salivo.std.keys` has Ed25519, ECDSA and ECDH on P-256, and X25519.
+- **Key files and certificates:** `salivo.std.pem` reads and writes private and public keys in PEM and DER, and reads X.509 certificates.
+- **`salivo.std.secret`:** a `Secret` holds bytes that are set to zero before their memory is given back.
+- **`salivo.std.digest`:** SHA-384 and SHA-512 of memory and lists.
+- **`parseIpv4` in `salivo.std.net`:** an error for a text that is no IPv4 address.
+- **TLS for clients:** `salivo.std.tls` encrypts the streams of `salivo.std.runtime`, `salivo.std.tlsnet` the blocking sockets of `salivo.std.net`. The chain, the dates and the host name of a certificate are always checked. The protocol is the system's: OpenSSL 3 on Linux, SChannel on Windows, Secure Transport on macOS (TLS 1.2 only).
+- **TLS for servers:** `useTls` turns a server of `salivo.std.web` into one for HTTPS (HTTP/2 and HTTP/1.1), also for a new certificate while it runs. `tlsServer` and `tlsNetServer` do it for any stream, `tlsRequireClientCert` asks for certificates of clients. Linux and Windows, not macOS.
+- **One error type:** `Error` of `salivo.std.error` says what kind of failure it was, where, and why. 27 new functions of `fs`, `process`, `db` and `mongo` give it (`copyFileTry`, `dbQueryTry`, ...), and `?` turns the errors of the other modules into it.
+- **`tryReserve` in `salivo.std.collections`:** makes room in a list, or says that there is no memory for it.
+- **What std guarantees** is written down in `docs/STD_GUARANTEES.md`: cleanup, waiting, missing memory, limits of each system. `VERSIONING.md` says how a function of std is deprecated.
+- **TLS for databases:** after `dbEnableTls()` of `salivo.std.dbtls`, `?sslmode=require` encrypts PostgreSQL and MySQL, and `?tls=true` MongoDB. The certificate is always checked in full.
+- **HTTPS:** `httpsConnect` in `salivo.std.http`, with HTTP/2 or HTTP/1.1, whichever the server prefers.
+
+`docs/STD_CRYPTO.md` and `docs/STD_TLS.md` have examples and limits.
+
+### Added: windows
+- **`windowCreateLight` in `salivo.std.desktop`:** a 2D window for ordinary programs, drawn by the processor without OpenGL. It needs a few megabytes instead of tens, has smooth text, and redraws while the user drags an edge.
+- **Windows on a Linux desktop:** 2D windows over X11, on Wayland through XWayland, without a library. Limits: `docs/STAGE_38_1_DESKTOP.md`.
+- **Windows: a window shows the icon of its program** (icon 1 of the `.exe`).
+
+### Added: language
+- **`?` converts errors:** in a function that returns `Result<T, E>`, `expr?` on a result with another error type calls the `toError()` of that error, when the method returns an `E`. Before, this was the error SEM088.
+
+### Changed
+- **`procPrivate` in `salivo.std.sys` on Linux** no longer counts shared memory, so its numbers are smaller than before.
+
+### Deprecated
+- **`sha256()`, `sha512()`, `blake3()`, `aes128()` and `aes256()` of `salivo.std.crypto`** only fill a struct: they never hashed or encrypted anything. Use `sha256Hex`, `salivo.std.digest` and `salivo.std.cipher`. They go on working as before and are removed in 2.0 at the earliest.
+
+### Fixed
+- **Options in a database URL became part of the database name**, also `?sslmode=require`. They are checked now, and an unknown one is an error.
+- **A member of an enum without payloads was accepted** (`p.error.message` with the `WebError` of `salivo.std.web`), and the program crashed or failed late with BE006. It is now an error (SEM078).
+- **`secSeed` gave a seed made of old memory when the random source of the system failed.** It is now an error.
+- **`symlink` on Windows said it had made a link** that it had not made, for example when the name was taken. It now gives -1.
+- **`parseip` read malformed texts as an address** (`"1.2.3"` as 1.2.3.3, `"server7"` as 0.0.0.7). It now gives 0.0.0.0.
+- **`resolve` gave a wrong IPv4 address for a name that only has an IPv6 address.** It is now an error that names the address.
+- **`tcpconnecthost` in `salivo.std.net` accepted only IPv4 addresses.** A name now works too.
+- **A server of `salivo.std.web` that had ended kept its locks and counters**, about 2 KB each time.
+- **A variable called like an imported module of std had no methods:** `io.show()` was an error (SEM003).
+- **A method called like a function of std** (`abs`, `rename`) could not be called in a program that also used that function (SEM003).
+- **A std type's own version of a trait never reached the program** (`impl Display for String`), so calling its method was an error (SEM003).
+
 ## 1.3.35
 
 ### Fixed

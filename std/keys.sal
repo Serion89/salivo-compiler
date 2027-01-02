@@ -1,0 +1,239 @@
+module salivo.std.keys;
+// SPDX-License-Identifier: Apache-2.0
+
+// Salivo Standard Library: key pairs, signatures and key exchange.
+//   ed25519...   signatures (RFC 8032): the first choice
+//   p256...      ECDSA signatures and ECDH on the curve P-256 (FIPS 186-5, SP 800-56A), where others ask for it
+//   x25519...    key exchange (RFC 7748): two sides get the same secret over an open line
+// Secret keys are 32 bytes in a Secret. Public keys are lists of bytes: 32 for Ed25519 and X25519; for P-256 65 (4, x, y), and
+// 33 (2 or 3, x) is understood too. salivo.std.pem reads and writes them as files. Thread-safe; nothing blocks.
+// The code under it is HACL*, whose C is proven to compute the right values without branches or addresses that depend on secrets.
+
+><salivo.std.collections::{Vec, vecCap, vecNew, push, get, veclen};
+><salivo.std.crypto::{CryptoError, CryptoErrorKind, cryptoerror};
+><salivo.std.kdf::{HashKind, hashLen};
+><salivo.std.secret::{Secret, secretNew, secretFromBytes, secretRandom, secretBytes};
+
+extern "c" func salivo_keys_x_hash(alg: int, p: int, n: int, out: int) -> int = "salivo_c_hash";
+extern "c" func salivo_keys_x_x25519_public(secret: int, out: int) = "salivo_c_x25519_public";
+extern "c" func salivo_keys_x_x25519(secret: int, peer: int, out: int) -> int = "salivo_c_x25519";
+extern "c" func salivo_keys_x_ed25519_public(secret: int, out: int) = "salivo_c_ed25519_public";
+extern "c" func salivo_keys_x_ed25519_sign(secret: int, p: int, n: int, sig: int) -> int = "salivo_c_ed25519_sign";
+extern "c" func salivo_keys_x_ed25519_verify(pk: int, p: int, n: int, sig: int) -> int = "salivo_c_ed25519_verify";
+extern "c" func salivo_keys_x_p256_public(secret: int, out: int) -> int = "salivo_c_p256_public";
+extern "c" func salivo_keys_x_p256_point(p: int, n: int, out: int) -> int = "salivo_c_p256_point";
+extern "c" func salivo_keys_x_p256_dh(secret: int, peer: int, out: int) -> int = "salivo_c_p256_dh";
+extern "c" func salivo_keys_x_p256_sign(secret: int, digest: int, dn: int, sig: int) -> int = "salivo_c_p256_sign";
+extern "c" func salivo_keys_x_p256_verify(pk: int, digest: int, dn: int, sig: int) -> int = "salivo_c_p256_verify";
+
+/// A secret key and the public key that belongs to it
+pub struct KeyPair { secretKey: Secret, publicKey: Vec<int> }
+
+func keysError<T>(kind: CryptoErrorKind, text: string) -> Result<T, CryptoError> { return err<T, CryptoError>(cryptoerror(kind, text)); }
+func keysSize<T>(what: string, have: int, want: string) -> Result<T, CryptoError> {
+    return keysError<T>(CryptoErrorKind::InvalidKeySize, what + " has " + str(have) + " bytes, not " + want);
+}
+
+// ---- Ed25519 ----
+
+/// A new key pair for signatures
+pub func ed25519KeyPair() -> Result<KeyPair, CryptoError> {
+    let s = secretRandom(32);
+    if (!s.is_ok) { return err<KeyPair, CryptoError>(s.error); }
+    let p = ed25519Public(s.value);
+    return ok<KeyPair, CryptoError>(KeyPair { secretKey: s.value, publicKey: p.value });
+}
+
+/// The public key of a secret key
+pub func ed25519Public(secretKey: Secret) -> Result<Vec<int>, CryptoError> {
+    if (secretKey.length != 32) { return keysSize<Vec<int>>("the secret key", secretKey.length, "32"); }
+    let out = secretNew(32);
+    salivo_keys_x_ed25519_public(secretKey.address, out.address);
+    return ok<Vec<int>, CryptoError>(secretBytes(out));
+}
+
+/// The signature of message: 64 bytes, the same every time
+pub func ed25519Sign(secretKey: Secret, message: Vec<int>) -> Result<Vec<int>, CryptoError> {
+    if (secretKey.length != 32) { return keysSize<Vec<int>>("the secret key", secretKey.length, "32"); }
+    let m = secretFromBytes(message);
+    let out = secretNew(64);
+    if (salivo_keys_x_ed25519_sign(secretKey.address, m.address, m.length, out.address) != 0) {
+        return keysError<Vec<int>>(CryptoErrorKind::Other, "the message is longer than 4 GiB");
+    }
+    return ok<Vec<int>, CryptoError>(secretBytes(out));
+}
+
+/// Whether signature was made for message with the secret key of publicKey; false for every malformed argument
+pub func ed25519Verify(publicKey: Vec<int>, message: Vec<int>, signature: Vec<int>) -> bool {
+    if (veclen<int>(publicKey) != 32 || veclen<int>(signature) != 64) { return false; }
+    let p = secretFromBytes(publicKey);
+    let m = secretFromBytes(message);
+    let s = secretFromBytes(signature);
+    return salivo_keys_x_ed25519_verify(p.address, m.address, m.length, s.address) == 0;
+}
+
+// ---- X25519 ----
+
+/// A new key pair for a key exchange. Make one for each connection and no old message can be read when a key is stolen later
+pub func x25519KeyPair() -> Result<KeyPair, CryptoError> {
+    let s = secretRandom(32);
+    if (!s.is_ok) { return err<KeyPair, CryptoError>(s.error); }
+    let p = x25519Public(s.value);
+    return ok<KeyPair, CryptoError>(KeyPair { secretKey: s.value, publicKey: p.value });
+}
+
+/// The public key of a secret key
+pub func x25519Public(secretKey: Secret) -> Result<Vec<int>, CryptoError> {
+    if (secretKey.length != 32) { return keysSize<Vec<int>>("the secret key", secretKey.length, "32"); }
+    let out = secretNew(32);
+    salivo_keys_x_x25519_public(secretKey.address, out.address);
+    return ok<Vec<int>, CryptoError>(secretBytes(out));
+}
+
+/// The 32 bytes both sides get, each from its own secret key and the public key of the other. Make keys from them with
+/// salivo.std.kdf hkdf, with both public keys in `info`. It does not say who the other side is: sign the public keys for that
+pub func x25519(secretKey: Secret, otherPublicKey: Vec<int>) -> Result<Secret, CryptoError> {
+    if (secretKey.length != 32) { return keysSize<Secret>("the secret key", secretKey.length, "32"); }
+    if (veclen<int>(otherPublicKey) != 32) { return keysSize<Secret>("the public key", veclen<int>(otherPublicKey), "32"); }
+    let p = secretFromBytes(otherPublicKey);
+    let out = secretNew(32);
+    if (salivo_keys_x_x25519(secretKey.address, p.address, out.address) != 0) {
+        return keysError<Secret>(CryptoErrorKind::AuthenticationFailed, "the other public key gives a result that everybody knows");
+    }
+    return ok<Secret, CryptoError>(out);
+}
+
+// ---- P-256 ----
+
+/// A new key pair for p256Sign and p256Exchange; use one pair for one of the two
+pub func p256KeyPair() -> Result<KeyPair, CryptoError> {
+    let mut tries = 0;
+    while (tries < 64) {
+        let s = secretRandom(32);
+        if (!s.is_ok) { return err<KeyPair, CryptoError>(s.error); }
+        // a number outside 1 to order - 1 is not a key: one in 2^32
+        let p = p256Public(s.value);
+        if (p.is_ok) { return ok<KeyPair, CryptoError>(KeyPair { secretKey: s.value, publicKey: p.value }); }
+        tries = tries + 1;
+    }
+    return keysError<KeyPair>(CryptoErrorKind::EntropySourceUnavailable, "the random source of the system does not work");
+}
+
+/// The public key of a secret key: 65 bytes
+pub func p256Public(secretKey: Secret) -> Result<Vec<int>, CryptoError> {
+    if (secretKey.length != 32) { return keysSize<Vec<int>>("the secret key", secretKey.length, "32"); }
+    let out = secretNew(65);
+    rtmemwritebyte(out.address, 0, 4);
+    if (salivo_keys_x_p256_public(secretKey.address, out.address + 1) != 0) { return keysError<Vec<int>>(CryptoErrorKind::Other, "not a secret key of P-256"); }
+    return ok<Vec<int>, CryptoError>(secretBytes(out));
+}
+
+/// x and y of a public key of 33 or 65 bytes, as 64 bytes; length 0 when it is not a point of the curve
+func keysPoint(publicKey: Vec<int>) -> Secret {
+    let p = secretFromBytes(publicKey);
+    let out = secretNew(64);
+    if (salivo_keys_x_p256_point(p.address, p.length, out.address) != 0) { return secretNew(0); }
+    return out;
+}
+
+/// A public key of 33 or 65 bytes in the form with 65; an error when it is not a point of the curve
+pub func p256PublicKey(publicKey: Vec<int>) -> Result<Vec<int>, CryptoError> {
+    let p = keysPoint(publicKey);
+    if (p.length == 0) { return keysError<Vec<int>>(CryptoErrorKind::Other, "not a public key of P-256"); }
+    let out = secretNew(65);
+    rtmemwritebyte(out.address, 0, 4);
+    rtmemcopy(p.address, out.address + 1, 64);
+    return ok<Vec<int>, CryptoError>(secretBytes(out));
+}
+
+func keysDigest(hash: HashKind, message: Vec<int>) -> Secret {
+    let m = secretFromBytes(message);
+    let out = secretNew(hashLen(hash));
+    let mut alg = 1;
+    if (hash == HashKind::Sha384) { alg = 2; }
+    if (hash == HashKind::Sha512) { alg = 3; }
+    let _ = salivo_keys_x_hash(alg, m.address, m.length, out.address);
+    return out;
+}
+
+/// The ECDSA signature of message: 64 bytes, r and s. The nonce comes from the key and the message (RFC 6979), so the same
+/// message gives the same signature and a bad random source does no harm. ecdsaToDer gives the form of certificates
+pub func p256Sign(secretKey: Secret, hash: HashKind, message: Vec<int>) -> Result<Vec<int>, CryptoError> {
+    if (secretKey.length != 32) { return keysSize<Vec<int>>("the secret key", secretKey.length, "32"); }
+    let d = keysDigest(hash, message);
+    let out = secretNew(64);
+    if (salivo_keys_x_p256_sign(secretKey.address, d.address, d.length, out.address) != 0) { return keysError<Vec<int>>(CryptoErrorKind::Other, "not a secret key of P-256"); }
+    return ok<Vec<int>, CryptoError>(secretBytes(out));
+}
+
+/// Whether signature (64 bytes, r and s) was made for message with the secret key of publicKey; false for malformed arguments
+pub func p256Verify(publicKey: Vec<int>, hash: HashKind, message: Vec<int>, signature: Vec<int>) -> bool {
+    if (veclen<int>(signature) != 64) { return false; }
+    let p = keysPoint(publicKey);
+    if (p.length == 0) { return false; }
+    let d = keysDigest(hash, message);
+    let s = secretFromBytes(signature);
+    return salivo_keys_x_p256_verify(p.address, d.address, d.length, s.address) == 0;
+}
+
+/// ECDH on P-256: the 32 bytes (x) both sides get. What stands at x25519 holds here too
+pub func p256Exchange(secretKey: Secret, otherPublicKey: Vec<int>) -> Result<Secret, CryptoError> {
+    if (secretKey.length != 32) { return keysSize<Secret>("the secret key", secretKey.length, "32"); }
+    let p = keysPoint(otherPublicKey);
+    if (p.length == 0) { return keysError<Secret>(CryptoErrorKind::Other, "not a public key of P-256"); }
+    let out = secretNew(32);
+    if (salivo_keys_x_p256_dh(secretKey.address, p.address, out.address) != 0) { return keysError<Secret>(CryptoErrorKind::Other, "not a secret key of P-256"); }
+    return ok<Secret, CryptoError>(out);
+}
+
+/// Appends the 32 bytes of signature from `from` on as a DER integer: no zeros in front, but one when the first bit is set
+func keysDerInt(out0: Vec<int>, signature: Vec<int>, from: int) -> Vec<int> {
+    let mut out = out0;
+    let mut i = from;
+    while (i < from + 31 && get<int>(signature, i) == 0) { i = i + 1; }
+    let mut n = from + 32 - i;
+    let pad = get<int>(signature, i) >= 128;
+    if (pad) { n = n + 1; }
+    out = push<int>(push<int>(out, 2), n);
+    if (pad) { out = push<int>(out, 0); }
+    while (i < from + 32) {
+        out = push<int>(out, get<int>(signature, i));
+        i = i + 1;
+    }
+    return out;
+}
+
+/// An ECDSA signature of 64 bytes in the DER form of TLS, certificates and OpenSSL
+pub func ecdsaToDer(signature: Vec<int>) -> Result<Vec<int>, CryptoError> {
+    if (veclen<int>(signature) != 64) { return keysError<Vec<int>>(CryptoErrorKind::Other, "an ECDSA signature has 64 bytes, not " + str(veclen<int>(signature))); }
+    let body = keysDerInt(keysDerInt(vecNew<int>(), signature, 0), signature, 32);
+    let mut out = push<int>(push<int>(vecNew<int>(), 48), veclen<int>(body));
+    for (let mut i = 0; i < veclen<int>(body); i = i + 1) { out = push<int>(out, get<int>(body, i)); }
+    return ok<Vec<int>, CryptoError>(out);
+}
+
+/// The 64 bytes of a signature in DER. Only the one correct form is accepted, so nobody can write a signature in a second way
+pub func ecdsaFromDer(der: Vec<int>) -> Result<Vec<int>, CryptoError> {
+    let n = veclen<int>(der);
+    let bad = "not an ECDSA signature in DER";
+    if (n < 8 || n > 72 || get<int>(der, 0) != 48 || get<int>(der, 1) != n - 2) { return keysError<Vec<int>>(CryptoErrorKind::Other, bad); }
+    let mut out = vecNew<int>();
+    let mut at = 2;
+    for (let mut k = 0; k < 2; k = k + 1) {
+        if (at + 2 > n || get<int>(der, at) != 2) { return keysError<Vec<int>>(CryptoErrorKind::Other, bad); }
+        let m = get<int>(der, at + 1);
+        at = at + 2;
+        if (m < 1 || m > 33 || at + m > n) { return keysError<Vec<int>>(CryptoErrorKind::Other, bad); }
+        let first = get<int>(der, at);
+        // negative, or a zero in front that is not needed
+        if (first >= 128 || (first == 0 && m > 1 && get<int>(der, at + 1) < 128) || (m == 33 && first != 0)) { return keysError<Vec<int>>(CryptoErrorKind::Other, bad); }
+        let mut have = m;
+        let mut from = at;
+        if (m == 33) { from = at + 1; have = 32; }
+        for (let mut i = have; i < 32; i = i + 1) { out = push<int>(out, 0); }
+        for (let mut i = 0; i < have; i = i + 1) { out = push<int>(out, get<int>(der, from + i)); }
+        at = at + m;
+    }
+    if (at != n) { return keysError<Vec<int>>(CryptoErrorKind::Other, bad); }
+    return ok<Vec<int>, CryptoError>(out);
+}
