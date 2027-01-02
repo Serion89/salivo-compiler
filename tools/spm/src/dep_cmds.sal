@@ -6,7 +6,7 @@ module spm.dep_cmds;
 ><salivo.std.fs::{pathExists, removeFile};
 ><salivo.std.io::{readStr, writeStr};
 ><salivo.std.process::{cwd};
-><salivo.std.text::{byteAtUnchecked, split, findFrom};
+><salivo.std.text::{split, findFrom, join};
 ><spm.lockfile::{LockedPkg};
 ><spm.templates::{projNativeJoin};
 ><spm.project::{
@@ -15,17 +15,98 @@ module spm.dep_cmds;
 };
 ><spm.build_cmds::{BuildOpts};
 
-func dcTrimStart(s: string) -> string {
-    let n = len(s);
-    let mut i = 0;
-    while (i < n) {
-        let c = byteAtUnchecked(s, i);
-        if (c != 32 && c != 9 && c != 13) {
-            return slice(s, i, n);
-        }
-        i = i + 1;
+/// The name a manifest line gives a value to (`name = ...`, `"name" = ...`), "" when it gives none
+func dcLineKey(line: string) -> string {
+    let eq = findFrom(line, "=", 0);
+    if (eq < 0) { return ""; }
+    let k = trim(slice(line, 0, eq));
+    let n = len(k);
+    if (n >= 2 && (startswith(k, "\"") || startswith(k, "'"))) { return slice(k, 1, n - 1); }
+    return k;
+}
+
+/// The table a manifest line opens (`[a.b]` gives "a.b", `[[x]]` gives "[x]"), "" when it opens none
+func dcLineTable(line: string) -> string {
+    let t = trim(line);
+    if (!startswith(t, "[")) { return ""; }
+    let mut e = findFrom(t, "]", 0);
+    if (e < 0) { return ""; }
+    if (startswith(t, "[[")) { e = e + 1; }
+    return replace(replace(trim(slice(t, 1, e)), "\"", ""), " ", "");
+}
+
+/// The lines of a manifest without the '\r' of Windows line ends and without the empty one after the last line end
+func dcLines(text: string) -> Vec<string> {
+    let raw = split(text, "\n");
+    let mut n = veclen<string>(raw);
+    if (n > 0 && get<string>(raw, n - 1) == "") { n = n - 1; }
+    let mut out = vecNew<string>();
+    for (let mut i = 0; i < n; i = i + 1) {
+        let line = get<string>(raw, i);
+        if (endswith(line, "\r")) { out = push<string>(out, slice(line, 0, len(line) - 1)); } else { out = push<string>(out, line); }
     }
-    return "";
+    return out;
+}
+
+func dcText(lines: Vec<string>, like: string) -> string {
+    let mut nl = "\n";
+    if (findFrom(like, "\r\n", 0) >= 0) { nl = "\r\n"; }
+    if (veclen<string>(lines) == 0) { return ""; }
+    return join(lines, nl) + nl;
+}
+
+/// True for the tables that list dependencies
+func dcIsDepTable(table: string) -> bool {
+    return table == "dependencies" || table == "dev-dependencies" || table == "dev_dependencies" || table == "build-dependencies" || table == "build_dependencies";
+}
+
+/// The manifest with `value` for dependency `name` in [dependencies]: in place of the line the name has there, else behind
+/// the last line of that table (made at the end when there is none)
+pub func dcWithDependency(text: string, name: string, value: string) -> string {
+    let lines = dcLines(text);
+    let n = veclen<string>(lines);
+    let line = name + " = " + value;
+    let mut at = 0 - 1;
+    let mut old = 0 - 1;
+    let mut table = "";
+    for (let mut i = 0; i < n; i = i + 1) {
+        let l = get<string>(lines, i);
+        let t = dcLineTable(l);
+        if (t != "") { table = t; }
+        if (table == "dependencies") {
+            if (trim(l) != "") { at = i; }
+            if (t == "" && dcLineKey(l) == name) { old = i; }
+        }
+    }
+    let mut out = vecNew<string>();
+    for (let mut i = 0; i < n; i = i + 1) {
+        if (i == old) { out = push<string>(out, line); continue; }
+        out = push<string>(out, get<string>(lines, i));
+        if (i == at && old < 0) { out = push<string>(out, line); }
+    }
+    if (at < 0) {
+        out = push<string>(out, "");
+        out = push<string>(out, "[dependencies]");
+        out = push<string>(out, line);
+    }
+    return dcText(out, text);
+}
+
+/// The manifest without dependency `name`: its lines in the dependency tables and its own table [dependencies.name]
+pub func dcWithoutDependency(text: string, name: string) -> string {
+    let lines = dcLines(text);
+    let mut out = vecNew<string>();
+    let mut table = "";
+    for (let mut i = 0; i < veclen<string>(lines); i = i + 1) {
+        let l = get<string>(lines, i);
+        let t = dcLineTable(l);
+        if (t != "") { table = t; }
+        let dot = findFrom(table, ".", 0);
+        if (dot > 0 && dcIsDepTable(slice(table, 0, dot)) && slice(table, dot + 1, len(table)) == name) { continue; }
+        if (t == "" && dcIsDepTable(table) && dcLineKey(l) == name) { continue; }
+        out = push<string>(out, l);
+    }
+    return dcText(out, text);
 }
 
 func dcHasStr(v: Vec<string>, s: string) -> bool {
@@ -38,13 +119,24 @@ func dcHasStr(v: Vec<string>, s: string) -> bool {
     return false;
 }
 
-pub func cmdUpdate() -> Result<bool, string> {
-    let cur = cwd();
+pub func cmdUpdate() -> Result<bool, string> { return dcUpdateIn(cwd()); }
+
+/// spm update for the package in the directory cur
+pub func dcUpdateIn(cur: string) -> Result<bool, string> {
     let lockPath = projNativeJoin(cur, "salivo.lock");
-    if (pathExists(lockPath)) {
+    // the versions are chosen anew, without the old lock file; the capabilities accepted in it stay (lockCapsText), and a
+    // failed update leaves it as it was
+    let had = pathExists(lockPath);
+    let old = readStr(lockPath);
+    if (had) {
+        if (!old.is_ok) { return err<bool, string>("File Error: cannot read salivo.lock"); }
         let _rm = removeFile(lockPath);
     }
     let ws = projResolveWorkspace(cur, false, vecNew<string>(), false, false);
+    if (had) {
+        let back = writeStr(lockPath, old.value);
+        if (!back.is_ok) { return err<bool, string>("File Error: cannot write salivo.lock"); }
+    }
     if (!ws.okFlag) { return err<bool, string>(ws.errMsg); }
     let sr = projSaveLockfile(ws, lockPath);
     if (!sr.is_ok) { return sr; }
@@ -60,17 +152,13 @@ pub func cmdAdd(depName: string, hasPath: bool, pathVal: string, hasVer: bool, v
     }
     let rd = readStr(tomlPath);
     if (!rd.is_ok) { return err<bool, string>("File Error: cannot read salivo.toml"); }
-    let mut content = rd.value;
-    if (findFrom(content, "[dependencies]", 0) < 0) {
-        content = content + "\n[dependencies]\n";
-    }
-    let mut depLine = depName + " = \"*\"\n";
+    let mut value = "\"*\"";
     if (hasPath) {
-        depLine = depName + " = { path = \"" + pathVal + "\" }\n";
+        value = "{ path = \"" + pathVal + "\" }";
     } else if (hasVer) {
-        depLine = depName + " = \"" + verVal + "\"\n";
+        value = "\"" + verVal + "\"";
     }
-    let wr = writeStr(tomlPath, content + depLine);
+    let wr = writeStr(tomlPath, dcWithDependency(rd.value, depName, value));
     if (!wr.is_ok) { return err<bool, string>("File Error: cannot write salivo.toml"); }
     outln("      Adding " + depName + " to dependencies");
     return cmdUpdate();
@@ -84,28 +172,7 @@ pub func cmdRemove(depName: string) -> Result<bool, string> {
     }
     let rd = readStr(tomlPath);
     if (!rd.is_ok) { return err<bool, string>("File Error: cannot read salivo.toml"); }
-    let raw = split(rd.value, "\n");
-    let mut nr = veclen<string>(raw);
-    if (nr > 0 && get<string>(raw, nr - 1) == "") {
-        nr = nr - 1;
-    }
-    let mut out = "";
-    let mut first = true;
-    let mut i = 0;
-    while (i < nr) {
-        let mut line = get<string>(raw, i);
-        let nl = len(line);
-        if (nl > 0 && byteAtUnchecked(line, nl - 1) == 13) {
-            line = slice(line, 0, nl - 1);
-        }
-        if (!startswith(dcTrimStart(line), depName)) {
-            if (!first) { out = out + "\n"; }
-            out = out + line;
-            first = false;
-        }
-        i = i + 1;
-    }
-    let wr = writeStr(tomlPath, out);
+    let wr = writeStr(tomlPath, dcWithoutDependency(rd.value, depName));
     if (!wr.is_ok) { return err<bool, string>("File Error: cannot write salivo.toml"); }
     outln("    Removing " + depName + " from dependencies");
     return cmdUpdate();
